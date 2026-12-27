@@ -873,6 +873,11 @@ describe("request shapes", () => {
       vi.fn(async () => json({ error: "start_failed", message }, 500)),
     );
     await expect(call()).rejects.toThrow(message);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("<html>Bad gateway</html>", { status: 502 })),
+    );
+    await expect(call()).rejects.toThrow("did not say what became of the switch (HTTP 502)");
     offline();
     vi.stubGlobal("fetch", fetchSpy);
     await expect(call()).rejects.toThrow("may or may not have happened");

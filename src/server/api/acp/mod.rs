@@ -23,6 +23,7 @@ mod install;
 mod pane;
 mod prompt;
 mod quickstart;
+mod switch_refused;
 mod view;
 mod worker;
 
@@ -390,33 +391,6 @@ fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<R
         return Some((StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response());
     }
     None
-}
-
-/// The answer to a switch error that has one of its own.
-fn typed_switch_response(what: &str, error: &anyhow::Error) -> Option<Response> {
-    if error.is::<crate::session::LifecycleReservationError>() {
-        return Some(crate::server::api::api_error(
-            StatusCode::CONFLICT,
-            "switch_interrupted",
-            format!(
-                "Another change to the session interrupted the switch. Check which {what} the \
-                 session is on, then switch again if you still need to."
-            ),
-        ));
-    }
-    typed_launch_error_response("switch", error)
-}
-
-/// The answer to a switch that failed before the new agent or provider ran and was undone.
-fn switch_undone_response(id: &str, what: &str, error: &anyhow::Error) -> Response {
-    if let Some(response) = typed_switch_response(what, error) {
-        return response;
-    }
-    tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");
-    crate::server::api::api_error_with_code_header(
-        crate::daemon::ApiErrorCode::StartFailed,
-        crate::server::api::switch_undone_text(id, what, error),
-    )
 }
 
 async fn pick_agent(

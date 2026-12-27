@@ -1484,7 +1484,7 @@ pub async fn summarize_session(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum LifecycleTargetError {
+pub(in crate::server::api) enum LifecycleTargetError {
     #[error("session not found")]
     Missing,
     #[error("session is not writable in CityHall mode")]
@@ -2083,9 +2083,37 @@ pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
 ) -> Result<Instance, axum::response::Response> {
+    try_resume_structured_stop(state, expected)
+        .await
+        .map_err(|refused| refused.into_response(state))
+}
+
+/// [`resume_structured_stop`] for a caller with its own words for a refusal.
+pub(in crate::server::api) async fn try_resume_structured_stop(
+    state: &Arc<AppState>,
+    expected: Instance,
+) -> Result<Instance, ResumeRefused> {
     begin_structured_resume(state, expected, None)
         .await
         .map(|(row, _)| row)
+}
+
+pub(in crate::server::api) enum ResumeRefused {
+    StillStopping,
+    Failed(anyhow::Error),
+}
+
+impl ResumeRefused {
+    fn into_response(self, state: &AppState) -> axum::response::Response {
+        match self {
+            Self::StillStopping => api_error(
+                StatusCode::CONFLICT,
+                "teardown_pending",
+                "The original structured worker is still stopping",
+            ),
+            Self::Failed(error) => structured_lifecycle_error(state, error),
+        }
+    }
 }
 
 /// With `restart`, the stop is left for the restart reservation to consume.
@@ -2093,7 +2121,7 @@ async fn begin_structured_resume(
     state: &Arc<AppState>,
     expected: Instance,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
-) -> Result<(Instance, Option<PendingResume>), axum::response::Response> {
+) -> Result<(Instance, Option<PendingResume>), ResumeRefused> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
@@ -2143,11 +2171,11 @@ async fn begin_structured_resume(
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))?;
+    .map_err(ResumeRefused::Failed)?;
     let target = state
         .acp_supervisor
         .capture_retirement(&expected.id)
-        .map_err(|error| structured_lifecycle_error(state, error.into()))?;
+        .map_err(|error| ResumeRefused::Failed(error.into()))?;
     state.acp_supervisor.retire_captured_and_wait(
         &expected.id,
         &target,
@@ -2155,7 +2183,7 @@ async fn begin_structured_resume(
         false,
     ).await.map_err(|error| {
         tracing::warn!(target: "http.api.sessions", session = %expected.id, %error, "resume requires original retirement");
-        api_error(StatusCode::CONFLICT, "teardown_pending", "The original structured worker is still stopping")
+        ResumeRefused::StillStopping
     })?;
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
@@ -2187,7 +2215,7 @@ async fn begin_structured_resume(
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))
+    .map_err(ResumeRefused::Failed)
 }
 
 /// Refuses a host-only destination before a resume changes anything.
@@ -4924,7 +4952,7 @@ async fn prepare_agent_session_inner(
         (instance, pending_resume) =
             match begin_structured_resume(&state, instance, restart.clone()).await {
                 Ok(resumed) => resumed,
-                Err(response) => return response,
+                Err(refused) => return refused.into_response(&state),
             };
     }
     let structured = instance.is_structured();

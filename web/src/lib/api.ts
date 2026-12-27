@@ -2387,14 +2387,18 @@ async function postSwitch<T>(sessionId: string, action: string, payload: unknown
     );
   }
   if (!res.ok) {
-    // Only a refusal that changed nothing can be plain text.
     let message: string | undefined;
     try {
       message = stringField(JSON.parse(body) as Payload, "message");
     } catch {
       message = undefined;
     }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+    // Without one the answer is not a switch handler's, such as a proxy's error page.
+    throw new Error(
+      message ||
+        `The Daemon did not say what became of the switch (HTTP ${res.status}). ` +
+          "Check the session before you switch again.",
+    );
   }
   return JSON.parse(body) as T;
 }

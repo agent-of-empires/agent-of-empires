@@ -388,7 +388,7 @@ pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) ->
     match fix {
         Some(fix) => format!("The session stays on its current {what}. {fix}."),
         None => format!(
-            "AoE could not start the new {what}, so the session stays on its current {what}. \
+            "The session stays on its current {what}, because AoE could not start the new {what}. \
              Check the {what} and sandbox settings, then switch again. The Daemon log has the \
              cause."
         ),

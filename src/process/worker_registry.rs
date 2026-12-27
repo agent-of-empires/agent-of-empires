@@ -239,7 +239,7 @@ pub fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
 /// An explicit resume was refused because the stop fence is not the one it observed.
 #[derive(Debug, thiserror::Error)]
 #[error("worker stop intent fences automatic or superseded resume")]
-pub(crate) struct StopSuperseded;
+pub struct StopSuperseded;
 
 pub fn admit_resume(
     session_id: &str,
