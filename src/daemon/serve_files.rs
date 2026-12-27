@@ -51,12 +51,12 @@ pub fn dashboard_start_advice() -> String {
 pub fn supervised_advice() -> Option<String> {
     let manager = recorded_service_manager()?;
     let control = match manager {
-        ServiceManager::Launchd => "launchctl",
-        ServiceManager::Systemd => "systemctl --user",
+        ServiceManager::Launchd => "`launchctl`",
+        ServiceManager::Systemd => "`systemctl --user` (`sudo systemctl` for a system unit)",
     };
     Some(format!(
         "{} runs this Daemon, so do not start another one. Wait a moment and retry the same \
-         command. If it stays down, start its service with `{control}`. If that service was \
+         command. If it stays down, start its service with {control}. If that service was \
          removed, see \"Running under systemd or launchd\" in the web dashboard guide",
         manager_name(manager)
     ))
