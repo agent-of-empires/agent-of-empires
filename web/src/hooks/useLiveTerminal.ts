@@ -13,6 +13,11 @@ export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liv
 
 const encodeControl = (message: LiveClientMessage) => JSON.stringify(message);
 
+function requestControl(ws: WebSocket, resize: { cols: number; rows: number } | null, takeOver = false) {
+  ws.send(encodeControl({ type: takeOver ? "claim" : "claim_if_vacant" }));
+  if (resize) ws.send(encodeControl({ type: "resize", ...resize }));
+}
+
 // Mirrors CLOSE_CODE_PTY_DEAD in src/server/pane.rs.
 const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
@@ -97,7 +102,7 @@ export function useLiveTerminal(
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
   const agentRef = useRef(agent);
-  const outgoingAgentRef = useRef<typeof agent>(undefined);
+  const releasedRef = useRef<{ launchAt?: string; restarting: boolean } | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -126,45 +131,54 @@ export function useLiveTerminal(
     pendingClaimRef.current = null;
   }, []);
   const errorHeld = agent?.errorHeld ?? false;
-  const writesBlocked = readOnly || errorHeld;
-  const readOnlyRef = useRef(writesBlocked);
+  const readOnlyRef = useRef(readOnly || errorHeld);
+  const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
+  const { connected, transport, agentLaunchAt } = state;
+  const observing = connected || state.reconnecting || state.paneDead;
+  const sessionId = errorHeld && !observing ? null : targetId;
+
   useLayoutEffect(() => {
-    readOnlyRef.current = writesBlocked;
-    if (writesBlocked) {
+    agentRef.current = agent;
+    const ws = wsRef.current;
+    if (connected && agent && ws?.readyState === WebSocket.OPEN) {
+      const released = releasedRef.current;
+      if (errorHeld && !released) {
+        releasedRef.current = { launchAt: agent.launchAt, restarting: false };
+        ownerKnownRef.current = true;
+        setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
+        if (!readOnly) {
+          pendingReleasesRef.current++;
+          ws.send(encodeControl({ type: "release" }));
+        }
+      } else if (released && !errorHeld) {
+        if (agent.starting) released.restarting = true;
+        else if (
+          transport &&
+          agentLaunchAt === agent.launchAt &&
+          (!released.restarting || agent.launchAt !== released.launchAt)
+        ) {
+          releasedRef.current = null;
+          if (!readOnly) requestControl(ws, desiredRef.current.resize);
+        }
+      }
+    }
+    readOnlyRef.current = readOnly || errorHeld;
+    if (readOnlyRef.current) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [writesBlocked, cancelDeferredClaim]);
-
-  const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
-  const observing = state.connected || state.reconnecting || state.paneDead;
-  const sessionId = errorHeld && !observing ? null : targetId;
+  }, [agent, errorHeld, readOnly, connected, transport, agentLaunchAt, cancelDeferredClaim, setState]);
 
   const sendIfOpen = useCallback((data: string | ArrayBufferView<ArrayBuffer>) => {
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) ws.send(data);
   }, []);
 
-  useLayoutEffect(() => {
-    const previous = agentRef.current;
-    agentRef.current = agent;
-    if (previous?.errorHeld && agent?.starting) outgoingAgentRef.current = previous;
-    if (readOnly || !previous || !agent || previous.errorHeld === agent.errorHeld) return;
-    const ws = wsRef.current;
-    if (ws?.readyState !== WebSocket.OPEN) return;
-    if (agent.errorHeld) {
-      pendingReleasesRef.current++;
-      ownerKnownRef.current = true;
-      setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
-    }
-    ws.send(encodeControl({ type: agent.errorHeld ? "release" : "claim_if_vacant" }));
-  }, [agent, readOnly, setState]);
-
   const sendMutationIfOpen = useCallback(
     (data: string | ArrayBufferView<ArrayBuffer>) => {
-      if (!readOnlyRef.current) sendIfOpen(data);
+      if (!readOnlyRef.current && !releasedRef.current) sendIfOpen(data);
     },
     [sendIfOpen],
   );
@@ -305,7 +319,7 @@ export function useLiveTerminal(
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
       pendingReleasesRef.current = 0;
-      outgoingAgentRef.current = undefined;
+      releasedRef.current = null;
       const launchAtDial = agentRef.current?.launchAt;
 
       const flushPendingInput = () => {
@@ -332,9 +346,8 @@ export function useLiveTerminal(
         }));
         const desired = desiredRef.current;
         if (!readOnlyRef.current) {
-          ws.send(encodeControl({ type: claimOnOpenRef.current ? "claim" : "claim_if_vacant" }));
+          requestControl(ws, desired.resize, claimOnOpenRef.current);
           claimOnOpenRef.current = false;
-          if (desired.resize) ws.send(encodeControl({ type: "resize", ...desired.resize }));
         }
         if (desired.window != null) {
           ws.send(encodeControl({ type: "window", lines: desired.window }));
@@ -359,7 +372,7 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "size_owner") {
-          if (pendingReleasesRef.current > 0 || agentRef.current?.errorHeld) return;
+          if (pendingReleasesRef.current > 0 || releasedRef.current || agentRef.current?.errorHeld) return;
           const owner = msg.is_owner;
           const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
@@ -391,12 +404,9 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "clipboard") {
-          if (readOnlyRef.current || msg.text.length === 0) return;
+          if (readOnlyRef.current || releasedRef.current || msg.text.length === 0) return;
           const listed = agentRef.current?.launchAt;
-          const outgoing = outgoingAgentRef.current;
-          if (outgoing) {
-            if (!listed || listed === outgoing.launchAt || listed !== msg.agent_launch_at) return;
-          } else if (listed !== launchAtDial && listed !== msg.agent_launch_at) return;
+          if (listed !== launchAtDial && listed !== msg.agent_launch_at) return;
           handleClipboard(msg.text);
           return;
         }
@@ -657,7 +667,7 @@ export function useLiveTerminal(
    *  that reports nothing within `deadlineMs` claims with the grid it last reported. */
   const claimAfterResize = useCallback(
     (deadlineMs: number) => {
-      if (readOnlyRef.current) return;
+      if (readOnlyRef.current || releasedRef.current) return;
       clearTimeout(claimAfterResizeRef.current);
       claimAfterResizeRef.current = setTimeout(claim, deadlineMs);
       pendingClaimRef.current = claim;
@@ -697,11 +707,11 @@ export function useLiveTerminal(
       const prev = desiredRef.current.resize;
       if (!prev || prev.cols !== cols || prev.rows !== rows) {
         desiredRef.current.resize = { cols, rows };
-        sendIfOpen(encodeControl({ type: "resize", cols, rows }));
+        sendMutationIfOpen(encodeControl({ type: "resize", cols, rows }));
       }
       pendingClaimRef.current?.();
     },
-    [sendIfOpen],
+    [sendMutationIfOpen],
   );
 
   const setWindow = useCallback((lines: number) => setWindowInternal(lines), [setWindowInternal]);

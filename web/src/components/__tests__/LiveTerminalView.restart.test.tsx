@@ -106,6 +106,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
     const socket = FakeWS.sockets[0]!;
     socket.open();
+    socket.deliver({ type: "transport", grid: false });
     socket.deliver({ type: "size_owner", is_owner: true });
     fireEvent.click(screen.getByRole("button", { name: "Compose" }));
     fireEvent.input(screen.getByLabelText("Message"), { target: { value: "unsent draft" } });
@@ -125,6 +126,44 @@ describe("LiveTerminalView Restart with the real hook", () => {
     socket.deliver({ type: "size_owner", is_owner: true });
     send();
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
+      { type: "paste", text: "unsent draft", submit: true },
+    ]);
+  });
+
+  it("keeps the draft despite a fresh grant on the outgoing socket until the new agent connects", async () => {
+    const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const replacement = {
+      ...session,
+      lifecycle_generation: session.lifecycle_generation + 1,
+      agent_launch_at: "2026-01-01T00:01:00Z",
+    };
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    old.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "unsent draft" } });
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    old.deliver({ type: "released" });
+    const sent = mutationControls(old);
+    view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
+    old.deliver({ type: "size_owner", is_owner: true });
+    const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    send();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("unsent draft");
+    view.rerender(<TerminalView session={replacement} readOnly={false} />);
+    send();
+    expect(mutationControls(old)).toEqual(sent);
+    old.disconnect(4001);
+    const fresh = FakeWS.sockets[1]!;
+    fresh.open();
+    fresh.deliver({ type: "transport", grid: false, agent_launch_at: replacement.agent_launch_at });
+    fresh.deliver({ type: "size_owner", is_owner: true });
+    expect(fresh.controls().some(({ type }) => type === "paste")).toBe(false);
+    send();
+    expect(fresh.controls().filter(({ type }) => type === "paste")).toEqual([
       { type: "paste", text: "unsent draft", submit: true },
     ]);
   });

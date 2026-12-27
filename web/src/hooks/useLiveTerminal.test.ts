@@ -172,7 +172,7 @@ describe("clipboard", () => {
     const copy = vi.fn();
     const previous = { errorHeld: false, starting: false, launchAt: "2026-01-01T00:00:00Z" };
     const replacement = { ...previous, launchAt: "2026-01-01T00:01:00Z" };
-    const { rerender } = renderHook(
+    const { result, rerender } = renderHook(
       (agent) => useLiveTerminal("s", false, "live-ws", copy, undefined, undefined, agent),
       {
         initialProps: previous,
@@ -182,10 +182,16 @@ describe("clipboard", () => {
     socket.open();
     if (order === "after delayed Starting") {
       rerender({ ...previous, errorHeld: true });
+      socket.deliver({ type: "released" });
       socket.deliver({ type: "transport", grid: true, agent_launch_at: replacement.launchAt });
       rerender({ ...previous, starting: true });
+      result.current.sendResize(81, 25);
+      expect(socket.json().at(-1)).toEqual({ type: "release" });
     }
     rerender(replacement);
+    if (order === "after delayed Starting") {
+      expect(socket.json().slice(-2)).toEqual([{ type: "claim_if_vacant" }, { type: "resize", cols: 81, rows: 25 }]);
+    }
     socket.deliver({ type: "size_owner", is_owner: true });
     socket.deliver({ type: "clipboard", text: "fresh", agent_launch_at: replacement.launchAt });
     expect(copy.mock.calls).toEqual([["fresh"]]);
