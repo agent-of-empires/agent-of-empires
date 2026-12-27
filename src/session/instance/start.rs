@@ -2730,6 +2730,56 @@ mod tests {
         row.apply_prepared_launch_state(&mut prepared, None);
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn hooks_land_in_the_store_the_prepared_command_opens() {
+        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let _tmux = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
+            .and_set("AOE_TMUX_SOCKET", directory.path().join("tmux.sock"));
+        crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
+        crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
+            .unwrap();
+        let [old, new] = ["old", "new"].map(|name| {
+            let store = directory.path().join(name);
+            std::fs::create_dir(&store).unwrap();
+            store.canonicalize().unwrap()
+        });
+        launch_in(&mut row, Some(&old));
+        super::super::test_helpers::write_reserved_claude_transcript(
+            &row,
+            row.agent_session_id.as_deref().unwrap(),
+        );
+        let _store =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", new.clone())]);
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        row.acquire_lifecycle_reservation(
+            &storage,
+            crate::session::LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        let _pane = TmuxTestSession::from_name(row.tmux_session().unwrap().name());
+
+        // The recorded transcript vanishes before the hooks are installed.
+        std::fs::remove_dir_all(old.join("projects")).unwrap();
+        let _ = row
+            .spawn_prepared_launch(None, &storage, prepared)
+            .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+        let hooked = [&old, &new].map(|store| store.join("settings.json").exists());
+        assert_eq!(hooked, [true, false], "[prepared store, other store]");
+    }
+
     /// Swap a reserved session, launched in `recorded`, to a tool configured with `account`.
     /// Returns `run_for`'s answer if a carry ran, then the next launch's resume flag and store.
     fn swap_reserved(
