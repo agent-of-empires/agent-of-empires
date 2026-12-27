@@ -84,9 +84,15 @@ const TAB_STOPS = "a, button, pre, .overflow-x-auto, .acp-table-wrap";
 /** Takes what a closed fold cuts off out of the Tab order. Folds nest, so any one around counts. */
 function updateTabOrder(body: HTMLElement) {
   for (const stop of body.querySelectorAll<HTMLElement>(TAB_STOPS)) {
-    const { top } = stop.getBoundingClientRect();
+    const { top, bottom } = stop.getBoundingClientRect();
+    const table = stop.parentElement!.closest(".acp-table-wrap")?.getBoundingClientRect();
+    const hiddenBy = (fold: Element) => {
+      const cut = fold.getBoundingClientRect().bottom;
+      // Focusing a row scrolled out above can land it below the cut, unless the whole table shows.
+      return top >= cut || (table !== undefined && bottom <= table.top && table.bottom > cut);
+    };
     let fold = stop.closest("[data-folded]");
-    while (fold && top < fold.getBoundingClientRect().bottom) fold = fold.parentElement!.closest("[data-folded]");
+    while (fold && !hiddenBy(fold)) fold = fold.parentElement!.closest("[data-folded]");
     if (fold) {
       stop.dataset.tabindex ??= stop.getAttribute("tabindex") ?? "";
       stop.tabIndex = -1;
