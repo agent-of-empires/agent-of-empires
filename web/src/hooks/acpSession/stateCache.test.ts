@@ -520,6 +520,15 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem("acp:draft:sess-old")).toBe("draft body");
     expect(localStorage.getItem("aoe-resolved-theme")).toBe("themedata");
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
+
+    // Its only copy goes under another key, which makes the same Session's old state no victim either.
+    writeEntry("sess-old", undefined, Date.now() - DAY_MS);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw quotaError();
+    });
+    const rejected = [{ id: "r", text: "again", reason: "", rejectedAt: "" }];
+    persistState("sess-current", { ...emptyAcpState(), rejectedPrompts: rejected });
+    expect(localStorage.getItem(key("sess-old"))).toBeNull();
   });
 });
 
