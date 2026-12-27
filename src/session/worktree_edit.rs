@@ -24,11 +24,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::containers::{DockerContainer, Probe, Teardown};
+use crate::containers::{error::DockerError, DockerContainer, Probe};
 use crate::git::error::GitError;
 use crate::git::template::sanitize_branch_name;
 use crate::git::GitWorktree;
 use crate::session::builder::git_sanitize_branch_name;
+use crate::session::rename_transaction::RenameRefusal;
 use crate::session::WorktreeInfo;
 
 /// Derive the worktree directory leaf for a tied session from its title.
@@ -61,20 +62,9 @@ pub fn target_worktree_path(current_path: &Path, new_name: &str) -> Option<PathB
 /// Whether a workdir edit for `new_name` would actually move the worktree
 /// directory.
 ///
-/// Callers must gate [`ensure_sandbox_container_released`] on this. That helper
-/// removes a stopped sandbox container to free the bind mount, which is only
-/// worth doing when the rename is going to `rename(2)` the directory. Three
-/// cases reach these endpoints without moving anything, and each one would
-/// otherwise destroy a container for no reason:
-///
-///   - a name that sanitizes to the leaf the worktree already has,
-///   - a no-op edit submitting the current name unchanged,
-///   - a branch-only edit (`rename_branch` with the title or name unchanged),
-///     which [`edit_worktree_workdir`] handles without touching the path.
-///
-/// The post-move `discard_sandbox_container_after_move` call already gates on
-/// `path != current_path` for the same reason; this is the pre-move half of
-/// that rule. See #3171 review.
+/// Callers must gate [`release_sandbox_container`] on this: an edit that moves nothing (a name
+/// that sanitizes to the current leaf, or a branch-only edit) must leave the container alone.
+/// See #3171 review.
 ///
 /// An empty name is reported as "no move": `edit_worktree_workdir` rejects it
 /// with `EmptyName` before doing anything.
@@ -106,134 +96,112 @@ pub fn worktree_branch_rename_required(
     rename_branch && git_sanitize_branch_name(new_name) != worktree_info.branch
 }
 
-/// Release a sandbox session's hold on its worktree directory ahead of a
-/// `git worktree move`, and report whether the worktree is *still* held.
-///
-/// `true` means the caller must refuse the move.
-///
-/// A sandbox container bind-mounts the worktree dir. `git worktree move`
-/// `rename(2)`s that dir, and the mount holder makes the rename fail: as
-/// `EBUSY` on Linux, and as `EACCES` ("Permission denied") on Docker
-/// Desktop for macOS, where the bind is re-exported through the VM's
-/// file-sharing layer. Either way git surfaces `fatal: failed to move`.
-///
-/// Two cases, and the distinction is the whole point of this function:
-///
-///   - **Running.** The agent is live in there; we can't yank its mount out
-///     from under it. Report held and let the caller tell the user to stop
-///     the session first.
-///   - **Stopped but still present.** `docker stop` does *not* release the
-///     bind on Docker Desktop, so the rename fails exactly as it would
-///     against a live container, but there is nothing to protect. Discard
-///     the container here, which drops the mount, and report not-held. The
-///     container is recreated with the new path on next start (see
-///     [`discard_sandbox_container_after_move`], which the caller still
-///     invokes post-move and which no-ops as `AlreadyGone` when we got here
-///     first).
-///
-/// Before this, the gate tested `probe_running()` alone, so a session the
-/// user had just stopped sailed past it and hit the rename failure the gate
-/// exists to prevent: trashing a stopped sandboxed session logged
-/// `trash worktree relocation skipped: ... Permission denied` and left the
-/// worktree in place until a later daemon reconcile happened to remove the
-/// container first. See #1927 follow-up, #2596, and #3171.
-///
-/// `is_sandboxed` is taken so non-sandbox sessions skip the `docker inspect`
-/// subprocess entirely.
-///
-/// Fails closed on a transient `docker inspect` failure: a [`Probe::Unknown`]
-/// answer is treated as "possibly running" and blocks the rename, rather
-/// than swallowing the failure into a false negative (`unwrap_or(false)`)
-/// that would let the rename proceed against a live container. This function
-/// is *the* barrier that stops the failed rename, not a best-effort post-move
-/// cleanup.
-pub fn ensure_sandbox_container_released(session_id: &str, is_sandboxed: bool) -> bool {
-    if !is_sandboxed {
-        return false;
-    }
-    let container = DockerContainer::from_session_id(session_id);
-    match container.probe_running() {
-        Probe::Running => true,
-        Probe::NotRunning => {
-            // Stopped, but a surviving container still pins the bind mount.
-            // Dropping it now is what makes the rename succeed. Non-force, so a
-            // container that came back up between the probe above and here is
-            // refused rather than force-killed: only the two server callers hold
-            // `instance_lock`, and the CLI, TUI, and trash paths race a daemon
-            // reconcile or a Start from the dashboard.
-            match container.discard_if_stopped() {
-                Teardown::Removed => {
-                    tracing::info!(
-                        target: "containers.runtime",
-                        session = %session_id,
-                        "removed stopped sandbox container to release its bind mount before the worktree move"
-                    );
-                    false
-                }
-                Teardown::AlreadyGone => false,
-                // Couldn't drop it, so assume it still holds the mount and fail the rename with a
-                // real reason instead of letting git fail with a bare `Permission denied`.
-                Teardown::Failed(e) => {
-                    tracing::warn!(
-                        target: "containers.runtime",
-                        session = %session_id,
-                        error = %e,
-                        "failed to remove stopped sandbox container before the worktree move; reporting the worktree as held"
-                    );
-                    true
-                }
-            }
+/// A session's sandbox container, out of the way of a move of its worktree. Dropping this
+/// without [`Self::moved`] gives the container back, as long as its worktree is still there.
+#[must_use]
+pub struct ReleasedContainer {
+    container: Option<DockerContainer>,
+    set_aside: bool,
+    worktree: PathBuf,
+}
+
+impl ReleasedContainer {
+    /// The worktree has moved. A container's mounts do not follow it, so the next start creates
+    /// one, and the one set aside stays until that one runs. See #1927 follow-up and #2596.
+    pub fn moved(mut self) {
+        self.set_aside = false;
+        let Some(mut container) = self.container.take() else {
+            return;
+        };
+        // One that appeared since the release was created on the old path.
+        let removed = match container.remove(true) {
+            Err(DockerError::ContainerNotFound(_)) => Ok(()),
+            result => result,
+        };
+        if let Err(error) = removed.and_then(|()| container.retire()) {
+            tracing::warn!(target: "containers.runtime", name = %container.name, %error,
+                "could not put the outdated sandbox container out of use after the worktree move");
         }
-        Probe::Unknown(e) => {
-            tracing::warn!(
-                target: "containers.runtime",
-                session = %session_id,
-                error = %e,
-                "docker inspect failed while probing sandbox container for the worktree rename gate; failing closed and reporting the worktree as held to prevent a failed rename against a possibly-live container"
-            );
-            true
+    }
+
+    /// See [`DockerContainer::still_holds_folder`].
+    pub fn still_holds(&self, error: &str) -> Option<String> {
+        let container = self.container.as_ref().filter(|_| self.set_aside)?;
+        container.still_holds_folder(error)
+    }
+}
+
+impl Drop for ReleasedContainer {
+    fn drop(&mut self) {
+        let Some(container) = self.container.as_ref().filter(|_| self.set_aside) else {
+            return;
+        };
+        if !self.worktree.is_dir() {
+            return;
+        }
+        if let Err(error) = container.restore_after_failed_change() {
+            tracing::warn!(target: "containers.runtime", name = %container.name, %error,
+                "could not take the sandbox container back after a failed worktree move");
         }
     }
 }
 
-/// Drop a sandbox session's container after its worktree directory has been
-/// moved by a rename.
+/// Release a sandbox session's hold on its worktree directory ahead of a `git worktree move`.
 ///
-/// A container's bind mounts and working dir are baked in at creation time
-/// (`src/containers/runtime_base.rs`); they do NOT follow a host-side
-/// `git worktree move`. `get_container_for_instance` reuses an existing
-/// stopped container as-is, so without this the restarted container would
-/// still mount (and `cd` into) the old path. [`DockerContainer::discard`]
-/// forces a fresh `create` with the new path on next start while preserving
-/// the session's named ignore volumes (`target/`, `node_modules/`), so the
-/// recreated container re-attaches every cache the move did not move; see
-/// [`DockerContainer::remove_stranded_named_ignore_volumes`] for the ones it did.
+/// A sandbox container bind-mounts the worktree, and one that runs makes the move fail. A
+/// stopped one is set aside: it must not start again on the old path, and with it goes what it
+/// holds outside its mounts, so it is only removed once a new one runs. On Docker Desktop a
+/// stopped container may hold the folder too (#3171); the move then fails and the container
+/// comes back.
 ///
-/// No-op for non-sandbox sessions, and commonly a no-op
-/// ([`Teardown::AlreadyGone`]) on the sandbox path too: the rename gate
-/// ([`ensure_sandbox_container_released`]) already discards a stopped
-/// container to free the bind mount, so this call is what covers the
-/// remaining case of a container that reappeared, plus callers that reach a
-/// rename without passing the gate. Best-effort: a failure is logged, not
-/// surfaced, since the
-/// rename itself has already succeeded. See #1927 follow-up and #2596.
-pub fn discard_sandbox_container_after_move(session_id: &str, is_sandboxed: bool) {
+/// Fails closed when the container's state cannot be read, and does not touch a container that
+/// came up meanwhile: the CLI, TUI and trash paths do not hold `instance_lock`.
+pub fn release_sandbox_container(
+    session_id: &str,
+    is_sandboxed: bool,
+    worktree: &Path,
+) -> Result<ReleasedContainer, RenameRefusal> {
+    let mut released = ReleasedContainer {
+        container: None,
+        set_aside: false,
+        worktree: worktree.to_path_buf(),
+    };
     if !is_sandboxed {
-        return;
+        return Ok(released);
     }
-    let container = DockerContainer::from_session_id(session_id);
-    match container.discard() {
-        Teardown::Removed => tracing::info!(
-            target: "containers.runtime",
-            session = %session_id,
-            "removed stale sandbox container after worktree move; it will be recreated with the new path on next start"
-        ),
-        Teardown::AlreadyGone => {}
-        Teardown::Failed(e) => tracing::warn!(
-            target: "containers.runtime",
-            session = %session_id,
-            "failed to remove stale sandbox container after worktree move: {e}"
-        ),
+    let mut container = DockerContainer::from_session_id(session_id);
+    let set_aside = match container.probe_running() {
+        Probe::Running => return Err(RenameRefusal::ContainerHoldsWorktree),
+        Probe::NotRunning => container.set_aside_for_new_mounts(),
+        Probe::Unknown(error) => Err(error),
+    };
+    match set_aside {
+        Ok(set_aside) => released.set_aside = set_aside,
+        Err(DockerError::ContainerKept(reason)) => {
+            return Err(RenameRefusal::ContainerKept(reason))
+        }
+        Err(error) => {
+            tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+                "could not release the sandbox container before the worktree move; reporting the worktree as held");
+            return Err(RenameRefusal::ContainerHoldsWorktree);
+        }
+    }
+    released.container = Some(container);
+    Ok(released)
+}
+
+/// The refusals of [`release_sandbox_container`] that no stop of the session settles, for a
+/// caller to ask before it stops anything.
+pub fn ensure_container_can_leave(
+    session_id: &str,
+    is_sandboxed: bool,
+) -> Result<(), RenameRefusal> {
+    if !is_sandboxed {
+        return Ok(());
+    }
+    match DockerContainer::from_session_id(session_id).ensure_mounts_can_change() {
+        Err(DockerError::ContainerKept(reason)) => Err(RenameRefusal::ContainerKept(reason)),
+        _ => Ok(()),
     }
 }
 
@@ -327,6 +295,9 @@ pub enum WorktreeEditError {
         rollback_err: String,
         branch: String,
     },
+    /// The move failed because the session's container still holds the directory.
+    #[error("{0}")]
+    ContainerHolds(String),
     #[error(transparent)]
     Git(#[from] GitError),
 }
@@ -590,6 +561,61 @@ mod tests {
     use super::*;
     use crate::time::Timestamp;
 
+    /// What the container holds outside its mounts survives the move, whatever comes of it. It
+    /// comes back only while its folder is still there.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_worktree_move_keeps_the_container() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        // (runtime, the container before, whether it runs, whether the folder moves, whether the
+        // edit then succeeds, the container after; `None`: refused).
+        let rows = [
+            (Docker, "", false, true, true, Some("moved-")),
+            (Docker, "", false, true, false, Some("moved-")),
+            (Docker, "", false, false, false, Some("")),
+            (Docker, "old-", false, true, true, Some("moved-")),
+            (Docker, "", true, false, false, None),
+            (AppleContainer, "", false, false, false, None),
+        ];
+        for row in rows {
+            let (kind, prefix, running, moves, succeeds, after) = row;
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| c.sandbox.container_runtime = kind).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (_path, containers) = container_files_runtime(root.path(), ":");
+            let name = DockerContainer::generate_name("0123456789abcdef");
+            let before = format!("{prefix}{name}");
+            std::fs::write(containers.join(&before), running.to_string()).unwrap();
+            let worktree = root.path().join("worktree");
+            std::fs::create_dir(&worktree).unwrap();
+
+            match release_sandbox_container("0123456789abcdef", true, &worktree) {
+                Ok(released) => {
+                    assert!(after.is_some(), "{row:?}");
+                    let denied = released.still_holds("failed to move: Permission denied");
+                    assert!(denied.is_some_and(|hint| hint.contains(&format!("docker rm {name}"))));
+                    if moves {
+                        std::fs::rename(&worktree, root.path().join("moved")).unwrap();
+                    }
+                    if succeeds {
+                        released.moved();
+                    }
+                }
+                Err(refusal) => {
+                    assert_eq!(after, None, "{row:?}: {refusal}");
+                    let by_hand = refusal
+                        .to_string()
+                        .contains(&format!("container delete {name}"));
+                    assert_eq!(by_hand, kind == AppleContainer, "{row:?}: {refusal}");
+                }
+            }
+            let expected = after.map_or(before, |prefix| format!("{prefix}{name}"));
+            assert_eq!(container_file_names(&containers), [expected], "{row:?}");
+        }
+    }
+
     #[test]
     fn pinned_stop_targets_only_the_recorded_container() {
         // (sandboxed, pin id, recorded id, runtime exit, runtime stderr, expect call, expect ok)
@@ -666,7 +692,7 @@ mod tests {
         }
     }
 
-    /// The gate that keeps `ensure_sandbox_container_released` (which discards a
+    /// The gate that keeps `release_sandbox_container` (which sets aside a
     /// stopped container) from firing for a rename that never moves the
     /// directory. Before this, a no-op or branch-only edit destroyed a stopped
     /// sandbox container while leaving the worktree exactly where it was, on all

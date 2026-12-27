@@ -2827,8 +2827,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn an_orphan_store_takes_its_containers_with_it() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
         use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
-        use std::os::unix::fs::PermissionsExt;
         // (runtime, what stands before the container's name, whether a removal is refused).
         for (kind, prefix, refused) in [
             (Docker, "", false),
@@ -2844,30 +2844,14 @@ mod tests {
             fs::create_dir_all(root.join(orphan)).unwrap();
             let peer = row("1111111111111111").replace("gemini", "codex");
             fs::write(app.join("sessions.json"), format!("[{peer}]")).unwrap();
-            let bin = temp.path().join("bin");
-            fs::create_dir(&bin).unwrap();
-            let name = crate::containers::DockerContainer::generate_name(orphan);
-            let container = bin.join(format!("{prefix}{name}"));
-            fs::write(&container, "").unwrap();
             let refusal = if refused { "exit 1" } else { ":" };
-            let script = format!(
-                "#!/bin/sh\ncd '{}'\nfor target do :; done\n\
-                 case \"$1\" in ps) ls | grep aoe-sandbox; exit 0;; rename) mv \"$2\" \"$3\"; exit;; esac\n\
-                 [ -e \"$target\" ] || {{ echo 'No such container: container not found' >&2; exit 1; }}\n\
-                 case \"$1\" in rm|delete) {refusal}; rm \"$target\";; \
-                 inspect) echo '[{{\"status\":\"stopped\"}}]';; \
-                 container) echo false;; esac\n",
-                bin.display()
-            );
-            for binary in ["docker", "container"] {
-                fs::write(bin.join(binary), &script).unwrap();
-                fs::set_permissions(bin.join(binary), fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let _path = crate::session::test_support::path_prepended(&bin);
+            let (_path, containers) = container_files_runtime(temp.path(), refusal);
+            let name = crate::containers::DockerContainer::generate_name(orphan);
+            fs::write(containers.join(format!("{prefix}{name}")), "false").unwrap();
 
             run().unwrap();
 
-            let left = fs::read_dir(&bin).unwrap().count() - 2;
+            let left = container_file_names(&containers).len();
             assert_eq!(left, usize::from(refused), "{case}");
             assert_eq!(root.join(orphan).exists(), refused, "{case}");
         }

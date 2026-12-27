@@ -14,14 +14,14 @@ pub(crate) enum Aside {
     /// Set aside by a switch away from the agent this identity names, which no label of its own
     /// says. Only a launch of that agent takes it back.
     BuiltFor(String),
-    /// Never runs again: its mounts predate a store move, or nothing says which agent it was
-    /// built for. It is kept only until a new container is up.
+    /// Never runs again: its mounts predate a move of the store or worktree or an attached repo,
+    /// or nothing says which agent it was built for. It is kept only until a new one is up.
     Retired,
 }
 
 impl Aside {
     /// Outside [`super::SANDBOX_NAME_PREFIX`], so a listing by that prefix leaves them out.
-    fn name(&self, container: &str) -> String {
+    pub(super) fn name(&self, container: &str) -> String {
         use sha2::{Digest, Sha256};
         match self {
             Self::Replaced => format!("old-{container}"),
@@ -64,6 +64,36 @@ pub(super) fn list(
         .collect())
 }
 
+pub(super) fn two_containers(container: &str, asides: &[String]) -> DockerError {
+    DockerError::ContainerKept(format!(
+        "An earlier start left this session with more than one sandbox container, and AoE cannot \
+         tell which one you need, so it kept them all: {container}, {}. Remove the ones you do \
+         not need, then try again",
+        asides.join(", ")
+    ))
+}
+
+/// What a refusal offers when a new container would only block again. Recreate makes one, so
+/// this names the runtime's own command.
+pub(super) fn remove_by_hand(runtime: &ContainerRuntime, name: &str) -> String {
+    let base = &runtime.base;
+    format!(
+        "Stop the session, remove its sandbox container with `{} {} {name}`, then try again. That \
+         deletes the files the session wrote outside its mounts",
+        base.binary, base.remove_subcommand
+    )
+}
+
+/// The refusal of a runtime that cannot keep the container while its mounts change.
+pub(super) fn cannot_keep(runtime: &ContainerRuntime, name: &str) -> DockerError {
+    DockerError::ContainerKept(format!(
+        "{} cannot keep this session's sandbox container while its folders change, so AoE \
+         changed nothing. {}",
+        runtime.base.name,
+        remove_by_hand(runtime, name)
+    ))
+}
+
 impl DockerContainer {
     fn asides(&self) -> Result<Vec<String>> {
         list(&self.runtime, &mut self.runtime.base.command(), &self.name)
@@ -74,16 +104,6 @@ impl DockerContainer {
         Ok(self.exists()? || !self.asides()?.is_empty())
     }
 
-    fn two_containers(&self, asides: &[String]) -> DockerError {
-        DockerError::ContainerKept(format!(
-            "An earlier start left this session with more than one sandbox container, and AoE \
-             cannot tell which one you need, so it kept them all: {}, {}. Remove the ones you do \
-             not need, then start the session again",
-            self.name,
-            asides.join(", ")
-        ))
-    }
-
     /// Refuses, before anything is stopped, when the container cannot be set aside: the runtime
     /// cannot keep it next to a new one, or an earlier one is still aside.
     pub(crate) fn ensure_replaceable(&self) -> Result<()> {
@@ -92,7 +112,7 @@ impl DockerContainer {
             if asides.is_empty() {
                 return Ok(());
             }
-            return Err(self.two_containers(&asides));
+            return Err(two_containers(&self.name, &asides));
         }
         Err(DockerError::ContainerKept(format!(
             "This session needs a new sandbox container. {} cannot keep the old one until the \
@@ -100,6 +120,52 @@ impl DockerContainer {
              {RECREATE}. That deletes the files the session wrote outside its mounts",
             self.runtime.base.name
         )))
+    }
+
+    /// [`Self::ensure_replaceable`] for a change to the session's folders.
+    pub fn ensure_mounts_can_change(&self) -> Result<()> {
+        if !self.exists()? {
+            return Ok(());
+        }
+        if !self.runtime.supports_rename() {
+            return Err(cannot_keep(&self.runtime, &self.name));
+        }
+        self.ensure_replaceable()
+    }
+
+    /// Sets the stopped container aside for a change to the session's folders, after which it
+    /// must not run again. `false` when there is none.
+    pub(crate) fn set_aside_for_new_mounts(&mut self) -> Result<bool> {
+        self.recover_aside(None)?;
+        if !self.exists()? {
+            return Ok(false);
+        }
+        self.ensure_mounts_can_change()?;
+        self.set_aside(&Aside::Retired)?;
+        Ok(true)
+    }
+
+    /// Undoes [`Self::set_aside_for_new_mounts`] when the folders did not change after all.
+    pub(crate) fn restore_after_failed_change(&self) -> Result<()> {
+        if self.exists()? {
+            return Ok(());
+        }
+        self.take_back(&Aside::Retired)
+    }
+
+    /// What to do when moving a folder failed with `error` because the engine still shares it.
+    /// Docker Desktop does so for a stopped container, until the container is removed.
+    pub fn still_holds_folder(&self, error: &str) -> Option<String> {
+        ["Permission denied", "resource busy"]
+            .iter()
+            .any(|cause| error.contains(cause))
+            .then(|| {
+                format!(
+                    "The folder could not be moved, probably because the stopped sandbox container \
+                     still holds it. AoE kept both. {}",
+                    remove_by_hand(&self.runtime, &self.name)
+                )
+            })
     }
 
     /// Puts the containers in order at the start of a launch, whatever an earlier one left.
@@ -155,7 +221,7 @@ impl DockerContainer {
     /// it may never have worked.
     pub(crate) fn ensure_up_over_aside(&self) -> Result<()> {
         if self.aside && !self.is_running()? {
-            return Err(self.two_containers(&self.asides()?));
+            return Err(two_containers(&self.name, &self.asides()?));
         }
         Ok(())
     }
@@ -183,7 +249,7 @@ impl DockerContainer {
         }
     }
 
-    /// [`Self::set_aside`] for a store move: whatever container the session has must not run
+    /// [`Self::set_aside`] once the mounts are outdated: whatever container the session has must not run
     /// on its old mounts again.
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {

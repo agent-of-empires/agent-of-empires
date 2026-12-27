@@ -987,6 +987,15 @@ impl RuntimeBase {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.rename_with_command(from, to, &mut self.command())
+    }
+
+    pub(super) fn rename_with_command(
+        &self,
+        from: &str,
+        to: &str,
+        cmd: &mut std::process::Command,
+    ) -> Result<()> {
         let Some(subcommand) = self.rename_subcommand else {
             return Err(DockerError::RenameFailed(format!(
                 "{} cannot rename a container",
@@ -994,9 +1003,8 @@ impl RuntimeBase {
             )));
         };
         tracing::info!(target: "containers.runtime", runtime = %self.name, %from, %to, "renaming container");
-        let mut cmd = self.command();
         cmd.args([subcommand, from, to]);
-        let output = self.probe_output(&mut cmd)?;
+        let output = self.probe_output(cmd)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if self.is_not_found(&stderr) {
