@@ -711,10 +711,13 @@ impl Session {
         warn!(target: "acp.protocol", session = %label, "conversation reset failed: {message}");
         // Replaying buffered updates can start the turn this terminal closes.
         let retained_owner = self.shared.turns.current();
-        if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
-            self.shared.between_prompt.deactivate();
+        // An adopted turn runs on past a failed reset, and keeps its windows.
+        if !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            if retained_owner.is_some() {
+                self.shared.between_prompt.deactivate();
+            }
+            clear_captured_rejections(&self.shared.rate_limit_rejections);
         }
-        clear_captured_rejections(&self.shared.rate_limit_rejections);
         self.shared
             .publish_terminal(
                 retained_owner,
