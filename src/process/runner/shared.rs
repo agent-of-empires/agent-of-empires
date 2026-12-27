@@ -142,12 +142,9 @@ fn update_session(params: &serde_json::Value) -> Option<&str> {
         .and_then(|id| id.as_str())
 }
 
-/// Stamps a `rate_limit` report with its receipt time, over any the agent sent.
-fn stamp_rate_limit(params: &mut serde_json::Value) {
-    let reports = aoe_meta::session_update_of(params)
-        .and_then(|update| update.pointer("/_meta/aoe/rate_limit"))
-        .is_some_and(|report| !report.is_null());
-    if !reports {
+/// Stamps an update with its receipt time, over any the agent sent.
+fn stamp_received_at(params: &mut serde_json::Value) {
+    if aoe_meta::session_update_of(params).is_none() {
         return;
     }
     let meta = match params {
@@ -690,7 +687,7 @@ impl RunnerShared {
                 return;
             }
             if method == "session/update" {
-                stamp_rate_limit(&mut params);
+                stamp_received_at(&mut params);
             }
             self.enqueue(
                 DeliveryScope::Persistent,
@@ -1739,12 +1736,19 @@ mod tests {
         shared.deliver_line(resp.as_bytes(), &stdin).await;
 
         assert!(shared.prompt_requests.lock().await.is_empty());
+        let mut frames = queued(&shared).await;
+        // Every update is stamped, not only a `_meta.aoe.rate_limit` one.
+        let ControlBody::Notify { params, .. } = &mut frames[1] else {
+            panic!("{frames:?}");
+        };
+        let stamp = params.as_object_mut().unwrap().remove("_meta").unwrap();
+        assert!(stamp[aoe_meta::RECEIVED_AT_META].as_i64() > Some(0));
         let usage = ControlBody::Notify {
             method: "session/update".into(),
             params: usage_update,
         };
         assert_eq!(
-            queued(&shared).await,
+            frames,
             vec![
                 ControlBody::PromptStarted { prompt_req_id: id },
                 usage,

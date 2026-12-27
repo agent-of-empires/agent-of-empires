@@ -235,7 +235,7 @@ impl Session {
             .expect("agent turn text mutex poisoned")
             .disqualify();
         *shared.cancel_deadline.lock().unwrap() = None;
-        let identity = shared.start_turn().await;
+        let identity = shared.start_turn(now_ms()).await;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
         // the previous prompt are discarded. Under the gate, so none refills the
@@ -879,7 +879,7 @@ impl Session {
         if shared.subagent_activity_at.load(Ordering::Relaxed) >= terminal_at
             || shared.subagent_working(now_ms())
         {
-            shared.arm_for_subagent_activity().await;
+            shared.arm_for_subagent_activity(now_ms()).await;
         }
         // Missing after a Stopped, this line signals a stranded prompt (#3190).
         info!(

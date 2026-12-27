@@ -276,7 +276,7 @@ pub(super) async fn establish(
         .store(adopted_turn, Ordering::Relaxed);
     // The adopted turn's real start is gone, so it gets a fresh identity now.
     let adopted_identity = if adopted_turn {
-        Some(shared.start_turn().await)
+        Some(shared.start_turn(now_ms()).await)
     } else {
         None
     };

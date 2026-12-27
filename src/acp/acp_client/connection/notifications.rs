@@ -62,6 +62,19 @@ pub(super) fn now_ms() -> i64 {
     crate::time::Timestamp::now().as_millis()
 }
 
+/// The runner's receipt stamp on a frame, in epoch seconds.
+fn received_at(meta: &Option<agent_client_protocol::v1::schema::Meta>) -> Option<i64> {
+    meta.as_ref()?
+        .get(crate::acp::aoe_meta::RECEIVED_AT_META)?
+        .as_i64()
+}
+
+/// A stamp in epoch ms, or `now_ms` when there is none. Capped: with no runner to
+/// overwrite it, the stamp is the agent's text.
+fn received_ms(received_at: Option<i64>, now_ms: i64) -> i64 {
+    received_at.map_or(now_ms, |at| at.saturating_mul(1000).min(now_ms))
+}
+
 /// How long a rejected window with no reset, reported between turns, waits for one.
 const UNOWNED_WINDOW_MS: i64 = 60_000;
 
@@ -242,6 +255,7 @@ impl Shared {
         child: &SessionId,
         local_prompt_signals: bool,
         epoch: u64,
+        received_ms: i64,
     ) {
         let now = now_ms();
         self.subagent_seen
@@ -260,11 +274,11 @@ impl Shared {
             )
             .await;
         } else {
-            self.arm_for_subagent_activity().await;
+            self.arm_for_subagent_activity(received_ms).await;
         }
     }
 
-    pub(super) async fn arm_for_subagent_activity(&self) {
+    pub(super) async fn arm_for_subagent_activity(&self, received_ms: i64) {
         let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         let armed = self.between_prompt.observe(
             Some(&LifecycleSignal::SubagentActivity),
@@ -274,18 +288,18 @@ impl Shared {
             &self.terminal_claim,
         );
         if armed && !adopted {
-            self.start_turn().await;
+            self.start_turn(received_ms).await;
         }
     }
 
     /// Records a new turn and publishes its start, so it precedes the turn's
-    /// first event.
-    pub(super) async fn start_turn(&self) -> TurnIdentity {
-        let now = now_ms();
-        self.claim_unowned_windows(now);
+    /// first event. `started_ms` is when the runner received the opening frame,
+    /// or now for a turn no frame opens.
+    pub(super) async fn start_turn(&self, started_ms: i64) -> TurnIdentity {
+        self.claim_unowned_windows(started_ms);
         // Kept frames of an adopted turn are older than its attach.
         if !self.adopted_turn_active.load(Ordering::Relaxed) {
-            self.turn_started_ms.store(now, Ordering::Relaxed);
+            self.turn_started_ms.store(started_ms, Ordering::Relaxed);
         }
         let identity = self.turns.begin();
         // An adopted turn inherits the cancel grace its predecessor armed.
@@ -522,6 +536,7 @@ impl Shared {
             announced,
             delegation,
         } = admitted;
+        let received_ms = received_ms(received_at(&notification.meta), now_ms());
         // Before the replay drop below, so a loaded child can still be evicted.
         if let (SessionUpdate::SubagentUpdate(update), true) = (&notification.update, announced) {
             self.ingress
@@ -560,6 +575,7 @@ impl Shared {
                         update,
                         local_prompt_signals,
                         epoch,
+                        received_ms,
                     )
                     .await;
             }
@@ -571,6 +587,7 @@ impl Shared {
                         delegation,
                         local_prompt_signals,
                         epoch,
+                        received_ms,
                     )
                     .await;
             }
@@ -582,6 +599,7 @@ impl Shared {
                         update,
                         local_prompt_signals,
                         epoch,
+                        received_ms,
                     )
                     .await;
             }
@@ -663,7 +681,7 @@ impl Shared {
             );
             // An adopted turn already started when it was adopted.
             if !adopted {
-                self.start_turn().await;
+                self.start_turn(received_ms).await;
             }
         }
         self.capture_rate_limit(&notification.update);
@@ -833,7 +851,7 @@ impl Shared {
                         .between_prompt
                         .begin_remote_after_failure(now_ms(), &self.terminal_claim)
                 {
-                    self.start_turn().await;
+                    self.start_turn(received_ms).await;
                 }
                 self.observe_turn_text(&event);
             }
@@ -891,11 +909,7 @@ impl Shared {
         meta: &Option<agent_client_protocol::v1::schema::Meta>,
     ) {
         if let Some(report) = &envelope.rate_limit {
-            let received_at = meta
-                .as_ref()
-                .and_then(|meta| meta.get(crate::acp::aoe_meta::RECEIVED_AT_META))
-                .and_then(serde_json::Value::as_i64);
-            let retained = self.record_window(report, received_at, now_ms());
+            let retained = self.record_window(report, received_at(meta), now_ms());
             debug!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -915,8 +929,7 @@ impl Shared {
         received_at: Option<i64>,
         now_ms: i64,
     ) -> bool {
-        // Clamped: with no runner to overwrite it, the stamp is the agent's text.
-        let received_ms = received_at.map_or(now_ms, |at| at.saturating_mul(1000).min(now_ms));
+        let received_ms = received_ms(received_at, now_ms);
         // The ordering gate can hold a report until a turn it was too old for has opened.
         if report.status == RateLimitStatus::Rejected
             && report.overage != Some(OverageStatus::Allowed)
@@ -1330,6 +1343,35 @@ mod tests {
             let got = shared.completion_rate_limit(&ok, false);
             assert_eq!(got.is_some(), parks, "open {open}, turn at {turn_at}");
         }
+    }
+
+    /// A turn opens when the runner received its first frame, however late it is processed.
+    #[tokio::test]
+    async fn a_late_processed_turn_takes_the_window_it_was_in_time_for() {
+        use serde_json::json;
+        let report: crate::acp::aoe_meta::RateLimit =
+            serde_json::from_value(json!({"status": "rejected"})).unwrap();
+        let (shared, _event_rx) = echo_shared(false);
+        shared.record_window(&report, Some(1_000), now_ms());
+        let notification = serde_json::from_value(json!({
+            "sessionId": "native",
+            "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: 1_010},
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "T"},
+        }))
+        .unwrap();
+        let admitted = Admitted {
+            notification,
+            from_child: false,
+            announced: false,
+            delegation: None,
+        };
+        shared.handle_notification(admitted, true).await;
+        assert!(shared.between_prompt.is_active());
+        assert!(shared
+            .rate_limit_rejections
+            .lock()
+            .unwrap()
+            .contains_key(""));
     }
 
     /// A cancelled turn that ends normally does not consume a kept rejected window.
