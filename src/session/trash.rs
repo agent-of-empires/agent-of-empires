@@ -455,8 +455,8 @@ fn at_path(inst: &Instance, path: &Path) -> Instance {
     inst
 }
 
-/// Point the row at its checkout in `original`. The row stays as it is when git's link to a
-/// checkout that was moved by hand cannot be repaired.
+/// Point the row at its checkout in `original`. The row stays as it is when git's links to a
+/// checkout that was moved by hand, or to its submodules, cannot be repaired.
 fn point_at_original(inst: &mut Instance, original: &Path) -> crate::git::error::Result<()> {
     let restored = at_path(inst, original);
     if !trashed_worktree_location_is_verified(&restored) {
@@ -466,6 +466,11 @@ fn point_at_original(inst: &mut Instance, original: &Path) -> crate::git::error:
             .map(|info| PathBuf::from(&info.main_repo_path))
             .unwrap_or_default();
         GitWorktree::new(main_repo)?.repair_worktree(original)?;
+    }
+    // Also when the checkout itself is fine: an earlier restore can have failed here.
+    let original = original.canonicalize()?;
+    if let Some(holding) = trash_holding_path(&original, &inst.id) {
+        GitWorktree::repair_moved_submodules(&holding, &original)?;
     }
     *inst = restored;
     Ok(())
@@ -1692,6 +1697,59 @@ mod tests {
             let restored = restore_worktree_location(&mut inst);
             assert!(matches!(restored, RestoreOutcome::NoChange), "{restored:?}");
             assert_eq!(inst.project_path, original);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn restore_repairs_the_submodules_of_a_checkout_moved_back_by_hand() {
+        use crate::git::test_support::{repo_with_nested_submodules, run_git};
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        for path_saved in [true, false] {
+            let dirs = repo_with_nested_submodules("feature", Path::new("libs/outer"));
+            let repo = dirs[0].path().to_path_buf();
+            let parent = tempfile::TempDir::new().unwrap();
+            let original = parent.path().join("checkout");
+            GitWorktree::new(repo.clone())
+                .unwrap()
+                .allow_submodule_file_transport()
+                .create_worktree("feature", &original, false, None)
+                .unwrap();
+            let mut inst = Instance::new("submodules", original.to_str().unwrap());
+            inst.worktree_info = Some(crate::session::WorktreeInfo {
+                branch: "feature".into(),
+                main_repo_path: repo.to_string_lossy().into_owned(),
+                managed_by_aoe: true,
+                created_at: Timestamp::now(),
+                base_branch: None,
+            });
+            inst.trash();
+            let moved = relocate_worktree_to_trash(&mut inst);
+            assert!(
+                matches!(moved, RelocateOutcome::Relocated { .. }),
+                "{moved:?}"
+            );
+            std::fs::rename(&inst.project_path, &original).unwrap();
+            if !path_saved {
+                inst.project_path = inst.pre_trash_project_path.take().unwrap();
+            }
+            let levels = [("libs/outer", "mid.md"), ("libs/outer/nested", "inner.md")];
+            for (dir, file) in levels {
+                std::fs::write(original.join(dir).join(file), "uncommitted").unwrap();
+            }
+
+            let back = restore_worktree_location(&mut inst);
+            assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
+            assert_eq!(Path::new(&inst.project_path), original);
+            run_git(&original, &["submodule", "status", "--recursive"]);
+            for (dir, file) in levels {
+                let dir = original.join(dir);
+                let top = run_git(&dir, &["rev-parse", "--show-toplevel"]);
+                assert_eq!(Path::new(top.trim()), dir.canonicalize().unwrap());
+                assert!(run_git(&dir, &["status", "--short"]).contains(file));
+                assert_eq!(std::fs::read(dir.join(file)).unwrap(), b"uncommitted");
+            }
         }
     }
 
