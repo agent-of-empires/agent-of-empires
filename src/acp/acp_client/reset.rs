@@ -763,7 +763,7 @@ done
             assert_eq!(startup_error.is_some(), fails, "{name}");
             if fork {
                 assert!(
-                    startup_error.is_some_and(|m| m.contains("session/fork")),
+                    startup_error.is_some_and(|m| m.contains("connector can't fork")),
                     "{name}: {startup_error:?}"
                 );
             }

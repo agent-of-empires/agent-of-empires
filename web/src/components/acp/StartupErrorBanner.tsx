@@ -348,13 +348,11 @@ export function StartupErrorBanner({
             ? "Sandbox login required"
             : loginUnsupported
               ? "Sandbox login not supported"
-              : forkRefused
-                ? "This fork did not start"
-                : STOP_FENCE.test(message)
-                  ? `${name} was stopped`
-                  : retriedError === null
-                    ? `${name} couldn't start in Structured view`
-                    : `${name} still couldn't start`}
+              : STOP_FENCE.test(message)
+                ? `${name} was stopped`
+                : retriedError === null
+                  ? `${name} couldn't start in Structured view`
+                  : `${name} still couldn't start`}
         </h2>
         {changed && (
           <div

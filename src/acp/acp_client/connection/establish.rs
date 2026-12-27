@@ -44,8 +44,15 @@ use crate::acp::acp_client::session_identity::ordered_session_request;
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
 
-const FORK_NOT_LOADED: &str = "AoE could not load this fork's conversation, so it did not start an \
-     empty one. The conversation is kept. Retry, or delete this session and fork the original again.";
+const FORK_NOT_LOADED: &str = "AoE could not load this fork's conversation, so the session did \
+     not start. Check that the agent's folder is the one this fork last used, then start this \
+     session again.";
+const FORK_UNSUPPORTED: &str = "This fork did not start because the agent's connector can't fork \
+     conversations. The original session is unchanged. Update the connector, or set the agent's \
+     Structured view command to one that can fork, then start this session again.";
+const LOAD_UNSUPPORTED: &str = "This session did not start because the agent's connector can't \
+     load conversations. Update the connector, or set the agent's Structured view command to one \
+     that can, then start this session again.";
 
 /// Announced when `session/new` replaces a conversation the user expects to
 /// continue. `stored` is absent after a view switch that lost the id.
@@ -668,16 +675,14 @@ impl Session {
             );
             // No reset event, so the pending fork survives as a refused terminal
             // fork's does and a restart cannot start the child empty.
-            return Err(fork_refusal(
-                "Cannot fork: the agent does not advertise the ACP session/fork capability",
-            ));
+            return Err(fork_refusal(FORK_UNSUPPORTED));
         }
         // A fork's conversation holds what the user did since forking: keep its id and fail.
         let keep = stored.is_some() && stored == fork_child;
         self.shared.keep_conversation.store(keep, Ordering::Relaxed);
         if keep && !load_session_capable {
             warn!(target: "acp.protocol", session = %label, "the agent cannot load a fork's conversation; failing spawn (no session/new fallback)");
-            return Err(fork_refusal(FORK_NOT_LOADED));
+            return Err(fork_refusal(LOAD_UNSUPPORTED));
         }
         // Lost resume context is announced only once a replacement succeeds.
         let mut context_reset_reason =
