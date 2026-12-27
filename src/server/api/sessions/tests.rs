@@ -5176,8 +5176,10 @@ async fn a_structured_fork_create_hands_the_parents_subagents_to_the_launch() {
     let request = serde_json::json!({
         "path": project.path(), "tool": "claude", "view": "structured", "fork_from": acp_id,
     });
-    let (_, _, body) = post_create_raw(&state, request).await;
-    assert_eq!(*launched.lock().unwrap(), [["child"]], "{body}");
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    wait_for("the launch", || !launched.lock().unwrap().is_empty()).await;
+    assert_eq!(*launched.lock().unwrap(), [["child"]]);
 }
 
 #[tokio::test]
