@@ -749,8 +749,8 @@ impl LoginHelper {
         let mut rev_open = true;
         let deadline = tokio::time::Instant::now() + self.timeouts.after_code;
         let exited = loop {
-            // Measured: a rejected code is reported on the terminal and the client then
-            // keeps running without ever exiting, so the text has to end the wait.
+            // A code the client refuses itself leaves it running, so the text has to end the
+            // wait. A code the server refuses ends it through the exit.
             let since = lock(&self.output).since(mark).to_string();
             if let Some(matched) = self.login.rejected(&since) {
                 tracing::info!(target: LOG_TARGET, helper = %self.name(), matched, "Sandbox login client refused the code");
