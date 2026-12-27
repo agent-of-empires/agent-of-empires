@@ -1015,7 +1015,13 @@ impl ProcessControl for SystemProcessControl {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(identity);
                 if first {
-                    tracing::warn!(pid = identity.pid, generation = identity.generation, error = %format_args!("{error:#}"), "runner liveness probe failed; treating as alive");
+                    tracing::warn!(
+                        target: "acp.supervisor",
+                        pid = identity.pid,
+                        generation = identity.generation,
+                        error = %format_args!("{error:#}"),
+                        "runner liveness probe failed; treating as alive"
+                    );
                 }
                 true
             }
@@ -2220,16 +2226,24 @@ mod tests {
     #[test]
     fn an_unproven_runner_liveness_probe_logs_once_per_identity() {
         let logs = crate::session::test_support::LogCapture::start();
+        let assert_count = |expected| {
+            let output = logs.contents();
+            assert_eq!(
+                output.matches("runner liveness probe failed").count(),
+                expected,
+                "{output}"
+            );
+        };
         let control = SystemProcessControl::default();
         let runner = identity(std::process::id(), 1);
         // A live but unattested process makes the real guard fail before signalling.
         for _ in 0..3 {
             assert!(control.is_alive(runner));
         }
+        assert_count(1);
         let output = logs.contents();
-        assert_eq!(
-            output.matches("runner liveness probe failed").count(),
-            1,
+        assert!(
+            output.contains("acp.supervisor: runner liveness probe failed"),
             "{output}"
         );
         assert!(
@@ -2240,14 +2254,10 @@ mod tests {
         let replacement = identity(runner.pid, 2);
         assert!(control.is_alive(replacement));
         assert!(control.is_alive(replacement));
+        assert_count(2);
         control.forget(runner);
         assert!(control.is_alive(runner));
-        let output = logs.contents();
-        assert_eq!(
-            output.matches("runner liveness probe failed").count(),
-            3,
-            "{output}"
-        );
+        assert_count(3);
     }
 
     /// A runner shell with a `setsid` child running `setup` then blocking. Kills the child
