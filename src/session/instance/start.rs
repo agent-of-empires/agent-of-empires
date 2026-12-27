@@ -2187,6 +2187,35 @@ mod tests {
         assert_eq!(inst.agent_session_id, None);
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_only_takeover_that_gains_capture_starts_an_unwritten_id_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        std::fs::remove_dir_all(store.join("projects")).unwrap();
+        inst.set_agent_conversation(None, None, None);
+        crate::plugin::host_api::tests::install_plugin_manifest(
+            "aoe.capture",
+            "id = \"aoe.capture\"\nname = \"Launch\"\nversion = \"1.0.0\"\napi_version = 75\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+             [agent_integrations.launch]\nmodel_flag = \"--model\"\n",
+        );
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
+        assert!(inst.agent_session_id.is_some());
+
+        crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        assert!(!prepared.is_existing, "no launch ever wrote this id");
+    }
+
     /// A declaration updated to a resume-only flag after an accepted absence report resumes the
     /// id, so a failed launch keeps resume recovery and records no new mint.
     #[test]
@@ -2669,6 +2698,78 @@ mod tests {
         assert_eq!(carried, structured);
         let live = row.agent_session_binding.unwrap().execution.unwrap();
         assert!(live.stores[0].ends_with("other-account"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_reserved_conversation_resumes_in_the_store_that_holds_it() {
+        use crate::session::instance::test_helpers::write_reserved_claude_transcript;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let [old, new] = ["old", "new"].map(|name| {
+            let store = directory.path().join(name);
+            std::fs::create_dir(&store).unwrap();
+            store.canonicalize().unwrap()
+        });
+        let configure = |store: &std::path::PathBuf| {
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", store.clone())])
+        };
+        {
+            let _store = configure(&old);
+            let mut prepared = row
+                .prepare_launch_command(row.conversation_state())
+                .unwrap();
+            row.apply_prepared_launch_state(&mut prepared, None);
+        }
+        let _store = configure(&new);
+        for (written, store) in [(false, &new), (true, &old)] {
+            if written {
+                write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap());
+            }
+            let prepared = row
+                .clone()
+                .prepare_launch_command(row.conversation_state())
+                .unwrap();
+            assert_eq!(prepared.is_existing, written, "written: {written}");
+            let stores = prepared.execution.unwrap().binding.stores;
+            assert_eq!(stores, std::slice::from_ref(store), "written: {written}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_swapped_reserved_conversation_launches_on_the_new_account() {
+        use crate::session::conversation_carry::{classify, ToolSwap};
+        use crate::session::instance::test_helpers::write_reserved_claude_transcript;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[session.agent_detect_as]\nother = \"claude\"\n\
+             [session.agent_config_dir]\nother = \"~/other-account\"\n",
+        )
+        .unwrap();
+        row.command = "claude".into();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        row.apply_prepared_launch_state(&mut prepared, None);
+        write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap());
+
+        let ToolSwap::KeepConversation(Some(carry)) = classify(&row, &row.source_profile, "other")
+        else {
+            panic!("the other account has its own store");
+        };
+        row.swap_account_from("other", false);
+        carry.run_for(&mut row).unwrap();
+        let launch = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        assert!(launch.is_existing);
+        let stores = launch.execution.unwrap().binding.stores;
+        assert!(stores[0].ends_with("other-account"), "{stores:?}");
     }
 
     /// Legacy OpenCode's `--fork` mints a child no capture path records, so the
