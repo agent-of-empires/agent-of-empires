@@ -629,10 +629,13 @@ fn read_native(
     config_dir: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<NativeRead> {
-    let (Some(config), Some(path)) = (
-        native_config_for(agent_key),
-        native_config_path(agent_key, home, config_dir),
-    ) else {
+    let path = native_config_path(agent_key, home, config_dir).unwrap_or_default();
+    read_native_at(agent_key, path, cwd)
+}
+
+/// Parses the file [`native_config_path`] or [`served_native_path`] named.
+pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Result<NativeRead> {
+    let Some(config) = native_config_for(agent_key) else {
         return Ok(NativeRead::default());
     };
     let mut read = match config {
@@ -708,6 +711,17 @@ pub fn load_native_mcp_servers_checked_from_home(
     native_config_override: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<NativeRead> {
+    let path = served_native_path(agent_key, profile, session_env, native_config_override)?;
+    read_native_at(agent_key, path, cwd)
+}
+
+/// The native config file a launch reads, without opening it. Empty for an unknown agent.
+pub fn served_native_path(
+    agent_key: &str,
+    profile: Option<&str>,
+    session_env: &[(String, String)],
+    native_config_override: Option<&Path>,
+) -> Result<PathBuf> {
     let home = dirs::home_dir().context("could not resolve home dir for native MCP config")?;
     let explicit = resolved_profile_config(profile)
         .session
@@ -727,7 +741,7 @@ pub fn load_native_mcp_servers_checked_from_home(
         session_env,
         std::env::var_os("CLAUDE_CONFIG_DIR"),
     );
-    read_native(agent_key, &home, config_dir.as_deref(), cwd)
+    Ok(native_config_path(agent_key, &home, config_dir.as_deref()).unwrap_or_default())
 }
 
 /// The directory the launched agent reads its native config from: a selected

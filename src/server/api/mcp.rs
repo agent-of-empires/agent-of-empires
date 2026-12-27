@@ -6,6 +6,7 @@
 //! and create, edit or delete AoE-owned global servers.
 //! All values are redacted; AoE never writes an agent-native config.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
@@ -27,7 +28,7 @@ use crate::server::auth::AuthenticatedBrowserSession;
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::profile_config;
 use crate::session::mcp::mcp_model::{
-    self, McpProvenance, NativeRead, ResolvedMcpServer, ToggleRow, ToggleRowKind, ToggleScope,
+    self, McpProvenance, ResolvedMcpServer, ToggleRow, ToggleRowKind, ToggleScope,
 };
 use crate::session::mcp::mcp_overrides::{self, McpServerInput, McpWriteError};
 use crate::session::mcp::mcp_state::{self, ConflictWinner};
@@ -154,23 +155,13 @@ pub struct ResolveConflictBody {
     fingerprint: String,
 }
 
-/// The served profile's native read for `agent`, or `None` when `store` is not the
-/// file it reads now. Every drift action refuses any other store.
-fn read_served_store(
-    profile: &str,
-    agent: &str,
-    store: &str,
-) -> anyhow::Result<Option<NativeRead>> {
+/// The native file the served profile reads for `agent`, or `None` when `store`
+/// names another one. Every drift action refuses those. Nothing is parsed.
+fn served_store_path(profile: &str, agent: &str, store: &str) -> anyhow::Result<Option<PathBuf>> {
     let profile_opt = (!profile.is_empty()).then_some(profile);
     let session_env = mcp_model::session_env_for_discovery(profile_opt);
-    let read = mcp_model::load_native_mcp_servers_checked_from_home(
-        agent,
-        profile_opt,
-        &session_env,
-        None,
-        None,
-    )?;
-    Ok((read.store == store).then_some(read))
+    let path = mcp_model::served_native_path(agent, profile_opt, &session_env, None)?;
+    Ok((path.to_string_lossy() == store).then_some(path))
 }
 
 fn stale() -> axum::response::Response {
@@ -228,9 +219,10 @@ pub async fn resolve_mcp_conflict(
         .blocking_on_served_profile(move |profile| {
             // Re-resolve the current conflicts and find the one for `name`; the
             // fingerprint guard in resolve_conflict rejects a stale resolution.
-            let Some(read) = read_served_store(profile, &body.agent, &body.store)? else {
+            let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
                 return Ok(mcp_state::ResolveStatus::Stale);
             };
+            let read = mcp_model::read_native_at(&body.agent, path, None)?;
             let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
             let Some(conflict) = reconcile
                 .conflicts
@@ -275,7 +267,7 @@ pub async fn keep_mcp_server(
     let (agent, server) = (body.agent.clone(), name.clone());
     let result = state
         .blocking_on_served_profile(move |profile| {
-            if read_served_store(profile, &body.agent, &body.store)?.is_none() {
+            if served_store_path(profile, &body.agent, &body.store)?.is_none() {
                 return Ok(None);
             }
             mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
@@ -317,7 +309,7 @@ pub async fn drop_mcp_server(
     let (agent, server) = (body.agent.clone(), name.clone());
     let result = state
         .blocking_on_served_profile(move |profile| {
-            if read_served_store(profile, &body.agent, &body.store)?.is_none() {
+            if served_store_path(profile, &body.agent, &body.store)?.is_none() {
                 return Ok::<_, anyhow::Error>(None);
             }
             mcp_state::forget_native(&body.agent, &body.store, &name).map(Some)
@@ -1070,6 +1062,11 @@ mod tests {
             ["mcp_state.json", "mcp.json"]
                 .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
         };
+        // Neither action reads the native file, so a broken one changes nothing.
+        std::fs::create_dir_all(&b).unwrap();
+        for dir in [&a, &b] {
+            std::fs::write(dir.join(".claude.json"), "{").unwrap();
+        }
         let before = stored();
         let uris = ["/api/mcp/servers/k/keep", "/api/mcp/servers/d/drop"];
         {
