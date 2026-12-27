@@ -307,7 +307,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
                 <button
                   type="button"
                   className={[
-                    "relative min-w-0 flex-1 overflow-hidden rounded-lg border cursor-pointer transition-colors",
+                    "relative isolate min-w-0 flex-1 overflow-hidden rounded-lg border cursor-pointer transition-colors",
                     "px-3 py-2 max-md:py-3 text-left md:text-body max-md:text-[15px] font-medium text-text-primary break-words",
                     needsHold
                       ? "border-status-error/40 bg-status-error/10 enabled:hover:border-status-error/70"
@@ -360,7 +360,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
           <button
             type="button"
             className={[
-              "relative flex flex-1 items-center justify-center gap-1.5 overflow-hidden",
+              "relative isolate flex flex-1 items-center justify-center gap-1.5 overflow-hidden",
               "rounded-md bg-rose-600 text-white text-xs md:text-meta font-medium py-2 px-3 enabled:hover:bg-rose-500",
               blockedClass,
             ].join(" ")}

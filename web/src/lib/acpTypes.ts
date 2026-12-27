@@ -1108,6 +1108,8 @@ export interface ActivityRow {
   /** On a server row shown with this browser's Not sent label: that label's `promptSeq`, null when it has none. Shown
    *  rows only, never stored. */
   browserLabel?: number | null;
+  /** On a server row whose Not sent label was dismissed. Shown rows only, never stored. */
+  neverSent?: true;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
