@@ -1214,7 +1214,12 @@ fn settle_install(
     #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "metadata-commit");
     publication_working(&mut journal, final_dir)?;
+    // Held through a rollback, so no adapter publishes for a grant that does not stand.
+    let mut _grant_lock = None;
     let persisted = (|| -> Result<()> {
+        _grant_lock = Some(crate::acp::adapters::lock_grant(
+            &crate::session::get_app_dir()?,
+        )?);
         persist_install(
             &p.persisted_source,
             &p.id,
@@ -1867,6 +1872,8 @@ fn apply_prepared(
         suggestions_spec_changed(super::registry().get(id), &prepared.fetched.manifest),
     )?;
     let granted = grant.is_some();
+    // Held through a rollback, so no adapter publishes for a grant that does not stand.
+    let mut _grant_lock = None;
     let replaced = replace_and_build(
         id,
         &prepared.fetched,
@@ -1888,6 +1895,9 @@ fn apply_prepared(
                 }),
                 None => None,
             };
+            _grant_lock = Some(crate::acp::adapters::lock_grant(
+                &crate::session::get_app_dir()?,
+            )?);
             persist_update(id, &prepared.source_str, grant)?;
             write_lock(
                 id,
@@ -1898,6 +1908,7 @@ fn apply_prepared(
         },
         &prior,
     );
+    drop(_grant_lock);
     if let Err(error) = replaced {
         // Rolled back: the old build and what it published still stand.
         if cleanup == Cleanup::Persisted {
@@ -4748,6 +4759,12 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
+                    assert!(crate::session::try_acquire_storage_flock(
+                        &crate::session::get_app_dir().unwrap(),
+                        crate::acp::adapters::GRANT_LOCK,
+                    )
+                    .unwrap()
+                    .is_none());
                     if boundary != "restoration" {
                         std::fs::remove_dir(&path).unwrap();
                         if existed {
