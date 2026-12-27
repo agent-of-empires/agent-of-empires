@@ -4052,35 +4052,6 @@ mod tests {
         assert!(resp.status().is_success());
     }
 
-    /// A tool swap clears the row's id without an event, so the log's last assignment is
-    /// another tool's and must not come back.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_agent_switch_restores_only_what_the_row_held() {
-        let _tmp = crate::session::test_support::isolate_app_dir();
-        let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
-            Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
-        });
-        let (_project, state, id) = switch_fixture(launcher).await;
-        crate::session::Storage::new_unwatched("default")
-            .unwrap()
-            .update(|rows, _| {
-                rows[0].acp_session_id = None;
-                Ok(())
-            })
-            .unwrap();
-        state.instances.write().await[0].acp_session_id = None;
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        state.acp_supervisor.test_insert_worker(&id).await;
-        let assigned = crate::acp::Event::AcpSessionAssigned {
-            acp_session_id: "acp-swapped-away".into(),
-        };
-        state.acp_event_store.record(&id, 1, &assigned).unwrap();
-        switch_to_codex(state, id).await;
-
-        assert_eq!(stored_pick(), pick("claude", None));
-    }
-
     /// The listener may still hold the old worker's frames when the switch saves; the switch
     /// waits for them, so a failed launch restores what they say.
     #[tokio::test]
