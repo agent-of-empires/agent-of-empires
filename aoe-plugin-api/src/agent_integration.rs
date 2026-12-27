@@ -63,7 +63,8 @@ pub struct AgentIntegrationContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
     /// Requires API 75: the shared rotating credential every sandbox of the
-    /// agent mounts. Honoured only as the bundled fallback declares it.
+    /// agent mounts. Honoured only as the bundled fallback declares it, except
+    /// that a takeover launching another command may declare its own login argv.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<AgentCredentialDeclaration>,
 }

@@ -143,7 +143,7 @@ pub(crate) fn helper_argv(
     image: &str,
     name: &str,
     mounts: &HelperMounts,
-    login: &AgentLogin,
+    login_argv: &[String],
     relabel: bool,
 ) -> Result<Vec<String>, LoginError> {
     if !supports_runtime(kind) {
@@ -185,7 +185,7 @@ pub(crate) fn helper_argv(
     ]
     .map(str::to_string)
     .to_vec();
-    argv.extend(login.argv.iter().cloned());
+    argv.extend_from_slice(login_argv);
     Ok(argv)
 }
 
@@ -482,7 +482,7 @@ impl LoginHelper {
             return Err(LoginError::Cancelled);
         }
         let image = pulled?;
-        let argv = helper_argv(kind, binary, &image, &name, &mounts, login, relabel)?;
+        let argv = helper_argv(kind, binary, &image, &name, &mounts, &target.argv, relabel)?;
         let seed = mounts.home_seed.clone();
         let lock = blocking("the login helper seed write", move || {
             write_home_seed(&seed, login.home_seed.content)?;
@@ -1168,7 +1168,7 @@ mod tests {
             "img:tag",
             name,
             &mounts(),
-            login(),
+            &login().argv,
             false,
         )
         .unwrap();
@@ -1220,7 +1220,7 @@ mod tests {
             "img:tag",
             name,
             &mounts(),
-            login(),
+            &login().argv,
             true,
         )
         .unwrap();
@@ -1240,7 +1240,7 @@ mod tests {
                 "img:tag",
                 name,
                 &mounts(),
-                login(),
+                &login().argv,
                 false
             ),
             Err(LoginError::Unsupported(
@@ -1253,7 +1253,7 @@ mod tests {
             "--privileged",
             name,
             &mounts(),
-            login(),
+            &login().argv,
             false,
         ) {
             Err(LoginError::Other(e)) => {
@@ -1277,7 +1277,7 @@ mod tests {
                 "img:tag",
                 name,
                 &mounts,
-                login(),
+                &login().argv,
                 false,
             ) {
                 Err(LoginError::Other(e)) => {

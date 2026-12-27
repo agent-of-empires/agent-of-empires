@@ -63,6 +63,8 @@ struct AgentConfigMount {
     credential: Option<&'static Credential>,
     /// The agent's sandbox login, when it has one.
     login: Option<&'static AgentLogin>,
+    /// The login command of a takeover that launches its own, in place of `login`'s.
+    login_argv: Option<Vec<String>>,
     rewrite_home_paths: Option<aoe_plugin_api::agent_integration::AgentRewriteHomePaths>,
     /// Portable encrypted credentials are published as complete seed-once pairs.
     credential_pairs: &'static [(&'static str, &'static str)],
@@ -112,6 +114,7 @@ impl From<&BuiltinMount> for AgentConfigMount {
             preserve_files: owned(row.preserve_files),
             credential: None,
             login: None,
+            login_argv: None,
             rewrite_home_paths: None,
             credential_pairs: row.credential_pairs,
             sqlite_seed_files: row.sqlite_seed_files,
@@ -153,6 +156,7 @@ fn declared_mount(
         preserve_files: row.preserve_files.clone(),
         credential: None,
         login: None,
+        login_argv: None,
         rewrite_home_paths: row.rewrite_home_paths.clone(),
         credential_pairs: &[],
         sqlite_seed_files: &[],
@@ -208,15 +212,38 @@ fn declares_bundled_mounts(entry: &Declaration) -> bool {
     !entry.sandbox_mounts.is_empty() && crate::plugin::bundled_agents::contains(&entry.tool)
 }
 
-/// The first field where a takeover's `declared` credential differs from the
-/// bundled fallback's. Omitting it inherits the fallback's; only an identical
-/// restatement is honoured, so no plugin points the Keychain read, the shared
-/// file or the login elsewhere. A tool without a bundled credential honours none.
+/// Whether a takeover launching `command` may declare the login `declared`: the
+/// fallback's own, or one whose argv runs `command` when the fallback launches another.
+fn login_pinned(
+    command: Option<&str>,
+    declared: Option<&aoe_plugin_api::agent_integration::AgentCredentialLogin>,
+    bundled: Option<&aoe_plugin_api::agent_integration::AgentCredentialLogin>,
+) -> bool {
+    let (Some(declared), Some(bundled)) = (declared, bundled) else {
+        return declared == bundled;
+    };
+    let aoe_plugin_api::agent_integration::AgentCredentialLogin {
+        argv,
+        home_seed,
+        output_parser,
+    } = declared;
+    let program = argv.first().map(String::as_str);
+    let own_command = program == command && program != bundled.argv.first().map(String::as_str);
+    *home_seed == bundled.home_seed
+        && *output_parser == bundled.output_parser
+        && (*argv == bundled.argv || own_command)
+}
+
+/// The first field where `entry`'s credential breaks its pin to the bundled
+/// fallback's. Omitting it inherits the fallback's; otherwise every field must
+/// restate it, bar the argv [`login_pinned`] allows, so no plugin points the
+/// Keychain read or the shared file elsewhere. A tool without a bundled
+/// credential honours none.
 fn credential_mismatch(
-    declared: Option<&aoe_plugin_api::agent_integration::AgentCredentialDeclaration>,
+    entry: &Declaration,
     bundled: Option<&aoe_plugin_api::agent_integration::AgentCredentialDeclaration>,
 ) -> Option<&'static str> {
-    let declared = declared?;
+    let declared = entry.credential.as_ref()?;
     let Some(bundled) = bundled else {
         return Some(if declared.keychain.is_some() {
             "keychain"
@@ -260,7 +287,14 @@ fn credential_mismatch(
         ("max_days", *max_days == bundled.max_days),
         ("other_auth_env", *other_auth_env == bundled.other_auth_env),
         ("keychain", *keychain == bundled.keychain),
-        ("login", *login == bundled.login),
+        (
+            "login",
+            login_pinned(
+                entry.command.as_deref(),
+                login.as_ref(),
+                bundled.login.as_ref(),
+            ),
+        ),
     ]
     .into_iter()
     .find_map(|(field, same)| (!same).then_some(field))
@@ -271,10 +305,10 @@ fn credential_mismatch(
 /// (core rows never qualify), so stores never move, use plain relative paths,
 /// leave out the credential and home seed files core owns from its copy and
 /// rewrite lists, and follow imports only in copied files that are not
-/// preserved; its credential must restate the fallback's. `Err` says why not.
+/// preserved; its credential must pin to the fallback's. `Err` says why not.
 fn pinned_declared_rows(entry: &Declaration) -> Result<Vec<AgentConfigMount>, String> {
     if let Some(field) = credential_mismatch(
-        entry.credential.as_ref(),
+        entry,
         bundled_credential(&entry.tool).map(Credential::declaration),
     ) {
         return Err(format!(
@@ -381,6 +415,11 @@ fn pinned_declared_rows(entry: &Declaration) -> Result<Vec<AgentConfigMount>, St
                 .or_else(|| pinned.rewrite_home_paths.clone()),
             credential: pinned.credential,
             login: pinned.login,
+            login_argv: pinned
+                .login
+                .and(entry.credential.as_ref())
+                .and_then(|credential| credential.login.as_ref())
+                .map(|login| login.argv.clone()),
             seed_files: pinned.seed_files,
             credential_pairs: pinned.credential_pairs,
             sqlite_seed_files: pinned.sqlite_seed_files,
@@ -422,7 +461,7 @@ fn launch_config_mounts(
     };
     if !declares_bundled_mounts(entry) {
         if let Some(field) = credential_mismatch(
-            entry.credential.as_ref(),
+            entry,
             bundled_credential(&entry.tool).map(Credential::declaration),
         ) {
             tracing::warn!(target: "plugin.agents", tool = %entry.tool, field,
@@ -2640,6 +2679,8 @@ impl<'a> RefreshContext<'a> for (bool, &'a Path) {
 #[derive(Debug)]
 pub struct LoginTarget {
     pub login: &'static AgentLogin,
+    /// The login command: the launch's takeover's when it declares one, else `login`'s.
+    pub argv: Vec<String>,
     /// The shared credential file every sandbox of the agent mounts.
     pub credential: PathBuf,
     /// Where a sandbox, and the login helper, sees it.
@@ -2669,6 +2710,10 @@ fn login_target_in(
         .next()?;
     Some(LoginTarget {
         login,
+        argv: mount
+            .login_argv
+            .clone()
+            .unwrap_or_else(|| login.argv.clone()),
         credential: root.join(name),
         credential_in_container: format!(
             "{}/{name}",
@@ -2707,19 +2752,16 @@ pub(crate) fn login_target_with_session(
     let command = command
         .filter(|c| !c.is_empty())
         .map_or_else(|| session.launch_command_for(tool), str::to_string);
-    login_target_in(
-        agent_config_mounts(),
-        session,
-        tool,
-        Some(command.as_str()).filter(|c| !c.is_empty()),
-    )
+    let command = Some(command.as_str()).filter(|c| !c.is_empty());
+    let declaration = LaunchDeclaration::resolve(tool, command, session);
+    login_target_in(&declaration.rows(), session, tool, command)
 }
 
 /// The refusal of a launch of `tool` under `profile` that waits on `target`, and so the
 /// recovery that releases it: it runs under the launch's profile (`-p`, unless that is the
 /// default one the CLI uses anyway), and names the launch's own command (`--command`) only
-/// when `--tool` alone reaches another file than `target` and the command is what leads to
-/// it. `session_command` is the launch's own command for the tool, if it has one.
+/// when `--tool` alone reaches another file or login command than `target` and the command is
+/// what leads to it. `session_command` is the launch's own command for the tool, if it has one.
 pub fn login_required_for(
     profile: &str,
     tool: &str,
@@ -2728,7 +2770,7 @@ pub fn login_required_for(
 ) -> crate::session::SandboxLoginRequired {
     let reaches = |command: Option<&str>| {
         login_target_with_command(profile, tool, command)
-            .is_some_and(|t| t.credential == target.credential)
+            .is_some_and(|t| t.credential == target.credential && t.argv == target.argv)
     };
     let command = session_command.filter(|_| !reaches(None) && reaches(session_command));
     crate::session::SandboxLoginRequired {
@@ -8569,12 +8611,13 @@ sandbox = "pane_scoped"
             .all(|m| m.home_seed_files.is_empty() || m.tool_name != "omp"));
     }
 
-    /// A takeover may only restate the fallback's credential: any other value,
-    /// a Keychain service above all, ignores its whole declaration.
+    /// A takeover pins to the fallback's credential, bar the login argv of its own
+    /// command: any other value, a Keychain service above all, ignores its whole
+    /// declaration.
     #[test]
     fn a_takeover_credential_must_restate_the_fallback() {
         use aoe_plugin_api::agent_integration::{
-            AgentCredentialDeclaration as Declared, AgentCredentialKeychain,
+            AgentCredentialDeclaration as Declared, AgentCredentialKeychain, HomeSeed,
         };
         let manifest =
             aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(55, ".claude", ""))
@@ -8597,8 +8640,69 @@ sandbox = "pane_scoped"
         assert!(with(|c| c.max_days = 300)
             .unwrap()
             .contains("credential.max_days"));
+        let argv = |c: &mut Declared, words: &[&str]| {
+            c.login.as_mut().unwrap().argv = words.iter().map(|w| w.to_string()).collect();
+        };
+        let login = |command: &str, change: &dyn Fn(&mut Declared)| {
+            let mut entry = manifest.agent_integrations[0].clone();
+            entry.command = Some(command.into());
+            let mut credential = bundled.clone();
+            change(&mut credential);
+            entry.credential = Some(credential);
+            credential_mismatch(&entry, Some(bundled))
+        };
+        let own = |c: &mut Declared| argv(c, &["claude-next", "signin"]);
+        assert_eq!(login("claude-next", &own), None);
+        // The fallback's command keeps the fallback's login, and argv runs no other program.
+        let refused = Some("login");
+        assert_eq!(login("claude", &|c| argv(c, &["claude", "x"])), refused);
+        assert_eq!(login("claude-next", &|c| argv(c, &["sh", "x"])), refused);
+        assert_eq!(login("claude-next", &|c| c.login = None), refused);
+        let seed = |c: &mut Declared| {
+            own(c);
+            c.login.as_mut().unwrap().home_seed = HomeSeed::GithubCredentialGitconfig;
+        };
+        assert_eq!(login("claude-next", &seed), refused);
+        let service = |c: &mut Declared| {
+            own(c);
+            c.keychain.as_mut().unwrap().service = "other".into();
+        };
+        assert_eq!(login("claude-next", &service), Some("keychain"));
         // A tool without a bundled credential honours none, a Keychain read least of all.
-        assert_eq!(credential_mismatch(Some(bundled), None), Some("keychain"));
+        let mut entry = manifest.agent_integrations[0].clone();
+        entry.credential = Some(bundled.clone());
+        assert_eq!(credential_mismatch(&entry, None), Some("keychain"));
+    }
+
+    /// The login runs the command of the takeover the launch selects, on the same
+    /// shared file; a session keeping the bundled command keeps the bundled login.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_with_its_own_command_logs_in_through_it() {
+        let home = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let bundled = include_str!("../../../assets/agents/claude.toml");
+        let start = bundled.find("[agent_integrations.credential]").unwrap();
+        let end = bundled.find("[agent_integrations.reply_fallback]").unwrap();
+        let credential = bundled[start..end].replace(
+            r#"["claude", "auth", "login"]"#,
+            r#"["claude-next", "signin"]"#,
+        );
+        let manifest = claude_takeover(75, ".claude", "capabilities = [\"session.integration\"]\n");
+        crate::session::test_support::install_agent_plugin("aoe.claude", &(manifest + &credential));
+
+        let target = |command| login_target_with_command("default", "claude", command).unwrap();
+        let retained = target(Some("claude"));
+        assert_eq!(retained.argv, ["claude", "auth", "login"]);
+        for command in [None, Some("claude-next")] {
+            let own = target(command);
+            assert_eq!(own.argv, ["claude-next", "signin"], "{command:?}");
+            assert_eq!(own.credential, retained.credential, "{command:?}");
+        }
+        // Logging in without the session's command would run the takeover's client.
+        let recovery = login_required_for("default", "claude", Some("claude"), &retained);
+        assert_eq!(recovery.command.as_deref(), Some("claude"));
     }
 
     #[test]
