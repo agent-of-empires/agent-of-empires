@@ -1080,6 +1080,7 @@ function AppContent({
   // decision) lives in the hook / lib so it stays out of this component and is
   // unit-tested directly.
   const tips = useTips();
+  const { close: closeTips } = tips;
   const [showPalette, setShowPalette] = useState(false);
   // Warm the palette chunk 2 s after mount so the first shortcut press opens it at once.
   useEffect(() => {
@@ -2521,8 +2522,10 @@ function AppContent({
             setShowAbout(false);
             return;
           }
-          // Tips closes itself.
-          if (tips.isOpen) return;
+          if (tips.isOpen) {
+            closeTips();
+            return;
+          }
           if (showHelp) {
             setShowHelp(false);
             return;
@@ -2555,6 +2558,7 @@ function AppContent({
         showSessionWizard,
         showAbout,
         tips.isOpen,
+        closeTips,
         setDockCollapsed,
         deletingSessions,
         stoppingSessionId,

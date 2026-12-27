@@ -92,6 +92,11 @@ test("Escape closes only the top dialog, whichever one Help is stacked with", as
   await page.getByRole("button", { name: "More options" }).click();
   await page.getByRole("menuitem", { name: "Tips" }).click();
   await expect(tips).toBeVisible();
+  await fromPalette("About");
+  await expect(about).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(about).toBeHidden();
+  await expect(tips).toBeVisible();
   await page.keyboard.press("?");
   await expect(help).toBeVisible();
   await page.keyboard.press("Escape");
