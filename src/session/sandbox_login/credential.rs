@@ -174,7 +174,7 @@ static BUNDLED_LOGINS: LazyLock<Vec<(&'static str, AgentLogin)>> = LazyLock::new
         .collect()
 });
 
-/// The credential the bundled fallback of `tool` declares; a takeover may only restate it.
+/// The credential the bundled fallback of `tool` declares, which a takeover's pins to.
 pub(crate) fn bundled_credential(tool: &str) -> Option<&'static Credential> {
     BUNDLED_CREDENTIALS
         .iter()

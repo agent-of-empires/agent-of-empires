@@ -2616,7 +2616,7 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
         (
             "argv",
             "[\"sh\", \"-c\", \"x\"]",
-            "argv[0] must be the integration's command",
+            "argv[0] must be the executable of the integration's command",
         ),
     ] {
         let errors = invalid(75, &body(key, value));
@@ -2625,6 +2625,12 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
             "{key}={value}: {errors:?}"
         );
     }
+    let launch_line = valid.replace(
+        "command = \"session-agent\"",
+        "command = \"A=1 session-agent --flag\"",
+    );
+    assert_ne!(launch_line, valid);
+    parse(75, &launch_line);
     let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
     assert!(invalid(75, &rewrites_credential)
         .iter()

@@ -2324,8 +2324,12 @@ fn validate_agent_credential(
             format!("{at}.login.argv must hold 1 to {AGENT_CREDENTIAL_LOGIN_ARGV_MAX} non-empty arguments"),
         );
         check(
-            login.argv.first() == integration.command.as_ref(),
-            format!("{at}.login.argv[0] must be the integration's command"),
+            login.argv.first().map(String::as_str)
+                == integration
+                    .command
+                    .as_deref()
+                    .and_then(crate::agent_integration::launch_executable),
+            format!("{at}.login.argv[0] must be the executable of the integration's command"),
         );
     }
 }

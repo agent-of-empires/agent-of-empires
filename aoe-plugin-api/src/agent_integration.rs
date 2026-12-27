@@ -1117,7 +1117,7 @@ pub struct AgentCredentialKeychain {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCredentialLogin {
-    /// `argv[0]` is the integration's `command`.
+    /// `argv[0]` is the executable of the integration's `command`.
     pub argv: Vec<String>,
     pub home_seed: HomeSeed,
     pub output_parser: LoginOutputParser,
@@ -1386,6 +1386,11 @@ pub fn launch_prefix(command: &str) -> Option<(Vec<&str>, usize)> {
         return Some((words, assignments));
     }
     None
+}
+
+/// The executable a launch `command` runs.
+pub fn launch_executable(command: &str) -> Option<&str> {
+    launch_prefix(command)?.0.pop()
 }
 
 /// Every word of a direct launch command and how many leading ones are
