@@ -202,14 +202,14 @@ pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
     let uid = nix::unistd::geteuid();
 
     for port in MIN_PORT..=u16::MAX {
-        // Shared by all test processes. Never follow or truncate what another user put there.
+        // In /tmp because CI jobs on one Mac each have their own TMPDIR. Never follow or truncate what another user put there.
         let claim = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(std::env::temp_dir().join(format!("aoe-e2e-port-{uid}-{port}")));
+            .open(format!("/tmp/aoe-e2e-port-{uid}-{port}"));
         let Ok(claim) = claim else { continue };
         // Held until this process exits.
         if fs2::FileExt::try_lock_exclusive(&claim).is_err() {
