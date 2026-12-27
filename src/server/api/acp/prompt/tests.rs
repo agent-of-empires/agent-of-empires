@@ -2539,6 +2539,10 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     }
     let file = project.join(".aoe-attachments/1/cells.zip");
     assert_eq!(std::fs::read(file).unwrap(), b"cells");
+    // Deleting the Session looks there.
+    let store = crate::session::Storage::open_unwatched("default").unwrap();
+    let roots = store.load().unwrap().remove(0).attachment_roots;
+    assert_eq!(roots, [project.canonicalize().unwrap()]);
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {

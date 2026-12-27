@@ -503,6 +503,9 @@
       },
       "agent_session_id": "string",
       "archived_at": "string",
+      "attachment_roots": [
+        "string"
+      ],
       "base_branch_override": "string",
       "callback_url": "string",
       "capture_started_at": {
@@ -937,7 +940,6 @@
         }
       },
       "pre_trash_project_path": "string",
-      "pre_workspace_project_path": "string",
       "prior_tool_session_ids": {
         "claude": {
           "acp_session_id": "string",

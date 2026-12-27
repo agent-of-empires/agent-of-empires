@@ -288,7 +288,7 @@ pub(crate) fn instance() -> Value {
         "notify_on_error": true,
         "callback_url": "https://example.com/hook",
         "idempotency_key": "key",
-        "pre_workspace_project_path": "/before",
+        "attachment_roots": ["/project"],
         "base_branch_override": "dev",
         "diff_base_generation": 5_000_000_000_u64,
         "view": "structured",

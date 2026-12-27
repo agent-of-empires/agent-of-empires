@@ -2019,10 +2019,8 @@ pub fn attach_planned(
         }
         inst.workspace_info = workspace.take();
         if let Some(new_project_path) = moved_to.take() {
-            let left = std::mem::replace(&mut inst.project_path, new_project_path);
-            // AoE's own worktree moved along, with what was attached in it.
-            let moved = inst.worktree_info.take().is_some_and(|w| w.managed_by_aoe);
-            inst.pre_workspace_project_path = (!moved).then_some(left);
+            inst.project_path = new_project_path;
+            inst.worktree_info = None;
         }
         staged = true;
         Ok(())
@@ -2719,9 +2717,6 @@ mod tests {
         let outcome = attach_planned(&storage, &inst.id, &inst, plan, Some(generation))
             .expect("the conversion's own stop must not reject its attach");
         assert!(Path::new(&outcome.repo.worktree_path).exists());
-        // Deletion looks there for files that were attached before.
-        let left = storage.load().unwrap().remove(0).pre_workspace_project_path;
-        assert_eq!(left, Some(inst.project_path));
     }
 
     /// The in-place shape moves the session's working directory into a new

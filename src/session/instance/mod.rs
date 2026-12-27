@@ -890,10 +890,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_trash_project_path: Option<String>,
 
-    /// Where the Session worked until attaching a project moved it into a workspace. Files
-    /// attached before that can still lie there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_workspace_project_path: Option<String>,
+    /// The checkouts that files sent with prompts were saved in, for the Session's deletion. A
+    /// linked worktree can move, so here it is the file in which its repository keeps its path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_roots: Vec<PathBuf>,
 
     /// Current-generation lifecycle owner. Only that generation may perform
     /// irreversible effects, commit, or release this reservation. A pending

@@ -9619,7 +9619,6 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
     assert_eq!(durable.project_path, new_path);
     assert_eq!(durable.workspace_info.as_ref().unwrap().repos.len(), 2);
     assert!(durable.worktree_info.is_none());
-    assert_eq!(durable.pre_workspace_project_path, None, "it moved along");
     let snapshot = state.runtime.snapshot(&state).await?;
     assert!(snapshot
         .value

@@ -12,6 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::AnchoredDir;
 use crate::acp::event_store::AttachmentBlob;
+use crate::git::GitWorktree;
 
 pub(crate) const DIR: &str = ".aoe-attachments";
 pub const NOT_SAVED: &str =
@@ -20,6 +21,8 @@ pub const NOT_SAVED: &str =
      cause.";
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
+/// In a linked worktree's directory in the repository: the path of the worktree's own `.git`.
+const BACKLINK: &str = "gitdir";
 
 /// The files of one prompt, deleted again unless they are kept.
 pub struct SavedFiles {
@@ -52,6 +55,16 @@ impl Drop for SavedFiles {
             let _ = discard(&self.worktree, path);
         }
     }
+}
+
+/// What [`super::Instance::attachment_roots`] has for `checkout`.
+pub fn root(checkout: &Path) -> std::io::Result<PathBuf> {
+    let checkout = checkout.canonicalize()?;
+    let git_file = std::fs::read_to_string(checkout.join(".git")).unwrap_or_default();
+    let backlink = GitWorktree::gitfile_target(&checkout, &git_file)
+        .map(|admin| admin.join(BACKLINK))
+        .filter(|backlink| backlink.is_file());
+    Ok(backlink.unwrap_or(checkout))
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
@@ -170,8 +183,24 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
     )
 }
 
-/// Removes the files that the Session saved in `worktree`, and nothing else that was put there.
-pub(crate) fn remove(worktree: &Path, session_id: &str) -> Result<()> {
+/// Removes the files that the Session saved under `root`, and nothing else that was put there. An
+/// error comes with the folder.
+pub(crate) fn remove(root: &Path, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
+    let worktree = worktree_at(root).map_err(|error| (root.into(), error.into()))?;
+    remove_from(&worktree, session_id).map_err(|error| (worktree.join(DIR), error))
+}
+
+/// Where the worktree is now.
+fn worktree_at(root: &Path) -> std::io::Result<PathBuf> {
+    let backlink = root.ends_with(BACKLINK) && root.is_file();
+    let Some(admin) = root.parent().filter(|_| backlink) else {
+        return Ok(root.into());
+    };
+    let git_file = admin.join(std::fs::read_to_string(root)?.trim());
+    Ok(git_file.parent().unwrap_or(admin).into())
+}
+
+fn remove_from(worktree: &Path, session_id: &str) -> Result<()> {
     let worktree = match worktree.canonicalize() {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         // The checkout is gone, and its path has another use.

@@ -1719,7 +1719,7 @@ fn perform_deletion_core(
     stage_cleanup_scratch(request, protection, &mut errors, &mut messages);
     // Late, because a refused purge can leave the Session in use.
     if errors.is_empty() {
-        stage_remove_attached_files(request, &mut errors);
+        remove_attached_files(request, &mut errors);
     }
     if container_gone && errors.is_empty() {
         stage_remove_agent_stores(request, config, &mut messages);
@@ -1739,28 +1739,13 @@ fn perform_deletion_core(
 }
 
 /// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
-fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
-    let instance = &request.instance;
-    let mut checkouts = vec![PathBuf::from(&instance.project_path)];
-    checkouts.extend(instance.pre_workspace_project_path.iter().map(PathBuf::from));
-    let repos = instance.all_repos().iter();
-    checkouts.extend(repos.map(|repo| PathBuf::from(&repo.worktree_path)));
-    for checkout in checkouts {
-        remove_attached_files(request, &checkout, errors);
-    }
-    // A shared checkout can have moved with another Session. An error in a folder that never held
-    // these files must not keep this one.
-    if let PathsInUse::Known(checkouts) = paths_in_use_except(&[&request.session_id]) {
-        for checkout in checkouts {
-            remove_attached_files(request, &checkout, &mut Vec::new());
-        }
-    }
-}
-
-fn remove_attached_files(request: &DeletionRequest, checkout: &Path, errors: &mut Vec<String>) {
-    use super::attached_files::{remove, DIR};
-    if let Err(error) = remove(checkout, &request.instance.id) {
-        let path = checkout.join(DIR).display().to_string();
+fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
+    for root in &request.instance.attachment_roots {
+        let removed = super::attached_files::remove(root, &request.instance.id);
+        let Err((folder, error)) = removed else {
+            continue;
+        };
+        let path = folder.display();
         tracing::warn!(target: "session.delete",
             session_id = %request.session_id,
             %path,
@@ -2403,7 +2388,7 @@ fn stage_remove_worktrees_and_branches(
                     ));
                 } else if ws_path.exists() {
                     if errors.is_empty() {
-                        remove_attached_files(request, &ws_path, errors);
+                        remove_attached_files(request, errors);
                     }
                     match std::fs::remove_dir(&ws_path) {
                         // Reached when files were attached here. prune_empty_parent_dirs, run after
@@ -4352,6 +4337,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn purge_removes_the_worktree_without_holding_store_locks() {
+        use crate::session::attached_files::{root, tests::save_in};
         use std::os::unix::fs::PermissionsExt;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Case {
@@ -4404,6 +4390,11 @@ mod tests {
                 .parent()
                 .unwrap()
                 .join(format!(".aoe-purge-{}", owner.id));
+            let attached = kept_aside.then(|| {
+                owner.attachment_roots.push(root(&worktree).unwrap());
+                let saved = save_in(&worktree, &owner.id, None).keep();
+                aside.join(saved["id"].strip_prefix(&worktree).unwrap())
+            });
             let mut rows = vec![owner.clone()];
             if case == Case::Resumed || kept_aside {
                 let (from, to) = (worktree.to_str().unwrap(), aside.to_str().unwrap());
@@ -4412,10 +4403,6 @@ mod tests {
             if after_hide {
                 drop(GitWorktree::mark_purging(&aside).unwrap());
             }
-            let attached = kept_aside.then(|| {
-                let saved = crate::session::attached_files::tests::save_in(&aside, &owner.id, None);
-                saved.keep()["id"].clone()
-            });
             if case == Case::UnreadableProfileAfterHide {
                 let other = Storage::new_unwatched("other").unwrap();
                 std::fs::write(other.sessions_path(), "not json").unwrap();
@@ -5519,7 +5506,7 @@ mod tests {
         #[test]
         #[serial_test::serial]
         fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
-            use crate::session::attached_files::tests::save_in;
+            use crate::session::attached_files::{root, tests::save_in};
             let _home = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
@@ -5531,7 +5518,12 @@ mod tests {
                 let row = |title: &str, profile: &str| {
                     let mut row = Instance::new(title, workspace.to_str().unwrap());
                     row.source_profile = profile.into();
-                    row.pre_workspace_project_path = Some(repos[0].main_repo_path.clone());
+                    let left = &repos[0].main_repo_path;
+                    let checkouts =
+                        [&row.project_path, left, &repos[0].worktree_path].map(Path::new);
+                    let attached = checkouts
+                        .map(|checkout| save_in(checkout, &row.id, None).keep()["id"].clone());
+                    row.attachment_roots = checkouts.map(|checkout| root(checkout).unwrap()).into();
                     row.workspace_info = Some(crate::session::WorkspaceInfo {
                         branch: "work".into(),
                         workspace_dir: workspace.to_string_lossy().into_owned(),
@@ -5547,7 +5539,7 @@ mod tests {
                             Ok(())
                         })
                         .unwrap();
-                    row
+                    (row, attached)
                 };
                 let parent = ("workspace-parent", row("parent", "workspace-parent"));
                 let fork = ("workspace-fork", row("fork", "workspace-fork"));
@@ -5556,13 +5548,7 @@ mod tests {
                 } else {
                     (fork, parent)
                 };
-                let attached = [&first, &second].map(|(_, row)| {
-                    let left = row.pre_workspace_project_path.as_ref().unwrap();
-                    [&row.project_path, left, &repos[0].worktree_path].map(|checkout| {
-                        let saved = save_in(Path::new(checkout), &row.id, None).keep();
-                        saved["id"].clone()
-                    })
-                });
+                let attached = [&first, &second].map(|(_, (_, files))| files.clone());
                 let all_present = |expected: bool, phase: &str| {
                     for repo in &repos {
                         let branch = git2::Repository::open(&repo.main_repo_path)
@@ -5590,7 +5576,7 @@ mod tests {
                     assert!(attached[1].iter().all(|file| file.exists() == expected));
                 };
 
-                for (phase, expected, (profile, instance)) in [
+                for (phase, expected, (profile, (instance, _))) in [
                     ("first delete", true, first),
                     ("last delete", false, second),
                 ] {
@@ -6226,6 +6212,10 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 cleanup_on_delete: true,
             });
+            instance.attachment_roots = vec![workspace.clone()];
+            let attached =
+                crate::session::attached_files::tests::save_in(&workspace, &instance.id, None);
+            let attached = attached.keep()["id"].clone();
             let request = DeletionRequest {
                 session_id: instance.id.clone(),
                 instance,
@@ -6236,13 +6226,6 @@ mod tests {
                 detach_hooks: true,
                 keep_scratch: false,
             };
-
-            let attached = crate::session::attached_files::tests::save_in(
-                &workspace,
-                &request.session_id,
-                None,
-            );
-            let attached = attached.keep()["id"].clone();
 
             let result = perform_deletion(&request);
             assert!(

@@ -119,6 +119,7 @@ struct MirroredFields {
     idle_dormant_since: Option<crate::time::Timestamp>,
     /// Mirrored as `disk || memory`: the flag only ever turns on.
     default_instructions_sent: bool,
+    attachment_roots: Vec<std::path::PathBuf>,
     /// Mirrored as `disk = max(disk, memory)`, not copied, because the field is
     /// documented monotone non-decreasing and disk can legitimately lead memory
     /// when a peer process touched the row.
@@ -2102,7 +2103,7 @@ impl SessionService {
     }
 
     async fn save_files(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         files: Arc<[AttachmentBlob]>,
     ) -> Result<Option<SavedFiles>, SendTurnError> {
@@ -2113,19 +2114,38 @@ impl SessionService {
         let instance = instances.iter().find(|i| i.id == id).cloned();
         drop(instances);
         let instance = instance.ok_or(SendTurnError::SessionNotFound)?;
+        let saved = self.try_save_files(instance, files).await;
+        saved.map(Some).map_err(|error| {
+            tracing::warn!(
+                target: "acp.supervisor",
+                session = %id,
+                "attached files not saved: {error:#}"
+            );
+            SendTurnError::AttachmentNotSaved
+        })
+    }
+
+    async fn try_save_files(
+        self: &Arc<Self>,
+        instance: Instance,
+        files: Arc<[AttachmentBlob]>,
+    ) -> anyhow::Result<SavedFiles> {
+        let project = std::path::PathBuf::from(&instance.project_path);
+        let root = move || crate::session::attached_files::root(&project);
+        let root = tokio::task::spawn_blocking(root).await??;
+        if !instance.attachment_roots.contains(&root) {
+            // Before the first file is there, so that deleting the Session always finds it.
+            let record = move |row: &mut Instance, _: &mut PendingTurnClear| {
+                row.attachment_roots.push(root);
+                let undo: Undo = Box::new(|row| drop(row.attachment_roots.pop()));
+                ((), Some(undo))
+            };
+            let stored = self.mutate_instance_persisted_with(&instance.id, record);
+            let stored = matches!(stored.await, Some(((), Ok(()))));
+            anyhow::ensure!(stored, "the Session's record could not be written");
+        }
         let save = move || crate::server::api::save_attachments(&instance, &files);
-        tokio::task::spawn_blocking(save)
-            .await
-            .unwrap_or_else(|error| Err(error.into()))
-            .map(Some)
-            .map_err(|error| {
-                tracing::warn!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    "attached files not saved: {error:#}"
-                );
-                SendTurnError::AttachmentNotSaved
-            })
+        tokio::task::spawn_blocking(save).await?
     }
 
     /// `text` with the configured default instructions prepended when it is the
@@ -2873,6 +2893,7 @@ impl SessionService {
                     prompt_receipts: inst.prompt_receipts.clone(),
                     idle_dormant_since: inst.idle_dormant_since,
                     default_instructions_sent: inst.default_instructions_sent,
+                    attachment_roots: inst.attachment_roots.clone(),
                     last_accessed_at: inst.last_accessed_at,
                 },
                 transaction,
@@ -2917,6 +2938,7 @@ impl SessionService {
                             inst.prompt_receipts = mirrored.prompt_receipts;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
                             inst.default_instructions_sent |= mirrored.default_instructions_sent;
+                            inst.attachment_roots = mirrored.attachment_roots;
                             // Monotone max, never `touch_last_accessed()`.
                             inst.last_accessed_at =
                                 inst.last_accessed_at.max(mirrored.last_accessed_at);
