@@ -10,7 +10,7 @@ import {
 
 import { clearScheduleAttempt, getScheduleAttempt, saveScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
-import { clearPendingSwitchAgent, requestSwitchAgent } from "../../lib/switchAgentTrigger";
+import { clearPendingSwitchAgent, getPendingSwitchAgent, requestSwitchAgent } from "../../lib/switchAgentTrigger";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
@@ -472,6 +472,47 @@ describe("queue recall", () => {
     expect(banner()).toBeNull();
   });
 
+  it.each(["Escape", "Enter"] as const)("keeps a late prefill out of a queued edit before %s", async (leave) => {
+    const enqueuePrompt = vi.fn();
+    const editQueuedPrompt = vi.fn(async () => true);
+    const { textarea, enter, banner, unmount } = mountRecall({ enqueuePrompt, editQueuedPrompt });
+    fireEvent.change(textarea(), { target: { value: "ordinary draft" } });
+    await enter();
+    fireEvent.change(textarea(), { target: { value: "edited queued message" } });
+    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF"));
+    await flush();
+    expect(textarea().value).toBe("edited queued message");
+    expect(banner()).not.toBeNull();
+
+    fireEvent.keyDown(textarea(), { key: leave });
+    const expected = leave === "Escape" ? "ordinary draft\n\nCONTEXT HANDOFF" : "CONTEXT HANDOFF";
+    await waitFor(() => expect(textarea().value).toBe(expected));
+    if (leave === "Enter") expect(editQueuedPrompt).toHaveBeenCalledExactlyOnceWith("q-b", "edited queued message");
+    else expect(editQueuedPrompt).not.toHaveBeenCalled();
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    unmount();
+    expect(localStorage.getItem("acp:draft:sess")).toBe(expected);
+  });
+
+  it("delivers a waiting prefill once to the next composer after a recalled edit unmounts", async () => {
+    const first = mountRecall();
+    fireEvent.change(first.textarea(), { target: { value: "ordinary draft" } });
+    await first.enter();
+    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF"));
+    await flush();
+    expect(first.textarea().value).toBe("second queued");
+    first.unmount();
+
+    const other = mount({ sessionId: "other-recall-session" });
+    expect(other.textarea().value).toBe("");
+    other.unmount();
+    const next = mount();
+    await waitFor(() => expect(next.textarea().value).toBe("ordinary draft\n\nCONTEXT HANDOFF"));
+    next.unmount();
+    const reopened = mount();
+    await waitFor(() => expect(reopened.textarea().value).toBe("ordinary draft\n\nCONTEXT HANDOFF"));
+  });
+
   it("ends dictation on the first Escape and leaves the recalled message on the next, with the agent's Stop kept", async () => {
     const cancel = vi.fn();
     vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel });
@@ -925,52 +966,57 @@ describe("draft persistence", () => {
   });
 });
 
-it("keeps the switch-agent recap when the composer remounts before the primer replies", async () => {
-  const primer = Promise.withResolvers<Response>();
-  const primerStarted = Promise.withResolvers<void>();
-  onTestFinished(clearPendingSwitchAgent);
-  const originalFetch = globalThis.fetch;
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string, init?: RequestInit) => {
-      if (url === "/api/acp/agents")
-        return Response.json([
-          { name: "claude", description: "Claude", command: "claude-agent-acp" },
-          { name: "codex", description: "Codex", command: "codex-acp" },
-        ]);
-      if (url.endsWith("/acp/switch-agent"))
-        return Response.json({
-          session_id: "sess",
-          agent: "codex",
-          before_seq: 41,
-          switch_seq: 42,
-          status: "switched",
-        });
-      if (url.endsWith("/acp/context-primer?before_seq=41")) {
-        primerStarted.resolve();
-        return primer.promise;
-      }
-      return originalFetch(url, init);
-    }),
-  );
-  const enqueuePrompt = vi.fn();
-  const original = mount({ enqueuePrompt });
-  act(() => requestSwitchAgent("sess"));
-  fireEvent.click(await screen.findByRole("button", { name: "Switch to codex" }));
-  await primerStarted.promise;
-  original.unmount();
-  const replacement = mount({ currentAgent: "codex", enqueuePrompt });
-  fireEvent.change(replacement.textarea(), { target: { value: "My draft" } });
-  await act(async () =>
-    primer.resolve(Response.json({ primer: "Prior conversation", unprocessed_prompt: "Finish the task" })),
-  );
-  await waitFor(() => expect(replacement.textarea().value).toContain("Prior conversation"));
-  expect(replacement.textarea().value).toContain("Finish the task");
-  expect(replacement.textarea().value).toContain("My draft");
-  expect(enqueuePrompt).not.toHaveBeenCalled();
-  replacement.unmount();
-  expect(localStorage.getItem("acp:draft:sess")).toContain("Prior conversation");
-});
+it.each([false, true])(
+  "keeps the switch-agent recap across remount (another Session opens a dialog: %s)",
+  async (other) => {
+    const primer = Promise.withResolvers<Response>();
+    const primerStarted = Promise.withResolvers<void>();
+    onTestFinished(clearPendingSwitchAgent);
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/api/acp/agents")
+          return Response.json([
+            { name: "claude", description: "Claude", command: "claude-agent-acp" },
+            { name: "codex", description: "Codex", command: "codex-acp" },
+          ]);
+        if (url.endsWith("/acp/switch-agent"))
+          return Response.json({
+            session_id: "sess",
+            agent: "codex",
+            before_seq: 41,
+            switch_seq: 42,
+            status: "switched",
+          });
+        if (url.endsWith("/acp/context-primer?before_seq=41")) {
+          primerStarted.resolve();
+          return primer.promise;
+        }
+        return originalFetch(url, init);
+      }),
+    );
+    const enqueuePrompt = vi.fn();
+    const original = mount({ enqueuePrompt });
+    act(() => requestSwitchAgent("sess"));
+    fireEvent.click(await screen.findByRole("button", { name: "Switch to codex" }));
+    await primerStarted.promise;
+    original.unmount();
+    const replacement = mount({ currentAgent: "codex", enqueuePrompt });
+    if (other) act(() => requestSwitchAgent("other"));
+    fireEvent.change(replacement.textarea(), { target: { value: "My draft" } });
+    await act(async () =>
+      primer.resolve(Response.json({ primer: "Prior conversation", unprocessed_prompt: "Finish the task" })),
+    );
+    await waitFor(() => expect(replacement.textarea().value).toContain("Prior conversation"));
+    expect(replacement.textarea().value).toContain("Finish the task");
+    expect(replacement.textarea().value).toContain("My draft");
+    expect(getPendingSwitchAgent()).toBe(other ? "other" : null);
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    replacement.unmount();
+    expect(localStorage.getItem("acp:draft:sess")).toContain("Prior conversation");
+  },
+);
 
 describe("file-edit notification", () => {
   it("appends an explicitly requested notice to a mounted composer without sending", async () => {

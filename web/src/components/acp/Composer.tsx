@@ -31,7 +31,7 @@ import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
-  clearPendingSwitchAgent,
+  consumePendingSwitchAgent,
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
@@ -440,6 +440,8 @@ export function Composer(props: Props) {
   useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend, dictated);
   useEffect(() => {
     const consume = () => {
+      // A recalled queued message is not the Session draft; deliver after editing ends.
+      if (recallRef.current) return;
       const text = consumeComposerPrefill(sessionId);
       if (text === null) return;
       const current = draftTextRef.current;
@@ -448,7 +450,7 @@ export function Composer(props: Props) {
     const unsubscribe = subscribeComposerPrefill(consume);
     consume();
     return unsubscribe;
-  }, [sessionId, draftTextRef, loadEdit]);
+  }, [sessionId, draftTextRef, loadEdit, recallRef, recall.recallId]);
   useInitialFocus(isMobile, taRef);
   // Sidebar session selection focuses the composer even when already mounted.
   useFocusTerminalTarget("composer", taRef, props.active);
@@ -871,7 +873,7 @@ export function Composer(props: Props) {
         open={pendingSwitchAgentSessionId === sessionId}
         sessionId={sessionId}
         currentAgent={props.currentAgent}
-        onClose={() => clearPendingSwitchAgent()}
+        onClose={() => consumePendingSwitchAgent(sessionId)}
         onPrefill={(text) => requestComposerPrefill(sessionId, text)}
         trigger="manual"
       />

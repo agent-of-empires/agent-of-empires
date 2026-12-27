@@ -115,15 +115,59 @@ describe("SwitchAgentModal (rate_limit)", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a handoff exclusive across remounts but not across Sessions", async () => {
+    const held = Promise.withResolvers<NonNullable<Awaited<ReturnType<typeof fetchContextPrimer>>>>();
+    mockPrimer.mockReturnValueOnce(held.promise);
+    const original = mount({ trigger: "manual" });
+    fireEvent.click(await original.findByRole("button", { name: "Switch to Codex" }));
+    await waitFor(() => expect(mockPrimer).toHaveBeenCalledOnce());
+    original.unmount();
+
+    const replacement = mount({ trigger: "manual", currentAgent: "codex" });
+    try {
+      const confirm = (await replacement.findByRole("button", {
+        name: /Switching\.\.\.|Switch to Claude Code/,
+      })) as HTMLButtonElement;
+      fireEvent.click(confirm);
+      expect(confirm.disabled).toBe(true);
+      expect(mockSwitch).toHaveBeenCalledOnce();
+
+      // A separate Session remains independent while the first recap is pending.
+      replacement.unmount();
+      const other = mount({ sessionId: "s-2" });
+      fireEvent.click(await other.findByRole("button", { name: "Continue in Codex" }));
+      await waitFor(() => expect(other.onPrefill).toHaveBeenCalledOnce());
+      expect(mockSwitch).toHaveBeenCalledTimes(2);
+      other.unmount();
+    } finally {
+      held.resolve({
+        primer: "first recap",
+        included_event_count: 1,
+        included_turn_count: 1,
+        max_chars: 4000,
+        truncated: false,
+        unprocessed_prompt: null,
+      });
+      await waitFor(() => expect(original.onPrefill).toHaveBeenCalledOnce());
+    }
+
+    // Once the first handoff settles a deliberate second switch can be confirmed.
+    const next = mount({ trigger: "manual", currentAgent: "codex" });
+    fireEvent.click(await next.findByRole("button", { name: "Switch to Claude Code" }));
+    await waitFor(() => expect(next.onPrefill).toHaveBeenCalledOnce());
+    expect(mockSwitch).toHaveBeenCalledTimes(3);
+  });
+
   it.each([
     ["a rejection", () => mockSwitch.mockRejectedValue(new Error("boom")), /boom/],
     // The api helper returns null on 4xx/5xx without throwing.
     ["a null response", () => mockSwitch.mockResolvedValue(null), /server returned no response/i],
   ])("surfaces a switch failure (%s) and keeps the modal open", async (_label, arrange, message) => {
     arrange();
-    const { findByText, onPrefill, onClose } = mount();
+    const { findByText, findByRole, onPrefill, onClose } = mount();
     fireEvent.click(await findByText(/Continue in Codex/));
     await findByText(message);
+    expect(((await findByRole("button", { name: "Continue in Codex" })) as HTMLButtonElement).disabled).toBe(false);
     expect(mockPrimer).not.toHaveBeenCalled();
     expect(onPrefill).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();

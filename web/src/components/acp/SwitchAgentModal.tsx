@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
@@ -8,6 +8,22 @@ import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
  *  message with a recap from before the switch and any prompt the old agent never
  *  processed. The rate-limit trigger frames the recap as a handoff. */
 type SwitchTrigger = "rate_limit" | "manual";
+
+// The successful switch can remount its own dialog before the recap arrives.
+// Keep its POST and primer one exclusive operation per Session across that remount.
+const inFlightHandoffs = new Set<string>();
+const handoffListeners = new Set<() => void>();
+
+function subscribeHandoffs(listener: () => void): () => void {
+  handoffListeners.add(listener);
+  return () => {
+    handoffListeners.delete(listener);
+  };
+}
+
+function publishHandoffs(): void {
+  handoffListeners.forEach((listener) => listener());
+}
 
 interface Props {
   open: boolean;
@@ -33,7 +49,11 @@ export function SwitchAgentModal({
   const [selected, setSelected] = useState<string | null>(null);
   const agentName = useAgentDisplayNames();
   const [loading, setLoading] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const submitting = useSyncExternalStore(
+    subscribeHandoffs,
+    () => inFlightHandoffs.has(sessionId),
+    () => false,
+  );
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
@@ -99,8 +119,9 @@ export function SwitchAgentModal({
   if (!open) return null;
 
   const handleConfirm = async () => {
-    if (!selected) return;
-    setSubmitting(true);
+    if (!selected || inFlightHandoffs.has(sessionId)) return;
+    inFlightHandoffs.add(sessionId);
+    publishHandoffs();
     setError(null);
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
@@ -126,7 +147,8 @@ export function SwitchAgentModal({
     } catch (e) {
       setError(e instanceof Error ? e.message : "Switch failed.");
     } finally {
-      setSubmitting(false);
+      inFlightHandoffs.delete(sessionId);
+      publishHandoffs();
     }
   };
 
