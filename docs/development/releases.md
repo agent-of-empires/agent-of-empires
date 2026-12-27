@@ -46,15 +46,17 @@ gh workflow run release.yml -f tag=v1.18.0
 
 Dispatch skips `Deny advisories`: an old tag's `deny.toml` predates today's ignores and would fail it. For the same reason, dispatching the tag is how to release a new tag held by an advisory published after tagging; fix or ignore the advisory on `main` afterwards.
 
-The sandbox images of a tag held that way need their own dispatch, which skips both checks in `docker.yml`. It also moves `latest` to that tag, so use it only for the newest release:
+The sandbox images have their own gate in `docker.yml`, so a release can ship while they are held; the `promote` job then warns. For a tag held by an advisory, dispatch `docker.yml` as well. That skips both of its checks, and the images contain none of AoE's Rust code:
 
 ```bash
 gh workflow run docker.yml --ref vX.Y.Z -f tag=X.Y.Z
 ```
 
+Every image build of a tag, a rerun included, moves `latest` to that tag, so do either only for the newest release. Without `--ref`, the command builds `main` and publishes it as `latest`, green or not.
+
 A tag that predates the smoke script skips the smoke test with a notice. The build checks out the requested tag and reads `[toolchain].channel` from its `rust-toolchain.toml`. Numeric pins are preserved. Historical tags using `stable` install the current stable compiler through the external setup action, without requiring helper files in the old tree. Such rebuilds do not reproduce the original compiler version.
 
-Rebuilding an already published tag re-drafts that release (a step before `Create Release` runs `gh release edit --draft`) until `promote` succeeds. The rebuild keeps the tag's latest status: it stays `/releases/latest` only if it was already, and an older tag never takes it over. The CI-green gate also applies to rebuilds and runs from the workflow's own commit, so a tag whose `tests.yml` or `ci.yml` runs are older than GitHub's retention fails the gate. A missing or cancelled run (for example a commit the merge queue landed mid-batch, which has only `merge_group` runs) is fixed with `gh workflow run tests.yml --ref vX.Y.Z` and `gh workflow run ci.yml --ref vX.Y.Z`, then rerunning the gate job. Both workflows have a `workflow_dispatch` trigger since the gate was added; a tag created before that has none on its ref, so it cannot be re-dispatched and needs its `tests.yml` and `ci.yml` runs to exist already.
+Rebuilding an already published tag re-drafts that release (a step before `Create Release` runs `gh release edit --draft`) until `promote` succeeds. The rebuild keeps the tag's latest status: it stays `/releases/latest` only if it was already, and an older tag never takes it over. The CI-green gate also applies to rebuilds and runs from the workflow's own commit, so a tag whose `tests.yml` or `ci.yml` runs are older than GitHub's retention fails the gate. A red run needs a green rerun. A missing or cancelled one (for example a commit the merge queue landed mid-batch, which has only `merge_group` runs) is fixed with `gh workflow run tests.yml --ref vX.Y.Z` and `gh workflow run ci.yml --ref vX.Y.Z`. Then rerun the gate job in both `release.yml` and `docker.yml`. Both test workflows have a `workflow_dispatch` trigger since the gate was added; a tag created before that has none on its ref, so it cannot be re-dispatched and needs its `tests.yml` and `ci.yml` runs to exist already.
 
 ## macOS builds on the self-hosted Mac
 
