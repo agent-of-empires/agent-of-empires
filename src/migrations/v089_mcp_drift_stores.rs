@@ -43,9 +43,14 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     };
     let lock = LockedDataFile::open(&path).with_context(unreadable)?;
     // Content that can never parse would block every start, so leave it as it is.
-    let parsed = match lock.read() {
-        Ok(content) => serde_json::from_str::<Map<String, Value>>(&content.unwrap_or_default())
-            .map_err(anyhow::Error::from),
+    // `None` means the file disappeared after the check above, so retry too.
+    let content = lock
+        .read()
+        .and_then(|content| content.context("the file disappeared"));
+    let parsed = match content {
+        Ok(content) => {
+            serde_json::from_str::<Map<String, Value>>(&content).map_err(anyhow::Error::from)
+        }
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
