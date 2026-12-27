@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock};
@@ -198,20 +199,30 @@ pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
     const MIN_PORT: u16 = 61000;
     static CLAIMS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
     let mut claims = CLAIMS.lock().expect("port claims mutex");
-    let dir = std::env::temp_dir().join(format!("aoe-e2e-ports-{}", nix::unistd::geteuid()));
-    std::fs::create_dir_all(&dir).expect("port claim directory");
+    let uid = nix::unistd::geteuid();
 
     for port in MIN_PORT..=u16::MAX {
-        let claim = std::fs::File::create(dir.join(port.to_string())).expect("port claim file");
+        // Shared by all test processes. Never follow or truncate what another user put there.
+        let claim = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(std::env::temp_dir().join(format!("aoe-e2e-port-{uid}-{port}")));
+        let Ok(claim) = claim else { continue };
         // Held until this process exits.
         if fs2::FileExt::try_lock_exclusive(&claim).is_err() {
             continue;
         }
+        if !issued_ports()
+            .lock()
+            .expect("issued ports mutex")
+            .insert(port)
+        {
+            continue;
+        }
         if let Ok(listener) = TcpListener::bind((host, port)) {
-            issued_ports()
-                .lock()
-                .expect("issued ports mutex")
-                .insert(port);
             claims.push(claim);
             return listener;
         }
