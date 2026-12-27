@@ -2320,7 +2320,12 @@ fn acp_initial_mode_requires_api_60() {
 
 #[test]
 fn a_capability_is_gated_on_its_version() {
-    for (capability, version) in [("session.transcript.provide", 47), ("speech.input", 74)] {
+    for (capability, version) in [
+        ("session.transcript.provide", 47),
+        ("speech.input", 74),
+        ("suggestions.read", 75),
+        ("suggestions.write", 75),
+    ] {
         let body = format!("capabilities = [\"{capability}\"]\n");
         let errors = invalid(version - 1, &body);
         let want = format!("the {capability} capability requires api_version >= {version}");

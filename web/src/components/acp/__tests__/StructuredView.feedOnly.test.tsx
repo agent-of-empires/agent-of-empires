@@ -63,7 +63,7 @@ const baseProps = {
 
 describe("StructuredView feed-only surface", () => {
   it("draws a pane's fed transcript without a composer or worker chrome", () => {
-    render(<StructuredView {...baseProps} feedOnly startedBefore="2026-01-01T00:00:00Z" />);
+    render(<StructuredView {...baseProps} feedOnly startedBefore />);
     const viewport = screen.getByTestId("acp-viewport");
     expect(viewport).toBeDefined();
     expect(screen.queryByTestId("composer-footer")).toBeNull();
@@ -82,5 +82,46 @@ describe("StructuredView feed-only surface", () => {
   it("keeps the composer on the worker's own surface", () => {
     render(<StructuredView {...baseProps} acpWorkerState="running" />);
     expect(screen.getByTestId("composer-footer")).toBeDefined();
+  });
+
+  it("hands a pane approval the server's read-only state, not just the row's", () => {
+    render(
+      <StructuredView
+        {...baseProps}
+        feedOnly
+        serverReadOnly
+        startedBefore
+        paneApprovals={[{ nonce: "pane-abc", tool_name: "Allow edit?", target: "", destructive: false, choice: false }]}
+      />,
+    );
+    expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("The server is read-only.")).toBeTruthy();
+  });
+
+  it("keeps a worker row's pending approval off the pane card", () => {
+    // The row carries the worker's own approvals, choices included, and the control
+    // stream's cards answer them with their labeled options.
+    for (const choice of [false, true]) {
+      const { unmount } = render(
+        <StructuredView
+          {...baseProps}
+          paneApprovals={[{ nonce: "w-abc", tool_name: "Allow edit?", target: "", destructive: false, choice }]}
+        />,
+      );
+      expect(screen.queryByTestId("pane-approval")).toBeNull();
+      unmount();
+    }
+  });
+
+  it("hands focus on when a poll removes the last pane card", () => {
+    const approval = { nonce: "pane-abc", tool_name: "Allow edit?", target: "", destructive: false, choice: false };
+    const { rerender } = render(<StructuredView {...baseProps} feedOnly paneApprovals={[approval]} />);
+
+    const allow = screen.getByRole("button", { name: /Allow/ });
+    allow.focus();
+    expect(document.activeElement).toBe(allow);
+    rerender(<StructuredView {...baseProps} feedOnly paneApprovals={[]} />);
+
+    expect(document.activeElement).toBe(screen.getByTestId("acp-viewport"));
   });
 });

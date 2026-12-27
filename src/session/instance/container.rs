@@ -571,23 +571,52 @@ impl Instance {
             &image,
             global_config.sandbox.container_runtime.into(),
         );
+        // The image a new container runs: the automatic one may fall back to its minor tag.
+        // Pulls only a missing one, aborting when the start is cancelled. Resolved before a
+        // container is removed, so a failed pull keeps it and its writable layer. A create that
+        // asks for the latest image force-pulls earlier, before its hooks.
+        let mut resolved_image: Option<String> = None;
+        let mut replacement_image = || -> Result<String> {
+            checkpoint()?;
+            if let Some(resolved) = &resolved_image {
+                return Ok(resolved.clone());
+            }
+            let resolved =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
+                    .ensure_image(
+                        &image,
+                        launch_config.sandbox().picks_automatic_image(&image),
+                        cancel,
+                    )?;
+            checkpoint()?;
+            Ok(resolved_image.insert(resolved).clone())
+        };
         // A come-up resolves its `before_start` environment, and gates on it again if it has
         // to mint, before any destructive step below (store move, container removal, image
         // pull): a refusal then leaves everything as it was. A running container comes up
-        // nothing and leaves the session's resolution alone.
+        // nothing and leaves the session's resolution alone. A launch without an admission, such
+        // as a paired terminal's, resolves it here only if a store move may reap its container.
         self.before_start_minted_for_launch = false;
-        if self.launch_admission.is_some()
-            && !launch_config.profile.host_hooks.before_start.is_empty()
+        let admitted = self.launch_admission.is_some();
+        if !launch_config.profile.host_hooks.before_start.is_empty()
+            && (admitted || self.sandbox_store_move_pending() && container.exists()?)
             && !container.is_running()?
         {
+            if let (false, Some(generation)) = (admitted, launch_generation) {
+                self.set_launch_owner(store, generation, None)?;
+            }
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
-            // The move may reap a stopped container, so refuse a conflicting mount first.
-            if acp_workspace_guard && container.exists()? && !container.is_running()? {
-                self.ensure_planned_mount_is_project(&launch_config)?;
+            // The move reaps a stopped container, of the current store generation too, so
+            // refuse a conflicting mount and get the new image first.
+            if container.exists()? && !container.is_running()? {
+                if acp_workspace_guard {
+                    self.ensure_planned_mount_is_project(&launch_config)?;
+                }
+                replacement_image()?;
             }
             if self.move_sandbox_store_in(store, &container)? {
                 self.reconcile_from_store(store)?;
@@ -602,26 +631,20 @@ impl Instance {
         // Decide on the disk row and a resolved profile: a stale in-memory copy
         // or a defaulted config would remove a valid container. A failed reload
         // still permits reuse, never removal.
+        let mut other_tool = false;
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
             if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
-                tracing::info!(
-                    target: "containers.runtime",
-                    session = %self.id,
-                    "removing sandbox container built for another tool; it will be recreated"
-                );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                self.ensure_may_remove_container()?;
-                checkpoint()?;
-                container.remove(true)?;
+                other_tool = true;
             } else if let Err(error) = reloaded {
                 tracing::warn!(
                     target: "session.store",
@@ -688,6 +711,23 @@ impl Instance {
         );
 
         let mut recreate = false;
+        if other_tool {
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            // Decided again: the hook gives the locks up and may reload the row.
+            if container.exists()?
+                && container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false)
+            {
+                self.ensure_may_remove_container()?;
+                replacement_image()?;
+                tracing::info!(
+                    target: "containers.runtime",
+                    session = %self.id,
+                    "removing sandbox container built for another tool; it will be recreated"
+                );
+                container.remove(true)?;
+                recreate = true;
+            }
+        }
         if container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
@@ -756,7 +796,7 @@ impl Instance {
                 self.ensure_config_mounts_project(&config)?;
             }
             self.ensure_may_remove_container()?;
-            checkpoint()?;
+            replacement_image()?;
             container.remove(true)?;
             recreate = true;
         }
@@ -769,17 +809,18 @@ impl Instance {
         }
 
         if container.exists()? {
+            // A stopped container is restarted or replaced, a come-up either way: refresh so a
+            // short-lived token is re-minted, and a refusal keeps the container.
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
             if container.sandbox_store_generation_matches()? == Some(false) {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
                 self.ensure_may_remove_container()?;
-                checkpoint()?;
+                replacement_image()?;
                 container.remove(false)?;
+                recreate = true;
             } else {
-                // Restart of a stopped container is a come-up: refresh so a
-                // short-lived token is re-minted.
-                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
                 container_config::refresh_agent_configs_for_instance(
                     profile_config,
                     &self.id,
@@ -804,7 +845,7 @@ impl Instance {
                         self.ensure_config_mounts_project(&config)?;
                     }
                     self.ensure_may_remove_container()?;
-                    checkpoint()?;
+                    replacement_image()?;
                     container.remove(false)?;
                 } else {
                     if acp_workspace_guard {
@@ -837,19 +878,8 @@ impl Instance {
             }
         }
 
-        // Pulls only a missing image, aborting when the start is cancelled. A create
-        // that asks for the latest image force-pulls earlier, before its hooks.
-        checkpoint()?;
-        let used_image =
-            containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
-                .ensure_image(
-                    &image,
-                    launch_config.sandbox().picks_automatic_image(&image),
-                    cancel,
-                )?;
-        checkpoint()?;
-        // The automatic image may have fallen back to its minor tag; record
-        // what the container actually runs.
+        let used_image = replacement_image()?;
+        // Record what the container actually runs.
         let container = if used_image == image {
             container
         } else {
@@ -865,7 +895,7 @@ impl Instance {
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount or provider inputs was minted above.
+        // A container just removed was minted for above.
         if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
@@ -3395,10 +3425,11 @@ mod tests {
         let label_path = temp.path().join("tool-label");
         let removed_path = temp.path().join("removed");
         // A stopped container carrying the tool label read from `label_path`.
-        // Removal makes it absent; every other call fails, so the launch stops
-        // before tmux.
+        // Removal makes it absent; every other call but the image lookup fails, so the
+        // launch stops before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
+             if [ \"$1\" = image ]; then exit 0; fi\n\
              if [ \"$1\" = rm ]; then touch '{removed}'; exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
              if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\

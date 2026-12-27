@@ -17,6 +17,7 @@ use axum::{
 use tokio::sync::{watch, Mutex, Notify};
 
 use super::{
+    login::SocketStop,
     principal::{authorize, Capability, Principal},
     AppState,
 };
@@ -409,6 +410,20 @@ impl NativeRuntime {
         Ok(published)
     }
 
+    /// `publish` for one connection: once started it finishes even if that connection ends, as
+    /// its status hooks and the other connections depend on it.
+    pub(crate) async fn publish_detached(
+        &self,
+        state: &Arc<AppState>,
+    ) -> anyhow::Result<Arc<PublishedSnapshot>> {
+        let state = state.clone();
+        let publish = async move { state.runtime.publish(&state).await };
+        self.work
+            .run("server.runtime_publish", publish)
+            .await
+            .map_err(|error| anyhow::anyhow!("runtime publication stopped: {error:?}"))?
+    }
+
     /// Read before projecting, so a change during the projection is seen by the next tick.
     /// `publish` projects from `workers` itself, so the recorded snapshot is what was published.
     async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
@@ -771,23 +786,24 @@ pub(crate) async fn runtime_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     local: Option<Extension<Principal>>,
+    stop: SocketStop,
 ) -> Response {
     ws.max_message_size(1024)
         .max_frame_size(1024)
-        .on_upgrade(move |socket| follow_runtime(socket, state, local.map(|local| local.0)))
+        .on_upgrade(move |socket| async move {
+            stop.run(follow_runtime(socket, state, local.map(|local| local.0)))
+                .await;
+        })
 }
 
-async fn send_frame(socket: &mut WebSocket, state: &AppState, frame: Message) -> bool {
-    tokio::select! {
-        _ = state.shutdown.cancelled() => false,
-        result = tokio::time::timeout(Duration::from_secs(15), socket.send(frame)) => matches!(result, Ok(Ok(()))),
-    }
+async fn send_frame(socket: &mut WebSocket, frame: Message) -> bool {
+    let sent = tokio::time::timeout(Duration::from_secs(15), socket.send(frame)).await;
+    matches!(sent, Ok(Ok(())))
 }
 
 /// Encode and send one creation-progress frame; false when the socket is gone.
 async fn send_creation_progress(
     socket: &mut WebSocket,
-    state: &AppState,
     progress: &Arc<Vec<CreationProgress>>,
 ) -> bool {
     // One copy is inherent: the frame owns its payload. The caller's second
@@ -797,7 +813,7 @@ async fn send_creation_progress(
     let Ok(frame) = serde_json::to_string(&frame) else {
         return false;
     };
-    send_frame(socket, state, Message::Text(frame.into())).await
+    send_frame(socket, Message::Text(frame.into())).await
 }
 
 /// Creation progress carries hook output, which is the documented secret
@@ -818,7 +834,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
     if first_subscriber {
         state.runtime.terminal_wake.notify_one();
     }
-    if let Err(error) = state.runtime.publish(&state).await {
+    if let Err(error) = state.runtime.publish_detached(&state).await {
         tracing::debug!(target: "server.runtime", %error, "runtime publish failed");
         return;
     }
@@ -833,14 +849,14 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
     let Ok(hello) = serde_json::to_string(&hello) else {
         return;
     };
-    if !send_frame(&mut socket, &state, Message::Text(hello.into())).await
-        || !send_frame(&mut socket, &state, initial.frame.clone()).await
+    if !send_frame(&mut socket, Message::Text(hello.into())).await
+        || !send_frame(&mut socket, initial.frame.clone()).await
     {
         return;
     }
     if progress_granted {
         let current = creation_progress.borrow_and_update().clone();
-        if !send_creation_progress(&mut socket, &state, &current).await {
+        if !send_creation_progress(&mut socket, &current).await {
             return;
         }
     }
@@ -852,7 +868,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
         let Ok(frame) = serde_json::to_string(&frame) else {
             return;
         };
-        if !send_frame(&mut socket, &state, Message::Text(frame.into())).await {
+        if !send_frame(&mut socket, Message::Text(frame.into())).await {
             return;
         }
     }
@@ -865,7 +881,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
         let Ok(frame) = serde_json::to_string(&frame) else {
             return;
         };
-        if !send_frame(&mut socket, &state, Message::Text(frame.into())).await {
+        if !send_frame(&mut socket, Message::Text(frame.into())).await {
             return;
         }
     }
@@ -874,25 +890,24 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
     let mut last_pong = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            _ = state.shutdown.cancelled() => break,
             changed = snapshots.changed() => {
                 if changed.is_err() { break; }
                 let snapshot = snapshots.borrow_and_update().clone();
                 if let Some(snapshot) = snapshot {
-                    if !send_frame(&mut socket, &state, snapshot.frame.clone()).await { break; }
+                    if !send_frame(&mut socket, snapshot.frame.clone()).await { break; }
                 }
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Pong(_))) => last_pong = tokio::time::Instant::now(),
                 Some(Ok(Message::Ping(payload))) => {
-                    if !send_frame(&mut socket, &state, Message::Pong(payload)).await { break; }
+                    if !send_frame(&mut socket, Message::Pong(payload)).await { break; }
                 }
                 _ => break,
             },
             changed = creation_progress.changed(), if progress_granted => {
                 if changed.is_err() { break; }
                 let current = creation_progress.borrow_and_update().clone();
-                if !send_creation_progress(&mut socket, &state, &current).await { break; }
+                if !send_creation_progress(&mut socket, &current).await { break; }
             }
             changed = sandbox_progress.changed(), if progress_granted => {
                 if changed.is_err() { break; }
@@ -901,7 +916,7 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
                     progress: sandbox_progress.borrow_and_update().clone(),
                 };
                 let Ok(frame) = serde_json::to_string(&frame) else { break; };
-                if !send_frame(&mut socket, &state, Message::Text(frame.into())).await { break; }
+                if !send_frame(&mut socket, Message::Text(frame.into())).await { break; }
             }
             changed = owner_diagnostics.changed(), if progress_granted => {
                 if changed.is_err() { break; }
@@ -910,11 +925,11 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
                     epoch: state.runtime.epoch.clone(), diagnostics: current.as_ref().clone(),
                 };
                 let Ok(frame) = serde_json::to_string(&frame) else { break; };
-                if !send_frame(&mut socket, &state, Message::Text(frame.into())).await { break; }
+                if !send_frame(&mut socket, Message::Text(frame.into())).await { break; }
             }
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() >= Duration::from_secs(90)
-                    || !send_frame(&mut socket, &state, Message::Ping(Vec::new().into())).await { break; }
+                    || !send_frame(&mut socket, Message::Ping(Vec::new().into())).await { break; }
             }
         }
     }
@@ -949,6 +964,62 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_login_that_ends_closes_a_stream_but_not_the_publication_it_waits_for() {
+        use futures_util::StreamExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let limit = Duration::from_secs(10);
+        for path in ["/status", "/runtime"] {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let logins = &state.login_manager;
+            let id = logins.create_session(&[7; 32], "127.0.0.1", "").await;
+            let login = crate::server::auth::AuthenticatedBrowserSession(id.clone());
+            let status_ws = crate::server::session_status_ws::session_status_ws;
+            let router = axum::Router::new()
+                .route("/status", axum::routing::get(status_ws))
+                .route("/runtime", axum::routing::get(runtime_ws))
+                .layer(Extension(login))
+                .with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+            let mut snapshots = state.runtime.snapshots.subscribe();
+            let publication = state.publication.write().await;
+            let url = format!("ws://{address}{path}");
+            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            if path == "/status" {
+                socket.next().await.expect("ready").unwrap();
+                let change = crate::server::push::StatusChange {
+                    instance_id: "s-1".into(),
+                    instance_title: String::new(),
+                    effective_profile: "default".into(),
+                    old: crate::session::Status::Running,
+                    new: crate::session::Status::Waiting,
+                    at: crate::time::Timestamp::now(),
+                    restores_prior: false,
+                    boot_seed: false,
+                };
+                state.status_tx.send(change).unwrap();
+            }
+            let publishing = async {
+                while state.runtime.publish_lane.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(limit, publishing).await.expect(path);
+
+            assert!(logins.revoke_session(&id).await);
+            let closed = async { while let Some(Ok(_)) = socket.next().await {} };
+            tokio::time::timeout(limit, closed).await.expect(path);
+            drop(publication);
+            let published = tokio::time::timeout(limit, snapshots.changed()).await;
+            published.expect(path).unwrap();
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]

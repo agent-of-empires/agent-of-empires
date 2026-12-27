@@ -79,11 +79,13 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - on Podman, a volume the image declares over a provider's credential path inside another mount, because `image_volume_mode` in `containers.conf` decides whether a new container gets it: state the mode in `extra_run_args`: `--image-volume=ignore` leaves your mount visible, `--image-volume=bind` (or `anonymous`) puts an empty volume over it, and any other value is refused;
 - a provider variable or mount that the container's own image may have brought, when that image can no longer be read: recreate the container.
 
+AoE gets the new image and runs the `before_start` hooks before it removes the session's container, so when either fails the old container stays.
+
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
 A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker and Apple Container AoE replaces it.
 
-AoE recognizes an unchanged bind by a digest of its source that it records at creation, because an engine can report another path than the one it was given. A container without that record keeps a bind when Docker Desktop or Rancher Desktop reports a path of its own making for it, as they do in a WSL distribution: recreate the container if you changed that source.
+AoE recognizes an unchanged bind by digests of its source and of the file that source leads to, which it records at creation, because an engine can report another path than the one it was given, and a symbolic link can lead to another file since. Where AoE sees the files the runtime binds, a container whose bind went through such a link is replaced; when the link was bound over a parent of the credential path and no longer brings the file, the launch is refused. A container without that record keeps a bind when Docker Desktop or Rancher Desktop reports a path of its own making for it, as they do in a WSL distribution: recreate the container if you changed that source.
 
 If `containers.conf` also supplies a value or mount that you withdraw from AoE, or that an updated image drops, AoE replaces the container once and then refuses the next launch, because the new container holds it with no source AoE reads.
 

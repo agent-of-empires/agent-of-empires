@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::error::{DockerError, Result};
 use super::fresh_inputs::{
-    covering, delivered, differ_in_depth, is_staged, same_file_here, seen, source_digest,
-    Delivered, FreshImage, FreshInputs, HostFiles, MountSource, Mounted,
+    covering, delivered, differ_in_depth, is_staged, same_file_here, seen, source_digests,
+    Delivered, FreshImage, FreshInputs, HostFiles, MountSource, Mounted, UNKNOWN_SOURCE,
 };
 use super::runtime::RuntimeKind;
 
@@ -245,10 +245,11 @@ pub(crate) struct ProviderSources {
     /// The mounts over a declared path, and whether each brings something from outside the
     /// container. A volume the image declares is left out.
     mounted: BTreeMap<String, bool>,
-    /// The digest of the source each bind of `mounted` was asked with. An engine can report
-    /// another path for it, even a new one for every container.
+    /// `source_digests` of the source each bind of `mounted` was asked with. An engine can
+    /// report another path for it, even a new one for every container, or a link by its own
+    /// name wherever it leads now.
     #[serde(default)]
-    asked: BTreeMap<String, String>,
+    binds: BTreeMap<String, [String; 2]>,
 }
 
 /// The provider-inputs label.
@@ -283,11 +284,25 @@ impl CreatedFor {
         let over = |name: &String| std::path::Path::new(name).starts_with(&held.path);
         match self {
             Self::Sources(sources) if sources.inputs.iter().any(over) => {
-                let asked = sources.asked.get(&*held.path.to_string_lossy());
-                asked.is_some_and(|asked| *asked == source_digest(source))
+                let asked = sources.binds.get(&*held.path.to_string_lossy());
+                asked.is_some_and(|asked| *asked == source_digests(source))
             }
             _ => held.host().is_some_and(is_staged),
         }
+    }
+
+    /// Whether the source the bind `held` reports leads to another file here than the bind got.
+    fn led_elsewhere(&self, held: &Mounted) -> bool {
+        let Self::Sources(sources) = self else {
+            return false;
+        };
+        let recorded = sources.binds.get(&*held.path.to_string_lossy());
+        recorded
+            .zip(held.host())
+            .is_some_and(|([file, _], source)| {
+                let [now, _] = source_digests(source);
+                *file != now
+            })
     }
 }
 
@@ -428,12 +443,17 @@ impl ContainerConfig {
             };
             for mount in held.iter_mut().filter(over) {
                 let same_path = planned.iter().rev().find(|new| new.path == mount.path);
-                let Some(source) = same_path.and_then(Mounted::host) else {
-                    continue;
-                };
-                let differs = mount.host().is_some_and(|held| held != source);
-                if differs && created_for.asked_for(mount, source) {
-                    mount.set_host(source);
+                if let Some(source) = same_path.and_then(Mounted::host) {
+                    let differs = mount.host().is_some_and(|held| held != source);
+                    if differs && created_for.asked_for(mount, source) {
+                        mount.set_host(source);
+                    }
+                }
+                // Equal names say nothing about a link that leads elsewhere since.
+                if created_for.led_elsewhere(mount)
+                    && mount.host().is_some_and(|held| files().include(held))
+                {
+                    mount.set_host(UNKNOWN_SOURCE);
                 }
             }
             let as_seen = |named: &Delivered, mounts: &[Mounted], path: &str| match named {
@@ -570,15 +590,15 @@ impl ContainerConfig {
             let without_image = fresh.variable(key, || Ok(None), &forwards_proxies);
             !matches!(without_image, Ok(None))
         });
-        let (mut mounted, mut asked) = (BTreeMap::new(), BTreeMap::new());
+        let (mut mounted, mut binds) = (BTreeMap::new(), BTreeMap::new());
         for mount in &mounts {
             let over = |path: &&String| std::path::Path::new(path).starts_with(&mount.path);
             if paths.iter().any(over) {
                 let path = mount.path.to_string_lossy().into_owned();
                 // The last one at a path is the one the container gets.
                 match mount.host() {
-                    Some(source) => asked.insert(path.clone(), source_digest(source)),
-                    None => asked.remove(&path),
+                    Some(source) => binds.insert(path.clone(), source_digests(source)),
+                    None => binds.remove(&path),
                 };
                 mounted.insert(path, !mount.is_empty());
             }
@@ -587,7 +607,7 @@ impl ContainerConfig {
             inputs: inputs.clone(),
             set: set.cloned().collect(),
             mounted,
-            asked,
+            binds,
         })
     }
 
@@ -809,7 +829,7 @@ mod tests {
                     inputs: ["KEY", "OLD", "/root/key"].map(String::from).into(),
                     set: ["KEY", "OLD"].map(String::from).into(),
                     mounted: recorded.map(|mount| (at(mount), mount != "ANON")).collect(),
-                    asked: BTreeMap::new(),
+                    binds: BTreeMap::new(),
                 }),
                 || list(env),
                 |of| match image {
@@ -1231,6 +1251,7 @@ mod tests {
         for file in ["a", "b", "key"] {
             std::fs::write(dir.path().join(file), "").unwrap();
         }
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("fixed")).unwrap();
         let relink = |file: &str| {
             let link = dir.path().join("link");
             let _ = std::fs::remove_file(&link);
@@ -1240,7 +1261,8 @@ mod tests {
         let drive = "/run/desktop/mnt/host/c/Users/me/a";
         let rancher = "/mnt/wsl/rancher-desktop/run/docker-mounts/6f9619ff";
         let (a, b, parent) = ("a=/root/key", "b=/root/key", "=/root");
-        let link = "link=/root/key";
+        let (link, fixed) = ("link=/root/key", "fixed=/root/key");
+        let linked_parent = "link=/root";
         let (same, replaced) = (Some(true), Some(false));
         // (files, reported source with @ for the directory, whether the container has a record,
         // the bind at creation and at the launch, reused); `link` leads to `a` at the creation
@@ -1267,6 +1289,14 @@ mod tests {
             (Same, "@/a", true, link, link, replaced),
             (Shared, "/srv/a", true, link, link, replaced),
             (Same, desktop, true, link, link, replaced),
+            // 663dc9055a kept these: native Docker reports the link itself.
+            (Same, "@/link", true, link, link, replaced),
+            (Same, "@/link", true, link, b, replaced),
+            (Same, "@/link", true, linked_parent, linked_parent, None),
+            (Same, "@/fixed", true, fixed, fixed, same),
+            // Naming the file the link led to is no change, and a remote engine reads other links.
+            (Same, "@/a", true, link, a, same),
+            (Unseen, "@/link", true, link, link, same),
         ];
         for row in rows {
             let (files, reported, record, created, launched, reused) = row;
