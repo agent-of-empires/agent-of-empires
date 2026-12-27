@@ -2700,6 +2700,20 @@ mod tests {
         assert_eq!(carried, structured);
         let live = row.agent_session_binding.unwrap().execution.unwrap();
         assert!(live.stores[0].ends_with("other-account"));
+
+        // A child that may exist in an unreadable store stays there, and the launch refuses.
+        let (row, _, launch) = swap_forked_account(|row| {
+            let child = row.agent_session_binding.as_mut().unwrap();
+            child.provenance = ConversationProvenance::Preallocated;
+            let execution = child.execution.as_mut().unwrap();
+            let locked = execution.stores[0].with_file_name("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::write(locked.join("projects"), "").unwrap();
+            execution.stores = vec![locked];
+        });
+        let child = row.agent_session_binding.unwrap().execution.unwrap();
+        assert!(child.stores[0].ends_with("locked"), "{:?}", child.stores);
+        assert!(launch.is_err());
     }
 
     /// Launch `row` for real, with `CLAUDE_CONFIG_DIR` naming `store` if given.

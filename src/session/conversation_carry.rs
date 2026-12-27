@@ -603,8 +603,8 @@ impl ConversationCarry {
         let known = bindings.into_iter().flatten().any(|b| b.is_known());
         // One shared root and only a reserved id: nothing to attest or copy, so nothing refuses.
         if self.source_root == self.target_root && !known {
-            let unwritten_fork = instance.unwritten_fork_parent().is_some();
-            return Ok(!unwritten_fork && self.move_reserved(instance));
+            instance.unwritten_fork_parent(); // drops a spent parent
+            return Ok(self.move_reserved(instance));
         }
         let destination = instance.attested_carry_destination()?;
         let fork_parent = instance.unwritten_fork_parent();
@@ -649,16 +649,18 @@ impl ConversationCarry {
                 self.run();
             }
         }
-        Ok((!unwritten_fork && self.move_reserved(instance)) || relocated)
+        Ok(self.move_reserved(instance) || relocated)
     }
 
-    /// Points a reserved id that its recorded store would keep at the incoming account's.
+    /// Points a reserved id that its recorded store would keep at the incoming account's. A
+    /// pending fork's child stays, so its launch still checks that store.
     fn move_reserved(&self, instance: &mut Instance) -> bool {
         let decides = instance
             .agent_session_binding
             .as_ref()
             .is_some_and(|binding| {
-                binding.provenance == ConversationProvenance::Preallocated
+                instance.resume_binding.is_none()
+                    && binding.provenance == ConversationProvenance::Preallocated
                     && instance.recorded_store_decides(binding)
             });
         let binding = instance.agent_session_binding.as_mut();
