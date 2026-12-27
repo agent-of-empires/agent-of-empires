@@ -136,7 +136,11 @@ async fn the_home_terminal_opens_above_the_plugin_rows() {
 
 /// Enter on Desks, with the Daemon's answer already there.
 fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
-    select_row(env, "Desks");
+    open_row(env, "Desks", PageIntent::Live, pane);
+}
+
+fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestSession) {
+    select_row(env, title);
     let (answer, result) = tokio::sync::oneshot::channel();
     let view = PreparedTerminal {
         tmux_name: pane.name().to_owned(),
@@ -146,14 +150,48 @@ fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
     assert!(answer.send(Ok(view)).is_ok());
     env.view.pending_plugin_page = Some(PendingPluginPage {
         key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
-        title: "Desks".into(),
-        intent: PageIntent::Live,
+        title: title.into(),
+        intent,
         only_if_running: false,
         preparation: NativePreparation {
             lease: NativeLease::valid_for_test(),
             result,
         },
     });
+}
+
+/// The shell can end after the Daemon's answer, and another Client start the next one, which has
+/// the same tmux name.
+#[test]
+#[serial]
+fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
+    require_tmux!();
+    let mut env = env_with_rows();
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    let pane = running_program();
+    open_row(&mut env, "Terminal", PageIntent::Attach, &pane);
+    let Some(PageOpened::Attach {
+        tmux_name,
+        input_pane,
+        lease,
+    }) = env.view.take_plugin_page()
+    else {
+        panic!("Tab did not attach");
+    };
+
+    let shell = crate::tmux::Session::from_name(&tmux_name);
+    shell.kill().unwrap();
+    crate::tmux::test_helpers::settle_server();
+    shell.create("/tmp", Some("cat"), "default").unwrap();
+    let resize = ["resize-window", "-x", "90", "-y", "20", "-t", &tmux_name];
+    let resized = crate::tmux::tmux_command().args(resize).status().unwrap();
+    assert!(resized.success());
+    let error = crate::tui::app::hand_over(&tmux_name, input_pane.as_ref(), &lease).unwrap_err();
+    assert!(error.to_string().contains("started again"), "{error:#}");
+    let sizing = crate::tmux::test_helpers::pane_field(&tmux_name, "#{window-size}");
+    assert_eq!(sizing, "manual", "the next shell's size was touched");
 }
 
 #[test]

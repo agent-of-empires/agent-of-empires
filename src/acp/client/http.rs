@@ -632,9 +632,7 @@ impl HttpClient {
             return Ok(None);
         }
         let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
-        let first = shells.running.contains(&0);
-        let name = first.then(|| crate::tmux::home_terminal::session_name(0).ok());
-        Ok(Some(TerminalPage::home_terminal(name.flatten())))
+        Ok(Some(TerminalPage::home_terminal(shells.tmux_session)))
     }
 
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached

@@ -22,9 +22,13 @@ impl PageKey {
         }
     }
 
+    fn is_home_terminal(&self) -> bool {
+        self.plugin_id.is_empty()
+    }
+
     /// Why live mode ended with the row's program.
     pub(super) fn ended(&self) -> &'static str {
-        if self.plugin_id.is_empty() {
+        if self.is_home_terminal() {
             "The shell ended."
         } else {
             "The plugin's program ended or was restarted."
@@ -55,6 +59,8 @@ pub(in crate::tui) enum PageOpened {
     Redraw,
     Attach {
         tmux_name: String,
+        /// The pane the Daemon opened. Missing only for a plugin's page.
+        input_pane: Option<crate::session::LegacyToolObservation>,
         lease: NativeLease,
     },
 }
@@ -262,8 +268,13 @@ impl HomeView {
         };
         self.note_running_view(&pending.key, &tmux_name);
         let lease = pending.preparation.lease;
-        if pending.intent == PageIntent::Attach {
-            return Some(PageOpened::Attach { tmux_name, lease });
+        let known = input_pane.is_some() || !pending.key.is_home_terminal();
+        if pending.intent == PageIntent::Attach && known {
+            return Some(PageOpened::Attach {
+                tmux_name,
+                input_pane,
+                lease,
+            });
         }
         let Some(input_pane) = input_pane else {
             let ended = pending.key.ended();
@@ -302,6 +313,7 @@ impl HomeView {
             TerminalPageState::NeedsApproval => {
                 format!("The plugin needs approval. {key} opens its settings.")
             }
+            _ if page.tmux_session.is_some() => send::NATIVE_UNAVAILABLE.into(),
             TerminalPageState::Stopped => format!("Stopped. {key} starts it again."),
             TerminalPageState::Ready => format!("Not running. {key} starts it."),
         }

@@ -1385,6 +1385,9 @@ pub struct HomeTerminal {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HomeTerminals {
     pub running: Vec<u32>,
+    /// The tmux session of shell 0 while it runs, on the Daemon's tmux server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

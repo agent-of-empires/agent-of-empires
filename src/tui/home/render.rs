@@ -2642,7 +2642,10 @@ impl HomeView {
             return Some(state.tmux_name.clone());
         }
         if let Some(page) = self.plugin_page_at_cursor() {
-            return page.tmux_session.clone();
+            // On another tmux server than the Daemon's, the name can be another shell's.
+            let same_tmux =
+                !page.is_home_terminal() || self.session_feed.native_interaction_available();
+            return page.tmux_session.clone().filter(|_| same_tmux);
         }
         self.pane_tmux_name(self.selected_session.as_deref()?)
     }
