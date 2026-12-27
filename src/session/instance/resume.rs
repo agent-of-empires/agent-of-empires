@@ -191,12 +191,15 @@ pub(super) struct LaunchSandboxSnapshot {
 }
 
 /// What a restart does with the session's sandbox container before it relaunches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OldContainer {
     Keep,
     /// The session's tool changed. The container stays until a new one is up. The launch alone
     /// would not replace one created before containers were labelled with their tool (#3959).
-    Replace,
+    Replace {
+        /// [`Instance::container_agent_identity`] before the change, when it resolves.
+        built_for: Option<String>,
+    },
     /// The user asked for a new one, which gives up what the old one holds.
     Discard,
 }
@@ -707,7 +710,7 @@ impl Instance {
         let reservation = match self.prepare_reserved_launch_hooks(
             storage,
             options.restart,
-            options.old_container,
+            options.old_container.clone(),
             reservation,
         ) {
             Ok(reservation) => reservation,
@@ -1463,7 +1466,7 @@ impl Instance {
         revival: Option<&RevivalTarget>,
         old_container: OldContainer,
     ) -> Result<Option<PrimeRootPublication>> {
-        if old_container == OldContainer::Replace {
+        if matches!(old_container, OldContainer::Replace { .. }) {
             let container = DockerContainer::from_session_id(&self.id);
             if container.exists()? {
                 container.ensure_replaceable()?;
@@ -1482,7 +1485,7 @@ impl Instance {
             return Ok(());
         }
         let mut container = DockerContainer::from_session_id(&self.id);
-        if old_container == OldContainer::Replace {
+        if let OldContainer::Replace { built_for } = old_container {
             let recorded = self
                 .sandbox_info
                 .as_ref()
@@ -1492,16 +1495,18 @@ impl Instance {
                 return Ok(());
             }
             container.ensure_replaceable()?;
-            // The launch tells a labelled container's tool itself, so switching back after a
-            // failure reuses it. It would reuse an unlabelled one for the wrong tool.
-            let aside = match container.agent_tool_matches(&self.container_agent_identity()?)? {
-                Some(false) => Aside::Replaced,
-                _ => Aside::Retired,
+            // The launch tells a labelled container's tool itself. It takes an unlabelled one for
+            // the session's, so that one comes back only for the tool it was built for.
+            let labelled = container.agent_tool_matches(&self.container_agent_identity()?)?;
+            let aside = match (labelled, built_for) {
+                (Some(false), _) => Aside::Replaced,
+                (_, Some(identity)) => Aside::BuiltFor(identity),
+                (_, None) => Aside::Retired,
             };
             if container.is_running()? {
                 container.stop()?;
             }
-            return Ok(container.set_aside(aside)?);
+            return Ok(container.set_aside(&aside)?);
         }
         match container.discard() {
             crate::containers::Teardown::Removed => {

@@ -5295,7 +5295,9 @@ async fn prepare_agent_session_inner(
                     .as_ref()
                     .is_some_and(|tool| *tool != instance.tool) =>
             {
-                OldContainer::Replace
+                OldContainer::Replace {
+                    built_for: instance.container_agent_identity().ok(),
+                }
             }
             _ => OldContainer::Keep,
         };
@@ -5303,7 +5305,7 @@ async fn prepare_agent_session_inner(
             if let Err(error) = started.clear_reserved_restart_container(
                 store,
                 reservation_generation,
-                old_container,
+                old_container.clone(),
             ) {
                 restore_replaced_arguments(&mut started, reservation_generation, store);
                 return Err(error);
@@ -5320,7 +5322,7 @@ async fn prepare_agent_session_inner(
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
-            old_container,
+            old_container.clone(),
             crate::session::LaunchReservation {
                 generation: reservation_generation,
                 revival,

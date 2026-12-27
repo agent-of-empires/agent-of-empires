@@ -249,6 +249,37 @@ pub(super) fn reap_migrated_container(
     }
 }
 
+/// Remove the stopped container of a store no session owns, under every name: no
+/// launch or delete would. `Ok(false)` when it is refused, as for a running one.
+fn remove_orphan_container(
+    id: &str,
+    runtime: &crate::containers::ContainerRuntime,
+) -> Result<bool> {
+    let container = crate::containers::DockerContainer::new(id, "", runtime.clone());
+    if let crate::containers::Teardown::Failed(error) = container.discard_if_stopped() {
+        tracing::warn!("v027 keeping orphan store {id}: its container stays ({error})");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// How a pass clears the container that mounts a store before it moves the store.
+#[derive(Clone, Copy)]
+struct Reap<'a> {
+    row: &'a ReapProbe<'a>,
+    orphan: &'a ReapProbe<'a>,
+}
+
+impl<'a> Reap<'a> {
+    #[cfg(any(test, debug_assertions))]
+    fn both(probe: &'a ReapProbe<'a>) -> Self {
+        Self {
+            row: probe,
+            orphan: probe,
+        }
+    }
+}
+
 /// What this pass may do with one row's store.
 ///
 /// Every sandboxed row becomes a `Target` whatever its disposition, because
@@ -527,7 +558,10 @@ pub fn run() -> Result<()> {
         &app_dir,
         &home,
         &running,
-        &|id| reap_migrated_container(id, &runtime),
+        Reap {
+            row: &|id| reap_migrated_container(id, &runtime),
+            orphan: &|id| remove_orphan_container(id, &runtime),
+        },
         defer_requested(),
         true,
         MigrationScope {
@@ -567,7 +601,7 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
                 store: None,
             },
             &probes.running,
-            &probes.reap,
+            Reap::both(&probes.reap),
         );
     }
     reconcile_scoped(
@@ -577,7 +611,10 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
             store: None,
         },
         &running,
-        &|id| reap_migrated_container(id, &runtime),
+        Reap {
+            row: &|id| reap_migrated_container(id, &runtime),
+            orphan: &|id| remove_orphan_container(id, &runtime),
+        },
     )
 }
 
@@ -598,7 +635,10 @@ pub(crate) fn migrate_instance(
             store: Some(store),
         },
         &batched_running_probe(runtime, false),
-        &|id| reap_migrated_container(id, runtime),
+        Reap {
+            row: &|id| reap_migrated_container(id, runtime),
+            orphan: &|id| remove_orphan_container(id, runtime),
+        },
     )
 }
 
@@ -618,7 +658,7 @@ pub fn migrate_instance_with(
             store,
         },
         is_running,
-        reap,
+        Reap::both(reap),
     )
 }
 
@@ -630,7 +670,7 @@ fn reconcile_scoped(
     explicit_migrate: bool,
     scope: MigrationScope<'_>,
     is_running: &RunningProbe<'_>,
-    reap: &ReapProbe<'_>,
+    reap: Reap<'_>,
 ) -> Result<()> {
     scope.check_available()?;
     let app_dir = crate::session::get_app_dir()?;
@@ -783,7 +823,7 @@ fn run_in(
     app_dir: &Path,
     home: &Path,
     is_running: &RunningProbe<'_>,
-    reap: &ReapProbe<'_>,
+    reap: Reap<'_>,
     defer_stores: bool,
     announce: bool,
     scope: MigrationScope<'_>,
@@ -894,7 +934,7 @@ fn run_pass(
     app_dir: &Path,
     home: &Path,
     is_running: &RunningProbe<'_>,
-    reap: &ReapProbe<'_>,
+    reap: Reap<'_>,
     defer_stores: bool,
     announce: bool,
     scope: MigrationScope<'_>,
@@ -1351,7 +1391,7 @@ fn run_pass(
             // behind for a container that came up since the probe, and
             // nothing later can put one back. A live container is refused,
             // which is what stops the move.
-            if !reap(&id)? {
+            if !(reap.orphan)(&id)? {
                 blocked_roots.insert(root.clone());
                 orphan_blocked_roots.insert(root.clone());
                 continue;
@@ -1593,7 +1633,7 @@ fn run_pass(
     }
     for (id, keys) in &ready_ids {
         scope.check_available()?;
-        if !reap(id)? {
+        if !(reap.row)(id)? {
             deferred_rows.extend(keys.iter().copied());
         }
     }
@@ -2747,7 +2787,7 @@ mod tests {
             app_dir,
             home,
             is_running,
-            &|_| Ok(true),
+            Reap::both(&|_| Ok(true)),
             false,
             true,
             MigrationScope {
@@ -2767,7 +2807,7 @@ mod tests {
             app_dir,
             home,
             is_running,
-            &|_| Ok(true),
+            Reap::both(&|_| Ok(true)),
             false,
             true,
             MigrationScope {
@@ -2779,6 +2819,58 @@ mod tests {
 
     fn row(id: &str) -> String {
         format!(r#"{{"id":"{id}","tool":"gemini","sandbox_info":{{"enabled":true}}}}"#)
+    }
+
+    /// No launch or delete ever removes the container of a store no session owns, so the pass
+    /// does, under every name. A refusal keeps the shared root for a later pass.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn an_orphan_store_takes_its_containers_with_it() {
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        use std::os::unix::fs::PermissionsExt;
+        // (runtime, what stands before the container's name, whether a removal is refused).
+        for (kind, prefix, refused) in [
+            (Docker, "", false),
+            (Docker, "moved-", false),
+            (Docker, "", true),
+            (AppleContainer, "", false),
+        ] {
+            let case = format!("{kind:?} {prefix:?} refused={refused}");
+            let (temp, _app_guard, app, home) = isolated();
+            crate::session::config::update_config(|c| c.sandbox.container_runtime = kind).unwrap();
+            let orphan = "2222222222222222";
+            let root = home.join(".codex/sandbox");
+            fs::create_dir_all(root.join(orphan)).unwrap();
+            let peer = row("1111111111111111").replace("gemini", "codex");
+            fs::write(app.join("sessions.json"), format!("[{peer}]")).unwrap();
+            let bin = temp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let name = crate::containers::DockerContainer::generate_name(orphan);
+            let container = bin.join(format!("{prefix}{name}"));
+            fs::write(&container, "").unwrap();
+            let refusal = if refused { "exit 1" } else { ":" };
+            let script = format!(
+                "#!/bin/sh\ncd '{}'\nfor target do :; done\n\
+                 case \"$1\" in ps) ls | grep aoe-sandbox; exit 0;; rename) mv \"$2\" \"$3\"; exit;; esac\n\
+                 [ -e \"$target\" ] || {{ echo 'No such container: container not found' >&2; exit 1; }}\n\
+                 case \"$1\" in rm|delete) {refusal}; rm \"$target\";; \
+                 inspect) echo '[{{\"status\":\"stopped\"}}]';; \
+                 container) echo false;; esac\n",
+                bin.display()
+            );
+            for binary in ["docker", "container"] {
+                fs::write(bin.join(binary), &script).unwrap();
+                fs::set_permissions(bin.join(binary), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _path = crate::session::test_support::path_prepended(&bin);
+
+            run().unwrap();
+
+            let left = fs::read_dir(&bin).unwrap().count() - 2;
+            assert_eq!(left, usize::from(refused), "{case}");
+            assert_eq!(root.join(orphan).exists(), refused, "{case}");
+        }
     }
 
     /// An approved OMP takeover removes `omp` from the agent listing, but a
@@ -2949,7 +3041,7 @@ mod tests {
                     explicit_migrate,
                     MigrationScope { only, store: None },
                     &|_| panic!("incomplete inventory must not probe containers"),
-                    &|_| panic!("incomplete inventory must not reap containers"),
+                    Reap::both(&|_| panic!("incomplete inventory must not reap containers")),
                 )
                 .unwrap_err();
                 assert_eq!(initial_profile_inventory_failure(&error), Some("damaged"));
@@ -3145,7 +3237,7 @@ mod tests {
             &app,
             &home,
             &|_| Ok(true),
-            &|_| Ok(false),
+            Reap::both(&|_| Ok(false)),
             false,
             true,
             MigrationScope {
@@ -3169,7 +3261,7 @@ mod tests {
             &app,
             &home,
             &|_| Ok(false),
-            &|_| Ok(true),
+            Reap::both(&|_| Ok(true)),
             false,
             true,
             MigrationScope {
@@ -3298,7 +3390,7 @@ mod tests {
                 &app,
                 &home,
                 &|_| panic!("a bare start must not probe containers"),
-                &|_| panic!("a bare start must not reap containers"),
+                Reap::both(&|_| panic!("a bare start must not reap containers")),
                 true,
                 false,
                 MigrationScope {
@@ -3925,7 +4017,7 @@ gemini = "{}"
             &app,
             &home,
             &|id| Ok(id == peer_id),
-            &|_| Ok(true),
+            Reap::both(&|_| Ok(true)),
             false,
             false,
             scope,
@@ -3938,7 +4030,7 @@ gemini = "{}"
             &app,
             &home,
             &|_| Ok(false),
-            &|_| Ok(true),
+            Reap::both(&|_| Ok(true)),
             false,
             false,
             scope,
@@ -4723,7 +4815,7 @@ gemini = "{}"
                 &app,
                 &home,
                 &|id| Ok(live.get() || running_id == Some(id)),
-                &|_| Ok(true),
+                Reap::both(&|_| Ok(true)),
                 false,
                 true,
                 MigrationScope {
@@ -5019,7 +5111,7 @@ gemini = "{}"
                         &app,
                         &home,
                         &|_| Ok(false),
-                        &|_| Ok(true),
+                        Reap::both(&|_| Ok(true)),
                         false,
                         true,
                         MigrationScope { only, store: None },

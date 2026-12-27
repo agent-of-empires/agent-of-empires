@@ -153,10 +153,8 @@ impl RuntimeExecutionSnapshot {
         };
         let removed = remove(id)?;
         // A replaced one still mounts the slot too.
-        if runtime.supports_rename() {
-            for aside in super::aside::names(name) {
-                remove(&aside)?;
-            }
+        for aside in super::aside::list(&runtime, &mut self.command(&[]), name)? {
+            remove(&aside)?;
         }
         Ok(removed)
     }

@@ -1559,7 +1559,7 @@ mod tests {
             let script = bin.join(binary);
             std::fs::write(
                 &script,
-                "#!/bin/sh\ncase \"$*\" in --version|info|'system status') exit 0;; \
+                "#!/bin/sh\ncase \"$*\" in --version|info|'system status'|ps\\ *) exit 0;; \
                  *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
                  exit 1\n",
             )

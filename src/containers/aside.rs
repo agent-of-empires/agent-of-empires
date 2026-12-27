@@ -5,52 +5,94 @@
 //! an aside container is stored.
 
 use super::container_interface::RECREATE;
-use super::error::{DockerError, Result};
-use super::{ContainerConfig, DockerContainer, Teardown};
+use super::error::{sanitize_stderr, DockerError, Result};
+use super::{ContainerConfig, ContainerRuntime, DockerContainer, Teardown};
 
-#[derive(Clone, Copy)]
 pub(crate) enum Aside {
     /// Replaced by a launch. Without a new container, the next launch takes it back.
     Replaced,
-    /// Never runs again: its mounts predate a store move, or no label says which agent it was
+    /// Set aside by a switch away from the agent this identity names, which no label of its own
+    /// says. Only a launch of that agent takes it back.
+    BuiltFor(String),
+    /// Never runs again: its mounts predate a store move, or nothing says which agent it was
     /// built for. It is kept only until a new container is up.
     Retired,
 }
 
 impl Aside {
     /// Outside [`super::SANDBOX_NAME_PREFIX`], so a listing by that prefix leaves them out.
-    fn name(self, container: &str) -> String {
+    fn name(&self, container: &str) -> String {
+        use sha2::{Digest, Sha256};
         match self {
             Self::Replaced => format!("old-{container}"),
+            Self::BuiltFor(identity) => {
+                let digest = Sha256::digest(identity);
+                let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+                format!("tool-{hex}-{container}")
+            }
             Self::Retired => format!("moved-{container}"),
         }
     }
 }
 
-/// Every name a replaced container of `container`'s session may have.
-pub(super) fn names(container: &str) -> [String; 2] {
-    [Aside::Replaced, Aside::Retired].map(|aside| aside.name(container))
+/// The names of the containers set aside for `container`, listed with `command`.
+pub(super) fn list(
+    runtime: &ContainerRuntime,
+    command: &mut std::process::Command,
+    container: &str,
+) -> Result<Vec<String>> {
+    if !runtime.supports_rename() {
+        return Ok(Vec::new());
+    }
+    let filter = format!("name={container}");
+    command.args(["ps", "-a", "--filter", &filter, "--format", "{{.Names}}"]);
+    let output = runtime.base.probe_output(command)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        runtime.base.classify_probe_failure(&stderr)?;
+        return Err(DockerError::InspectFailed(sanitize_stderr(&stderr)));
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let names = listed.split(['\n', ',']).map(str::trim);
+    Ok(names
+        .filter(|name| {
+            name.strip_suffix(container).is_some_and(|prefix| {
+                matches!(prefix, "old-" | "moved-") || prefix.starts_with("tool-")
+            })
+        })
+        .map(str::to_owned)
+        .collect())
 }
 
 impl DockerContainer {
-    fn aside_exists(&self, aside: Aside) -> Result<bool> {
-        Ok(self.runtime.supports_rename()
-            && self.runtime.does_container_exist(&aside.name(&self.name))?)
-    }
-
-    fn has_aside(&self) -> Result<bool> {
-        Ok(self.aside_exists(Aside::Replaced)? || self.aside_exists(Aside::Retired)?)
+    fn asides(&self) -> Result<Vec<String>> {
+        list(&self.runtime, &mut self.runtime.base.command(), &self.name)
     }
 
     /// Whether the session has a container under any of its names.
     pub(crate) fn exists_under_any_name(&self) -> Result<bool> {
-        Ok(self.exists()? || self.has_aside()?)
+        Ok(self.exists()? || !self.asides()?.is_empty())
     }
 
-    /// Refuses on a runtime that cannot keep the old container next to a new one.
+    fn two_containers(&self, asides: &[String]) -> DockerError {
+        DockerError::ContainerKept(format!(
+            "An earlier start left this session with more than one sandbox container, and AoE \
+             cannot tell which one you need, so it kept them all: {}, {}. Remove the ones you do \
+             not need, then start the session again",
+            self.name,
+            asides.join(", ")
+        ))
+    }
+
+    /// Refuses, before anything is stopped, when the container cannot be set aside: the runtime
+    /// cannot keep it next to a new one, or an earlier one is still aside.
     pub(crate) fn ensure_replaceable(&self) -> Result<()> {
         if self.runtime.supports_rename() {
-            return Ok(());
+            let asides = self.asides()?;
+            if asides.is_empty() {
+                return Ok(());
+            }
+            return Err(self.two_containers(&asides));
         }
         Err(DockerError::ContainerKept(format!(
             "This session needs a new sandbox container. {} cannot keep the old one until the \
@@ -63,16 +105,16 @@ impl DockerContainer {
     /// Puts the containers in order at the start of a launch, whatever an earlier one left.
     /// `recorded` is the container id the session's row holds.
     pub(crate) fn recover_aside(&mut self, recorded: Option<&str>) -> Result<()> {
-        self.aside = self.has_aside()?;
+        self.aside = !self.asides()?.is_empty();
         if !self.aside {
             return Ok(());
         }
-        if recorded.is_some() && self.exists()? && recorded == Some(self.id()?.as_str()) {
+        if recorded.is_some() && self.is_running()? && recorded == Some(self.id()?.as_str()) {
             self.settle_aside();
         } else {
             self.restore_aside()?;
         }
-        self.aside = self.has_aside()?;
+        self.aside = !self.asides()?.is_empty();
         Ok(())
     }
 
@@ -85,24 +127,42 @@ impl DockerContainer {
             }
             self.remove(false)?;
         }
-        if self.aside_exists(Aside::Replaced)? {
-            self.runtime
-                .rename(&Aside::Replaced.name(&self.name), &self.name)?;
+        self.take_back(&Aside::Replaced)
+    }
+
+    fn take_back(&self, aside: &Aside) -> Result<()> {
+        let from = aside.name(&self.name);
+        if self.asides()?.contains(&from) {
+            self.runtime.rename(&from, &self.name)?;
+        }
+        Ok(())
+    }
+
+    /// Takes back the unlabelled container that a switch away from `identity`, the session's
+    /// agent again, set aside.
+    pub(crate) fn take_back_built_for(&mut self, identity: String) -> Result<()> {
+        self.take_back(&Aside::BuiltFor(identity))?;
+        self.aside = !self.asides()?.is_empty();
+        Ok(())
+    }
+
+    /// Whether a container is still set aside, as this launch last saw it.
+    pub(crate) fn has_aside(&self) -> bool {
+        self.aside
+    }
+
+    /// Refuses a container that did not stay up after its start while another one is aside:
+    /// it may never have worked.
+    pub(crate) fn ensure_up_over_aside(&self) -> Result<()> {
+        if self.aside && !self.is_running()? {
+            return Err(self.two_containers(&self.asides()?));
         }
         Ok(())
     }
 
     /// Frees the container's name for a new one. Refuses a running container.
-    pub(crate) fn set_aside(&mut self, aside: Aside) -> Result<()> {
+    pub(crate) fn set_aside(&mut self, aside: &Aside) -> Result<()> {
         self.ensure_replaceable()?;
-        if self.has_aside()? {
-            return Err(DockerError::ContainerKept(format!(
-                "An earlier start left this session with two sandbox containers, and AoE cannot \
-                 tell which one you need. Both are kept. Remove {name}, or the one named \
-                 old-{name} or moved-{name}, then start the session again",
-                name = self.name
-            )));
-        }
         let to = aside.name(&self.name);
         self.runtime.rename(&self.name, &to)?;
         // A rename does not refuse a container that came up since it was seen stopped.
@@ -127,13 +187,13 @@ impl DockerContainer {
     /// on its old mounts again.
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {
-            return self.set_aside(Aside::Retired);
+            return self.set_aside(&Aside::Retired);
         }
-        if self.aside_exists(Aside::Replaced)? {
-            self.runtime.rename(
-                &Aside::Replaced.name(&self.name),
-                &Aside::Retired.name(&self.name),
-            )?;
+        let retired = Aside::Retired.name(&self.name);
+        for name in self.asides()? {
+            if name != retired {
+                self.runtime.rename(&name, &retired)?;
+            }
         }
         Ok(())
     }
@@ -163,10 +223,16 @@ impl DockerContainer {
         Err(error)
     }
 
-    /// Removes the replaced container, once the session's row records the new one. A failure
-    /// only leaves it for the next launch.
+    /// Removes the replaced container, once the session's row records the new one and that one
+    /// is seen running. Otherwise it stays for the next launch.
     pub fn settle_aside(&self) {
         if !self.aside {
+            return;
+        }
+        let running = self.is_running();
+        if !matches!(running, Ok(true)) {
+            tracing::warn!(target: "containers.runtime", name = %self.name, ?running,
+                "keeping the replaced container: the new one is not seen running");
             return;
         }
         if let Err(error) = self.remove_asides(true) {
@@ -199,10 +265,7 @@ impl DockerContainer {
     /// Whether there was one to remove.
     fn remove_asides(&self, force: bool) -> Result<bool> {
         let mut removed = false;
-        if !self.runtime.supports_rename() {
-            return Ok(removed);
-        }
-        for aside in names(&self.name) {
+        for aside in self.asides()? {
             match self.runtime.remove(&aside, force) {
                 Ok(()) => removed = true,
                 Err(DockerError::ContainerNotFound(_)) => {}

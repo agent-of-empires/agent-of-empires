@@ -639,6 +639,10 @@ impl Instance {
             .transpose()?;
         self.warn_legacy_agent_config_mounts(profile_config);
         let mut transition_lock = self.container_transition_lock()?;
+        // Decided on the disk row, as below.
+        if container.has_aside() && !container.exists()? && self.try_reconcile_from_store(store)? {
+            container.take_back_built_for(self.container_agent_identity()?)?;
+        }
         // A container built for another agent mounts that agent's config.
         // Decide on the disk row and a resolved profile: a stale in-memory copy
         // or a defaulted config would remove a valid container. A failed reload
@@ -875,6 +879,7 @@ impl Instance {
                         self.is_yolo_mode(),
                     )?;
                     container.start()?;
+                    container.ensure_up_over_aside()?;
                     self.finish_container_reuse(
                         &container,
                         &config,
@@ -887,6 +892,9 @@ impl Instance {
         }
 
         let used_image = replacement_image()?;
+        if replace.is_some() {
+            container.ensure_replaceable()?;
+        }
         // Before the config below seeds credentials that the old container could still rotate,
         // and because it holds the published ports.
         if replace == Some(true) && container.is_running()? {
@@ -949,7 +957,7 @@ impl Instance {
         config.provider_sources = container.sources_at_create(&config);
         // Everything that can fail without touching the old container is above.
         if replace.is_some() {
-            container.set_aside(Aside::Replaced)?;
+            container.set_aside(&Aside::Replaced)?;
         }
         let (container_id, created) = container.create_replacing(&config)?;
         // A timed-out create can return a container already there, built from
@@ -1049,7 +1057,8 @@ impl Instance {
         }
     }
 
-    pub(super) fn container_agent_identity(&self) -> Result<String> {
+    /// What a container built for the session now would be labelled with.
+    pub fn container_agent_identity(&self) -> Result<String> {
         container_config::container_agent_identity(
             &self.tool,
             Some(&self.get_tool_command()),
@@ -3250,7 +3259,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
-             case \"$*\" in --version|info|'system status') exit 0;; esac\n\
+             case \"$*\" in --version|info|'system status'|ps\\ *) exit 0;; esac\n\
              echo 'permission denied' >&2\nexit 1\n",
             calls = calls.display()
         );
@@ -3396,11 +3405,10 @@ mod tests {
         // launch stops before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
-             if [ \"$1\" = image ]; then exit 0; fi\n\
+             case \"$1\" in image|ps) exit 0;; esac\n\
              if [ \"$1\" = rename ]; then touch '{renamed}'; exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
-             case \"$*\" in *old-aoe-*|*moved-aoe-*) aside=1;; *) aside=;; esac\n\
-             if [ -n \"$aside\" ] || [ -e '{renamed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             if [ -e '{renamed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) cat '{label}' ;;\n\
@@ -3632,10 +3640,9 @@ mod tests {
         // `absent_path` exists. Bring-up calls are logged and fail, so the launch stops before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
-             case \"$1\" in start|run|create) echo 'permission denied' >&2; exit 1;; image) exit 0;; esac\n\
+             case \"$1\" in start|run|create) echo 'permission denied' >&2; exit 1;; image|ps) exit 0;; esac\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
-             case \"$*\" in *old-aoe-*|*moved-aoe-*) aside=1;; *) aside=;; esac\n\
-             if [ -n \"$aside\" ] || [ -e '{absent}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             if [ -e '{absent}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) ;;\n\

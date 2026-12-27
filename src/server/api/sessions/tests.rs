@@ -8620,7 +8620,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
     std::fs::write(&runtime_state, "true")?;
     std::fs::write(
         &pin.runtime.program,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$*\" = 'rm -v pinned-id' ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rm ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
     )?;
     row.sandbox_pin = Some(pin);
     let (dev, ino) = crate::process::metadata_identity(&original_mount);
@@ -8782,7 +8782,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
     let log = std::fs::read_to_string(calls)?;
     assert_eq!(
         log.lines()
-            .filter(|line| line.starts_with("rm ") && !line.contains("-aoe-sandbox-"))
+            .filter(|line| line.starts_with("rm "))
             .collect::<Vec<_>>(),
         ["rm -v pinned-id"; 3]
     );
@@ -12744,7 +12744,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
+                 case \"$1\" in rm|ps) exit 0;; esac\n\
                  case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
                  echo 'permission denied' >&2\nexit 1\n",
                 calls.display()
@@ -12830,9 +12830,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
         let log = std::fs::read_to_string(&calls).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         let removals: Vec<usize> = (0..lines.len())
-            .filter(|&i| {
-                lines[i].starts_with("rm ") && lines[i].ends_with(&format!(" {container}"))
-            })
+            .filter(|&i| lines[i].starts_with("rm ") && lines[i].ends_with(&container))
             .collect();
         let created = lines
             .iter()
@@ -13959,7 +13957,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
+                 case \"$1\" in rm|ps) exit 0;; esac\n\
                  case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
                  echo 'permission denied' >&2\nexit 1\n",
                 calls.display()

@@ -109,7 +109,7 @@ mod tests {
                 &script,
                 format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                     if [ \"$1\" = rm ]; then exit 0; fi\n\
+                     case \"$1\" in rm|ps) exit 0;; esac\n\
                      echo 'permission denied' >&2\nexit 1\n",
                     calls.display()
                 ),
@@ -172,7 +172,7 @@ mod tests {
             let removals = std::fs::read_to_string(&calls)
                 .unwrap_or_default()
                 .lines()
-                .filter(|line| line.starts_with("rm ") && line.ends_with(&format!(" {container}")))
+                .filter(|line| line.starts_with("rm ") && line.ends_with(&container))
                 .count();
             assert_eq!(
                 removals, expected_removals,
