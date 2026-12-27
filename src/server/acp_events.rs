@@ -1497,6 +1497,7 @@ async fn keep_logged_changes(
     admission: bool,
 ) -> anyhow::Result<()> {
     let unstored = &state.unstored_session_changes;
+    raise_seq_floor(state, id).await;
     let row = match state.instances.read().await.iter().find(|row| row.id == id) {
         Some(row)
             if unstored.owes_log_match(row) || (admission && !unstored.unread(row).is_empty()) =>
@@ -1521,6 +1522,29 @@ async fn keep_logged_changes(
         Ok(())
     })
     .await?
+}
+
+/// Number new events of `id` past the last change its row recorded or the journal holds. The event
+/// log can end before it: an import or fork launch empties the log, and the Daemon can stop
+/// before the next event is stored.
+async fn raise_seq_floor(state: &AppState, id: &str) {
+    let saved = {
+        let rows = state.instances.read().await;
+        rows.iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.acp_change_seq)
+    };
+    let kept = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(UnstoredSessionChange::newest);
+    if let Some(floor) = saved.max(kept) {
+        if state.acp_supervisor.latest_seq(id) < floor {
+            state.acp_supervisor.observe_stored_seq(id, floor);
+        }
+    }
 }
 
 fn keep_logged_changes_of(state: &AppState, row: &Instance) -> anyhow::Result<()> {
@@ -1695,9 +1719,11 @@ fn owed_changes(
 /// the row record where they start. Every launch and adoption lands that before its worker runs,
 /// so no later clear can be taken for one the older build applied.
 ///
-/// Each load of a conversation logs its assignment, so a clear after the last one of the held id
-/// is owed, and an id without one was not loaded since the clears in the log. An undecodable
-/// assignment may be the held id's. A waiting fork owes its whole log, which its launch emptied.
+/// The row's last terminal start settled what was logged before it: the terminal then chose the
+/// conversation a switch back carried in, which is not logged until a worker loads it. Later
+/// changes are owed unless the row shows them: a held id shows its last assignment, and without
+/// one the first clear or reset replaced it. An undecodable assignment may be the held id's. An
+/// empty row shows none. A waiting fork owes its whole log, which its launch emptied.
 ///
 /// [`Dropped`]: AcpSessionChange::Dropped
 fn owed_since_older_build(
@@ -1707,28 +1733,31 @@ fn owed_since_older_build(
     replaced: &[u64],
 ) -> anyhow::Result<Vec<KeptChange>> {
     let forking = row.fork_pending.is_some() && row.acp_session_id.is_none();
+    let settled = match row.capture_started_at {
+        Some(at) if !forking => {
+            store.last_seq_at(&row.id, crate::time::Timestamp::from(at).as_millis())?
+        }
+        _ => 0,
+    };
     let mut changes = logged_changes(store, &row.id, 0, forking, replaced)?;
     let first_unread = unread.iter().map(|change| change.seq).min();
     let read = changes.partition_point(|(seq, _)| first_unread.is_none_or(|first| *seq < first));
-    let last = |wanted: &dyn Fn(&AcpSessionChange) -> bool| {
-        changes[..read]
-            .iter()
-            .rposition(|(_, change)| wanted(change))
-    };
+    let start = changes[..read].partition_point(|(seq, _)| *seq <= settled);
     let owed = match &row.acp_session_id {
-        None if forking => 0,
-        None => read,
+        None => start,
         Some(held) => {
-            last(&|change| matches!(change, AcpSessionChange::Assigned(id) if id == held))
-                .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)))
-                .and_then(|loaded| {
-                    let after = &changes[loaded..read];
-                    let ended = after
-                        .iter()
-                        .position(|(_, change)| ends_conversation(change));
-                    ended.map(|at| loaded + at)
-                })
-                .unwrap_or(read)
+            let since = &changes[start..read];
+            let last = |wanted: &dyn Fn(&AcpSessionChange) -> bool| {
+                since.iter().rposition(|(_, change)| wanted(change))
+            };
+            let shown =
+                last(&|change| matches!(change, AcpSessionChange::Assigned(id) if id == held))
+                    .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)))
+                    .unwrap_or(0);
+            since[shown..]
+                .iter()
+                .position(|(_, change)| ends_conversation(change))
+                .map_or(read, |at| start + shown + at)
         }
     };
     let mut owed = changes.split_off(owed);
@@ -5846,13 +5875,6 @@ mod tests {
             // The change at 1 was dropped, so the clear after it is still owed.
             (Some("kept"), Some(1), false, None),
             (OLD, Some(2), false, OLD),
-            // Older builds: a clear after the row's own assignment is owed; one before it, or
-            // before a conversation no worker has loaded, is not.
-            (OLD, None, false, None),
-            (OLD, None, true, NEW),
-            (NEW, None, true, NEW),
-            (Some("carried"), None, true, Some("carried")),
-            (None, None, true, None),
         ] {
             let case = format!("{held:?} {saved:?} {reassigned}");
             let _home = crate::session::test_support::isolate_app_dir();
@@ -6140,12 +6162,17 @@ mod tests {
             row.acp_session_id = Some("old".into());
             row.acp_change_seq = None;
             row.acp_log_matched = None;
+            // The terminal that carried the conversation in started after the first clear.
+            row.capture_started_at = Some(std::time::UNIX_EPOCH + Duration::from_secs(1));
             let id = row.id.clone();
             let state = test_support::build_native_test_app_state(vec![row]).await;
             let log = |seq, event: &crate::acp::Event| {
                 state.acp_event_store.record(&id, seq, event).unwrap()
             };
-            log(1, &crate::acp::Event::SessionCleared);
+            let store = &state.acp_event_store;
+            store
+                .record_at(&id, 1, &crate::acp::Event::SessionCleared, 1)
+                .unwrap();
             if loaded {
                 log(2, &assigned(&id, 2, "old", 1).event);
             }
@@ -6168,6 +6195,62 @@ mod tests {
             assert_eq!(on_disk().acp_session_id, None, "{loaded}");
             assert_eq!(on_disk().acp_change_seq, Some(3), "{loaded}");
             listener.abort();
+        }
+    }
+
+    /// The first match of a row an older build saved without a sequence keeps the conversation it
+    /// shows and lands the logged changes that older build never saved.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_row_from_an_older_build_recovers_its_unsaved_replacement() {
+        use crate::acp::Event;
+        let (carried, old, new) = (Some("carried"), Some("old"), Some("new"));
+        // `terminal` starts the terminal, every other word but `clear` and `reset` is assigned.
+        for (held, log, expected) in [
+            // The carried id never loaded: its reset and replacement were logged, not saved.
+            (carried, "reset new", new),
+            (carried, "old clear other terminal reset new", new),
+            (carried, "old terminal reset new clear", None),
+            (None, "old terminal reset new", new),
+            // No worker loaded the carried id yet, or a clear was saved before the switch.
+            (carried, "old clear other terminal", carried),
+            (old, "old clear terminal", old),
+            (None, "old terminal", None),
+            // An assignment alone does not end the conversation, as another agent's may be late.
+            (carried, "terminal other", carried),
+            (old, "old clear", None),
+            (old, "old clear new", new),
+            (new, "old clear new", new),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut row = Instance::new("legacy", "/tmp");
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = held.map(Into::into);
+            row.acp_change_seq = None;
+            row.acp_log_matched = None;
+            let steps = || (1u64..).zip(log.split(' '));
+            row.capture_started_at = steps()
+                .find(|(_, step)| *step == "terminal")
+                .map(|(at, _)| std::time::UNIX_EPOCH + Duration::from_secs(at));
+            let id = row.id.clone();
+            let state = test_support::build_native_test_app_state(vec![row]).await;
+            for (seq, step) in steps().filter(|(_, step)| *step != "terminal") {
+                let event = match step {
+                    "clear" => Arc::new(Event::SessionCleared),
+                    "reset" => Arc::new(Event::SessionContextReset { reason: "".into() }),
+                    assigned_id => assigned(&id, seq, assigned_id, 1).event,
+                };
+                let store = &state.acp_event_store;
+                store
+                    .record_at(&id, seq, &event, seq as i64 * 1000)
+                    .unwrap();
+            }
+            let launch =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+            assert!(launch.await.is_ok(), "{held:?} {log}");
+            let disk = test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(disk.acp_session_id.as_deref(), expected, "{held:?} {log}");
+            assert!(disk.acp_change_seq.is_some(), "{held:?} {log}");
         }
     }
 

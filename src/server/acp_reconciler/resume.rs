@@ -1595,4 +1595,55 @@ mod tests {
         assert_eq!(store.holds_live_work(id), Some(false));
         state.acp_supervisor.detach_all().await;
     }
+
+    /// A runner that outlives a Daemon stopped just after an import emptied the event log is
+    /// adopted above the change its row recorded, so an early clear lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_surviving_runner_numbers_past_the_saved_change() {
+        use crate::acp::supervisor::test_support::{HeldAttachRunner, ObservedProcessControl};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "reconciler-saved-boundary";
+        let runner = HeldAttachRunner::ready(id, project.path(), 17, Some("default"));
+        let mut row = structured_instance(id, project.path().to_str().unwrap());
+        row.acp_session_id = runner.record.stored_acp_session_id.clone();
+        row.acp_change_seq = Some(50);
+        row.acp_log_matched = None;
+        let control = Arc::new(ObservedProcessControl::default());
+        let state = crate::server::test_support::build_test_app_state_impl(
+            vec![row.clone()],
+            vec![],
+            vec![],
+            None,
+            false,
+            |_| {},
+            |supervisor| supervisor.with_process_control(control.clone()),
+        );
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+
+        let mut events = state.acp_events_tx.subscribe();
+        let outcome = resume_one(state.clone(), ResumeTarget::from_instance(&row)).await;
+        assert!(matches!(outcome, ResumeOutcome::Attached));
+        let assigned = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let frame = events.recv().await.unwrap();
+                if matches!(*frame.event, crate::acp::Event::AcpSessionAssigned { .. }) {
+                    return frame.seq;
+                }
+            }
+        });
+        assert!(assigned.await.unwrap() > 50);
+
+        let cleared = crate::acp::Event::SessionCleared;
+        state.acp_supervisor.append_block(id, 1, |seq| {
+            state.acp_event_store.record(id, seq, &cleared).unwrap();
+            ((), true)
+        });
+        state.instances.write().await[0].acp_log_matched = None;
+        crate::server::acp_events::retry_unstored_session_changes(&state).await;
+        let disk = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
+        state.acp_supervisor.detach_all().await;
+    }
 }
