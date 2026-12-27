@@ -199,7 +199,12 @@ import {
   replaceDocument,
   requestNavigate,
 } from "./lib/sessionRoute";
-import { dispatchFocusTerminal, requestSessionInputFocus, setPendingTerminalFocus } from "./lib/terminalFocus";
+import {
+  dispatchFocusTerminal,
+  focusSidebarFallback,
+  requestSessionInputFocus,
+  setPendingTerminalFocus,
+} from "./lib/terminalFocus";
 import { cycleModeItem } from "./lib/cycleMode";
 import { useCycleModeTap } from "./hooks/useCycleModeTap";
 import {
@@ -1156,6 +1161,48 @@ function AppContent({
   const [showAbout, setShowAbout] = useState(false);
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const lastSidebarFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const remember = (event: FocusEvent) => {
+      const target = event.target;
+      lastSidebarFocus.current =
+        target instanceof HTMLElement &&
+        target.closest('[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"]')
+          ? target
+          : null;
+    };
+    const forgetVisible = (event: FocusEvent) => {
+      const target = lastSidebarFocus.current;
+      // Hiding a focused control can blur it without a replacement. Keep that
+      // record, but forget an ordinary blur while it was still visible.
+      if (
+        target !== null &&
+        target === event.target &&
+        !event.relatedTarget &&
+        target.getClientRects().length > 0 &&
+        getComputedStyle(target).visibility !== "hidden"
+      )
+        lastSidebarFocus.current = null;
+    };
+    document.addEventListener("focusin", remember);
+    document.addEventListener("focusout", forgetVisible);
+    return () => {
+      document.removeEventListener("focusin", remember);
+      document.removeEventListener("focusout", forgetVisible);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const target = lastSidebarFocus.current;
+    if (!target || (sidebarOpen && target.getClientRects().length && getComputedStyle(target).visibility !== "hidden"))
+      return;
+    if (document.activeElement !== target && document.activeElement !== document.body) return;
+    // A Plugin page's own handoff or a newly opened dialog wins.
+    const toggle = [...document.querySelectorAll<HTMLButtonElement>("[data-sidebar-toggle]")].find(
+      (button) => !button.hidden && button.getClientRects().length > 0,
+    );
+    if (toggle) focusSidebarFallback(toggle);
+  }, [sidebarOpen, isMdUp]);
+
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
   const [keyboardProxy, setKeyboardProxy] = useState<HTMLTextAreaElement | null>(null);
   const setKeyboardProxyRef = useCallback((element: HTMLTextAreaElement | null) => {
