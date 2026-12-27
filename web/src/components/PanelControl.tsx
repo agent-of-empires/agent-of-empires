@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type Ref } from "react";
 import { ChevronDown, PanelRight, SquareTerminal } from "lucide-react";
 
 import { CornerCount } from "./CornerCount";
@@ -113,10 +113,17 @@ export function PanelControl({
   );
 }
 
-/** Shows or hides the active Session's paired terminal. */
-export function TerminalToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+export interface TerminalToggleProps {
+  open: boolean;
+  onToggle: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
+}
+
+/** Shows or hides the active Session's paired terminal, or the home terminal's panel on a page without one. */
+export function TerminalToggle({ open, onToggle, buttonRef }: TerminalToggleProps) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onToggle}
       aria-pressed={open}
