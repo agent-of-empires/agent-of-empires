@@ -3413,7 +3413,7 @@ fn help_hint(
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.
         Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
-        Focus::Transcript if prompt_above => " u prompt · scroll · p pane · Ctrl+Q exit ",
+        Focus::Transcript if prompt_above => " u prompt · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
