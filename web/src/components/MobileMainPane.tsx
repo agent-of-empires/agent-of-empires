@@ -1,7 +1,7 @@
 import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
-import { shellLabel } from "../lib/pairedShells";
+import { shellLabel, type ShellOwner } from "../lib/pairedShells";
 import { linkPeerAccess, linkPeerTitle } from "../lib/aoeTools";
 import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
@@ -61,7 +61,7 @@ interface Props {
   /** Opens the wizard for a Session like that one; undefined on a read-only server. */
   newSessionLike?: (session: SessionResponse) => NewSessionLike | undefined;
   /** The shell the paired view shows, which may be another Session's, and its mode. */
-  pairedShell: { session: SessionResponse | null; index: number };
+  pairedShell: { session: ShellOwner | null; index: number };
   shellMode: ShellMode;
   onShellModeChange: (mode: ShellMode) => void;
   pairedMounted: boolean;
@@ -199,6 +199,7 @@ export function MobileMainPane({
                   active={active}
                   selected={selected}
                   feedOnly={session.view !== "structured"}
+                  paneApprovals={session.pending_approvals}
                   sessionId={session.id}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}

@@ -62,10 +62,11 @@ export function actionParams(block: Obj): Obj | undefined {
 const sortKeys = (_: string, value: unknown) =>
   isObject(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
 
-/** What pressing a block does; undefined when it is no control. */
+/** What pressing a block does; undefined when it is no control. The Daemon sets `session_id` and `origin` itself. */
 export function blockAction(block: Obj): string | undefined {
   const method = str(block, "method");
-  return method ? JSON.stringify([method, actionParams(block) ?? {}], sortKeys) : str(block, "href");
+  const params = { ...actionParams(block), session_id: undefined, origin: undefined };
+  return method ? JSON.stringify([method, params], sortKeys) : str(block, "href");
 }
 
 /** Keys siblings by what they do, so a control never turns into another item's, and the rest by their order within

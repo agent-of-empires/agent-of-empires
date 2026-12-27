@@ -20,6 +20,9 @@ fn manifest(source: &str, tool: &str) -> aoe_plugin_api::PluginManifest {
     manifest
 }
 
+/// Claude's fork, which a manifest cannot declare yet.
+pub(crate) const CLAUDE_FORK_ARGS: &str = "--resume {parent} --fork-session --session-id {child}";
+
 static CLAUDE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> =
     LazyLock::new(|| manifest(include_str!("../../assets/agents/claude.toml"), "claude"));
 static CLAUDE_DATA: LazyLock<DefinitionData<'static>> =
@@ -31,8 +34,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&CLAUDE_MANIFEST.agent_integrations[0], false)
         .expect("bundled Claude fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_claude_status;
-    definition.fork_strategy =
-        ForkStrategy::Template("--resume {parent} --fork-session --session-id {child}");
+    definition.fork_strategy = ForkStrategy::Template(CLAUDE_FORK_ARGS);
     definition.structured_fork = true;
     if let Some(hooks) = definition.hook_config.as_mut() {
         hooks.strict = false;

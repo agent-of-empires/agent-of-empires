@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 
 import { restartSession } from "../lib/api";
-import type { SessionResponse } from "../lib/types";
+import type { ShellOwner } from "../lib/pairedShells";
 import { BUTTON_SECONDARY } from "../lib/surfaces";
 import { RecoveryActionRow, RecoveryScreen, type RecoveryAction } from "./acp/RecoveryActionRow";
 import { useCopy } from "./acp/useCopy";
 
 interface Props {
-  session: SessionResponse;
+  session: ShellOwner;
   /** Read-only dashboards show the error but can't restart. */
   readOnly: boolean;
 }
