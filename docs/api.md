@@ -924,12 +924,12 @@ is not dismissed. Trashed sessions do not count. Each row has `plugin_id`, `tool
 
 A terminal session launches its `tool`. A structured session launches its
 `agent_name`, else the agent for its `tool`, else the configured default agent
-(`claude-code` when unset, which counts as `claude`). A session that runs the
-user's own command instead, a custom agent of the same name or an
-`agent_acp_cmd`, does not count. CityHall mode returns `[]`.
+(`claude-code` when unset, which counts as `claude`). A session that runs a
+custom agent of the same name or an `agent_acp_cmd` does not count. CityHall
+mode returns `[]`.
 
 A `500` with an empty body means the featured index or the dismissals could not
-be read.
+be read, or the read task failed.
 
 ## POST /api/app-state/dismiss-agent-plugin-notice
 
