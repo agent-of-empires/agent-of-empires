@@ -4,17 +4,22 @@ import {
   changeSpeechSuggestions,
   explainSpeech,
   fetchSpeechSuggestions,
+  fixKey,
+  joinChanges,
   sameText,
   type SpeechFix,
   type SpeechSuggestions,
   type SpeechWord,
+  type WordChange,
 } from "../lib/api";
 
 export type WaitingFix = SpeechSuggestions["waiting"][number];
 /** What the user chose for a row. It stays in its place with Undo, so the next tap does not hit a row that moved. */
-export type FixChoice = "dismissed" | { added: SpeechWord; sent: SpeechWord; before: SpeechWord | undefined };
+export type FixChoice =
+  | "dismissed"
+  /** `change` is what that did to the list. Without it there is no Undo: it did nothing, or no answer came. */
+  | { word: string; change: WordChange | undefined };
 
-export const fixKey = ({ heard, wanted }: SpeechFix) => `${heard}\n${wanted}`.toLowerCase();
 /** As the Daemon judges it: already replaced, or another word of the list. */
 const settled = ({ heard, wanted }: SpeechFix, words: SpeechWord[]) =>
   words.some(
@@ -57,6 +62,16 @@ export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
   };
   const choose = (fix: SpeechFix, choice: FixChoice | undefined) =>
     setChoices((old) => ({ ...old, [fixKey(fix)]: choice }));
+  const added = (fix: SpeechFix, word: string, change: WordChange | undefined) =>
+    setChoices((old) => {
+      const known = old[fixKey(fix)];
+      // It can be saved again from a form opened meanwhile, and Undo then takes both back.
+      const first = known === "dismissed" ? undefined : known?.change;
+      return {
+        ...old,
+        [fixKey(fix)]: { word, change: first && change ? joinChanges(first, change) : (change ?? first) },
+      };
+    });
 
   return {
     list,
@@ -65,7 +80,8 @@ export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
     /** Null until known. */
     waiting: list && rows.filter((fix) => !choices[fixKey(fix)]).length,
     choice: (fix: SpeechFix) => choices[fixKey(fix)],
-    choose,
+    added,
+    undone: (fix: SpeechFix) => choose(fix, undefined),
     turn: (on: boolean) => change({ on }),
     dismiss: async ({ heard, wanted }: SpeechFix, away: boolean) => {
       const fix = { heard, wanted };

@@ -20,6 +20,16 @@ afterEach(() => {
 });
 afterAll(() => server.close());
 
+type Saved = { word: string; heard: string[] };
+/** Saves as the Daemon does: it keeps what others changed since the edit began, and tells what this save changed. */
+const save = (words: Saved[], change: Saved & { replaces?: string; was?: string[] }) => {
+  const from = words.find((known) => known.word === change.replaces) ?? null;
+  const others = (from?.heard ?? []).filter((text) => !change.was?.includes(text));
+  const to = { word: change.word, heard: [...new Set([...change.heard, ...others])] };
+  const now = [to, ...words.filter((known) => known !== from)];
+  return { words: now, hinted: now.length, changed: { from, to } };
+};
+
 const rows = () => screen.queryAllByRole("button", { name: /^Edit / }).map((row) => row.getAttribute("aria-label"));
 
 it("finds a word by what was heard, adds, edits and deletes one, and brings it back", async () => {
@@ -295,7 +305,7 @@ it("adds a suggested word to the one in the list, dismisses another, and takes b
     http.put("*/api/speech/words", async ({ request }) => {
       const { word, heard, replaces } = (await request.json()) as typeof known & { replaces: string };
       sent.push({ word, heard, replaces });
-      return HttpResponse.json({ words: [{ word, heard }], hinted: 1 });
+      return HttpResponse.json(save([known], { word, heard, replaces, was: known.heard }));
     }),
     http.get("*/api/speech/suggestions", () =>
       HttpResponse.json({ on: true, waiting: [tooey, crown, settled], dismissed: [] }),
@@ -348,8 +358,9 @@ it("says what each edit of a word began with, so that the Daemon keeps the texts
     http.put("*/api/speech/words", async ({ request }) => {
       const change = (await request.json()) as typeof known;
       sent.push(change);
-      words = [{ word: change.word, heard: change.heard }];
-      return HttpResponse.json({ words, hinted: 1 });
+      const answer = save(words, change);
+      words = answer.words;
+      return HttpResponse.json(answer);
     }),
     http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: fixes, dismissed: [] })),
   );
@@ -367,35 +378,44 @@ it("says what each edit of a word began with, so that the Daemon keeps the texts
   expect(sent).toEqual([
     { ...edit, heard: ["odd os", "o dose"], was: ["odd os"] },
     { ...edit, heard: ["odd os", "oh dos"], was: ["odd os"] },
-    { ...edit, heard: ["odd os"], was: ["odd os", "oh dos"] },
+    { ...edit, heard: ["odd os", "o dose"], was: ["odd os", "oh dos", "o dose"] },
   ]);
 });
 
-it("undoes a changed suggestion to what its edit began with, not to a text taken out meanwhile", async () => {
-  const fixes = ["oh dos", "o dose"].map((heard) => ({ heard, wanted: "odos", times: 2 }));
-  const sent: { heard: string[] }[] = [];
-  let words = [{ word: "odos", heard: ["odd os"] }];
+it("offers no Undo for a text that another browser added first", async () => {
+  const words = [{ word: "odos", heard: ["odd os", "oh dos"] }];
   server.use(
-    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
-    http.put("*/api/speech/words", async ({ request }) => {
-      const change = (await request.json()) as (typeof words)[number];
-      sent.push(change);
-      // Another browser added "their text" before the first save.
-      words = [{ word: change.word, heard: [...change.heard, "their text"] }];
-      return HttpResponse.json({ words, hinted: 1 });
-    }),
-    http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: fixes, dismissed: [] })),
+    // The other browser added it after this list was read, so this save changes nothing.
+    listed({ word: "odos", heard: ["odd os"] }),
+    http.put("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [{ heard: "oh dos", wanted: "odos", times: 2 }], dismissed: [] }),
+    ),
   );
   render(<MyWords showSuggested={{}} />);
-  fireEvent.click(await screen.findByRole("button", { name: /^Change odos for oh dos/ }));
-  fireEvent.change(screen.getByLabelText("Always write it for"), { target: { value: "odd os, oh dos, o dos" } });
-  fireEvent.click(screen.getByRole("button", { name: "Add odos" }));
-  await screen.findByRole("button", { name: "Undo odos" });
-  fireEvent.click(screen.getByRole("button", { name: "Add" }));
-  await screen.findByRole("button", { name: "Suggested 0" });
-  fireEvent.click(screen.getByRole("button", { name: "Undo odos" }));
-  await waitFor(() => expect(sent).toHaveLength(3));
-  expect(sent[2]!.heard).toEqual(["odd os"]);
+  fireEvent.click(await screen.findByRole("button", { name: "Add odos" }));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Added odos to My words"));
+  expect(screen.queryByRole("button", { name: "Undo odos" })).toBeNull();
+});
+
+it("keeps two corrections apart that only differ in a case the Daemon tells apart", async () => {
+  // The Daemon lowers letter by letter, so the last Σ does not become ς.
+  const [upper, lower] = ["ΛΟΓΟΣ", "λογος"].map((wanted) => ({ heard: "low goes", wanted, times: 2 }));
+  server.use(
+    listed(),
+    http.get("*/api/speech/suggestions", () => HttpResponse.json({ on: true, waiting: [upper], dismissed: [lower] })),
+    http.patch("*/api/speech/suggestions", async ({ request }) => {
+      const away = "dismiss" in ((await request.json()) as object);
+      return HttpResponse.json({ on: true, waiting: away ? [lower] : [upper, lower], dismissed: away ? [upper] : [] });
+    }),
+  );
+  render(<MyWords showSuggested={{}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Dismissed 1" }));
+  press("Bring back λογος");
+  await screen.findByRole("button", { name: "Add λογος" });
+  press("Dismiss ΛΟΓΟΣ");
+  await screen.findByRole("button", { name: "Undo ΛΟΓΟΣ" });
+  expect(screen.getByRole("button", { name: "Add λογος" })).toBeTruthy();
 });
 
 it("undoes a word saved as it was heard by the texts the Daemon kept", async () => {
@@ -405,7 +425,10 @@ it("undoes a word saved as it was heard by the texts the Daemon kept", async () 
   const answer = () => HttpResponse.json({ words, hinted: words.length });
   server.use(
     http.get("*/api/speech/words", answer),
-    http.put("*/api/speech/words", () => ((words = [word]), answer())),
+    http.put("*/api/speech/words", () => {
+      words = [word];
+      return HttpResponse.json(save([], word));
+    }),
     http.delete("*/api/speech/words", async ({ request }) => {
       undone(await request.json());
       words = [];
@@ -432,8 +455,9 @@ it.each(["Add GitHub", "Change GitHub"])("%s gives a word in the list the capita
     http.put("*/api/speech/words", async ({ request }) => {
       const change = (await request.json()) as (typeof words)[number];
       sent.push(change);
-      words = [{ word: change.word, heard: change.heard }];
-      return HttpResponse.json({ words, hinted: 1 });
+      const answer = save(words, change);
+      words = answer.words;
+      return HttpResponse.json(answer);
     }),
     http.get("*/api/speech/suggestions", () =>
       HttpResponse.json({ on: true, waiting: [{ heard: "github", wanted: "GitHub", times: 2 }], dismissed: [] }),
@@ -484,7 +508,7 @@ it("opens the suggestions for a search hit, and keeps the word in the list when 
     listed(known),
     http.put("*/api/speech/words", async ({ request }) => {
       sent = await request.json();
-      return HttpResponse.json({ words: [{ word: "Tatami", heard: ["rat a tooey"] }, known], hinted: 2 });
+      return HttpResponse.json(save([known], sent as Saved));
     }),
     http.get("*/api/speech/suggestions", () =>
       HttpResponse.json({ on: true, waiting: [{ heard: "rat a tooey", wanted: "Ratatui", times: 2 }], dismissed: [] }),

@@ -45,8 +45,7 @@ export function MyWordForm({
   was?: string[];
   draft: WordDraft | undefined;
   onType: (draft: WordDraft) => void;
-  /** `was` are the texts the edit began with. */
-  onSaved: (list: SpeechWords, left: Left, sent: SpeechWord, was: string[]) => void;
+  onSaved: (list: SpeechWords, left: Left, sent: SpeechWord) => void;
   /** With this and the next, a word that is not new can be deleted. */
   onDeleted?: (list: SpeechWords, left: Left) => void;
   onRestored?: (list: SpeechWords) => void;
@@ -84,12 +83,10 @@ export function MyWordForm({
     const untouched = heard === entry.heard.join(", ");
     const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).map(cleanSpeechWord);
     const wanted = cleanSpeechWord(word);
-    // The Daemon does not keep the word itself, and Undo must name only texts it kept.
-    const sent = { word: wanted, heard: texts.filter((text) => text && text !== wanted) };
-    const began = draft?.was ?? was;
-    const result = await saveSpeechWord(sent, replaces, began);
+    const sent = { word: wanted, heard: texts.filter(Boolean) };
+    const result = await saveSpeechWord(sent, replaces, draft?.was ?? was);
     setBusy(false);
-    if (result.ok) onSaved(result, left(), sent, began);
+    if (result.ok) onSaved(result, left(), sent);
     else refused(explainSpeech(result));
   };
   const remove = async () => {

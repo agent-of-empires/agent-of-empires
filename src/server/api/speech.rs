@@ -182,7 +182,7 @@ pub async fn get_speech_words(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn change_words(
-    change: impl FnOnce(&mut words::MyWords) -> Result<(), String> + Send + 'static,
+    change: impl FnOnce(&mut words::MyWords) -> Result<Option<words::Changed>, String> + Send + 'static,
 ) -> Response {
     match stored_words(|| words::change(change)).await {
         Ok(Ok(shown)) => Json(shown).into_response(),
@@ -204,7 +204,7 @@ pub struct DeleteWord {
 pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
     change_words(move |list| {
         list.remove(&request.word, request.heard.as_deref());
-        Ok(())
+        Ok(None)
     })
     .await
 }

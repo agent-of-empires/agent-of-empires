@@ -1,4 +1,4 @@
-import type { SpeechFix } from "./api";
+import { fixKey, type SpeechFix } from "./api";
 
 /** The words of a text dictation wrote into, followed through the user's edits. */
 export type Dictated = {
@@ -193,5 +193,5 @@ export function fixesIn(state: Dictated, sent: string, phrases: string[]): Speec
     const whole = text.slice(start, start + length).join(" ") === fix.wanted;
     return whole ? asPhrase(fix, start, length, text, phrases) : [];
   });
-  return [...new Map(fixes.map((fix) => [`${fix.heard}\n${fix.wanted}`.toLowerCase(), fix])).values()];
+  return [...new Map(fixes.map((fix) => [fixKey(fix), fix])).values()];
 }

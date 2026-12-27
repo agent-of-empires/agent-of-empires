@@ -56,8 +56,11 @@ test("the focus stays with a suggestion that is cancelled, added or brought back
   const fix = { heard: "crown job", wanted: "cron job" };
   let dismissed = [{ heard: "sir day", wanted: "serde" }, fix];
   await page.route("**/api/speech/words", (r) => {
-    const words = r.request().method() === "PUT" ? [{ word: "cron job", heard: ["crown job"] }] : [];
-    return r.fulfill({ json: { words, hinted: words.length } });
+    const to = { word: "cron job", heard: ["crown job"] };
+    const added = r.request().method() === "PUT";
+    return r.fulfill({
+      json: added ? { words: [to], hinted: 1, changed: { from: null, to } } : { words: [], hinted: 0 },
+    });
   });
   await page.route("**/api/speech/suggestions", (r) => {
     if (r.request().method() === "PATCH") dismissed = dismissed.slice(1);

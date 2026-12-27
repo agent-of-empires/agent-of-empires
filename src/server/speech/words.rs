@@ -43,12 +43,32 @@ pub struct Shown {
     words: Vec<ShownWord>,
     /// How many of them go along as hints.
     hinted: usize,
+    /// What the save did to its word, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<Changed>,
 }
 
 #[derive(Serialize)]
 struct ShownWord {
     word: String,
     heard: Vec<String>,
+}
+
+impl From<&Word> for ShownWord {
+    fn from(Word { word, heard, .. }: &Word) -> Self {
+        Self {
+            word: word.clone(),
+            heard: heard.clone(),
+        }
+    }
+}
+
+/// A word right before and after one save, so that Undo takes back nothing of another Client.
+#[derive(Serialize)]
+pub struct Changed {
+    /// `None` for a new word.
+    from: Option<ShownWord>,
+    to: ShownWord,
 }
 
 #[derive(Deserialize)]
@@ -112,15 +132,19 @@ fn parse<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
 
 /// Saves what `change` did, unless it refused with a message for the user.
 pub fn change(
-    change: impl FnOnce(&mut MyWords) -> Result<(), String>,
+    change: impl FnOnce(&mut MyWords) -> Result<Option<Changed>, String>,
 ) -> anyhow::Result<Result<Shown, String>> {
     let _list = LIST.lock();
     let mut list = load()?;
-    if let Err(refused) = change(&mut list) {
-        return Ok(Err(refused));
-    }
+    let changed = match change(&mut list) {
+        Ok(changed) => changed,
+        Err(refused) => return Ok(Err(refused)),
+    };
     list.save()?;
-    Ok(Ok(list.shown()))
+    Ok(Ok(Shown {
+        changed,
+        ..list.shown()
+    }))
 }
 
 /// Replaces what the server heard instead of a word. Also returns the words for [`mark_used`].
@@ -165,11 +189,8 @@ impl MyWords {
     pub fn shown(self) -> Shown {
         Shown {
             hinted: self.hints().len(),
-            words: self
-                .words
-                .into_iter()
-                .map(|Word { word, heard, .. }| ShownWord { word, heard })
-                .collect(),
+            words: self.words.iter().map(ShownWord::from).collect(),
+            changed: None,
         }
     }
 
@@ -191,7 +212,7 @@ impl MyWords {
             .collect()
     }
 
-    pub fn set(&mut self, request: SaveWord) -> Result<(), String> {
+    pub fn set(&mut self, request: SaveWord) -> Result<Option<Changed>, String> {
         let too_many = || format!("A word can replace at most {MAX_HEARD} others");
         if request.heard.len() > MAX_HEARD {
             return Err(too_many());
@@ -249,6 +270,8 @@ impl MyWords {
             heard,
             used: now(),
         };
+        let from = old.map(|index| ShownWord::from(&self.words[index]));
+        let to = ShownWord::from(&entry);
         match old {
             Some(index) => self.words[index] = entry,
             None if self.words.len() >= MAX_WORDS => {
@@ -256,7 +279,12 @@ impl MyWords {
             }
             None => self.words.insert(0, entry),
         }
-        Ok(())
+        let unchanged = from.as_ref().is_some_and(|from| {
+            from.word == to.word
+                && from.heard.len() == to.heard.len()
+                && from.heard.iter().all(|text| has(&to.heard, text))
+        });
+        Ok((!unchanged).then_some(Changed { from, to }))
     }
 
     pub(super) fn all(&self) -> impl Iterator<Item = &str> {
@@ -422,6 +450,7 @@ fn starts_with_word(text: &str, before: Option<char>, wanted: &str) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn list(words: &[(&str, &[&str])]) -> MyWords {
         let mut list = MyWords::default();
@@ -456,6 +485,34 @@ mod tests {
                 .map(|texts: Vec<&str>| texts.into_iter().map(String::from).collect::<Vec<_>>());
             assert_eq!(kept, left, "added with {added_with:?}, now {now:?}");
         }
+    }
+
+    #[test]
+    fn a_save_tells_only_what_it_changed_itself() {
+        let mut list = list(&[("Ratatui", &["rat a two ease"])]);
+        // All three read the word before any of them saved.
+        for (added, changed) in [
+            (
+                "ratty",
+                json!({ "from": { "word": "Ratatui", "heard": ["rat a two ease"] },
+                    "to": { "word": "Ratatui", "heard": ["rat a two ease", "ratty"] } }),
+            ),
+            ("Ratty", json!(null)),
+            (
+                "rata tooy",
+                json!({ "from": { "word": "Ratatui", "heard": ["rat a two ease", "Ratty"] },
+                    "to": { "word": "Ratatui", "heard": ["rat a two ease", "rata tooy", "Ratty"] } }),
+            ),
+        ] {
+            let request = json!({ "word": "Ratatui", "heard": ["rat a two ease", added],
+                "replaces": "Ratatui", "was": ["rat a two ease"] });
+            let told = list.set(serde_json::from_value(request).unwrap()).unwrap();
+            assert_eq!(serde_json::to_value(told).unwrap(), changed, "{added}");
+        }
+        let request = json!({ "word": "serde", "heard": ["sir day"] });
+        let told = list.set(serde_json::from_value(request.clone()).unwrap());
+        let changed = json!({ "from": null, "to": request });
+        assert_eq!(serde_json::to_value(told.unwrap()).unwrap(), changed);
     }
 
     #[test]

@@ -6,13 +6,15 @@ import {
   addSpeechFix,
   cleanSpeechWord,
   explainSpeech,
+  fixKey,
   sameText,
   undoSpeechWord,
   type SpeechWord,
   type SpeechWords,
+  type WordChange,
 } from "../lib/api";
 import { useBusy } from "../hooks/useBusy";
-import { fixKey, type FixChoice, type useSuggestedWords, type WaitingFix } from "../hooks/useSuggestedWords";
+import { type FixChoice, type useSuggestedWords, type WaitingFix } from "../hooks/useSuggestedWords";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, FIELD_HINT } from "../lib/surfaces";
 import { MyWordForm, type Left, type WordDraft } from "./MyWordForm";
 import { SUGGEST_WORDS_ROW } from "./settings/settingsSearchRows";
@@ -35,14 +37,16 @@ function Row({
   choice,
   words,
   onChange,
-  onChoice,
+  onAdded,
+  onUndone,
   dismiss,
 }: {
   fix: WaitingFix;
   choice: FixChoice | undefined;
   words: SpeechWord[];
   onChange: (list: SpeechWords) => void;
-  onChoice: (choice: FixChoice | undefined) => void;
+  onAdded: (word: string, change: WordChange | undefined) => void;
+  onUndone: () => void;
   /** Dismisses it or brings it back, and returns why that failed. */
   dismiss: (away: boolean) => Promise<string | null>;
 }) {
@@ -54,10 +58,10 @@ function Row({
   const [pressed, setPressed] = useState<"action" | "change" | null>(null);
 
   const done = choice === "dismissed" ? undefined : choice;
-  const word = done?.added.word ?? fix.wanted;
+  const word = done?.word ?? fix.wanted;
   const before = words.find((known) => sameText(known.word, word));
   /** The word as it was before this row changed it. */
-  const known = done ? done.before : before;
+  const known = done?.change ? done.change.from : before;
   /** Another name typed in the form means another word, not a new name for this one. */
   const other = !!known && draft?.word !== undefined && !sameText(cleanSpeechWord(draft.word), known.word);
   const entry =
@@ -67,10 +71,9 @@ function Row({
           heard: done ? before.heard : [...before.heard, fix.heard],
         }
       : { word: before?.word ?? word, heard: [fix.heard] };
-  const added = (list: SpeechWords, sent: SpeechWord, before: SpeechWord | undefined, left: Left) => {
+  const added = (list: SpeechWords, left: Left, sent: SpeechWord) => {
     onChange(list);
-    const now = list.words.find((known) => known.word === sent.word);
-    if (now) onChoice({ added: now, sent, before });
+    onAdded(sent.word, list.changed);
     // The form was closed meanwhile, and what is typed in it since is not saved.
     if (left === "gone") return setDraft((typed) => typed && { ...typed, was: sent.heard });
     setPressed("action");
@@ -86,18 +89,18 @@ function Row({
   };
   const add = () =>
     act(async () => {
-      const { result, before, sent } = await addSpeechFix(fix);
+      const { result, sent } = await addSpeechFix(fix);
       if (!result.ok) return explainSpeech(result);
-      added(result, sent, before, "here");
+      added(result, "here", sent);
       return null;
     });
   const undo = () =>
     act(async () => {
-      if (choice === "dismissed" || !choice) return dismiss(false);
-      const result = await undoSpeechWord(choice.sent, choice.before);
+      if (!done?.change) return dismiss(false);
+      const result = await undoSpeechWord(done.change);
       if (!result.ok) return explainSpeech(result);
       onChange(result);
-      onChoice(undefined);
+      onUndone();
       return null;
     });
 
@@ -107,10 +110,12 @@ function Row({
     </p>
   );
   if (choice && !editing) {
+    const to = done?.change?.to;
     // An edit made in the list since then is not undone with it.
     const undoable =
-      choice === "dismissed" ||
-      words.some((known) => known.word === word && known.heard.join("\n") === choice.added.heard.join("\n"));
+      !done ||
+      (to?.word === word &&
+        words.some((known) => known.word === word && known.heard.join("\n") === to.heard.join("\n")));
     return (
       <>
         <div className="flex min-h-10 items-center gap-2 px-4 text-[14px] text-text-secondary max-md:min-h-14 md:text-sm">
@@ -145,11 +150,7 @@ function Row({
         was={before?.heard ?? []}
         draft={draft}
         onType={setDraft}
-        onSaved={(list, left, sent, began) => {
-          // Undo goes back to what the edit began with, not to texts others added since.
-          const back = done ? done.before : before && { word: before.word, heard: began };
-          added(list, sent, other ? undefined : back, left);
-        }}
+        onSaved={added}
         onCancel={() => {
           setPressed("change");
           setDraft(undefined);
@@ -206,7 +207,7 @@ function Row({
 
 /** What the user fixed in two messages after dictating, to add to My words. Nothing is added by itself. */
 export function SuggestedWords({
-  suggested: { list, failed, rows, choice, choose, turn, dismiss },
+  suggested: { list, failed, rows, choice, added, undone, turn, dismiss },
   hidden,
   typed,
   words,
@@ -249,7 +250,8 @@ export function SuggestedWords({
               choice={choice(fix)}
               words={words}
               onChange={onChange}
-              onChoice={(next) => choose(fix, next)}
+              onAdded={(word, change) => added(fix, word, change)}
+              onUndone={() => undone(fix)}
               dismiss={(away) => dismiss(fix, away)}
             />
           </li>
