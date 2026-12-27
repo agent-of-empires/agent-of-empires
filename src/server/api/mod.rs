@@ -10,6 +10,7 @@ mod client_log;
 mod file_provenance;
 mod git;
 mod groups;
+pub(crate) mod home_terminal;
 pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
@@ -35,6 +36,7 @@ pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
+pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -45,8 +47,9 @@ pub use acp::{
     switch_acp_provider,
 };
 pub(crate) use acp::{
-    publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
-    recover_pending_terminal_handoffs, HandoffRecovery,
+    admit_startup_error, publish_startup_error_if_current,
+    publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
+    HandoffRecovery,
 };
 pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 
@@ -57,6 +60,7 @@ pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, hide_group, move_group, reorder};
+pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
@@ -118,6 +122,7 @@ pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
+pub(crate) use suggestions::SuggestionRpc;
 pub use suggestions::{
     delete_suggestion_mapping, delete_suggestion_preset, dismiss_suggestion,
     get_suggestion_presets, get_suggestions, list_suggestion_mappings, list_suggestion_projects,
@@ -128,7 +133,10 @@ pub use suggestions::{
 };
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
-pub use speech::{delete_speech, get_speech, get_speech_models, put_speech, transcribe_speech};
+pub use speech::{
+    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
+    put_speech_word, transcribe_speech,
+};
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -253,6 +261,40 @@ pub(crate) fn sandbox_login_required_response(
         axum::Json(sandbox_login_required_body(err)),
     )
         .into_response()
+}
+
+/// The refusal of a launch that `sandbox.required` prohibits, checked before anything stops.
+pub(crate) fn refuse_host_launch(sandboxed: bool) -> Option<Response> {
+    let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
+    Some(sandbox_policy_response(&error))
+}
+
+/// Why a launch is refused when the global config, which may hold `sandbox.required`, cannot be read.
+pub(crate) const SANDBOX_CONFIG_UNREADABLE: &str =
+    "Failed to read the global config, which may require a sandbox";
+
+/// The response for an `enforce_sandbox` error: the setting's refusal, or a config read failure.
+pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
+    match error.downcast_ref() {
+        Some(required) => sandbox_required_response(required),
+        None => {
+            tracing::error!(target: "http.api", %error, "cannot read sandbox.required");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                SANDBOX_CONFIG_UNREADABLE,
+            )
+        }
+    }
+}
+
+pub(crate) fn sandbox_required_response(
+    required: &crate::session::config::SandboxRequired,
+) -> Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SandboxRequired,
+        required.to_string(),
+    )
 }
 
 /// 409 for a sandbox launch refused because it needs a sandbox login the active container
@@ -760,7 +802,12 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &["push::subscribe", "push::test", "push::unsubscribe"],
+            &[
+                "push::action",
+                "push::subscribe",
+                "push::test",
+                "push::unsubscribe",
+            ],
         ),
         (
             "telemetry.rs",
@@ -777,6 +824,11 @@ mod tests {
             "agent_extensions.rs",
             include_str!("agent_extensions.rs"),
             &["decide_agent_extension"],
+        ),
+        (
+            "home_terminal.rs",
+            include_str!("home_terminal.rs"),
+            &["close_home_terminal", "open_home_terminal"],
         ),
         (
             "plugins.rs",
@@ -830,7 +882,13 @@ mod tests {
         (
             "speech.rs",
             include_str!("speech.rs"),
-            &["delete_speech", "put_speech", "transcribe_speech"],
+            &[
+                "delete_speech",
+                "delete_speech_word",
+                "put_speech",
+                "put_speech_word",
+                "transcribe_speech",
+            ],
         ),
         (
             "groups.rs",

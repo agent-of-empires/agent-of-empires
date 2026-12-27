@@ -126,7 +126,7 @@ interface Props {
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onStopSession?: (sessionId: string) => void;
   onStartSession?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   readOnly?: boolean;
   /** False in CityHall client mode, where the Daemon refuses grouping, sort and Custom order writes. Group moves
    *  stay allowed under Custom. */
@@ -768,7 +768,7 @@ export function WorkspaceSidebar(props: Props) {
       <div
         data-testid="sidebar-resize-handle"
         {...handleProps}
-        className={`${open ? "hidden md:block" : "hidden"} relative z-10 w-1 cursor-col-resize shrink-0 touch-none hover:bg-brand-600/50 focus-visible:bg-brand-600/50 focus-visible:outline-none pointer-coarse:before:absolute pointer-coarse:before:inset-y-0 pointer-coarse:before:left-0 pointer-coarse:before:-right-2 pointer-coarse:before:content-[''] transition-colors duration-75`}
+        className={`${open ? "hidden md:block" : "hidden"} relative z-20 w-1 cursor-col-resize shrink-0 touch-none hover:bg-brand-600/50 focus-visible:bg-brand-600/50 focus-visible:outline-none pointer-coarse:before:absolute pointer-coarse:before:inset-y-0 pointer-coarse:before:left-0 pointer-coarse:before:-right-2 pointer-coarse:before:content-[''] transition-colors duration-75`}
       />
     </SidebarCompactContext.Provider>
   );

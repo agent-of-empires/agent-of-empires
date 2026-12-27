@@ -129,6 +129,8 @@ impl Instance {
             resume_binding: None,
             active_execution: None,
             sandbox_launch: None,
+            minted_launch: None,
+            unwritten_pin: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
             resume_probe_failed_sid: None,
@@ -1263,6 +1265,7 @@ impl Instance {
             resume_binding: Some(binding),
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         })
     }
 
@@ -1478,6 +1481,7 @@ mod tests {
         instance.tool = "omp".into();
         instance.command = "omp-next".into();
         instance.active_execution = Some(crate::session::instance::execution::ActiveExecution {
+            capture_plugin: None,
             launch_id: "fixture-launch".into(),
             binding: crate::session::instance::execution::ExecutionBinding {
                 agent: "omp".into(),

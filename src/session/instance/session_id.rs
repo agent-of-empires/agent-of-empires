@@ -233,9 +233,38 @@ impl Instance {
                 }
                 None => stored,
             };
+            // A plugin's absence report for the last launch's minted id; commit clears it.
+            // It covers only that launch's store, so an unverifiable destination keeps resume, and
+            // the launch's own declaration must still preassign, else the id resumes with its only flag.
+            let declared_preassigns = execution.and_then(|execution| match &execution.agent {
+                super::execution::NativeAgent::Declared(declared) => {
+                    Some(declared.preassigns_in(execution.inputs.container.is_some()))
+                }
+                super::execution::NativeAgent::Builtin(_) => None,
+            });
+            let preassigns = declared_preassigns == Some(true);
+            let reported_unwritten = preassigns
+                && self
+                    .launch_reported_unwritten(&stored)
+                    .is_some_and(|reported| {
+                        execution.is_some_and(|execution| {
+                            Self::execution_identity_matches(&reported.binding, &execution.binding)
+                        })
+                    });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
-            // a container's store counts only when it is a host directory.
-            let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
+            // a container's store counts only when it is a host directory. The built-in reader also
+            // answers a plugin launch while no plugin is on record as the last one to launch the tool.
+            let recorded_by = if backend
+                == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                && self.launch_declaration.is_none()
+            {
+                crate::plugin::bundled_agents::definition(&self.tool)
+                    .and_then(|agent| agent.session_support?.capture)
+                    .map(|capture| capture.backend)
+            } else {
+                backend
+            };
+            let absent = recorded_by == Some(crate::agents::SessionCaptureBackend::Claude)
                 && execution.map_or_else(
                     || !self.is_sandboxed(),
                     |execution| {
@@ -245,7 +274,7 @@ impl Instance {
                 )
                 && !self.agent_session_binding.as_ref().is_some_and(|binding| {
                     binding.session_id == stored
-                        && binding.is_known()
+                        && (binding.is_known() || declared_preassigns.is_some())
                         && execution.is_some_and(|execution| {
                             binding.execution.as_ref().is_some_and(|bound| {
                                 bound.agent == execution.binding.agent
@@ -254,37 +283,36 @@ impl Instance {
                         })
                 })
                 && match execution {
-                    Some(execution) => execution.binding.stores.first().is_some_and(|root| {
-                        if execution.inputs.container.is_some() {
-                            execution.inputs.cwd.to_str().is_some_and(|cwd| {
-                                crate::session::capture::claude_transcript_confirmed_absent_in(
-                                    root, cwd, &stored,
-                                )
-                            })
-                        } else {
-                            crate::session::capture::claude_host_transcript_confirmed_absent(
-                                execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
-                                &stored,
-                                &[],
-                                Some(root),
-                            )
-                        }
-                    }),
-                    None => crate::session::capture::claude_host_transcript_confirmed_absent(
-                        &self.project_path,
-                        &stored,
-                        &self.resolved_host_environment(),
+                    Some(execution) => execution.binding.stores.first().cloned(),
+                    None => crate::session::capture::claude_home_for_host_environment(
                         self.declared_agent_config_dir_for(&self.tool).as_deref(),
-                    ),
-                };
-            if absent {
+                        &self.resolved_host_environment(),
+                    )
+                    .ok(),
+                }
+                .is_some_and(|store| {
+                    let cwd = match execution {
+                        Some(execution) => execution.inputs.cwd.clone(),
+                        None => crate::session::capture::canonicalize_or_raw(&self.project_path),
+                    };
+                    crate::session::capture::claude_transcript_lookup_in_store(
+                        &store,
+                        &cwd.to_string_lossy(),
+                        &stored,
+                    ) == Some(false)
+                });
+            if absent || reported_unwritten {
                 tracing::info!(
                     target: "session.store",
                     sid = %stored,
-                    "stored Claude sid has no transcript on disk; launching fresh \
-                     with --session-id instead of --resume to avoid a certain \
-                     resume failure"
+                    "stored sid has no conversation on disk; launching fresh \
+                     instead of resuming to avoid a certain resume failure"
                 );
+                if declared_preassigns == Some(false) {
+                    // This declaration lets the agent make its own id.
+                    self.set_agent_conversation(None, None, None);
+                    return (None, false);
+                }
                 return (Some(stored), false);
             }
             return (Some(stored), true);
@@ -329,12 +357,7 @@ impl Instance {
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
             _ if execution.is_some_and(|execution| {
                 execution.agent.capture_spec().is_some_and(|capture| {
-                    let context = if execution.inputs.container.is_some() {
-                        capture.sandbox
-                    } else {
-                        capture.host
-                    };
-                    capture.preassign && context == crate::agents::SessionCaptureContext::PaneScoped
+                    capture.preassigns_in(execution.inputs.container.is_some())
                 })
             }) =>
             {

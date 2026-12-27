@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Archive, ExternalLink, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
-import type { ContextResumeAvailability, SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
+import type { SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
@@ -10,7 +10,6 @@ import { summarizeRateLimits } from "../../lib/rateLimitSummary";
 import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRowTag";
 import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
-import { contextResumeBadgeTitle } from "./contextResume";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
 import { formatDurationSecondsShort, formatSnoozeRemainingShort, subagentSummaryId } from "./format";
 import type { RowModel, SubagentGroup } from "./rowModel";
@@ -38,25 +37,6 @@ function Chip({
 }
 
 const Pulse = () => <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80" />;
-
-function ContextResumeBadge({
-  availability,
-  structured,
-}: {
-  availability: ContextResumeAvailability | undefined;
-  structured: boolean;
-}) {
-  const title = contextResumeBadgeTitle(availability, structured);
-  if (!title) return null;
-  return (
-    <span
-      title={title}
-      className={`${CHIP} border-status-warning/40 bg-status-warning/10 font-mono font-medium text-text-primary`}
-    >
-      ctx:no
-    </span>
-  );
-}
 
 /** Ticks once a second until the wake time, then reads "waking…" until the next poll clears it. */
 function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | null | undefined }) {
@@ -198,10 +178,6 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           <span>{formatSnoozeRemainingShort(effectiveSnoozedUntil)}</span>
         </Chip>
       )}
-      <ContextResumeBadge
-        availability={model.navigationSession?.context_resume}
-        structured={model.navigationSession?.view === "structured"}
-      />
       {worker === "resuming" && (
         <Chip
           title={starting ? "Structured view worker is starting" : "Structured view worker is resuming"}

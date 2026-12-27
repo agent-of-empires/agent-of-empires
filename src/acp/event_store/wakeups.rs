@@ -322,6 +322,10 @@ const LOGGED_WAITS_SQL: &str = "
             AND discriminant IN ('SessionCleared', 'SessionContextReset', 'AgentSwitched')), 0)
     ORDER BY armed.session_id, armed.seq";
 
+fn wait_millis(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX / 2)
+}
+
 /// Every wait stands until it is due or its own call or task ends; a later one replaces none. A
 /// timeout runs from the end of the turn, as the arm is logged before any approval.
 pub(super) fn track_waits(
@@ -340,11 +344,7 @@ pub(super) fn track_waits(
             timeout_ms,
             tool_call_id,
             ..
-        } => (
-            tool_call_id.as_ref(),
-            timeout_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX / 2)),
-            None,
-        ),
+        } => (tool_call_id.as_ref(), timeout_ms.map(wait_millis), None),
         Event::WakeupScheduled {
             at, tool_call_id, ..
         } => (tool_call_id.as_ref(), None, Some(at.as_millis())),
@@ -373,13 +373,20 @@ pub(super) fn track_waits(
         Event::MonitorTaskStarted {
             tool_call_id,
             task_id,
+            timeout_ms,
         } => {
             return conn
                 .execute(
                     &format!(
-                        "UPDATE {WAITS_TABLE} SET owner = ?3 WHERE session_id = ?1 AND owner = ?2"
+                        "UPDATE {WAITS_TABLE} SET owner = ?3, timeout_ms = COALESCE(?4, timeout_ms)
+                         WHERE session_id = ?1 AND owner = ?2"
                     ),
-                    params![session_id, tool_call_id, task_id],
+                    params![
+                        session_id,
+                        tool_call_id,
+                        task_id,
+                        timeout_ms.map(wait_millis)
+                    ],
                 )
                 .map(drop);
         }
@@ -591,10 +598,13 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
         };
-        let started = |call: &str, task: &str| Event::MonitorTaskStarted {
-            tool_call_id: call.into(),
-            task_id: task.into(),
-        };
+        let reported =
+            |call: &str, task: &str, timeout_min: Option<i64>| Event::MonitorTaskStarted {
+                tool_call_id: call.into(),
+                task_id: task.into(),
+                timeout_ms: timeout_min.map(|min| (min * MIN) as u64),
+            };
+        let started = |call: &str, task: &str| reported(call, task, None);
         // (case, events with their age in minutes, process age in minutes, still waits)
         let cases = [
             ("no wait", vec![(10, end())], 60, false),
@@ -774,6 +784,36 @@ mod tests {
                     (10, by("a", unlimited())),
                     (9, ended("t", stop)),
                     (9, end()),
+                ],
+                60,
+                true,
+            ),
+            (
+                "a result without a timeout keeps the arm's",
+                vec![
+                    (40, by("a", monitor(30))),
+                    (40, started("a", "t")),
+                    (40, end()),
+                ],
+                60,
+                false,
+            ),
+            (
+                "a persistent monitor past the timeout claude gave it",
+                vec![
+                    (40, by("a", unlimited())),
+                    (40, reported("a", "t", Some(30))),
+                    (40, end()),
+                ],
+                60,
+                false,
+            ),
+            (
+                "the given timeout runs from the turn end",
+                vec![
+                    (40, by("a", unlimited())),
+                    (40, reported("a", "t", Some(30))),
+                    (10, end()),
                 ],
                 60,
                 true,

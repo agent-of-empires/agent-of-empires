@@ -395,6 +395,8 @@ impl Instance {
             acp_load_session_capable,
             resume_probe_failed_sid,
             active_execution,
+            unwritten_pin,
+            launch_declaration,
             sandbox_launch,
             acp_effort,
             acp_model_config,
@@ -981,6 +983,24 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_restart_restores_the_last_launch() {
+        let mut before = Instance::new("pinned", "/tmp");
+        before.unwritten_pin = Some(UnwrittenPin {
+            session_id: "sid".into(),
+            launch_id: "launch-1".into(),
+        });
+        before.launch_declaration = Some(LaunchDeclaration {
+            plugin: "aoe.capture".into(),
+            command: "claude".into(),
+        });
+        let admitted = Instance::new("pinned", "/tmp");
+        let mut row = admitted.clone();
+        assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
+        assert_eq!(row.unwritten_pin, before.unwritten_pin);
+        assert_eq!(row.launch_declaration, before.launch_declaration);
+    }
 
     #[test]
     #[serial_test::serial]

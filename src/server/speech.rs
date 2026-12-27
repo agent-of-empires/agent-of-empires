@@ -16,6 +16,7 @@ use crate::daemon::ApiErrorCode;
 use crate::util::secure_store::{check_path_security, write_private};
 
 mod providers;
+pub mod words;
 pub use providers::{Cloud, Strategy};
 
 /// Five minutes of 16 kHz mono WAV, rounded up.
@@ -512,31 +513,49 @@ pub async fn transcribe(
         // xAI ignores fields after the file.
         .multipart(form.part("file", file));
     let transcript: Transcript = answer(request, connection).await?;
+    if echoes(&transcript.text, hints) {
+        return Ok(String::new());
+    }
     Ok(transcript.text.trim().to_string())
 }
 
-/// Hints come from what is on screen, such as the title of somebody's pull request, followed by
-/// the common words. The first spelling of a word wins.
-pub fn clean_hints(text: &str) -> Vec<String> {
+/// Whether the text is only the hints: Qwen3-ASR can answer a breath with the whole list.
+fn echoes(text: &str, hints: &[String]) -> bool {
+    fn bare(text: &str) -> impl Iterator<Item = char> + '_ {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+    }
+    hints.len() > 1 && bare(text).eq(hints.iter().flat_map(|hint| bare(hint)))
+}
+
+fn clean_hint(line: &str) -> String {
+    let kept: String = line
+        .chars()
+        .map(|c| {
+            // ElevenLabs refuses `<>[]{}\`; `|` is part of Whisper's control tokens.
+            if c.is_control() || "<>[]{}|\\".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.chars().take(MAX_HINT_CHARS).collect()
+}
+
+/// My words, then what is on screen, such as the title of somebody's pull request, then the common
+/// words. The first spelling of a word wins.
+pub fn clean_hints(my_words: &[String], shown: &str) -> Vec<String> {
     let mut total = 0;
     let mut seen = std::collections::HashSet::new();
-    text.lines()
+    my_words
+        .iter()
+        .map(String::as_str)
+        .chain(shown.lines())
         .chain(COMMON_WORDS.iter().copied())
-        .map(|line| {
-            let kept: String = line
-                .chars()
-                .map(|c| {
-                    // ElevenLabs refuses `<>[]{}\`; `|` is part of Whisper's control tokens.
-                    if c.is_control() || "<>[]{}|\\".contains(c) {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
-            words.chars().take(MAX_HINT_CHARS).collect::<String>()
-        })
+        .map(clean_hint)
         .filter(|hint| !hint.is_empty() && seen.insert(hint.to_lowercase()))
         .take(MAX_HINTS)
         .take_while(|hint| {

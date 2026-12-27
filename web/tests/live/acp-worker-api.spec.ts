@@ -53,9 +53,9 @@ test("DELETE /acp refuses terminal view and durably stops a structured worker", 
 
 test.describe("config options", () => {
   async function start(spawnServe: Parameters<typeof seedAcpSession>[0], title: string) {
-    const started = await seedAcpSession(spawnServe, { title });
+    const started = await seedAcpSession(spawnServe, { title, tool: "claude" });
     expect((await postAcp(started.serve.baseUrl, started.sessionId, "/enable")).ok).toBeTruthy();
-    await spawnAcpAgent(started.serve.baseUrl, started.sessionId);
+    await spawnAcpAgent(started.serve.baseUrl, started.sessionId, "claude");
     return started;
   }
 

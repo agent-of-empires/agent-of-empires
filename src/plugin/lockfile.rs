@@ -44,6 +44,17 @@ pub struct LockedPlugin {
     pub asset_sha256: Option<String>,
 }
 
+impl LockedPlugin {
+    /// Identifies the installed files: a reinstall can change them without changing the version.
+    pub fn revision(&self) -> &str {
+        match &self.resolved_commit {
+            Some(commit) => commit,
+            None if self.tree_hash.is_empty() => &self.version,
+            None => &self.tree_hash,
+        }
+    }
+}
+
 impl Lockfile {
     fn path() -> Result<PathBuf> {
         Ok(crate::session::get_app_dir()?.join("plugins.lock"))
@@ -121,6 +132,11 @@ trust = "community"
         let with_tree = format!("lock_version = 2\n{PLUGIN}tree_hash = \"sha256:def\"\n");
         let v2 = load_text(&with_tree).unwrap();
         assert_eq!(v2.get("acme.demo").unwrap().tree_hash, "sha256:def");
+        assert_eq!(v2.get("acme.demo").unwrap().revision(), "sha256:def");
+        assert_eq!(v1.get("acme.demo").unwrap().revision(), "1.2.3");
+
+        let commit = load_text(&format!("{with_tree}resolved_commit = \"abc123\"\n")).unwrap();
+        assert_eq!(commit.get("acme.demo").unwrap().revision(), "abc123");
 
         let err = load_text(&format!("lock_version = 3\n{PLUGIN}")).unwrap_err();
         assert!(err.to_string().contains("upgrade aoe"), "got: {err}");

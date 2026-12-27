@@ -57,8 +57,8 @@ async fn list_with_timeout(
     super::inject_agent_cli_env(&mut config)
         .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     // Import can come before any Session start, which is where the adapter installs.
-    if let Some(binary) = super::adapter_needing_setup(&config).await {
-        super::install_pinned_adapter(binary)
+    if let Some(adapter) = super::adapter_needing_setup(&config).await {
+        super::install_pinned_adapter(&adapter)
             .await
             .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     }
@@ -253,18 +253,30 @@ done
         use crate::acp::adapters::test_fixtures::{installed_dir, touch_bin, write_digest};
         let dir = tempfile::tempdir().unwrap();
         let _env = crate::session::test_support::isolate_home(dir.path());
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        crate::session::config::update_config(|c| c.acp.auto_install_adapters = false).unwrap();
         let app = crate::session::get_app_dir().unwrap();
-        touch_bin(&app, "codex-acp");
-        write_digest(&app, "codex-acp");
-        let (version, lease) = installed_dir(&app, "codex-acp");
-        let (script, pid_file) = (version.join("agent.sh"), dir.path().join("pid"));
+        touch_bin(&app, "pi-acp");
+        write_digest(&app, "pi-acp");
+        let (version, lease) = installed_dir(&app, "pi-acp");
+        // The installed binary itself, so the spawn resolves it by name and leases its version.
+        let (script, pid_file) = (
+            version.join("node_modules/.bin/pi-acp"),
+            dir.path().join("pid"),
+        );
         std::fs::write(
             &script,
-            format!("echo $$ > {}\nexec sleep 30\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
         )
         .unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&script, executable).unwrap();
         let exclusive = || std::fs::File::open(&lease).unwrap().try_lock().is_ok();
-        let config = reset_fake_spawn_config(&script, dir.path());
+        let mut config = reset_fake_spawn_config(&script, dir.path());
+        config.spec.command = "pi-acp".into();
         let owned = Owned::default();
         let mut listing = Box::pin(list_with_timeout(config, &owned, Duration::from_secs(30)));
         let pid = tokio::select! {

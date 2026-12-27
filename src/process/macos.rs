@@ -1340,7 +1340,8 @@ mod staging_volume_tests {
             let info = success(Command::new("/usr/bin/hdiutil").arg("info"));
             String::from_utf8_lossy(&info).contains(folder)
         };
-        assert!(attached());
+        // One `attached()` call can miss the image while others attach and detach.
+        volume.wait_for_inventory().unwrap();
         drop(volume);
         assert!(!attached());
         assert!(!image.exists());

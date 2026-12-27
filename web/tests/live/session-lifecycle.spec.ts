@@ -116,7 +116,7 @@ test("peer rename surfaces within the watcher budget", async ({ page, spawnServe
 test("enabling structured view reaps owned panes and preserves an unverified tool", async ({ spawnServe }) => {
   // #1869: owned panes must not leave unreachable shells after the view switch.
   const title = "modeswitch";
-  const serve = await spawnServe({ acp: true, seedFn: seedSessionViaAoeAdd({ title, tool: "claude" }) });
+  const serve = await spawnServe({ acp: true, seedFn: seedSessionViaAoeAdd({ title, tool: "fake-agent" }) });
   const [session] = await listSessions(serve.baseUrl);
   const sessionId = session!.id;
   expect(session!.view === "structured").toBeFalsy();

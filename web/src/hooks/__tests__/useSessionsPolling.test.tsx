@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderHook, act, cleanup } from "@testing-library/react";
 
 vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
@@ -8,6 +8,7 @@ import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
 import {
   isServerDown,
+  onDaemonChanged,
   noteAuthRejection,
   onServerDownChange,
   setAuthLockout,
@@ -104,6 +105,52 @@ describe("useSessions polling", () => {
     expect(isServerDown()).toBe(false);
     await act(async () => stale.resolve(envelope(["stale"], 99n)));
     expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it.each([
+    { name: "no read failed", failures: 0, signals: [] },
+    { name: "the second try hid the failed read", failures: 1, signals: [true] },
+    { name: "the Daemon was reported down", failures: 2, signals: [false, true] },
+    { name: "the failed read was refused for sign-in", failures: 1, refused: true, signals: [] },
+  ])(
+    "the first epoch counts as a possible restart only after a failed read: $name",
+    async ({ failures, refused, signals }) => {
+      const seen: boolean[] = [];
+      onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
+      for (let i = 0; i < failures; i++) {
+        vi.mocked(fetchSessions).mockImplementationOnce(async (signal) => {
+          if (refused) noteAuthRejection(signal);
+          return null;
+        });
+      }
+      vi.mocked(fetchSessions).mockResolvedValue(envelope(["a"]));
+      const { result } = renderHook(() => useSessions());
+      await settle();
+      await settle(GAP);
+      await settle(GAP);
+      expect(ids(result)).toEqual(["a"]);
+      expect(seen).toEqual(signals);
+    },
+  );
+
+  it.each([
+    { name: "a redial that drops a hanging first read", redial: true, signals: [] },
+    { name: "a first read that hangs until its deadline", redial: false, signals: [false, true] },
+  ])("$name reports a possible restart only when the read failed", async ({ redial, signals }) => {
+    const seen: boolean[] = [];
+    onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(
+        (signal) => new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null), { once: true })),
+      )
+      .mockResolvedValue(envelope(["a"]));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    if (redial) act(() => void window.dispatchEvent(new Event("online")));
+    await settle(redial ? 0 : DEADLINE + GAP);
+    expect(vi.mocked(fetchSessions).mock.calls[0]![0]!.aborted).toBe(true);
+    expect(ids(result)).toEqual(["a"]);
+    expect(seen).toEqual(signals);
   });
 
   it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {
@@ -241,6 +288,64 @@ describe("useSessions polling", () => {
 
     act(() => window.dispatchEvent(new Event("pageshow")));
     expect(fetchSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("a resume when the Daemon is down redials and a successful probe clears the down state", async () => {
+    // Establish serverDown = true: initial reads must both fail.
+    // Use a promise resolver so the resume redial can succeed on cue.
+    const probe = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(null) // initial read attempt 1
+      .mockResolvedValueOnce(null) // initial read attempt 2 (immediate repeat)
+      .mockImplementationOnce(() => probe.promise) // resume redial probe
+      .mockResolvedValue(null); // subsequent polls
+    const { result } = renderHook(() => useSessions());
+    await settle(); // the initial read fails twice → serverDown = true
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    // Dispatch pageshow while visible and within grace window of last read start.
+    // With the fix (isServerDown() true), the resume is NOT deduped → redial starts.
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    // The redial probe has started (fetch call #3); it hangs until resolve().
+    expect(fetchSessions).toHaveBeenCalledTimes(3); // 2 initial fails + 1 redial
+
+    // The redial probe now resolves successfully, clearing the stale down state.
+    await act(async () => probe.resolve(envelope(["fresh"], 2n)));
+    await settle();
+
+    expect(isServerDown()).toBe(false);
+    expect(result.current.error).toBe(false);
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("keeps the first down-state recovery probe when a resume burst follows (visibilitychange then pageshow)", async () => {
+    const probe = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => probe.promise)
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+
+    // The following pageshow must not abort the probe that is still pending.
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[2]![0]!.aborted).toBe(false);
+
+    await act(async () => probe.resolve(envelope(["fresh"], 2n)));
+    await settle();
+    expect(isServerDown()).toBe(false);
+    expect(result.current.error).toBe(false);
+    expect(ids(result)).toEqual(["fresh"]);
   });
 
   it("an online event within RESUME_DIAL_GRACE_MS of a read starting drops it and reads now", async () => {

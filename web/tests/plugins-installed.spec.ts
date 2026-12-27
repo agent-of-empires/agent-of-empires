@@ -30,6 +30,7 @@ const GITHUB = plugin({
   builtin: false,
   validation: "community",
   source: "gh:acme/aoe-github",
+  revision: "4f0c2a91d3e8b7c6a5f4e3d2c1b0a9f8e7d6c5b4",
 });
 const UPDATE = {
   id: "acme.github",

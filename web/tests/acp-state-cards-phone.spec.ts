@@ -33,7 +33,7 @@ test("a stopped Session's card starts it", async ({ page }) => {
     title: "phone-stopped",
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { acp_agent: "claude" },
+    sessionFields: { acp_agent: "fake-agent" },
     initialEvents: [stopped("user_stopped")],
   });
   const spawns: string[] = [];
@@ -50,7 +50,7 @@ test("a stopped Session's card starts it", async ({ page }) => {
 
 test("a Start refused after the card left still says so when the card comes back", async ({ page }) => {
   // Mutable: the sessions poll reads it each time, as the Daemon reports the Worker starting and then gone again.
-  const fields: Record<string, unknown> = { acp_agent: "claude", acp_worker_state: "absent" };
+  const fields: Record<string, unknown> = { acp_agent: "fake-agent", acp_worker_state: "absent" };
   const mock = await mockAcpSession(page, {
     title: "phone-start-refused",
     acpSessionId: "acp-1",

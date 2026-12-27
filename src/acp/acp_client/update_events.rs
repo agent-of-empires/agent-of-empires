@@ -1546,6 +1546,7 @@ mod tests {
             Event::MonitorTaskStarted {
                 tool_call_id: "call-1".into(),
                 task_id: "task-1".into(),
+                timeout_ms: None,
             },
         ] {
             assert!(is_transcript_event(&armed), "{armed:?}");

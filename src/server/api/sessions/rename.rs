@@ -2,6 +2,8 @@
 
 use super::*;
 use std::path::{Path as FsPath, PathBuf};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
 use crate::daemon::{
     ApiErrorCode, AttachProjectBody, AttachProjectOutcome, AttachedProject, AttachedWorkerOutcome,
@@ -614,18 +616,50 @@ async fn edit_session(
     } else {
         Ok(None)
     };
-    // Namespace -> submission -> instance -> identity -> title -> lifecycle -> stores.
-    // Retain the namespace across the composed title/group/profile transaction.
-    let namespace = state.profile_namespace.clone().write_owned().await;
-    let Some(submission) = state
-        .session_service
-        .prompt_submission_for_session(id)
-        .await
-    else {
-        return Err(session_not_found());
+    let busy = || {
+        api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            "Another operation is in progress on this Session; nothing changed",
+        )
     };
-    let lock = state.instance_lock(id).await;
-    let guard = lock.lock().await;
+    let mut deadline = None;
+    let mut contention_deadline =
+        || *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+    let mut namespace = state.profile_namespace.clone().write_owned().await;
+    let (namespace, submission, guard) = loop {
+        // Wait on a contended gate alone, then retry namespace -> submission -> instance.
+        if let Some(submission) = state.session_service.try_prompt_submission(id).await {
+            let instance = state.instance_lock(id).await;
+            if let Ok(guard) = instance.clone().try_lock_owned() {
+                break (namespace, submission, guard);
+            }
+            drop(submission);
+            drop(namespace);
+            drop(
+                timeout_at(contention_deadline(), instance.lock_owned())
+                    .await
+                    .map_err(|_| busy())?,
+            );
+        } else {
+            drop(namespace);
+            drop(
+                timeout_at(
+                    contention_deadline(),
+                    state.session_service.prompt_submission_for_session(id),
+                )
+                .await
+                .map_err(|_| busy())?
+                .ok_or_else(session_not_found)?,
+            );
+        }
+        let deadline = contention_deadline();
+        if Instant::now() >= deadline {
+            return Err(busy());
+        }
+        namespace = timeout_at(deadline, state.profile_namespace.clone().write_owned())
+            .await
+            .map_err(|_| busy())?;
+    };
     let live = state
         .instances
         .read()
@@ -927,7 +961,7 @@ async fn edit_session(
     };
     // Never call the supervisor while a storage/publication lock is held.
     if moves_workspace || after.source_profile != before.source_profile {
-        quiesce_structured_worker(state, id, before.is_structured()).await?;
+        quiesce_structured_worker(state, id, &before).await?;
     }
     #[cfg(test)]
     if recovered.is_some() {
@@ -1325,14 +1359,17 @@ fn session_edit_error(
 /// session/load. Callers hold `instance_lock` across shutdown, move and persist.
 /// Waits for retirement to settle, since `shutdown` also succeeds for a worker
 /// that is already stopping. Refuses the move (409) if a live worker is not
-/// proven stopped within the deadline.
+/// proven stopped within the deadline, or a host session's restart `sandbox.required` refuses.
 async fn quiesce_structured_worker(
     state: &Arc<AppState>,
     id: &str,
-    is_structured: bool,
+    row: &Instance,
 ) -> Result<(), axum::response::Response> {
-    if !is_structured {
+    if !row.is_structured() {
         return Ok(());
+    }
+    if let Some(refused) = crate::server::api::refuse_host_launch(row.is_sandboxed()) {
+        return Err(refused);
     }
     match state
         .acp_supervisor
@@ -1512,6 +1549,9 @@ pub async fn attach_session_project(
                 }
                 AttachError::NotFound => session_not_found(),
                 AttachError::Refused(code) => attach_project_refusal(*code),
+                AttachError::SandboxPolicy(cause) => {
+                    crate::server::api::sandbox_policy_response(cause)
+                }
                 AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)

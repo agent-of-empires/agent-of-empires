@@ -34,6 +34,7 @@ pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::last_replay_gap_end;
+pub(super) use replay::ControlReplay;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
 pub use source::RetainedSourceRead;
@@ -148,7 +149,7 @@ pub struct EventStore {
     retained_read_gate: Mutex<Option<retained_test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
     floor_fails: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     handoffs_fail: std::sync::atomic::AtomicBool,
@@ -291,7 +292,7 @@ impl EventStore {
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             through_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             handoffs_fail: std::sync::atomic::AtomicBool::new(false),
@@ -450,8 +451,8 @@ impl EventStore {
     }
 
     /// Make bounded replays (`replay_through`) fail while other reads keep working.
-    #[cfg(test)]
-    pub(crate) fn test_fail_through_reads(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_through_reads(&self) {
         self.through_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1184,6 +1185,7 @@ pub mod retained_test_support {
     pub enum RetainedReadStage {
         Snapshot,
         BeforeDecode,
+        Through(u64),
     }
 
     pub(in crate::acp::event_store) struct RetainedReadGate {

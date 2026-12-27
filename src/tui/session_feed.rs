@@ -622,6 +622,12 @@ impl PendingCommand {
         }
     }
 
+    /// Whether `failure` leaves a change someone asked for in doubt. A lost "last used" or read stamp
+    /// does not: the next snapshot shows the row as it is.
+    fn in_doubt(&self, failure: &CommandFailure) -> bool {
+        matches!(failure, CommandFailure::Unknown(_)) && !self.is_engagement
+    }
+
     /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
     /// about the pane left behind, not the next one.
     fn successor(&mut self, failure: &CommandFailure) -> Option<Box<DeferredNativePreparation>> {
@@ -649,6 +655,9 @@ impl PendingCommand {
             // queued error is the only path to that prompt. A native command
             // carrying a terminal must queue it too, or the row stays blocked
             // with nothing to unblock it.
+        }
+        if unknown && self.is_engagement {
+            return;
         }
         errors.push(SessionCommandError {
             id: id.into(),
@@ -2420,7 +2429,7 @@ impl SessionFeed {
                 match pending.result.try_recv() {
                     Ok(Ok(reply)) => pending.reply = Some(reply),
                     Ok(Err(error)) => {
-                        if matches!(&error, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&error) {
                             unknown_ids.push(id.clone());
                         }
                         deferred.extend(pending.successor(&error).map(|child| (id.clone(), child)));
@@ -2429,7 +2438,7 @@ impl SessionFeed {
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         let failure = pending.interrupted("runtime request interrupted");
-                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
                         pending.fail(id, failure, &mut errors);
@@ -2440,7 +2449,7 @@ impl SessionFeed {
             }
             if pending.grant.load(Ordering::SeqCst) != pending.lease {
                 let failure = pending.interrupted("runtime permission changed before confirmation");
-                if matches!(&failure, CommandFailure::Unknown(_)) {
+                if pending.in_doubt(&failure) {
                     unknown_ids.push(id.clone());
                 }
                 pending.fail(id, failure, &mut errors);
@@ -2455,7 +2464,7 @@ impl SessionFeed {
                         let Some(CommandReply::CommittedFailure { failure, .. }) = pending.reply.take() else {
                             unreachable!();
                         };
-                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
                         deferred.extend(pending.successor(&failure).map(|child| (id.clone(), child)));
@@ -3714,14 +3723,15 @@ mod tests {
             }
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             feed.mark_snapshot_applied(next);
-            feed.drain_command_errors();
+            let errors = feed.drain_command_errors();
             assert!(matches!(prepared.result.try_recv(), Ok(Err(_))), "{change}");
             assert!(
                 requests.try_recv().is_err(),
                 "{change}: no native request may be sent"
             );
             if matches!(change, "unknown" | "closed" | "epoch") {
-                assert!(feed.quarantined.contains("session"));
+                assert!(errors.is_empty(), "{change}: nobody asked for the stamp");
+                assert!(!feed.quarantined.contains("session"), "{change}");
             }
             feed.namespace_quarantined = false;
             let restored = native_identity_snapshot(3);

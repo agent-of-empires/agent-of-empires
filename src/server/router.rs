@@ -664,6 +664,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(push::unsubscribe).layer(read_only.clone()),
         )
         .route("/api/push/test", post(push::test).layer(read_only.clone()))
+        .route(
+            "/api/push/action",
+            post(push::action).layer(read_only.clone()),
+        )
         // Login (second-factor auth)
         .route("/api/login", post(login::login_handler))
         .route("/api/login/elevate", post(login::elevate_handler))
@@ -717,6 +721,13 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/speech/models", get(api::get_speech_models))
         .route(
+            "/api/speech/words",
+            get(api::get_speech_words)
+                .put(api::put_speech_word)
+                .delete(api::delete_speech_word)
+                .layer(read_only.clone()),
+        )
+        .route(
             "/api/speech/transcriptions",
             post(api::transcribe_speech)
                 .layer(axum::extract::DefaultBodyLimit::max(
@@ -743,6 +754,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/telemetry/structured-interaction",
             post(api::post_telemetry_structured_interaction).layer(read_only.clone()),
+        )
+        // Under `/api/`, so its socket gets the 401 of a machine endpoint too.
+        .route(
+            "/api/home-terminal",
+            get(api::list_home_terminals)
+                .post(api::open_home_terminal)
+                .delete(api::close_home_terminal)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/home-terminal/live-ws",
+            get(live_ws::live_home_terminal_ws),
         )
         // Terminal WebSockets (capture-streaming live view; the agent pane and
         // the paired host/container shells). The xterm PTY relay was removed.

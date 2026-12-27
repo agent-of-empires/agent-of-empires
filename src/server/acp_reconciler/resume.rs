@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
 use crate::acp::supervisor::{
-    command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservationOutcome, SpawnRequest,
-    Supervisor, SupervisorError,
+    command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservation,
+    ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
 };
 use crate::process::worker_registry;
+use crate::server::acp_sandbox::LaunchExclusion;
 use crate::server::sandbox_login::LaunchOrigin;
 use crate::server::session_service::SessionService;
 use crate::session::Instance;
@@ -184,10 +186,18 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
         None
     });
+    let sandboxed = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && i.is_sandboxed());
     let decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
         adopt_decision(
             worker_registry::is_record_live(r),
-            worker_registry::is_build_current(r),
+            // A worker whose replacement `sandbox.required` would refuse stays on its old build.
+            worker_registry::is_build_current(r)
+                || crate::session::config::enforce_sandbox(sandboxed).is_err(),
             worker_registry::is_runner_current(r),
             target.holds_live_work,
         )
@@ -252,7 +262,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 match timeout(Duration::from_secs(3), attach).await {
                     Ok(Ok(())) => {
                         // Flagged only once attached: a failed attach respawns on the current binary.
-                        if decision == AdoptDecision::AdoptStaleForDrain {
+                        // An old build kept for `sandbox.required` is flagged too, to be replaced
+                        // once the setting allows it.
+                        if !worker_registry::is_build_current(&record) {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
                         tracing::info!(
@@ -353,11 +365,16 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         in_flight_turn || target.agent_turn_open,
     );
     requeue_interrupted_monitor(&state, &id).await;
-    let req = match build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-        .await
+    let req = match prepare_launch(
+        &state.session_service,
+        &target,
+        LaunchOrigin::Unattended,
+        &reservation,
+    )
+    .await
     {
         Ok(req) => req,
-        Err(PrepFailure::Reported) => return ResumeOutcome::SpawnFinished,
+        Err(PrepFailure::Reported | PrepFailure::Cancelled) => return ResumeOutcome::SpawnFinished,
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
     };
     let agent = req.agent.clone();
@@ -455,6 +472,26 @@ enum PrepFailure {
     Reported,
     /// The row changed under the tick; the next tick re-evaluates it.
     Raced,
+    /// A stop cancelled the launch.
+    Cancelled,
+}
+
+/// Builds the request of an admitted launch. A failed or cancelled one starts to settle its
+/// lease right away, because a purge waits for that while it holds the launch guards.
+async fn prepare_launch(
+    service: &Arc<SessionService>,
+    target: &ResumeTarget,
+    origin: LaunchOrigin,
+    reservation: &ResumeReservation,
+) -> Result<SpawnRequest, PrepFailure> {
+    let prepared = build_spawn_request(service, target, origin, reservation.cancellation()).await;
+    if prepared.is_err() {
+        service
+            .acp_supervisor
+            .reap_failed_launch(reservation.lease())
+            .await;
+    }
+    prepared
 }
 
 /// Builds a fresh-spawn request; on sandbox failure publishes a startup error and returns `Err`.
@@ -463,19 +500,20 @@ async fn build_spawn_request(
     service: &Arc<SessionService>,
     target: &ResumeTarget,
     origin: LaunchOrigin,
+    cancelled: &CancellationToken,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
     let exclusion =
-        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
+        LaunchExclusion::acquire_cancellable(state.clone(), &target.id, false, cancelled)
             .await
+            .ok_or(PrepFailure::Cancelled)?
             .map_err(|_| PrepFailure::Raced)?;
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
     // it across the move, so a snapshotted path could be stale (#2260); and the
     // persisted selectors can be re-picked after the tick snapshotted
-    // this target, which the handshake then re-asserts at the agent. Released
-    // before ensure_container, which takes the same lock.
+    // this target, which the handshake then re-asserts at the agent.
     let (
         cwd,
         seed_history_replay,
@@ -546,6 +584,8 @@ async fn build_spawn_request(
     .await
     {
         Ok(info) => info,
+        // A stop that won during preparation is a cancellation, whatever the preparation returned.
+        Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
         Err(e) => {
             if let Some(blocked) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 tracing::warn!(target: "acp.supervisor", session = %target.id, "resume launch held: {blocked}");
@@ -560,18 +600,25 @@ async fn build_spawn_request(
             {
                 return Err(PrepFailure::Raced);
             }
-            let message = format!("sandbox container ensure failed: {e}");
-            tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
-            let published = crate::server::api::publish_startup_error_with_cause_if_current(
+            let message = format!(
+                "sandbox container ensure failed: {}",
+                crate::server::acp_sandbox::launch_error_text(&e)
+            );
+            tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {e:#}");
+            // The failed start gave the guards up, so this waits for them again.
+            let publish = crate::server::api::publish_startup_error_with_cause_if_current(
                 &state,
                 &target.id,
                 &target.source_profile,
                 target.lifecycle_generation,
                 message,
-                crate::session::SandboxLoginUnsupported::cause_of(&e),
+                crate::acp::state::StartupCause::of_launch_error(&e),
                 target.scheduled_wake,
-            )
-            .await;
+            );
+            let published = cancelled
+                .run_until_cancelled(publish)
+                .await
+                .ok_or(PrepFailure::Cancelled)?;
             return Err(if published {
                 PrepFailure::Reported
             } else {
@@ -710,7 +757,7 @@ pub(crate) async fn trigger_resume_observing(
                     .acp_supervisor
                     .synthesize_stopped_for_orphan(&target.id, "orphaned_at_restart");
             }
-            let Ok(req) = build_spawn_request(&service, &target, origin).await else {
+            let Ok(req) = prepare_launch(&service, &target, origin, &reservation).await else {
                 return;
             };
             let agent = req.agent.clone();
@@ -730,13 +777,14 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
-        if state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.terminal_handoff.is_some())
-        {
+        let row = {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
+        };
+        if row.is_some_and(|(handing_off, _)| handing_off) {
             continue;
         }
         // A failed probe counts as busy so a live turn is never killed.
@@ -750,7 +798,20 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         .await
         .flatten()
         .unwrap_or(true);
-        if busy {
+        // Checked after the probe's wait: `sandbox.required` would refuse the replacement.
+        let refused = row.is_some_and(|(_, sandboxed)| {
+            crate::session::config::enforce_sandbox(sandboxed).is_err()
+        });
+        if busy || refused {
+            continue;
+        }
+        // A worker started since the mark already runs this build.
+        if worker_registry::load(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| worker_registry::is_build_current(&record))
+        {
+            state.acp_supervisor.clear_respawn_pending(&id);
             continue;
         }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
@@ -806,9 +867,14 @@ mod tests {
         // The snapshot predates a worktree rename (#2260).
         let mut target = ResumeTarget::from_instance(&moved);
         target.project_path = "/tmp/aoe-2260-before-rename".to_string();
-        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-            .await
-            .unwrap();
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(req.cwd, PathBuf::from("/tmp/aoe-2260-after-rename"));
         assert_eq!(req.effort.as_deref(), Some("high"));
 
@@ -816,6 +882,7 @@ mod tests {
             &state.session_service,
             &ResumeTarget::from_instance(&unpinned),
             LaunchOrigin::Unattended,
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -833,9 +900,14 @@ mod tests {
             .find(|i| i.id == "sess-moved")
             .expect("fixture")
             .agent_model = Some("claude-opus-5".to_string());
-        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-            .await
-            .unwrap();
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(req.model.as_deref(), Some("claude-opus-5"));
     }
 
@@ -864,6 +936,7 @@ mod tests {
                 &state.session_service,
                 &ResumeTarget::from_instance(&inst),
                 LaunchOrigin::Unattended,
+                &CancellationToken::new(),
             )
             .await
             .unwrap();
@@ -888,9 +961,14 @@ mod tests {
         // The target snapshot carries no workspace; the request must read the live row.
         let mut target = ResumeTarget::from_instance(&ws);
         target.project_path = "/tmp/aoe-ws-resume-stale".to_string();
-        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-            .await
-            .unwrap();
+        let req = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         crate::server::test_support::assert_carries_workspace(
             req.workspace_info.as_ref(),
             &ws,
@@ -941,10 +1019,14 @@ mod tests {
             let instances = state.instances.read().await;
             ResumeTarget::from_instance(&instances[0])
         };
-        let request =
-            build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
-                .await
-                .unwrap();
+        let request = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             request
@@ -1068,6 +1150,24 @@ mod tests {
             crate::daemon::AcpWorkerState::Absent
         );
         assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
+        let id = "sess-stale-required";
+        let (_home, state, _project) = test_state(id);
+        state.acp_supervisor.mark_build_respawn_pending(id);
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
+
+        // Turned off after a current worker replaced the stale one: the mark goes, the worker stays.
+        let mut worker = crate::acp::supervisor::test_support::save_child_record(id);
+        crate::session::update_config(|config| config.sandbox.required = false).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
+        assert!(worker.0.try_wait().unwrap().is_none());
     }
 
     #[tokio::test]

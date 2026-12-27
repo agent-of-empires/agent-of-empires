@@ -125,10 +125,10 @@ impl ListStack for Vec<Option<u64>> {
         Ok(())
     }
     fn last(&self) -> Result<Option<Option<u64>>, Infallible> {
-        Ok(self.as_slice().last().copied())
+        Ok(<[_]>::last(self).copied())
     }
     fn set_last(&mut self, value: Option<u64>) -> Result<(), Infallible> {
-        *self.as_mut_slice().last_mut().expect("open Markdown list") = value;
+        *<[_]>::last_mut(self).expect("open Markdown list") = value;
         Ok(())
     }
 }

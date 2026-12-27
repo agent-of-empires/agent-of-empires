@@ -251,6 +251,7 @@ mod tests {
 
     fn execution(launch: &str) -> ActiveExecution {
         ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.into(),
             binding: ExecutionBinding {
                 agent: "claude".into(),

@@ -476,6 +476,98 @@ async fn failing_start_state(
     (state, launches)
 }
 
+/// The setting turned on after the prompt was admitted: the resume's own refusal is named.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_launch_refused_after_the_prompt_check_answers_sandbox_required() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-refused-launch";
+    let (state, launches) = failing_start_state(id, false).await;
+    for (config, refusal) in [
+        ("[sandbox]\nrequired = true\n", Some("sandbox_required")),
+        ("", None),
+    ] {
+        std::fs::write(crate::session::config::config_path().unwrap(), config).unwrap();
+        let sent = state
+            .session_service
+            .send_turn(
+                &SessionCaller::User,
+                id,
+                SendTurnRequest {
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                    text: "wake up",
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                    no_revive: false,
+                },
+            )
+            .await;
+        let code = match &sent {
+            Err(SendTurnError::Sandbox(refused)) => Some(refused.code().as_str()),
+            Err(SendTurnError::WorkerNotReady) => None,
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("sent without a worker"),
+        };
+        assert_eq!(code, refusal);
+        let expected = usize::from(refusal.is_none());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), expected);
+    }
+}
+
+/// With `sandbox.required` on, a host session takes a queued or scheduled message only while
+/// a worker can deliver it.
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_required_refuses_messages_no_worker_can_deliver() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+    use crate::server::api::scheduled_prompts::scheduled_prompts_update;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-undeliverable";
+    let state = structured_state(id, true).await;
+    let enqueue = |prompt: &str| {
+        let request = serde_json::from_value::<EnqueueRequest>(
+            serde_json::json!({ "id": prompt, "text": "later" }),
+        );
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        async { queue_enqueue(state, id, dashboard_headers(), Ok(Json(request.unwrap()))).await }
+    };
+    let schedule = |action: &str, prompt: &str| {
+        let action = serde_json::json!({
+            "action": action, "id": prompt, "text": "later", "due_at": null,
+        });
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        async {
+            scheduled_prompts_update(state, id, Json(serde_json::from_value(action).unwrap())).await
+        }
+    };
+    let ok = |response: Response| assert_eq!(response.status(), StatusCode::OK);
+    let refused = |response: Response| {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let code = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+        assert_eq!(code, "sandbox_required");
+    };
+
+    ok(schedule("create", "saved").await.into_response());
+    let config = crate::session::config::config_path().unwrap();
+    std::fs::write(config, "[sandbox]\nrequired = true\n").unwrap();
+    refused(enqueue("q1").await.into_response());
+    refused(schedule("create", "new").await.into_response());
+    // A retry of the save above, then its removal.
+    ok(schedule("create", "saved").await.into_response());
+    ok(schedule("cancel", "saved").await.into_response());
+    let service = &state.session_service;
+    assert!(service.queued_prompts_snapshot(id).await.is_empty());
+    assert!(service.scheduled_prompts(id).await.unwrap().is_empty());
+
+    state.acp_supervisor.test_insert_worker(id).await;
+    ok(enqueue("q1").await.into_response());
+    ok(schedule("create", "new").await.into_response());
+}
+
 /// #3172: an idle-dormant wake must release `instance_lock` before awaiting
 /// the worker (the spawn needs it), and must not publish a prompt no worker
 /// received. A held reservation stands in for a spawn in flight.
@@ -566,8 +658,10 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
 }
 
 /// #5253: a prompt that dispatch queues supersedes a pending continuation only once
-/// the enqueue succeeds; a rejected one leaves it in place.
+/// the enqueue succeeds; a rejected one leaves it in place, as does one that `sandbox.required`,
+/// or a global config that cannot be read, refuses because no worker runs to take it.
 #[tokio::test]
+#[serial_test::serial]
 async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-5253-enqueue".to_string();
@@ -604,17 +698,42 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
         state.instances.read().await[0].pending_initial_turn,
         Some(seeded.clone())
     );
-    assert_eq!(persisted_pending_turn(&state, &id).await, Some(seeded));
+    assert_eq!(
+        persisted_pending_turn(&state, &id).await,
+        Some(seeded.clone())
+    );
 
-    let response = acp_prompt(
-        State(Arc::clone(&state)),
-        Path(id.clone()),
-        axum::http::HeaderMap::new(),
-        prompt_req("follow up"),
-    )
-    .await
-    .into_response();
-    assert!(response.status().is_success(), "{}", response.status());
+    for (config, refusal) in [
+        ("[sandbox]\nrequired = true\n", "sandbox_required"),
+        ("not toml", "sandbox_config_unreadable"),
+        ("", ""),
+    ] {
+        std::fs::write(crate::session::config::config_path().unwrap(), config).unwrap();
+        let response = acp_prompt(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            axum::http::HeaderMap::new(),
+            prompt_req("follow up"),
+        )
+        .await
+        .into_response();
+        if refusal.is_empty() {
+            assert!(response.status().is_success(), "{}", response.status());
+            break;
+        }
+        // A 4xx: the dashboard puts the prompt back in the composer.
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            refusal
+        );
+        let queued = state.session_service.queued_prompts_snapshot(&id).await;
+        assert!(queued.is_empty());
+        assert_eq!(
+            persisted_pending_turn(&state, &id).await,
+            Some(seeded.clone())
+        );
+    }
     assert_eq!(
         state
             .session_service
@@ -3417,4 +3536,701 @@ async fn diff_comments_do_not_start_a_session_waiting_on_a_missing_container() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(Arc::strong_count(&state.session_service), refs_at_rest);
     assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn resolve_approval_pane_unverifiable_returns_503_with_code() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "pane-unverifiable-http".to_string();
+    let mut inst = crate::session::Instance::new(&id, "/tmp");
+    inst.id = id.clone();
+    inst.view = crate::session::View::Terminal;
+    inst.tool = "claude".to_string();
+    inst.status = crate::session::Status::Running;
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let response = resolve_approval(
+        State(state),
+        Path((
+            id.clone(),
+            "pane-0123456789abcdef0123456789abcdef".to_string(),
+        )),
+        Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+            decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+            option_id: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("approval_unverifiable")
+    );
+}
+
+/// The plugin a pane approval fixture answers through.
+const PANE_APPROVAL_PLUGIN: &str = "acme.pane-approval";
+/// The tool that plugin's integration claims.
+const PANE_APPROVAL_TOOL: &str = "pane-approval-agent";
+/// A pane nonce that matches no prompt: `prompt_nonce` derives it from the report.
+const STALE_PANE_NONCE: &str = "pane-0123456789abcdef0123456789abcdef";
+
+/// Kills a fixture's tmux session on drop.
+struct KillPane(crate::tmux::Session);
+
+impl Drop for KillPane {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+/// Write a hook-base sidecar with the `0600` mode the integration report reader requires.
+fn write_hook_leaf(dir: &std::path::Path, leaf: &str, bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(leaf))
+        .unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+/// A pane Session whose plugin owns its replies and has published an approval, so the
+/// approval endpoint answers through the pane broker rather than the worker fallback.
+///
+/// The report goes to the host's own hook base rather than a test override: the handler
+/// answers on a blocking thread, which cannot see a test's thread-local base override.
+struct PaneApprovalFixture {
+    state: Arc<AppState>,
+    id: String,
+    title: String,
+    /// The nonce the report's approval is published under.
+    nonce: String,
+    /// Where the broker writes its reply.
+    reply_path: std::path::PathBuf,
+    /// The pane the broker wakes, started by [`Self::start_pane`].
+    pane: Option<KillPane>,
+    // Drop order: what reads this guard's HOME goes first.
+    _app_dir: crate::session::test_support::AppDirGuard,
+    _registry: crate::plugin::TestRegistryGuard,
+}
+
+impl Drop for PaneApprovalFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(crate::hooks::hook_base_path().join(&self.id));
+    }
+}
+
+impl PaneApprovalFixture {
+    fn new() -> Self {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(&format!(
+                r#"
+id = "{PANE_APPROVAL_PLUGIN}"
+name = "Pane approval test"
+version = "1.0.0"
+api_version = 19
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "{PANE_APPROVAL_TOOL}"
+command = "{PANE_APPROVAL_TOOL}"
+provider_versions = ["^18"]
+replies = true
+"#
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+
+        // The generated id keeps concurrent fixtures apart in the shared hook base.
+        let mut inst = crate::session::Instance::new("pane-approval-http", "/tmp");
+        let id = inst.id.clone();
+        let title = inst.title.clone();
+        inst.view = crate::session::View::Terminal;
+        inst.tool = PANE_APPROVAL_TOOL.to_string();
+        inst.status = crate::session::Status::Running;
+
+        let report = aoe_plugin_api::agent_integration::AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: id.clone(),
+            provider_version: "18.11.1".into(),
+            provider_session_id: "provider-session".into(),
+            writer_pid: std::process::id(),
+            launch_id: None,
+            revision: 1,
+            status: aoe_plugin_api::agent_integration::AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: Some(
+                aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+                    id: "approval".into(),
+                    title: "Run command?".into(),
+                    allow_always: false,
+                },
+            ),
+        };
+        let dir = crate::hooks::ensure_instance_dir_path(&id).unwrap();
+        write_hook_leaf(
+            &dir,
+            &format!("integration-{PANE_APPROVAL_PLUGIN}.json"),
+            &serde_json::to_vec(&report).unwrap(),
+        );
+
+        let nonce = crate::plugin::agent_integration::prompt_nonce(
+            &report,
+            report.prompt.as_ref().unwrap(),
+        );
+        let reply_path = crate::hooks::hook_base_path()
+            .join(&id)
+            .join(format!("integration-{PANE_APPROVAL_PLUGIN}.reply.json"));
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        Self {
+            state,
+            id,
+            title,
+            nonce,
+            reply_path,
+            pane: None,
+            _app_dir: app_dir,
+            _registry: registry,
+        }
+    }
+
+    /// Start the pane the broker writes its reply for and then wakes.
+    fn start_pane(&mut self) {
+        let tmux = crate::tmux::Session::new(&self.id, &self.title).unwrap();
+        tmux.create("/tmp", Some("od -An -tx1"), "default").unwrap();
+        self.pane = Some(KillPane(crate::tmux::Session::from_name(tmux.name())));
+    }
+
+    async fn answer(&self, decision: crate::acp::protocol::ApprovalDecisionWire) -> Response {
+        resolve_approval(
+            State(Arc::clone(&self.state)),
+            Path((self.id.clone(), self.nonce.clone())),
+            Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+                decision,
+                option_id: None,
+            })),
+        )
+        .await
+        .into_response()
+    }
+
+    fn reply(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&self.reply_path).unwrap()).unwrap()
+    }
+
+    /// Advance the report past its prompt, as a provider does after it accepts a reply.
+    fn clear_prompt(&self) {
+        let leaf = format!("integration-{PANE_APPROVAL_PLUGIN}.json");
+        let path = crate::hooks::hook_base_path().join(&self.id).join(&leaf);
+        let mut report: aoe_plugin_api::agent_integration::AgentIntegrationSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        report.prompt = None;
+        report.status = aoe_plugin_api::agent_integration::AgentIntegrationStatus::Running;
+        report.revision += 1;
+        let dir = crate::hooks::ensure_instance_dir_path(&self.id).unwrap();
+        write_hook_leaf(&dir, &leaf, &serde_json::to_vec(&report).unwrap());
+    }
+
+    async fn instance(&self) -> crate::session::Instance {
+        self.state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|instance| instance.id == self.id)
+            .expect("the fixture's instance")
+            .clone()
+    }
+
+    /// The row the Daemon publishes for this Session.
+    async fn row(&self) -> crate::daemon::SessionResponse {
+        let snapshot = self.state.runtime.publish(&self.state).await.unwrap();
+        snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == self.id)
+            .expect("the fixture's row")
+            .clone()
+    }
+}
+
+/// A worker approval must not wait on the Session's instance lock: a same-Session
+/// adapter install holds it for up to 180 s while the native request's deadline is
+/// 15 s, so the worker route must answer while the lock is held.
+#[tokio::test]
+async fn resolve_approval_worker_answers_while_the_instance_lock_is_held() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-worker-approval-lock".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let answered = state
+        .acp_supervisor
+        .test_park_approval(&id, "worker-nonce")
+        .await;
+    let held = state.instance_lock(&id).await.lock_owned().await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        resolve_approval(
+            State(state.clone()),
+            Path((id.clone(), "worker-nonce".to_string())),
+            Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+                decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+                option_id: None,
+            })),
+        ),
+    )
+    .await
+    .expect("a worker approval must not wait for the instance lock")
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let decision = answered
+        .await
+        .expect("the worker receives its decision")
+        .expect("an approval decision, not a cancellation");
+    assert_eq!(decision.0, crate::acp::approvals::ApprovalDecision::Allow);
+    drop(held);
+}
+
+/// A trashed Session with a live pane refuses a pane approval reply before the
+/// broker writes the reply or wakes the pane.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_refuses_a_trashed_session_with_a_live_pane() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    assert_eq!(fixture.row().await.pending_approvals.len(), 1);
+    fixture
+        .state
+        .instances
+        .write()
+        .await
+        .iter_mut()
+        .find(|instance| instance.id == fixture.id)
+        .expect("the fixture's instance")
+        .trash();
+    assert!(
+        fixture.pane.as_ref().unwrap().0.capture_pane(20).is_ok(),
+        "the trashed session keeps its live terminal"
+    );
+
+    let response = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|value| value.to_str().ok()),
+        Some("session_trashed")
+    );
+    assert!(
+        !fixture.reply_path.exists(),
+        "a trashed session writes no reply"
+    );
+}
+
+/// A pane nonce that no longer matches the report it was read from is gone, not answered.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_stale_nonce_returns_404_with_code() {
+    let fixture = PaneApprovalFixture::new();
+    let response = resolve_approval(
+        State(Arc::clone(&fixture.state)),
+        Path((fixture.id.clone(), STALE_PANE_NONCE.to_string())),
+        Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+            decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+            option_id: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("pending_target_gone")
+    );
+    assert!(
+        !fixture.reply_path.exists(),
+        "an answer the report does not name writes no reply"
+    );
+}
+
+/// Two Clients answering one nonce cannot both be told they answered: one decision is
+/// published, the other is refused under it, and the row drops the prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_answers_once_and_refuses_the_competing_answer() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    assert_eq!(
+        fixture.row().await.pending_approvals.len(),
+        1,
+        "the row publishes the plugin's approval under a nonce"
+    );
+
+    let allow = fixture.answer(crate::acp::protocol::ApprovalDecisionWire::Allow);
+    let deny = fixture.answer(crate::acp::protocol::ApprovalDecisionWire::Deny);
+    let (allow, deny) = tokio::join!(allow, deny);
+    let (winner, refused) = match (allow.status(), deny.status()) {
+        (StatusCode::NO_CONTENT, StatusCode::CONFLICT) => ("allow", deny),
+        (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => ("deny", allow),
+        (allow, deny) => {
+            panic!("one answer takes the prompt and the other is refused: {allow}, {deny}")
+        }
+    };
+    assert_eq!(
+        refused
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("approval_refused")
+    );
+    let body = body_text(refused).await;
+    assert!(
+        body.contains(&format!("already answered {winner}")),
+        "{body}"
+    );
+    assert_eq!(
+        fixture.reply()["response"]["choice"],
+        winner,
+        "the provider reads the one decision that was published"
+    );
+    let row = fixture.row().await;
+    assert_eq!(
+        row.pending_approvals.len(),
+        1,
+        "the prompt stays published while the report still names it"
+    );
+    assert!(
+        row.pending_approvals[0].retry,
+        "the accepted choice stays retryable until the report advances"
+    );
+    fixture.clear_prompt();
+    assert!(
+        fixture.row().await.pending_approvals.is_empty(),
+        "the row drops the prompt once the report stops naming it"
+    );
+}
+
+/// A wake that fails after the reply is written is a typed 503, not a settled answer.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_wake_failure_returns_503_with_code() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let first = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    fixture.pane.as_ref().unwrap().0.kill().unwrap();
+
+    let retry = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        retry
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|value| value.to_str().ok()),
+        Some("approval_wake_failed")
+    );
+}
+
+/// A prompt whose answer failed stays on the row with the accepted choice, refuses
+/// another choice, and leaves once the report moves past it.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_keeps_accepted_choice_published_until_the_report_advances() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    fixture.state.pane_approvals.record(
+        &instance.id,
+        &fixture.nonce,
+        aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
+    );
+
+    let row = fixture.row().await;
+    assert_eq!(row.pending_approvals.len(), 1);
+    assert_eq!(
+        row.pending_approvals[0].accepted_decision.as_deref(),
+        Some("Deny")
+    );
+    assert!(
+        row.pending_approvals[0].retry,
+        "the row offers only a retry of the accepted choice"
+    );
+
+    let allow = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(allow.status(), StatusCode::CONFLICT);
+    let retry = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Deny)
+        .await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    let row = fixture.row().await;
+    assert_eq!(row.pending_approvals.len(), 1);
+    assert_eq!(
+        row.pending_approvals[0].accepted_decision.as_deref(),
+        Some("Deny")
+    );
+    assert!(row.pending_approvals[0].retry);
+    fixture.clear_prompt();
+    assert!(
+        fixture.row().await.pending_approvals.is_empty(),
+        "the row drops the prompt once the report stops naming it"
+    );
+}
+
+/// A record that failed to persist cannot admit another answer after a restart: the
+/// broker recovers the accepted choice from the durable reply file instead.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("pane_approvals.json");
+    // A directory at the record path makes the atomic rename fail after the reply
+    // file is already durable.
+    std::fs::create_dir(&store).unwrap();
+    let first = super::super::PaneApprovals::with_store(store.clone());
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &first,
+            &fixture.nonce,
+            crate::acp::protocol::ApprovalDecisionWire::Deny,
+            None,
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    assert!(fixture.reply_path.exists());
+    std::fs::File::options()
+        .write(true)
+        .open(&fixture.reply_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+
+    let revived = super::super::PaneApprovals::with_store(store);
+    let published = super::super::pane_published_approval(&instance, &revived)
+        .expect("the accepted choice is recovered from the durable reply");
+    assert_eq!(published.accepted_decision.as_deref(), Some("Deny"));
+    assert!(published.retry);
+    match super::super::pane_answer(
+        &instance,
+        &revived,
+        &fixture.nonce,
+        crate::acp::protocol::ApprovalDecisionWire::Allow,
+        None,
+    ) {
+        super::super::PaneAnswer::Refused(message) => {
+            assert!(message.contains("already answered deny"), "{message}");
+        }
+        _ => panic!("a competing answer was not refused after the restart"),
+    }
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &revived,
+            &fixture.nonce,
+            crate::acp::protocol::ApprovalDecisionWire::Deny,
+            None,
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    fixture.clear_prompt();
+    assert!(super::super::pane_published_approval(&instance, &revived).is_none());
+}
+
+/// The broker publishes a pane approval under its prompt nonce, answers it once with
+/// the plugin's declared key, refuses a competing answer, and reports an unconfirmed
+/// wake after a restart rather than a settled prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
+    use crate::acp::protocol::ApprovalDecisionWire;
+    use std::os::unix::fs::MetadataExt as _;
+
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    let approvals = super::super::PaneApprovals::default();
+    let wait_for_wakes = |tmux: &crate::tmux::Session, wanted: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pane = String::new();
+        while std::time::Instant::now() < deadline {
+            pane = tmux.capture_pane(20).unwrap();
+            if pane.matches("^[[24~").count() >= wanted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pane
+    };
+
+    let published = super::super::pane_published_approval(&instance, &approvals)
+        .expect("a pane prompt is published on the row");
+    assert_eq!(published.tool_name, "Run command?");
+    assert!(!published.choice, "the plugin's keys are allow and deny");
+    assert_eq!(published.nonce, fixture.nonce);
+
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &approvals,
+            &published.nonce,
+            ApprovalDecisionWire::Deny,
+            None
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    let reply_meta = std::fs::metadata(&fixture.reply_path).unwrap();
+    assert_eq!(reply_meta.mode() & 0o7777, 0o600);
+    let reply = fixture.reply();
+    assert_eq!(reply["prompt_id"], "approval");
+    assert_eq!(reply["instance_id"], instance.id);
+    assert_eq!(reply["response"]["choice"], "deny");
+    let first_response_id = reply["response_id"].clone();
+    let pane = wait_for_wakes(&fixture.pane.as_ref().unwrap().0, 1);
+    assert_eq!(
+        pane.matches("^[[24~").count(),
+        1,
+        "the answer delivers its declared F12, got {pane:?}"
+    );
+
+    // A second Client still holding the nonce cannot replace the decision the
+    // provider is about to read, and is told which one it lost to.
+    match super::super::pane_answer(
+        &instance,
+        &approvals,
+        &published.nonce,
+        ApprovalDecisionWire::Allow,
+        None,
+    ) {
+        super::super::PaneAnswer::Refused(message) => {
+            assert!(message.contains("already answered deny"), "{message}")
+        }
+        _ => panic!("a competing answer was not refused"),
+    }
+    assert_eq!(
+        fixture.reply()["response"]["choice"],
+        "deny",
+        "the refused answer writes nothing"
+    );
+    assert_eq!(
+        fixture
+            .pane
+            .as_ref()
+            .unwrap()
+            .0
+            .capture_pane(20)
+            .unwrap()
+            .matches("^[[24~")
+            .count(),
+        1,
+        "the refused answer wakes nothing"
+    );
+    let still_published = super::super::pane_published_approval(&instance, &approvals)
+        .expect("the prompt stays published while the report names it");
+    assert_eq!(still_published.accepted_decision.as_deref(), Some("Deny"));
+    assert!(still_published.retry);
+
+    // The provider can reject a reply after the wake. The report still names the
+    // prompt, so repeating the accepted choice publishes a fresh reply with a new
+    // response id and wakes the pane again.
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &approvals,
+            &published.nonce,
+            ApprovalDecisionWire::Deny,
+            None
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    let retried = fixture.reply();
+    assert_eq!(retried["response"]["choice"], "deny");
+    assert_ne!(
+        retried["response_id"], first_response_id,
+        "the retry carries a fresh response id"
+    );
+    let pane = wait_for_wakes(&fixture.pane.as_ref().unwrap().0, 2);
+    assert_eq!(
+        pane.matches("^[[24~").count(),
+        2,
+        "the retry wakes the pane again, got {pane:?}"
+    );
+
+    // A pane that is gone cannot be woken. A restarted broker recovers the durable
+    // reply, sees the report still naming the prompt, and reports the failed
+    // delivery rather than a settled prompt the provider may still be waiting on.
+    let restarted = super::super::PaneApprovals::default();
+    let _ = fixture.pane.as_ref().unwrap().0.kill();
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &restarted,
+            &published.nonce,
+            ApprovalDecisionWire::Deny,
+            None
+        ),
+        super::super::PaneAnswer::WakeFailed(_)
+    ));
+    fixture.clear_prompt();
+    assert!(
+        super::super::pane_published_approval(&instance, &restarted).is_none(),
+        "the row stops publishing once the report moves past the prompt"
+    );
 }

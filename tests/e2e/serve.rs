@@ -37,6 +37,184 @@ fn seed_orphan_cleanup(h: &TuiTestHarness, names: &[&str]) -> PathBuf {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn policy_promotion_retires_runtime_socket_and_reports_ready_with_new_policy() {
+    use agent_of_empires::daemon::{local_unix_client, RuntimeFrame, RuntimeSnapshot};
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error, Message};
+
+    let mut h = TuiTestHarness::new_in_tmp("policy_promotion");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.remove_env("AOE_CITYHALL_BUNDLE_URL");
+    h.remove_env("AOE_CITYHALL_BUNDLE_TOKEN");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let socket = app_dir_in(h.home_path()).join("daemon/api.sock");
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (mut updates, _) = tokio_tungstenite::client_async("ws://localhost/api/runtime/ws", stream)
+        .await
+        .unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(10), updates.next())
+        .await
+        .expect("predecessor did not send Hello")
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let RuntimeFrame::Hello(old) = serde_json::from_str::<RuntimeFrame<RuntimeSnapshot>>(&hello)
+        .expect("decode predecessor Hello")
+    else {
+        panic!("expected predecessor Hello");
+    };
+    assert!(!old.read_only && !old.cityhall_mode);
+
+    let notify_path = h.home_path().join("ready.sock");
+    let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
+    let port = pick_free_port();
+    let mut successor = tokio::process::Command::from(h.cli_command(&[
+        "serve",
+        "--foreground",
+        "--no-open",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--behind-proxy",
+        "--auth",
+        "passphrase",
+        "--passphrase",
+        "fixture-passphrase",
+        "--read-only",
+        "--cityhall",
+        "--allowed-host",
+        "aoe.example.test",
+        "--allowed-origin",
+        "https://ui.example.test",
+    ]))
+    .env("NOTIFY_SOCKET", notify_path)
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut buf = [0; 1024];
+        loop {
+            let len = notify.recv(&mut buf).await.unwrap();
+            if buf[..len]
+                .split(|byte| *byte == b'\n')
+                .any(|line| line == b"READY=1")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("policy successor never sent READY=1");
+
+    // Probe on the first readiness signal, without waiting for a later health check.
+    let sdk = local_unix_client(&socket).unwrap();
+    let ready = sdk
+        .runtime_info_for_peer(successor.id().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(ready.epoch, old.epoch);
+    assert!(ready.local_owner && ready.read_only && ready.cityhall_mode);
+    assert!(!ready.interaction_capabilities.mutations);
+    assert!(!ready.interaction_capabilities.native_interaction);
+    assert_ready_policy(&socket, port).await;
+
+    // This is the predecessor's already-upgraded socket, not a new connection.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match updates.next().await {
+                None
+                | Some(Ok(Message::Close(_)))
+                | Some(Err(
+                    Error::ConnectionClosed
+                    | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                )) => break,
+                // A buffered Ping can trigger an automatic Pong after the peer has closed.
+                Some(Err(Error::Io(error))) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("unexpected predecessor WebSocket error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("predecessor WebSocket survived the policy change");
+    h.run_cli_ok(&["serve", "--stop"]);
+    assert!(successor.wait().await.unwrap().success());
+}
+
+#[cfg(unix)]
+async fn assert_ready_policy(socket: &std::path::Path, port: u16) {
+    use agent_of_empires::daemon::ApiErrorCode;
+    use reqwest::StatusCode;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (host, origin, status) in [
+        (
+            "aoe.example.test",
+            "https://ui.example.test",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "other.example.test",
+            "https://ui.example.test",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "aoe.example.test",
+            "https://other.example.test",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/api/sessions"))
+            .header("Host", host)
+            .header("Origin", origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{host}, {origin}");
+        if status == StatusCode::UNAUTHORIZED {
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "login_required");
+        } else {
+            let [(header, value)] = ApiErrorCode::AccessPolicyDenied.header();
+            assert_eq!(response.headers().get(header).unwrap(), value);
+        }
+    }
+
+    let owner = reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (path, code) in [
+        ("sessions", ApiErrorCode::ReadOnly),
+        ("projects", ApiErrorCode::CityhallMode),
+    ] {
+        let response = owner
+            .post(format!("http://localhost/api/{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        let [(header, value)] = code.header();
+        assert_eq!(response.headers().get(header).unwrap(), value);
+    }
+}
+
+#[cfg(unix)]
 #[test]
 #[parallel]
 fn orphan_cleanup_cli_previews_declines_and_applies() {
@@ -2303,6 +2481,46 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
         "CLI restart dropped the recorded passphrase gate"
     );
     assert_original_passphrase_login(&h, "e2e-cli-restart-gate");
+}
+
+/// #7909: a foreign route on :443 refuses the restart while the predecessor keeps running.
+#[test]
+#[parallel]
+fn cli_tailnet_restart_with_a_foreign_route_keeps_the_daemon_running() {
+    let mut h = TuiTestHarness::new("serve_tailnet_restart_refused");
+    h.stop_daemon_on_drop();
+    let bin = h.home_path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::harness::write_executable(
+        &bin.join("tailscale"),
+        r#"#!/bin/sh
+route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$1"; }
+case "$*" in
+  "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
+  "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
+  "serve --bg "*) route "$4" > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+esac
+"#,
+    );
+    h.add_path_dir(&bin);
+    let state = h.home_path().join("serve.json");
+    h.set_env("AOE_TEST_SERVE_STATE", &state);
+    let port = pick_free_port();
+    h.run_cli_ok(&["serve", "--tailnet", "--port", &port.to_string()]);
+    let before = daemon_pid(&h).expect("serve.pid missing");
+
+    let foreign = std::fs::read_to_string(&state)
+        .unwrap()
+        .replace(&port.to_string(), "9");
+    std::fs::write(&state, foreign).unwrap();
+
+    let restart = h.run_cli(&["serve", "--restart"]);
+    let stderr = String::from_utf8_lossy(&restart.stderr);
+    assert!(!restart.status.success(), "{stderr}");
+    assert!(stderr.contains("left untouched"), "{stderr}");
+    assert_eq!(daemon_pid(&h), Some(before));
+    assert!(wait_for_port(port, Duration::from_secs(10)));
 }
 
 /// Answer one CityHall bundle request and report its head.

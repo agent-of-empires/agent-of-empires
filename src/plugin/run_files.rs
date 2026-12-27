@@ -278,6 +278,7 @@ mod tests {
             env_policy: None,
             run_files: read(&dir, &PluginManifest::from_toml_str(&toml).unwrap()).unwrap(),
             takeover_policy: None,
+            adapter_digests: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
         let entry = PluginConfig {
@@ -298,10 +299,10 @@ mod tests {
         let shown = reapprove_consent(id).unwrap();
         assert_eq!(shown.changed_files, ["bin/worker"]);
         edit("edited again");
-        assert!(approve_installed(id, &shown.fingerprint).is_err());
+        assert!(approve_installed(id, &shown.fingerprint, &shown.adapter_digests).is_err());
         assert!(!active());
         let shown = reapprove_consent(id).unwrap();
-        approve_installed(id, &shown.fingerprint).unwrap();
+        approve_installed(id, &shown.fingerprint, &shown.adapter_digests).unwrap();
         assert!(active());
         check_approved(id).unwrap();
     }

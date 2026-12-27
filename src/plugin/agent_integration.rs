@@ -18,6 +18,7 @@ use aoe_plugin_api::agent_integration::{
     AgentIntegrationSnapshot, AgentIntegrationStatus, IntegrationApprovalChoice,
 };
 
+use super::RwLockSafe;
 use crate::{hooks::dir_guard, session::Instance};
 
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -514,6 +515,22 @@ pub struct DeclaredAgent {
 }
 
 impl DeclaredAgent {
+    /// Whether `plugin` provides this agent and declares `session_id` for it.
+    pub(crate) fn owns_capture(&self, plugin: &str) -> bool {
+        self.plugin_id() == plugin && self.contribution().session_id.is_some()
+    }
+
+    /// Whether the declaration mints the conversation id itself on a fresh launch in this context.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        self.with_definition(|definition| {
+            definition
+                .session_support
+                .and_then(|support| support.capture)
+                .is_some_and(|capture| capture.preassigns_in(sandboxed))
+        })
+        .unwrap_or(false)
+    }
+
     pub fn contribution(&self) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
         &self.registry.all()[self.plugin_index]
             .manifest
@@ -574,6 +591,9 @@ impl DeclaredAgent {
         use_agent: impl FnOnce(&crate::agents::AgentDef) -> R,
     ) -> Option<R> {
         let entry = self.contribution();
+        if self.is_host_terminal_takeover() {
+            return crate::agents::native_definition(&entry.tool).map(use_agent);
+        }
         let data = super::agent_definition::DefinitionData::new(entry);
         let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
@@ -584,22 +604,12 @@ impl DeclaredAgent {
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
-        let fallback = fallback_agent(self.plugin_id(), entry);
+        let fallback = super::bundled_agents::definition(&entry.tool);
         if let Some(fallback) = fallback {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-            if claims_host_terminal(self.plugin_id(), entry) && definition.session_support.is_none()
-            {
-                definition.session_support =
-                    fallback
-                        .session_support
-                        .map(|support| crate::agents::SessionSupport {
-                            capture: None,
-                            ..support
-                        });
-            }
         } else {
             definition.native_store = None;
         }
@@ -623,6 +633,30 @@ impl DeclaredAgent {
         Some(use_agent(&definition))
     }
 
+    fn is_host_terminal_takeover(&self) -> bool {
+        claims_host_terminal(self.plugin_id(), self.contribution())
+    }
+
+    pub(crate) fn dispatch_with_host_terminal_grant<T>(
+        &self,
+        dispatch: impl FnOnce(bool) -> T,
+    ) -> T {
+        if !self.is_host_terminal_takeover() {
+            return dispatch(true);
+        }
+        let prepared = &self.registry.all()[self.plugin_index];
+        let current = super::REGISTRY.read_safe();
+        let approved = current.as_ref().is_some_and(|registry| {
+            registry.active().any(|plugin| {
+                plugin.id() == prepared.id() && plugin.manifest_hash == prepared.manifest_hash
+            })
+        });
+        // Both routes now run the same native command. Only ownership changes before spawn.
+        let result = dispatch(approved);
+        drop(current);
+        result
+    }
+
     pub fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
@@ -634,17 +668,6 @@ impl DeclaredAgent {
             .iter()
             .any(|c| c.as_str() == capability)
     }
-}
-
-fn fallback_agent(
-    plugin_id: &str,
-    entry: &AgentIntegrationContribution,
-) -> Option<&'static crate::agents::AgentDef<'static>> {
-    super::bundled_agents::definition(&entry.tool).or_else(|| {
-        claims_host_terminal(plugin_id, entry)
-            .then(|| crate::agents::get_agent(&entry.tool))
-            .flatten()
-    })
 }
 
 fn bundled_agent_for(
@@ -776,8 +799,7 @@ pub fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
 pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
     instance
         .declared_agent()
-        .filter(|agent| agent.plugin_id() == plugin)
-        .is_some_and(|agent| agent.contribution().session_id.is_some())
+        .is_some_and(|agent| agent.owns_capture(plugin))
 }
 
 /// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
@@ -910,11 +932,23 @@ pub fn declared_agent<'a>(
 
 fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -> bool {
     super::bundled_agents::host_terminal_provider(&entry.tool) == Some(plugin_id)
-        && entry.command.is_some()
+        && crate::agents::native_definition(&entry.tool)
+            .is_some_and(|agent| entry.command.as_deref() == Some(agent.binary))
         && entry
             .launch
             .as_ref()
-            .is_some_and(|launch| launch.capture.is_none())
+            .is_some_and(|launch| *launch == Default::default())
+        && !entry.replies
+        && entry.provider_versions.is_empty()
+        && entry.detection.is_none()
+        && entry.reply_fallback.is_none()
+        && entry.session_id.is_none()
+        && entry.hooks.is_none()
+        && entry.trust.is_none()
+        && entry.profile.is_none()
+        && entry.acp.is_none()
+        && entry.extension.is_none()
+        && entry.sandbox_mounts.is_empty()
         && entry.store.is_none()
 }
 
@@ -1022,14 +1056,20 @@ enum TakeoverEffect {
     HostTerminal,
 }
 
-pub(super) struct TakeoverPolicy<'a>(Option<Vec<(&'a str, TakeoverEffect)>>);
+pub(super) struct TakeoverPolicy<'a> {
+    effects: Option<Vec<(&'a str, TakeoverEffect)>>,
+    removed_host_terminal: Option<&'a str>,
+}
 
 impl<'a> TakeoverPolicy<'a> {
     pub(super) fn for_manifest(manifest: &'a aoe_plugin_api::PluginManifest) -> Self {
+        let mut policy = Self {
+            effects: None,
+            removed_host_terminal: None,
+        };
         if !manifest.id.is_reserved_namespace() {
-            return Self(None);
+            return policy;
         }
-        let mut effects = None;
         for entry in &manifest.agent_integrations {
             let terminal =
                 manifest.api_version >= 21 && entry.command.is_some() && entry.launch.is_some();
@@ -1037,9 +1077,19 @@ impl<'a> TakeoverPolicy<'a> {
                 continue;
             }
             // An empty policy records that none of the declarations took over.
-            let effects = effects.get_or_insert_with(Vec::new);
+            let effects = policy.effects.get_or_insert_with(Vec::new);
             if terminal && claims_host_terminal(manifest.id.as_str(), entry) {
                 effects.push((entry.tool.as_str(), TakeoverEffect::HostTerminal));
+            } else if terminal
+                && super::bundled_agents::host_terminal_provider(&entry.tool)
+                    == Some(manifest.id.as_str())
+                && entry
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.capture.is_none())
+                && entry.store.is_none()
+            {
+                policy.removed_host_terminal = Some(&entry.tool);
             }
             if !matches_bundled_store(entry) {
                 continue;
@@ -1057,23 +1107,38 @@ impl<'a> TakeoverPolicy<'a> {
                 effects.push((entry.tool.as_str(), TakeoverEffect::Acp));
             }
         }
-        Self(effects)
+        policy
     }
 
     pub(super) fn digest(self) -> Option<String> {
-        let mut effects = self.0?;
+        self.effects
+            .map(|mut effects| Self::digest_effects(&mut effects))
+    }
+
+    fn digest_effects(effects: &mut [(&str, TakeoverEffect)]) -> String {
         effects.sort_unstable();
         let bytes = serde_json::to_vec(&effects).expect("takeover policy serializes");
-        Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+        aoe_plugin_api::PluginManifest::hash_bytes(&bytes)
     }
 
     pub(super) fn covered_by(self, approved: Option<&str>) -> bool {
         if let Some(approved) = approved {
-            return self.digest().as_deref() == Some(approved);
+            return self.effects.is_some_and(|mut effects| {
+                if Self::digest_effects(&mut effects) == approved {
+                    return true;
+                }
+                let Some(tool) = self.removed_host_terminal else {
+                    return false;
+                };
+                // On an unchanged manifest, removing only the old launch effect cannot
+                // widen the grant or pause its other approved behavior.
+                effects.push((tool, TakeoverEffect::HostTerminal));
+                Self::digest_effects(&mut effects) == approved
+            });
         }
         // Before grants recorded this policy, Claude and OMP could take over,
         // but only Claude could replace sandbox mounts.
-        self.0.into_iter().flatten().all(|effect| {
+        self.effects.into_iter().flatten().all(|effect| {
             matches!(
                 effect,
                 ("claude", _)
@@ -1129,6 +1194,24 @@ pub(crate) fn inherited_env_policy(
         })
         .collect();
     inherited_env_digest(inherited)
+}
+
+/// Digest of each declared ACP adapter's install inputs, by ACP agent id.
+/// Only reads the files; the install validates the lock. An adapter whose inputs
+/// cannot be read is left out, so no grant covers it and it refuses to install.
+pub(crate) fn adapter_digests(
+    plugin_dir: &std::path::Path,
+    integrations: &[AgentIntegrationContribution],
+) -> std::collections::BTreeMap<String, String> {
+    use crate::acp::adapter_lock::{inputs_digest, read_inputs};
+    integrations
+        .iter()
+        .filter_map(|i| i.acp.as_ref())
+        .filter_map(|acp| {
+            let inputs = read_inputs(plugin_dir, &acp.adapter.as_ref()?.package_dir).ok()?;
+            Some((acp.id.clone(), inputs_digest(&inputs)))
+        })
+        .collect()
 }
 
 /// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
@@ -1248,11 +1331,16 @@ pub fn host_terminal_consent_line(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
 ) -> Option<String> {
-    claims_host_terminal(plugin_id, integration).then(|| {
-        format!(
-            "  Replaces bundled launch for {} in new host Terminal sessions and restarts of sessions it owns",
-            display_command(&integration.tool),
-        )
+    if super::bundled_agents::host_terminal_provider(&integration.tool) != Some(plugin_id)
+        || integration.launch.is_none()
+    {
+        return None;
+    }
+    let tool = display_command(&integration.tool);
+    Some(if claims_host_terminal(plugin_id, integration) {
+        format!("  Replaces bundled launch for {tool} in new host Terminal sessions and restarts of sessions it owns")
+    } else {
+        format!("  Does not replace bundled launch for {tool}: requires the native executable and launch-only metadata")
     })
 }
 
@@ -1362,25 +1450,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         }
         lines.extend(launch_env_line(launch));
         if let Some(argv) = &launch.managed_argv {
-            let argv_source = if claims_host_terminal(plugin_id, integration) {
-                fallback_agent(plugin_id, integration)
-            } else {
-                let grammar = super::bundled_agents::definition(&integration.tool)
-                    .and_then(|bundled| bundled.argv_grammar())
-                    .or_else(|| match launch.capture.as_ref()?.backend {
-                        aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                            Some(crate::agents::SessionCaptureBackend::Omp)
-                        }
-                        aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                            Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                        }
-                        _ => None,
-                    });
-                bundled_agent_for(grammar)
-            };
+            let grammar = super::bundled_agents::definition(&integration.tool)
+                .and_then(|bundled| bundled.argv_grammar())
+                .or_else(|| match launch.capture.as_ref()?.backend {
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                        Some(crate::agents::SessionCaptureBackend::Omp)
+                    }
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                    }
+                    _ => None,
+                });
             lines.extend(managed_argv_consent_lines(
                 argv,
-                &selector_floor(argv_source),
+                &selector_floor(bundled_agent_for(grammar)),
             ));
         }
         if let Some(resume) = &launch.resume {
@@ -1657,9 +1740,17 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
             display_command(&adapter.upstream_pin)
         ));
         lines.push(format!(
-            "    ACP adapter directory: {}",
+            "    ACP adapter directory: {}; its package.json and package-lock.json are part of this approval",
             display_command(&adapter.package_dir)
         ));
+        if let Some(cli) = &adapter.agent_cli {
+            lines.push(format!(
+                "    ACP agent CLI: {} ({}), passed to the adapter in {}",
+                display_command(&cli.binary),
+                display_command(cli.display_name.as_deref().unwrap_or(&acp.display_name)),
+                display_command(&cli.env)
+            ));
+        }
         if let Some(binary) = &adapter.binary {
             lines.push(format!(
                 "    ACP adapter binaries: {}; digests from {}",
@@ -2000,7 +2091,11 @@ pub(crate) fn owns_status(
         return false;
     }
     let registry = super::registry();
-    match provider(&registry, &instance.tool) {
+    let claim = provider(&registry, &instance.tool);
+    if !takeover_allows_provider(instance, claim.as_ref().ok().copied().flatten()) {
+        return false;
+    }
+    match claim {
         Ok(None) if alias == instance.tool => false,
         Ok(None) => match provider(&registry, alias) {
             Ok(None) => false,
@@ -2128,6 +2223,8 @@ fn configured_for(instance: &Instance, replies: bool) -> bool {
         // The registry decides whether any plugin can want this session, so the
         // configuration is only read once one does.
         && super::registry().active().any(|plugin| {
+            takeover_allows_provider(instance, Some(plugin))
+                &&
             plugin
                 .manifest
                 .capabilities
@@ -2149,6 +2246,9 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
     }
     let registry = super::registry();
     let plugin = provider(&registry, &instance.tool).ok()??;
+    if !takeover_allows_provider(instance, Some(plugin)) {
+        return None;
+    }
     read_snapshot(
         &instance.id,
         &instance.tool,
@@ -2166,7 +2266,7 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
 /// without an execution, such as a declared command it runs as a wrapper, mints
 /// an id into `sandbox_launch` and exports the same id as `AOE_SESSION_SOURCE`,
 /// so its reports bind to it rather than to the freshness bound alone.
-fn active_launch(instance: &Instance) -> Option<&str> {
+pub(crate) fn active_launch(instance: &Instance) -> Option<&str> {
     instance
         .active_execution
         .as_ref()
@@ -2216,8 +2316,22 @@ fn in_launch_gap(instance: &Instance) -> bool {
         .is_some_and(|started| started.elapsed().is_ok_and(|age| age < REPORT_MAX_AGE))
 }
 
-/// Whether the declaration that owns `tool` reads panes when it has no report,
-/// which is what `detection.mode = "native_or_pane"` asks for.
+fn takeover_allows_provider(instance: &Instance, provider: Option<&super::LoadedPlugin>) -> bool {
+    let Some(owner) = instance.launch_declaration.as_ref().filter(|owner| {
+        super::bundled_agents::host_terminal_provider(&instance.tool) == Some(owner.plugin.as_str())
+    }) else {
+        return true;
+    };
+    provider.is_some_and(|plugin| {
+        plugin.id() == owner.plugin
+            && plugin.manifest.agent_integrations.iter().any(|entry| {
+                entry.tool == instance.tool
+                    && entry.command.as_deref() == Some(owner.command.as_str())
+            })
+    })
+}
+
+/// Whether the declaration that owns `tool` reads panes when it has no report.
 fn declares_pane_fallback(plugin: &super::LoadedPlugin, tool: &str) -> bool {
     plugin.manifest.agent_integrations.iter().any(|entry| {
         entry.tool == tool
@@ -2238,6 +2352,9 @@ pub(crate) fn owned_status(
     }
     let registry = super::registry();
     let own_claim = provider(&registry, &instance.tool);
+    if !takeover_allows_provider(instance, own_claim.as_ref().ok().copied().flatten()) {
+        return None;
+    }
     let alias = crate::tmux::status_rules::detection_tool(
         &instance.source_profile,
         &instance.tool,
@@ -2427,15 +2544,17 @@ impl std::fmt::Display for ReportFailure {
 
 impl std::error::Error for ReportFailure {}
 
-/// Owner and liveness rules for a report.
+/// Owner, mode and size rules for a report or a durable reply.
 ///
 /// A sandboxed provider runs inside the container, where the writing uid is the
 /// container's (root in the AoE images), and on rootful Linux the host sees
 /// that uid unchanged. Only root can create a root-owned file, and root can
 /// already write any session's status, so this admits no writer that could not
-/// spoof one already. The report's pid is a container-namespace (or VM) pid, so
-/// the freshness bound is what proves it is live there.
-fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+/// spoof one already.
+fn check_file_shape(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
     let owner = meta.uid();
     if owner != nix::unistd::geteuid().as_raw() && !(sandboxed && owner == 0) {
         return Err(ReportFailure::rejected(
@@ -2455,11 +2574,29 @@ fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<
             "integration report exceeds size limit",
         ));
     }
+    Ok(())
+}
+
+/// Owner, mode, size and freshness rules for a report.
+///
+/// The report's pid is a container-namespace (or VM) pid, so the freshness
+/// bound is what proves it is live there.
+fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)?;
     let modified = meta.modified().map_err(ReportFailure::rejected)?;
     if !modified.elapsed().is_ok_and(|age| age <= REPORT_MAX_AGE) {
         return Err(ReportFailure::stale("integration report expired"));
     }
     Ok(())
+}
+
+/// Durable replies outlive the report window so recovery after a restart still
+/// finds them; only the owner, mode and size checks apply.
+fn check_reply_file(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)
 }
 
 /// One read of an integration report.
@@ -2727,6 +2864,20 @@ pub fn respond(
     expected: &AgentIntegrationSnapshot,
     response: AgentIntegrationResponse,
 ) -> Result<()> {
+    publish_reply(instance, expected, response)?;
+    wake_pane(instance, &expected.reply_keys)
+}
+
+/// Validate the current provider identity and publish its reply atomically.
+///
+/// The reply file is what settles the prompt, so a caller that holds the accepted
+/// decision records it between this and [`wake_pane`]: a wake that fails must not
+/// lose the decision the provider is about to read.
+pub fn publish_reply(
+    instance: &Instance,
+    expected: &AgentIntegrationSnapshot,
+    response: AgentIntegrationResponse,
+) -> Result<()> {
     ensure!(
         eligible(instance),
         "session does not support provider integration replies"
@@ -2734,6 +2885,10 @@ pub fn respond(
     let registry = super::registry();
     let plugin = provider(&registry, &instance.tool)?
         .context("provider integration is not enabled and approved")?;
+    ensure!(
+        takeover_allows_provider(instance, Some(plugin)),
+        "session does not support this provider integration"
+    );
     // The dialog may have opened while the plugin still owned this name. Only a
     // configuration that still leaves the name to the plugin may send keys.
     let own = custom_ownership(instance, &instance.tool);
@@ -2776,6 +2931,7 @@ pub fn respond(
         tmux.exists() && !tmux.is_pane_dead(),
         "target session is not live"
     );
+    let nonce = prompt_nonce(&current, prompt);
     let reply = AgentIntegrationReply {
         schema_version: 1,
         instance_id: &current.instance_id,
@@ -2783,6 +2939,7 @@ pub fn respond(
         writer_pid: current.writer_pid,
         revision: current.revision,
         prompt_id: prompt.id(),
+        nonce: &nonce,
         response_id: uuid::Uuid::new_v4().to_string(),
         response,
     };
@@ -2796,14 +2953,110 @@ pub fn respond(
         dir.as_fd(),
         &format!("integration-{}.reply.json", plugin.id()),
         &bytes,
-    )?;
-    let tokens: Vec<_> = current
-        .reply_keys
+    )
+}
+
+/// Send the keys a reply's provider declared into its pane.
+///
+/// [`publish_reply`] checks the target is live before it writes, so a caller that
+/// published a reply only has to say whether the pane was woken.
+pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
+    let tokens: Vec<_> = reply_keys
         .iter()
         .map(|name| crate::agents::KeyToken::Named(name))
         .collect();
-    tmux.send_key_tokens(&tokens)
+    crate::tmux::Session::new(&instance.id, &instance.title)?
+        .send_key_tokens(&tokens)
         .map_err(|error| ReplyNotWoken(error.to_string()).into())
+}
+
+/// The choice a durable reply file already carries for this exact prompt.
+///
+/// The reply is written before the broker records the decision, so reading it
+/// recovers the accepted choice when that record was lost across a restart.
+pub fn published_reply_choice(
+    instance: &Instance,
+    snapshot: &AgentIntegrationSnapshot,
+    prompt: &AgentIntegrationPrompt,
+) -> Option<IntegrationApprovalChoice> {
+    if !eligible(instance) || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    let registry = super::registry();
+    let plugin = provider(&registry, &instance.tool).ok()??;
+    let dir = dir_guard::open_instance_dir_read_only(&instance.id).ok()??;
+    let leaf = format!("integration-{}.reply.json", plugin.id());
+    let (meta, bytes) =
+        dir_guard::read_file_with_metadata_at(dir.as_fd(), &leaf, MAX_REPORT_BYTES + 1).ok()??;
+    if bytes.len() > MAX_REPORT_BYTES {
+        return None;
+    }
+    check_reply_file(&meta, instance.is_sandboxed()).ok()?;
+    let reply: StoredReply = serde_json::from_slice(&bytes).ok()?;
+    if reply.schema_version != 1
+        || reply.response_id.is_empty()
+        || reply.instance_id != snapshot.instance_id
+        || reply.provider_session_id != snapshot.provider_session_id
+        || reply.writer_pid != snapshot.writer_pid
+        || reply.revision != snapshot.revision
+        || reply.prompt_id != prompt.id()
+        || reply.nonce.is_empty()
+        || reply.nonce != prompt_nonce(snapshot, prompt)
+    {
+        return None;
+    }
+    validate_response(prompt, &reply.response).ok()?;
+    match reply.response {
+        AgentIntegrationResponse::Approval { choice } => Some(choice),
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReply {
+    schema_version: u32,
+    instance_id: String,
+    provider_session_id: String,
+    writer_pid: u32,
+    revision: u64,
+    prompt_id: String,
+    #[serde(default)]
+    nonce: String,
+    response_id: String,
+    response: AgentIntegrationResponse,
+}
+
+/// Prefix of the nonce a pane prompt is published and answered under.
+pub const PANE_NONCE_PREFIX: &str = "pane-";
+
+/// The nonce a pane prompt is published and answered under.
+///
+/// It is derived from every field `same_prompt` compares, so one answer names one
+/// exact prompt however many Clients saw it, and an answer from a replaced launch,
+/// a changed provider or a changed approval is refused rather than written blind.
+/// Both the Daemon and a Client that read the snapshot compute the same value, so
+/// no nonce is stored between publishing and answering, and a prompt id needs no
+/// URL escaping.
+pub fn prompt_nonce(
+    snapshot: &AgentIntegrationSnapshot,
+    prompt: &AgentIntegrationPrompt,
+) -> String {
+    let identity = serde_json::json!([
+        snapshot.instance_id,
+        snapshot.launch_id,
+        snapshot.provider_version,
+        snapshot.provider_session_id,
+        snapshot.writer_pid,
+        snapshot.revision,
+        prompt,
+        snapshot.reply_keys,
+    ]);
+    let identity = serde_json::to_vec(&identity).unwrap_or_default();
+    let digest = aoe_plugin_api::PluginManifest::hash_bytes(&identity);
+    let digest = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    format!("{PANE_NONCE_PREFIX}{}", &digest[..32])
 }
 
 #[cfg(test)]
@@ -3285,6 +3538,29 @@ deny = [{ kind = "literal", value = "n" }]
             .contains("size limit"));
     }
 
+    #[test]
+    fn check_reply_file_ignores_age_and_keeps_shape_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reply.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false).is_ok());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("mode 0600"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn check_file_rejects_a_report_owned_by_another_user_when_root() {
@@ -3566,6 +3842,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3615,6 +3892,7 @@ oneshot_flag = "-p"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3703,6 +3981,7 @@ oneshot_flag = "-p"
                             env_policy: None,
                             run_files: Default::default(),
                             takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3877,6 +4156,7 @@ mode = "native_only"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4698,6 +4978,10 @@ api_version = 36
         assert_eq!(reply["prompt_id"], "approval");
         assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "allow");
+        assert_eq!(
+            reply["nonce"],
+            prompt_nonce(&current, current.prompt.as_ref().unwrap())
+        );
 
         let mut pane = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4730,6 +5014,90 @@ api_version = 36
         assert!(error.is::<ReplyNotWoken>(), "{error:#}");
         assert!(reply_path.exists());
         drop(registry);
+    }
+
+    #[test]
+    fn a_prompt_nonce_names_one_prompt_and_is_url_safe() {
+        let snapshot = AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: "s-1".into(),
+            provider_version: "1.0.0".into(),
+            provider_session_id: "p-1".into(),
+            writer_pid: 42,
+            launch_id: None,
+            revision: 3,
+            status: AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: None,
+        };
+        let prompt =
+            |id: &str| aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+                id: id.into(),
+                title: "Run?".into(),
+                allow_always: false,
+            };
+        // A provider writes the prompt id, so it may hold anything: the nonce
+        // puts it in a URL path, so it must be stable and path-safe.
+        let nonce = prompt_nonce(&snapshot, &prompt("a/b c\u{1b}"));
+        assert!(nonce.starts_with(PANE_NONCE_PREFIX));
+        assert!(nonce.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        assert_eq!(nonce, prompt_nonce(&snapshot, &prompt("a/b c\u{1b}")));
+        assert_ne!(nonce, prompt_nonce(&snapshot, &prompt("other")));
+        let mut later = snapshot.clone();
+        later.revision += 1;
+        assert_ne!(
+            nonce,
+            prompt_nonce(&later, &prompt("a/b c\u{1b}")),
+            "a new revision is a new prompt"
+        );
+        let mut other_keys = snapshot.clone();
+        other_keys.reply_keys = vec!["F11".into()];
+        assert_ne!(
+            nonce,
+            prompt_nonce(&other_keys, &prompt("a/b c\u{1b}")),
+            "the wake keys are part of what an answer names"
+        );
+        // The rest of what `same_prompt` compares, so an answer cannot outlive a
+        // provider upgrade, a replacement launch or a changed approval.
+        let cases = [
+            ({
+                let mut other = snapshot.clone();
+                other.provider_version = "1.0.1".into();
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.launch_id = Some("launch-2".into());
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.provider_session_id = "p-2".into();
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.writer_pid += 1;
+                other
+            }),
+        ];
+        for other in cases {
+            assert_ne!(
+                nonce,
+                prompt_nonce(&other, &prompt("a/b c\u{1b}")),
+                "{other:?}"
+            );
+        }
+        let retitled = aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+            id: "a/b c\u{1b}".into(),
+            title: "Run something else?".into(),
+            allow_always: false,
+        };
+        assert_ne!(
+            nonce,
+            prompt_nonce(&snapshot, &retitled),
+            "the approval the user saw is part of what an answer names"
+        );
     }
 
     use aoe_plugin_api::agent_integration::{
@@ -4960,6 +5328,7 @@ api_version = 36
                     upstream_pin: "2.1.0".into(),
                     package_dir: "adapter".into(),
                     binary: None,
+                    agent_cli: None,
                 }),
                 adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
                 env: AcpEnv {

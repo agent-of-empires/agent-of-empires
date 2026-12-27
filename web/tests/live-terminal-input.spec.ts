@@ -222,7 +222,7 @@ async function setupLink(
     );
   const handle = await mockTerminalApis(page);
   await page.goto("/");
-  await seedSettings(page, { mobileFontSize: 14, desktopFontSize: 14 });
+  await seedSettings(page, { mobileFontSize: 14, desktopFontSize: 14, autoOpenKeyboard: false });
   await page.reload();
   if (mobile) await openMobileSidebar(page);
   await clickSidebarSession(page, "pinch-test");
@@ -370,7 +370,7 @@ test.describe("Live terminal image drop (desktop)", () => {
       return dt;
     });
     for (const type of ["dragenter", "dragover", "drop"]) await scroller(page).dispatchEvent(type, { dataTransfer });
-    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==" }]);
+    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==", surface: "agent" }]);
     return handle;
   }
 

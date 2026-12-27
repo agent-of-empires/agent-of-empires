@@ -8,7 +8,7 @@ import { ToastProvider } from "../components/Toasts";
 import { getSettingsSchema, resetSettingsSchemaCache } from "../lib/api";
 import { noteDaemonChanged } from "../lib/connectionState";
 import { addError } from "../lib/errorLog";
-import { TOKEN_EXPIRED_EVENT } from "../lib/fetchInterceptor";
+import { TOKEN_EXPIRED_EVENT, installFetchErrorToasts } from "../lib/fetchInterceptor";
 
 afterEach(() => {
   cleanup();
@@ -127,6 +127,34 @@ it("a Daemon change during the first /api/about read asks again, and the old ans
   await answer(held, "Beta");
   fireEvent.click((await screen.findAllByRole("button", { name: /^New session/i }))[0]!);
   expect(await screen.findByText("Server default (Beta)")).toBeTruthy();
+});
+
+it("a refused read from before App mounted asks for the login, and one from before the sign-in does not", async () => {
+  const held: ((res: Response) => void)[] = [];
+  const refuse = () =>
+    act(async () => held.shift()!(new Response(JSON.stringify({ error: "login_required" }), { status: 401 })));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0]!;
+      if (path === "/api/projects/early") return new Promise<Response>((resolve) => void held.push(resolve));
+      return Promise.resolve(path === "/api/login" ? ok({}) : bootResponse(path));
+    }),
+  );
+  vi.stubGlobal("__aoeFetchPatched", false);
+  installFetchErrorToasts();
+  void window.fetch("/api/projects/early");
+  renderApp();
+  await screen.findAllByRole("button", { name: /^New session/i });
+  await refuse();
+  const passphrase = await screen.findByPlaceholderText(/passphrase/i);
+
+  void window.fetch("/api/projects/early");
+  fireEvent.change(passphrase, { target: { value: "secret" } });
+  fireEvent.submit(passphrase);
+  await screen.findAllByRole("button", { name: /^New session/i });
+  await refuse();
+  expect(screen.queryByPlaceholderText(/passphrase/i)).toBeNull();
 });
 
 it("a new token opens the dashboard without the errors from before it", async () => {

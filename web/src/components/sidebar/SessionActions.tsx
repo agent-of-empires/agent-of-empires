@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { SessionResponse, Workspace } from "../../lib/types";
 import {
@@ -9,7 +9,9 @@ import {
   updateSessionGroup,
   removeSessionLink,
   saveSessionMcpAccess,
+  fetchSessionSurfaces,
   type SessionMutation,
+  type SessionSurfaces,
 } from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
@@ -33,6 +35,15 @@ import { SwitchToolDialog } from "./SwitchToolDialog";
 import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
+import { useSurfacePreference } from "../../hooks/useSessionSurfaces";
+import {
+  hasStructuredSurface,
+  resolveSurface,
+  sessionRuntime,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
+  type Surface,
+} from "../../lib/sessionSurface";
 
 type Modal = "snooze" | "workdir" | "group" | "mcpAccess" | null;
 
@@ -43,7 +54,7 @@ export interface SessionActionHandlers {
   onDelete?: (sessionIds: string[]) => void;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   /** Opens the wizard prefilled from this row's project, like the group header's "+". */
   onCreateSession?: (repoPath: string) => void;
   onPinToggle: (ws: Workspace, pinned: boolean) => void;
@@ -93,13 +104,106 @@ export function SessionActionsMenu({
   const [mcpSession, setMcpSession] = useState<SessionResponse | null>(null);
   const owner = useSessionActions();
   const unreadEnabled = useUnreadIndicatorEnabled();
+  const [surfacePreference] = useSurfacePreference();
+  // A missing entry is still pending, and `null` is a failed or mismatched read, which leaves the
+  // runtime-conversion offer in charge as it was before this menu read surfaces.
+  const [menuSurfaceCache, setMenuSurfaceCache] = useState<{
+    key: string;
+    documents: ReadonlyMap<string, SessionSurfaces | null>;
+  }>({ key: "", documents: new Map() });
+  // A pane can feed cards from a plugin without being in the ACP registry, so this read, not
+  // `acp_capable`, is what tells a local switch from a conversion.
+  const menuPaneRows = menu
+    ? workspace.sessions.filter(
+        (session) =>
+          sessionRuntime(session) === "terminal" &&
+          !session.trashed_at &&
+          !session.archived_at &&
+          !session.structured_view_off,
+      )
+    : [];
+  // Read the rows a cards default could mislabel, plus the panes `acp_capable` reports nothing for.
+  const menuSurfaceKey = menu ? menuPaneRows.map((session) => session.id).join("\u0000") : "";
+  if (menuSurfaceCache.key !== menuSurfaceKey) {
+    setMenuSurfaceCache({ key: menuSurfaceKey, documents: new Map() });
+  }
+  useEffect(() => {
+    if (menuSurfaceKey.length === 0) return;
+    const controller = new AbortController();
+    const timeoutSignal = AbortSignal.timeout(5_000);
+    // AbortSignal.any is unavailable on Safari < 17.4; fall back to a manual combination.
+    const signal =
+      typeof AbortSignal.any === "function"
+        ? AbortSignal.any([controller.signal, timeoutSignal])
+        : (() => {
+            const combined = new AbortController();
+            const abort = () => combined.abort();
+            if (controller.signal.aborted || timeoutSignal.aborted) combined.abort();
+            controller.signal.addEventListener("abort", abort, { once: true });
+            timeoutSignal.addEventListener("abort", abort, { once: true });
+            return combined.signal;
+          })();
+    let active = true;
+    for (const id of menuSurfaceKey.split("\u0000")) {
+      void fetchSessionSurfaces(id, signal).then((document) => {
+        if (!active) return;
+        setMenuSurfaceCache((previous) => {
+          const base = previous.key === menuSurfaceKey ? previous.documents : new Map();
+          return {
+            key: menuSurfaceKey,
+            documents: new Map(base).set(id, document?.runtime === "pane" ? document : null),
+          };
+        });
+      });
+    }
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [menuSurfaceKey]);
+  /** Whether this row's document has answered, and the document when the row's runtime matches it. */
+  const menuDocument = (session: SessionResponse): { known: boolean; document: SessionSurfaces | null } => {
+    if (menuSurfaceCache.key !== menuSurfaceKey || !menuSurfaceCache.documents.has(session.id)) {
+      return { known: false, document: null };
+    }
+    const runtime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+    const document = menuSurfaceCache.documents.get(session.id) ?? null;
+    return { known: true, document: document?.runtime === runtime ? document : null };
+  };
+  const offerFor = (session: SessionResponse): Surface => {
+    const resolved = resolveSurface(menuDocument(session).document, surfacePreference, sessionRuntime(session));
+    return switchOffer(resolved);
+  };
+  const deviceLocalFor = (session: SessionResponse): boolean | undefined => {
+    const { known, document } = menuDocument(session);
+    // An unknown menu document carries no advertised expectation, so a later click-time read
+    // cannot be declared stale against it.
+    if (!known) return undefined;
+    return surfaceSwitchIsDeviceLocal(session, document, offerFor(session));
+  };
+  const switchViewTargets = [
+    ...model.actionTargets.switchView.filter((session) => {
+      if (sessionRuntime(session) !== "terminal") return true;
+      // A pending read cannot tell a pane that serves structured view from one that serves none, so the
+      // item waits for it; a failed read keeps the runtime-conversion offer this menu had before.
+      return menuDocument(session).known;
+    }),
+    // A pane whose plugin feeds its transcript serves cards without ACP, so the row gets the
+    // local switch even though `acp_capable` keeps it out of `actionTargets`.
+    ...menuPaneRows.filter((session) => {
+      if (model.actionTargets.switchView.some((t) => t.id === session.id)) return false;
+      const { document } = menuDocument(session);
+      return document !== null && hasStructuredSurface(document);
+    }),
+  ];
   // An installed dashboard on a phone cannot open a second window.
   const canOpenWindows = !useIsCoarsePointer();
   const { label } = model;
+  const modelWithSwitchTargets = { ...model, actionTargets: { ...model.actionTargets, switchView: switchViewTargets } };
   const rowActions = buildRowActions(
     workspace,
     handlers,
-    model,
+    modelWithSwitchTargets,
     closeMenu,
     setModal,
     setRecreating,
@@ -108,6 +212,8 @@ export function SessionActionsMenu({
     () => {
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
+    offerFor,
+    deviceLocalFor,
   );
   // These list the Session in another section, which unmounts this row.
   const moving =
@@ -182,10 +288,12 @@ export function SessionActionsMenu({
             <BulkTriageMenuItems buckets={menu.scope.buckets} api={bulkApi} onDone={moving(closeMenu, "sunk")} />
           ) : (
             <SingleRowMenuItems
-              model={model}
+              model={modelWithSwitchTargets}
               readOnly={readOnly}
               unreadEnabled={unreadEnabled}
               actions={actions}
+              offerFor={offerFor}
+              deviceLocalFor={deviceLocalFor}
               extraItems={extraItems}
               onClose={closeMenu}
               menuRef={menuRef}
@@ -256,6 +364,8 @@ function buildRowActions(
   setSwitchingTool: (session: SessionResponse) => void,
   setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
+  offerFor: (session: SessionResponse) => Surface,
+  deviceLocalFor: (session: SessionResponse) => boolean | undefined,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
     closeMenu();
@@ -280,7 +390,9 @@ function buildRowActions(
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
     editMcpAccess: after(() => setModal("mcpAccess")),
-    switchView: afterTarget("switchView", (s) => props.onSwitchView?.(s.id, s.view !== "structured")),
+    switchView: afterTarget("switchView", (s) => {
+      void props.onSwitchView?.(s.id, offerFor(s) === "structured", deviceLocalFor(s));
+    }),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
       if (s.view !== "structured") return setSwitchingTool(s);

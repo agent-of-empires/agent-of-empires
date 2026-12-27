@@ -15,6 +15,36 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
+#[cfg(test)]
+pub(crate) fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
+    let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        r#"
+id = "acme.blocked"
+name = "Blocked"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+    )
+    .unwrap();
+    crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+        manifest,
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    }])
+}
+
 /// Excludes environment changes; drop owned roots before this guard.
 pub struct RuntimeEnvGuard {
     previous: Option<OsString>,
@@ -273,6 +303,8 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         cityhall_mode: false,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
@@ -310,6 +342,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         access_requests: Default::default(),
         plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -353,6 +386,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         mcp_callback_base: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled: false,
         web_config: crate::session::config::WebConfig::default(),
         mcp_config: crate::session::config::McpConfig::default(),
