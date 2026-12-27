@@ -7,6 +7,8 @@ export const PLUGIN_UPDATES_CHANGED = "aoe-plugin-updates-changed";
 
 const POLL_MINUTES = 60;
 
+const dismissalKey = (u: PluginUpdateNotice) => `${u.source} ${u.id}@${u.version}`;
+
 /** The plugin updates the Daemon says to announce, or `null` when nothing should show. */
 export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismiss: () => void } | null {
   const [updates, setUpdates] = useState<PluginUpdateNotice[]>([]);
@@ -22,7 +24,7 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
       const seq = ++latest.current;
       const res = await fetchCachedPluginUpdates();
       if (cancelled || seq !== latest.current || !res) return;
-      setUpdates(res.pending.filter((u) => !dismissed.current.has(`${u.id}@${u.version}`)));
+      setUpdates(res.pending.filter((u) => !dismissed.current.has(dismissalKey(u))));
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") void read();
@@ -42,7 +44,7 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
 
   const dismiss = useCallback(() => {
     latest.current += 1;
-    for (const u of updates) dismissed.current.add(`${u.id}@${u.version}`);
+    for (const u of updates) dismissed.current.add(dismissalKey(u));
     void dismissPluginUpdateNotice(updates);
     setUpdates([]);
   }, [updates]);

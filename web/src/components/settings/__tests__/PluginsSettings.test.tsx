@@ -442,6 +442,24 @@ describe("updates", () => {
     expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
   });
 
+  it("a failed check keeps the shared badge and says it failed", async () => {
+    const base = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234" };
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: [{ ...base, available: "def5678", needs_update: true, error: null }],
+      pending: [],
+      checked_at: new Date().toISOString(),
+    });
+    api.fetchPluginUpdates.mockResolvedValue({
+      kind: "ok",
+      saved: true,
+      updates: [{ ...base, available: null, needs_update: false, error: "offline" }],
+    });
+    renderWith();
+    await click("plugins-check-updates");
+    expect(await screen.findByText("Update check failed: offline")).toBeTruthy();
+    expect(screen.getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
+  });
+
   it("a safe update reviews a truncated changelog before applying", async () => {
     await openReview(
       safePreview(

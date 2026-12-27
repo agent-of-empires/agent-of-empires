@@ -231,13 +231,20 @@ fn announce(
         .filter(|s| !matches!(PluginSource::parse(&s.source), Ok(PluginSource::Local(_))))
         .filter_map(|s| {
             let version = s.available?;
-            (dismissed.get(&s.id) != Some(&version)).then_some(PendingUpdate {
-                id: s.id,
-                source: s.source,
-                version,
-            })
+            (dismissed.get(&s.id) != Some(&dismissal(&s.source, &version))).then_some(
+                PendingUpdate {
+                    id: s.id,
+                    source: s.source,
+                    version,
+                },
+            )
         })
         .collect()
+}
+
+/// The stored form of a dismissal: the same version from another source is news.
+fn dismissal(source: &str, version: &str) -> String {
+    format!("{source} {version}")
 }
 
 /// What a notice calls a fetched candidate: the commit for a ref-tracked
@@ -264,9 +271,10 @@ pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
                 .any(|t| t.id == u.id && t.source == u.source)
         });
         for update in current {
-            state
-                .dismissed_plugin_updates
-                .insert(update.id.clone(), update.version.clone());
+            state.dismissed_plugin_updates.insert(
+                update.id.clone(),
+                dismissal(&update.source, &update.version),
+            );
         }
     })
 }
@@ -634,8 +642,8 @@ mod tests {
             status("local", "/tmp/plugin", Some("modified")),
         ];
         let dismissed = BTreeMap::from([
-            ("dismissed".to_string(), "1.1.0".to_string()),
-            ("newer".to_string(), "1.1.0".to_string()),
+            ("dismissed".to_string(), dismissal("gh:o/a", "1.1.0")),
+            ("newer".to_string(), dismissal("gh:o/b", "1.1.0")),
         ]);
         let pending = announce(statuses, &dismissed);
         assert_eq!(

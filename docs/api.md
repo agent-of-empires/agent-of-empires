@@ -533,7 +533,8 @@ None of these install anything. All four return 403 in `cityhall_mode`.
   is empty when update checks are off.
 - `POST /api/plugins/updates/dismiss` takes `{"updates": [{"id", "source",
   "version"}]}` from `pending`. An entry whose `source` is no longer the
-  installed one is ignored. Refused on a read-only Daemon.
+  installed one is ignored. A dismissal covers that `id`, `source` and
+  `version` only. Refused on a read-only Daemon.
 - `POST /api/plugins/{id}/update/dismiss` declines a previewed update with
   `{"fingerprint", "version", "source"}`, the last two from the consent's
   `notice_version` and `notice_source`. It needs the same access as apply.

@@ -142,7 +142,11 @@ export function usePluginUpdates(
         // Another tab's later check may already be in the shared cache.
         const shared = res.saved ? await fetchCachedPluginUpdates() : null;
         const byId = new Map(shared?.updates.map((u) => [u.id, u]));
-        const merged = res.updates.map((u) => byId.get(u.id) ?? u);
+        // A failed attempt keeps the shared badge and still says it failed.
+        const merged = res.updates.map((u) => {
+          const known = byId.get(u.id);
+          return known && u.error ? { ...known, error: u.error } : (known ?? u);
+        });
         checkedHere.current = installedKeyOf(plugins);
         setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
         announceChange();

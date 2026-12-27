@@ -643,6 +643,11 @@ pub fn recover_stale_publication() -> Result<()> {
     publication::recover(&app)
 }
 
+/// The plugin operation lock is held elsewhere.
+#[derive(Debug, thiserror::Error)]
+#[error("AoE is checking or changing plugins right now. Nothing was changed. Try again in a few minutes.")]
+pub struct OperationBusy;
+
 pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     let root = crate::session::get_app_dir()?;
     #[cfg(any(test, debug_assertions))]
@@ -657,7 +662,7 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
         if std::fs::symlink_metadata(root.join(RECOVERY_MARKER)).is_ok() {
             return Err(RecoveryPending("plugin recovery is required".into()).into());
         }
-        bail!("AoE is checking or changing plugins right now. Nothing was changed. Try again in a few minutes.");
+        return Err(OperationBusy.into());
     };
     let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
     publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;

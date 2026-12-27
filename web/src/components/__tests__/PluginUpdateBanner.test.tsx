@@ -18,8 +18,8 @@ function Banner() {
 
 it("names the pending updates and dismisses exactly those", async () => {
   const pending = [
-    { id: "a", version: "2" },
-    { id: "b", version: "3" },
+    { id: "a", source: "gh:o/a", version: "2" },
+    { id: "b", source: "gh:o/b", version: "3" },
   ];
   api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [], pending, checked_at: null });
   api.dismissPluginUpdateNotice.mockResolvedValue(true);
@@ -32,4 +32,13 @@ it("names the pending updates and dismisses exactly those", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Dismiss plugin update notice" }));
   await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
   expect(api.dismissPluginUpdateNotice).toHaveBeenCalledWith(pending);
+
+  // The same id and version from another source is a new notice.
+  api.fetchCachedPluginUpdates.mockResolvedValue({
+    updates: [],
+    pending: [{ id: "a", source: "gh:fork/a", version: "2" }],
+    checked_at: null,
+  });
+  window.dispatchEvent(new Event("aoe-plugin-updates-changed"));
+  await screen.findByRole("status", { name: "Plugin updates available: a" });
 });
