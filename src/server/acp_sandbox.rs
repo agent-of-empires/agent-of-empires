@@ -7,6 +7,19 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// Sessions with a launch that gave its guards up for a hook. It may hold no worker lease
+/// then, and still ends if the lifecycle generation moves.
+static IN_HOOK: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<()>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn launch_is_in_hook(id: &str) -> bool {
+    let marks = IN_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    marks.get(id).is_some_and(|mark| mark.strong_count() > 0)
+}
+
 pub(crate) struct LaunchExclusion {
     state: Arc<crate::server::AppState>,
     namespace: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
@@ -15,6 +28,8 @@ pub(crate) struct LaunchExclusion {
     /// Set while the guards are given up for a hook run: whether the launch held the
     /// submission guard, which [`Self::reacquire`] takes back.
     released: Option<bool>,
+    /// Held until the guards are back, see [`launch_is_in_hook`].
+    in_hook: Option<Arc<()>>,
     /// The session's worker owner when the guards were given up.
     owner: Option<(
         Option<crate::acp::runner_lifecycle::Lease>,
@@ -56,6 +71,7 @@ impl LaunchExclusion {
             instance: Some(instance),
             submission,
             released: None,
+            in_hook: None,
             owner: None,
             cancelled: CancellationToken::new(),
             lease: None,
@@ -101,6 +117,16 @@ impl LaunchExclusion {
     fn release_for_hook(&mut self, id: &str) {
         let submission = self.submission.is_some();
         self.released.get_or_insert(submission);
+        {
+            let mut marks = IN_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            marks.retain(|_, mark| mark.strong_count() > 0);
+            let mark = marks.get(id).and_then(|mark| mark.upgrade());
+            let mark = mark.unwrap_or_default();
+            marks.insert(id.to_owned(), Arc::downgrade(&mark));
+            self.in_hook = Some(mark);
+        }
         let owner = self.state.acp_supervisor.worker_owner(id);
         self.owner.get_or_insert(owner);
         self.instance.take();
@@ -2003,9 +2029,14 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_container_terminal_leaves_another_workers_container() {
-        // (the worker is Running, else Starting; the container was built for another tool)
-        for (running, rebuild) in [(true, true), (false, true), (false, false)] {
-            let case = format!("running={running} rebuild={rebuild}");
+        // (the agent; the container was built for another tool)
+        for (agent, rebuild) in [
+            ("running", true),
+            ("starting", true),
+            ("starting", false),
+            ("in its hook", false),
+        ] {
+            let case = format!("{agent} rebuild={rebuild}");
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -2024,21 +2055,30 @@ mod tests {
             std::fs::write(old.join("layer"), "").unwrap();
             let (state, store) = native(&instance).await;
             let supervisor = &state.acp_supervisor;
-            let _starting = if running {
-                supervisor.test_insert_worker(&instance.id).await;
-                None
-            } else {
-                Some(
-                    supervisor
-                        .reserve_spawn(
-                            &instance.id,
-                            crate::acp::supervisor::ResumeKind::SpawnFirst,
-                            crate::process::worker_registry::ResumeAuthority::Explicit,
-                        )
-                        .await
-                        .unwrap(),
-                )
-            };
+            let (mut lease, mut in_hook) = (None, None);
+            match agent {
+                "running" => {
+                    supervisor.test_insert_worker(&instance.id).await;
+                }
+                "starting" => {
+                    let kind = crate::acp::supervisor::ResumeKind::SpawnFirst;
+                    let by = crate::process::worker_registry::ResumeAuthority::Explicit;
+                    lease = Some(
+                        supervisor
+                            .reserve_spawn(&instance.id, kind, by)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                _ => {
+                    let mut exclusion =
+                        LaunchExclusion::acquire(state.clone(), &instance.id, false)
+                            .await
+                            .unwrap();
+                    exclusion.release_for_hook(&instance.id);
+                    in_hook = Some(exclusion);
+                }
+            }
             let generation = || store.storage().load().unwrap()[0].lifecycle_generation;
             let admitted = generation();
 
@@ -2052,7 +2092,8 @@ mod tests {
             )
             .await
             .expect_err("the terminal is refused");
-            let refused = if running {
+            drop((lease, in_hook));
+            let refused = if agent == "running" {
                 error.is::<crate::session::ContainerHeldByWorker>()
             } else {
                 error.is::<crate::session::AgentStillStarting>()

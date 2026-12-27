@@ -908,7 +908,8 @@ pub(crate) async fn ensure_native_container_terminal(
         let hold = |instance: &mut crate::session::Instance| {
             use crate::acp::runner_lifecycle::WorkerPhase;
             let phase = worker_state.acp_supervisor.worker_owner(&worker_id).1;
-            instance.agent_starting = phase == WorkerPhase::Resuming;
+            instance.agent_starting = phase == WorkerPhase::Resuming
+                || crate::server::acp_sandbox::launch_is_in_hook(&worker_id);
             instance.keep_container = instance.agent_starting || phase == WorkerPhase::Running;
         };
         hold(&mut instance);
