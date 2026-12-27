@@ -908,19 +908,18 @@ impl Shared {
         now_ms: i64,
     ) -> bool {
         // Clamped: with no runner to overwrite it, the stamp is the agent's text.
-        let now = now_ms / 1000;
-        let received_at = received_at.map_or(now, |at| at.min(now));
+        let received_ms = received_at.map_or(now_ms, |at| at.saturating_mul(1000).min(now_ms));
         let window = report.window.clone().unwrap_or_default();
         let mut unowned = self
             .unowned_windows
             .lock()
             .expect("unowned windows mutex poisoned");
         let retained =
-            record_primitive_rate_limit(&self.rate_limit_rejections, report, received_at);
+            record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
         let open = self.between_prompt.is_active()
             || (self.prompt_in_flight.load(Ordering::Acquire) && !self.terminal_claim.claimed());
         if retained && report.resets_at.is_none() && !open {
-            unowned.insert(window, now_ms + UNOWNED_WINDOW_MS);
+            unowned.insert(window, received_ms.saturating_add(UNOWNED_WINDOW_MS));
         } else {
             unowned.remove(&window);
         }
@@ -1298,13 +1297,14 @@ mod tests {
     async fn an_undated_window_waits_only_briefly_for_a_turn() {
         let report: crate::acp::aoe_meta::RateLimit =
             serde_json::from_value(serde_json::json!({"status": "rejected"})).unwrap();
-        for (open, turn_at, parks) in [
-            (false, UNOWNED_WINDOW_MS, true),
-            (false, UNOWNED_WINDOW_MS + 1, false),
-            (true, 86_400_000, true),
+        for (open, stamp, seen_at, turn_at, parks) in [
+            (false, None, 0, UNOWNED_WINDOW_MS, true),
+            (false, None, 0, UNOWNED_WINDOW_MS + 1, false),
+            (false, Some(0), 120_000, 130_000, false),
+            (true, None, 0, 86_400_000, true),
         ] {
             let (shared, _event_rx) = echo_shared(open);
-            shared.record_window(&report, None, 0);
+            shared.record_window(&report, stamp, seen_at);
             shared.claim_unowned_windows(turn_at);
             let ok = Ok(PromptResponse::new(StopReason::EndTurn));
             let got = shared.completion_rate_limit(&ok, false);
