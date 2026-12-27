@@ -3128,6 +3128,7 @@ mod tests {
             (away, None, "observed", Some(true), false, ".claude"),
             // Nothing is copied or repointed without an attested destination or a single source.
             (away, None, "unattested", Some(false), true, "elsewhere"),
+            (away, None, "unattested required", None, true, "elsewhere refused"),
             (away, None, "two stores", Some(false), true, "binding"),
             // The planned root comes from the outgoing environment, which nothing attests.
             (Some("outgoing"), None, "new profile, outgoing dir", Some(true), true, "incoming-account"),
