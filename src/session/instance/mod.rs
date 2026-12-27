@@ -1262,6 +1262,10 @@ pub struct Instance {
     /// while `fork_pending` is set. Any other id makes it stale. Additive: no migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_origin: Option<crate::session::AcpOrigin>,
+    /// The ACP conversation a structured fork made. While the row resumes it, a
+    /// failed load is an error, never a new empty conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_fork_child: Option<String>,
 
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when

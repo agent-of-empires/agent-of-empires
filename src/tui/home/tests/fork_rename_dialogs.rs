@@ -129,7 +129,7 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
     let parent_profile = inst.effective_profile();
     let id = inst.id.clone();
     env.view.add_instance(inst);
-    env.view.selected_session = Some(id);
+    env.view.selected_session = Some(id.clone());
 
     env.view.open_fork_from_selection();
 
@@ -143,6 +143,7 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
         Some(crate::session::ForkSeed::Structured {
             parent_acp_session_id: "acp-parent-custom".into(),
             origin: None,
+            source_id: Some(id),
         })
     );
     assert!(

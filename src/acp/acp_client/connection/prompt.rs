@@ -444,7 +444,8 @@ impl Session {
         // A dropped session only recovers through a respawn. A resumed id
         // also resets context so the respawn opens a fresh session (#3560).
         let dropped_session = is_unsupported_session_error(&e);
-        if self.session_from_storage && dropped_session {
+        let keep = self.shared.keep_conversation.load(Ordering::Relaxed);
+        if self.session_from_storage && dropped_session && !keep {
             warn!(
                 target: "acp.protocol",
                 session = %label,

@@ -233,7 +233,9 @@ export function StartupErrorBanner({
   const loginRequired = login !== null;
   // The refusal says what to change; the adapter and credentials remediation does not apply.
   const loginUnsupported = cause?.kind === "sandbox_login_unsupported";
-  const loginCase = loginRequired || loginUnsupported;
+  const forkRefused = cause?.kind === "fork_refused";
+  // The message is the whole explanation.
+  const messageOnly = loginRequired || loginUnsupported || forkRefused;
   const unreadableConfig = cause?.kind === "sandbox_config_unreadable";
   const [info, setInfo] = useState<AgentInstallInfo | null>(null);
   const [infoRequest, setInfoRequest] = useState(0);
@@ -279,11 +281,11 @@ export function StartupErrorBanner({
     ) : cause?.kind === "sandbox_config_unreadable" ? (
       unreadableConfigRemediation(cause.path, cause.repair)
     ) : null;
-  const specific = loginCase
+  const specific = messageOnly
     ? null
     : (pinned ?? specificRemediation(message, profile, name, info ? info.sandboxed === true : undefined));
   const notFound = ADAPTER_NOT_FOUND.test(message);
-  const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
+  const canInstall = !messageOnly && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 
   const retry = async () => {
@@ -346,11 +348,13 @@ export function StartupErrorBanner({
             ? "Sandbox login required"
             : loginUnsupported
               ? "Sandbox login not supported"
-              : STOP_FENCE.test(message)
-                ? `${name} was stopped`
-                : retriedError === null
-                  ? `${name} couldn't start in Structured view`
-                  : `${name} still couldn't start`}
+              : forkRefused
+                ? "This fork did not start"
+                : STOP_FENCE.test(message)
+                  ? `${name} was stopped`
+                  : retriedError === null
+                    ? `${name} couldn't start in Structured view`
+                    : `${name} still couldn't start`}
         </h2>
         {changed && (
           <div
@@ -361,7 +365,7 @@ export function StartupErrorBanner({
           </div>
         )}
         <div className="mt-1 text-meta text-text-secondary">
-          {loginCase ? (
+          {messageOnly ? (
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
           ) : (
             (specific ??
@@ -384,10 +388,10 @@ export function StartupErrorBanner({
           )}
         </div>
       </div>
-      {!loginCase && !specific && !canInstall && <InstallSteps info={info} notFound={notFound} />}
+      {!messageOnly && !specific && !canInstall && <InstallSteps info={info} notFound={notFound} />}
       <RecoveryActionRow
         primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}
-        secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...switchAction]}
+        secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...(forkRefused ? [] : switchAction)]}
         install={install}
       />
       {restartFailed && (

@@ -710,6 +710,7 @@ export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
+  | { kind: "fork_refused" }
   | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
@@ -727,6 +728,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "fork_refused",
   "sandbox_config_unreadable",
   "adapter_setup_failed",
   "agent_cli_missing",

@@ -2446,6 +2446,7 @@ pub(super) fn apply_acp_session_change(
             inst.acp_session_id = Some(new_id.clone());
             if assignment_scoped && inst.fork_pending.take().is_some() {
                 inst.import_pending = None;
+                inst.acp_fork_child = Some(new_id.clone());
             }
             if !assignment_scoped
                 || !matches!(inst.resume_intent, crate::session::ResumeIntent::Default)

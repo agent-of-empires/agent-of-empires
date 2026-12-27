@@ -54,6 +54,7 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         stored_acp_session_id: None,
         fork_from: None,
         fork_origin: None,
+        fork_child: None,
         store_agent: Default::default(),
         seed_history_replay: false,
         prior_conversation: false,

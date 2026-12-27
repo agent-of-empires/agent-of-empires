@@ -82,6 +82,7 @@ pub(super) fn resolve_create_fork_seed(
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
             origin: agreed_origin(parent_id, parents),
+            source_id: None,
         });
     }
     let (index, parent) = elect_fork_parent(parent_id, parents)?;
@@ -408,10 +409,12 @@ pub(super) fn structured_fork_agent_name(
     profile: &str,
     tool: &str,
     agent_name: Option<&str>,
+    source_id: Option<&str>,
 ) -> Result<Option<String>, &'static str> {
     let parents: Vec<_> = rows
         .iter()
         .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+        .filter(|row| source_id.is_none_or(|id| row.id == id))
         .collect();
     let agent_name = agent_name.filter(|s| !s.is_empty());
     let Some(parent) = parents.first() else {
@@ -2121,6 +2124,10 @@ pub(crate) async fn create_session_with(
                 validation_profile,
                 &body.tool,
                 body.agent_name.as_deref(),
+                body.fork_source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty()),
             ) {
                 Ok(agent_name) => body.agent_name = agent_name,
                 Err(message) => {
@@ -2322,7 +2329,7 @@ pub(crate) async fn create_session_with(
                     "A structured fork requires an ACP agent that supports forking",
                 );
             }
-            let parents = if structured {
+            let mut parents = if structured {
                 let rows = state.instances.read().await;
                 rows.iter()
                     .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
@@ -2346,6 +2353,17 @@ pub(crate) async fn create_session_with(
                     }
                 }
             };
+            let picked = body.fork_source_id.as_deref().map(str::trim);
+            if let Some(source_id) = picked.filter(|id| structured && !id.is_empty()) {
+                parents.retain(|row| row.id == source_id);
+                if parents.is_empty() {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        "fork_source_unavailable",
+                        "The session you forked no longer holds that conversation. Fork it again.",
+                    );
+                }
+            }
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {
                     let inherited = |row: &crate::session::Instance| {

@@ -158,6 +158,8 @@ pub(super) enum ConnectMode {
         /// `session/fork` instead of `session/new` / `session/load`.
         fork_from: Option<String>,
         fork_check: Option<ForkCheck>,
+        /// The conversation a fork made; a failed load of it fails the launch.
+        fork_child: Option<String>,
         /// A conversation existed before this launch, even without a stored id.
         prior_conversation: bool,
         logged_subagents: std::collections::HashSet<String>,

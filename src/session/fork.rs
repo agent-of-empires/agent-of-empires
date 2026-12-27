@@ -26,6 +26,8 @@ pub enum ForkSeed {
         parent_acp_session_id: String,
         /// What made the parent conversation; `None` when no worker recorded it.
         origin: Option<AcpOrigin>,
+        /// The row picked in a Client; the request carries it as `fork_source_id`.
+        source_id: Option<String>,
     },
 }
 
@@ -46,16 +48,23 @@ impl AcpOrigin {
     /// Why a worker on `adapter` and `store` cannot fork this conversation, for the user. What
     /// was not recorded is not compared; what this worker cannot show counts as different.
     pub fn refusal(&self, adapter: Option<&str>, store: Option<&Path>) -> Option<String> {
-        if self.adapter.is_some() && self.adapter.as_deref() != adapter {
-            return Some(
-                "This fork did not start because it runs a different agent than the original \
-                 conversation. The original session is unchanged. Set the agent back to the one \
-                 the original used, then start this session again."
-                    .into(),
+        if let Some(recorded) = self
+            .adapter
+            .as_deref()
+            .filter(|name| Some(*name) != adapter)
+        {
+            let current = adapter.map_or_else(
+                || "this fork's connector did not give its name".to_owned(),
+                |name| format!("this fork uses {name}"),
             );
+            return Some(format!(
+                "This fork did not start. The original conversation was made with the connector \
+                 {recorded}, but {current}. The original session is unchanged. Set the agent's \
+                 Structured view command back to the original one, then start this session again."
+            ));
         }
         let recorded = self.store.as_deref()?;
-        (Some(recorded) != store).then(|| {
+        (!may_hold_conversation(recorded, store)).then(|| {
             let used = store.map_or_else(
                 || "its folder is unknown".to_owned(),
                 |store| format!("it uses {}", store.display()),
@@ -68,6 +77,24 @@ impl AcpOrigin {
             )
         })
     }
+}
+
+/// Whether a launch on `store` can reach a conversation recorded in `recorded`: the same folder
+/// however spelled, or two that share their `projects` directory. A recorded folder that is gone
+/// was moved, so the adapter decides.
+fn may_hold_conversation(recorded: &Path, store: Option<&Path>) -> bool {
+    if Some(recorded) == store {
+        return true;
+    }
+    let resolved = match recorded.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let Some(store) = store.and_then(|store| store.canonicalize().ok()) else {
+        return false;
+    };
+    let projects = |folder: &Path| folder.join("projects").canonicalize().ok();
+    resolved == store || projects(&resolved).is_some_and(|a| Some(a) == projects(&store))
 }
 
 // Each sandbox has its own agent store, so ACP `session/fork` cannot cross one.
@@ -506,25 +533,44 @@ mod tests {
 
     #[test]
     fn a_fork_compares_only_what_its_parent_recorded() {
-        let used = (Some("adapter"), Some(Path::new("/store")));
-        for (adapter, store, worker, refusal) in [
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name);
+        for folder in ["store/projects", "other/projects", "shares"] {
+            std::fs::create_dir_all(dir(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir("store/projects"), dir("shares/projects")).unwrap();
+        let used = (Some("adapter"), Some("store"));
+        for (adapter, recorded, worker, refusal) in [
             (None, None, used, None),
-            (Some("adapter"), Some("/store"), used, None),
-            (Some("omp"), Some("/store"), used, Some("different agent")),
-            (None, Some("/other"), used, Some("it uses /store")),
+            (Some("adapter"), Some("store"), used, None),
+            (
+                Some("omp"),
+                Some("store"),
+                used,
+                Some("omp, but this fork uses adapter"),
+            ),
+            (
+                Some("omp"),
+                None,
+                (None, None),
+                Some("did not give its name"),
+            ),
             (
                 None,
-                Some("/store"),
-                (None, None),
-                Some("folder is unknown"),
+                Some("other"),
+                used,
+                Some("original conversation is stored in"),
             ),
+            (None, Some("shares"), used, None),
+            (None, Some("moved"), used, None),
+            (None, Some("store"), (None, None), Some("folder is unknown")),
         ] {
             let origin = AcpOrigin {
                 session_id: "parent".into(),
                 adapter: adapter.map(Into::into),
-                store: store.map(Into::into),
+                store: recorded.map(dir),
             };
-            let message = origin.refusal(worker.0, worker.1);
+            let message = origin.refusal(worker.0, worker.1.map(dir).as_deref());
             assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
             assert!(message
                 .unwrap_or_default()

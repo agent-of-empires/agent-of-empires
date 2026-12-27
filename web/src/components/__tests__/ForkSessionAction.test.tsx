@@ -26,7 +26,14 @@ describe("SessionRow Fork session", () => {
     expect(firstRequest(fetchSpy)).toEqual({
       url: "/api/sessions",
       method: "POST",
-      body: { path: "/repo", tool: "claude", view: "structured", profile: "work", fork_from: "acp-parent-42" },
+      body: {
+        path: "/repo",
+        tool: "claude",
+        view: "structured",
+        profile: "work",
+        fork_from: "acp-parent-42",
+        fork_source_id: "s1",
+      },
     });
   });
 });

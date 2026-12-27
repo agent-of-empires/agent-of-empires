@@ -377,6 +377,10 @@ pub struct CreateSessionBody {
     /// Canonical AoE row to fork without supplying its provider conversation ID.
     #[serde(default)]
     pub fork_session_id: Option<String>,
+    /// The AoE row the user picked for a Structured `fork_from`; several can
+    /// carry one conversation id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_source_id: Option<String>,
     /// Completion callback; private and loopback destinations are refused.
     #[serde(default)]
     pub callback_url: Option<String>,

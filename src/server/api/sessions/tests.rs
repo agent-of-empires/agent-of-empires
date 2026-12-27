@@ -5028,7 +5028,7 @@ fn a_structured_fork_runs_the_parents_agent() {
         ("unrecorded", "claude", Some("x"), ok(Some("x"))),
     ] {
         assert_eq!(
-            create::structured_fork_agent_name(&rows, parent, "work", tool, agent_name)
+            create::structured_fork_agent_name(&rows, parent, "work", tool, agent_name, None)
                 .map_err(|_| ()),
             want,
             "{parent} / {tool} / {agent_name:?}"
@@ -5037,14 +5037,14 @@ fn a_structured_fork_runs_the_parents_agent() {
     // Two profiles can share a custom alias with different commands and stores,
     // so only a built-in parent forks into another profile.
     for (parent, tool) in [("tool-only", "claude-acct"), ("named", "claude")] {
-        let refused = create::structured_fork_agent_name(&rows, parent, "home", tool, None);
+        let refused = create::structured_fork_agent_name(&rows, parent, "home", tool, None, None);
         assert!(
             refused.is_err_and(|message| message.contains("profile")),
             "{parent}"
         );
     }
     assert_eq!(
-        create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None),
+        create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None, None),
         Ok(None)
     );
 }
@@ -5131,6 +5131,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         crate::session::ForkSeed::Structured {
             parent_acp_session_id: acp_id.into(),
             origin,
+            source_id: None,
         }
     );
 }

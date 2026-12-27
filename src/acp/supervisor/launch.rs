@@ -282,7 +282,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
             .await
             {
-                Ok(Ok((admission, _))) => req.launch_admission = admission,
+                Ok(Ok((admission, ..))) => req.launch_admission = admission,
                 Ok(Err(error)) => return Err(error),
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             }
@@ -860,6 +860,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 stored_acp_session_id,
                 fork_from,
                 fork_origin: req.fork_origin.clone(),
+                fork_child: req.fork_child.clone(),
                 store_agent,
                 sandbox_info: req.sandbox_info.clone(),
                 workspace_info: req.workspace_info.clone(),
@@ -1163,7 +1164,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Some(record) if worker_registry::is_record_live(&record) => record,
             _ => return Err(SupervisorError::UnknownSession(session_id)),
         };
-        let (admission, claude_home) = capture_durable_launch(
+        let (admission, claude_home, keep_conversation) = capture_durable_launch(
             record.source_profile.as_deref(),
             &session_id,
             reservation.expected_lifecycle_generation,
@@ -1310,6 +1311,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         client
             .conversation_store
             .clone_from(&record.conversation_store);
+        client
+            .keep_conversation
+            .store(keep_conversation, std::sync::atomic::Ordering::Relaxed);
 
         let inbound = client
             .take_inbound()
@@ -1926,9 +1930,9 @@ async fn capture_durable_launch(
     session_id: &str,
     expected: Option<u64>,
     capture_store: bool,
-) -> Result<(Option<super::LaunchAdmission>, Option<PathBuf>), SupervisorError> {
+) -> Result<(Option<super::LaunchAdmission>, Option<PathBuf>, bool), SupervisorError> {
     let Some(profile) = profile.map(str::to_owned) else {
-        return Ok((None, None));
+        return Ok((None, None, false));
     };
     let id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1950,6 +1954,7 @@ async fn capture_durable_launch(
         } else {
             None
         };
+        let keep = row.acp_fork_child.is_some() && row.acp_fork_child == row.acp_session_id;
         Ok((
             Some(super::LaunchAdmission {
                 store: std::sync::Arc::new(storage),
@@ -1957,6 +1962,7 @@ async fn capture_durable_launch(
                 namespace: None,
             }),
             claude_home,
+            keep,
         ))
     })
     .await
@@ -2004,7 +2010,7 @@ pub(super) async fn admit_stored_row(
     profile: Option<&str>,
     session_id: &str,
 ) -> Result<(), SupervisorError> {
-    let (admission, _) = capture_durable_launch(profile, session_id, None, false).await?;
+    let (admission, ..) = capture_durable_launch(profile, session_id, None, false).await?;
     admit_durable_launch(admission.as_ref(), session_id).await
 }
 

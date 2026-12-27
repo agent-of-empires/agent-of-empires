@@ -271,6 +271,18 @@ pub(super) fn acp_internal_error(message: String) -> agent_client_protocol::Erro
     err
 }
 
+const FORK_REFUSED: &str = "aoeForkRefused";
+
+/// A handshake error whose message is the whole explanation the user needs.
+pub(super) fn fork_refusal(message: impl Into<String>) -> agent_client_protocol::Error {
+    acp_internal_error(message.into()).data(serde_json::json!({ FORK_REFUSED: true }))
+}
+
+pub(super) fn is_fork_refusal(error: &agent_client_protocol::Error) -> bool {
+    let data = error.data.as_ref();
+    data.is_some_and(|data| data.get(FORK_REFUSED).is_some())
+}
+
 /// `message` is primary; only a direct string `data.details` supplements it.
 /// The allowlist is a diagnostic convention, not arbitrary-secret detection.
 pub(super) fn public_error_message(error: &agent_client_protocol::Error) -> String {

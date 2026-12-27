@@ -1,6 +1,7 @@
 //! The handshake: `initialize`, then resume, fork, load, or create the
 //! session and apply configured defaults.
 
+use super::super::rate_limit::classify_rate_limit_error;
 use crate::acp::agent_compat::{self, DeclaredCompat, ExpectedAgent};
 use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
@@ -32,7 +33,9 @@ use crate::acp::acp_client::config_options::{
     ConfigOptionDispatchPurpose, SessionChannels,
 };
 use crate::acp::acp_client::control::{establish_session_v3, DaemonControlClient};
-use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
+use crate::acp::acp_client::errors::{
+    acp_internal_error, fork_refusal, AcpError, IncompatibleAgentError,
+};
 use crate::acp::acp_client::handshake::{build_initialize_request, should_fork};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
@@ -40,6 +43,9 @@ use crate::acp::acp_client::session_identity::ordered_session_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
+
+const FORK_NOT_LOADED: &str = "AoE could not load this fork's conversation, so it did not start an \
+     empty one. The conversation is kept. Retry, or delete this session and fork the original again.";
 
 /// Announced when `session/new` replaces a conversation the user expects to
 /// continue. `stored` is absent after a view switch that lost the id.
@@ -199,7 +205,7 @@ fn refuse_foreign_fork(
         store = ?check.store,
         "fork source does not match this worker; failing spawn (no session/new fallback)"
     );
-    Err(acp_internal_error(message))
+    Err(fork_refusal(message))
 }
 
 /// `Ok(None)` when the agent failed the compatibility check; the typed error
@@ -353,6 +359,7 @@ pub(super) async fn establish(
             seed_history_replay,
             fork_from,
             fork_check,
+            fork_child,
             prior_conversation,
             logged_subagents,
         } => {
@@ -372,6 +379,7 @@ pub(super) async fn establish(
                     fork_from,
                     fork_capable,
                     load_session_capable,
+                    fork_child,
                     mcp_servers,
                     prior_conversation,
                 )
@@ -592,6 +600,7 @@ impl Session {
         fork_from: Option<String>,
         fork_capable: bool,
         load_session_capable: bool,
+        fork_child: Option<String>,
         mcp_servers: Vec<McpServer>,
         prior_conversation: bool,
     ) -> Result<SessionId, agent_client_protocol::Error> {
@@ -618,6 +627,7 @@ impl Session {
                 Ok(resp) => {
                     let new_id = resp.session_id.clone();
                     self.shared.commit_session(new_id.clone()).await?;
+                    self.shared.keep_conversation.store(true, Ordering::Relaxed);
                     info!(
                         target: "acp.protocol",
                         session = %label,
@@ -658,9 +668,16 @@ impl Session {
             );
             // No reset event, so the pending fork survives as a refused terminal
             // fork's does and a restart cannot start the child empty.
-            return Err(acp_internal_error(
-                "Cannot fork: the agent does not advertise the ACP session/fork capability".into(),
+            return Err(fork_refusal(
+                "Cannot fork: the agent does not advertise the ACP session/fork capability",
             ));
+        }
+        // A fork's conversation holds what the user did since forking: keep its id and fail.
+        let keep = stored.is_some() && stored == fork_child;
+        self.shared.keep_conversation.store(keep, Ordering::Relaxed);
+        if keep && !load_session_capable {
+            warn!(target: "acp.protocol", session = %label, "the agent cannot load a fork's conversation; failing spawn (no session/new fallback)");
+            return Err(fork_refusal(FORK_NOT_LOADED));
         }
         // Lost resume context is announced only once a replacement succeeds.
         let mut context_reset_reason =
@@ -729,6 +746,23 @@ impl Session {
                     );
                     self.shared.aoe.set_loading_history(false);
                     return Err(e);
+                }
+                Err(e) if keep => {
+                    warn!(
+                        target: "acp.protocol",
+                        session = %label,
+                        stored_id = %stored,
+                        "session/load failed for a fork; failing spawn (no session/new fallback): {e}"
+                    );
+                    self.shared.aoe.set_loading_history(false);
+                    // Signing in or waiting recovers these; keep their own handling.
+                    if self.shared.prompt_needs_auth(&e)
+                        || classify_rate_limit_error(&e, None, crate::time::Timestamp::now())
+                            .is_some()
+                    {
+                        return Err(e);
+                    }
+                    return Err(fork_refusal(FORK_NOT_LOADED));
                 }
                 Err(e) => {
                     warn!(

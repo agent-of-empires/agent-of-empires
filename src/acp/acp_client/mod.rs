@@ -144,6 +144,7 @@ pub struct AcpClient {
     pub native_store: Option<crate::session::ExecutionBinding>,
     pub(crate) conversation_store: Option<PathBuf>,
     adapter_name: Arc<std::sync::OnceLock<String>>,
+    pub(crate) keep_conversation: Arc<std::sync::atomic::AtomicBool>,
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
@@ -195,6 +196,8 @@ struct SessionState {
     turns: Arc<TurnTracker>,
     /// `agent_info.name` from `initialize`.
     adapter_name: Arc<std::sync::OnceLock<String>>,
+    /// The conversation is a fork's own: no rejection may reset it to an empty one.
+    keep_conversation: Arc<std::sync::atomic::AtomicBool>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
@@ -261,6 +264,7 @@ impl Default for SessionState {
             rate_limit_rejections: Arc::default(),
             turns: Arc::default(),
             adapter_name: Arc::default(),
+            keep_conversation: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
@@ -438,6 +442,7 @@ impl Launch {
             native_store: None,
             conversation_store: None,
             adapter_name: self.state.adapter_name.clone(),
+            keep_conversation: self.state.keep_conversation.clone(),
             connection_shutdown: shutdown,
             connection_task: std::sync::Mutex::new(Some(task)),
             _prime_runtime: None,
@@ -468,6 +473,7 @@ impl AcpClient {
             native_store: None,
             conversation_store: None,
             adapter_name: Arc::default(),
+            keep_conversation: Arc::default(),
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
             connection_task: std::sync::Mutex::new(None),
             _prime_runtime: None,
@@ -766,6 +772,7 @@ impl AcpClient {
                         parent,
                         store: launched_store.conversation.clone(),
                     }),
+                fork_child: config.fork_child.clone(),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
             },
@@ -1096,6 +1103,12 @@ impl AcpClient {
         .await?;
         client.runner_pid = self.runner_pid;
         client.native_store = self.native_store.clone();
+        let keep = self
+            .keep_conversation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        client
+            .keep_conversation
+            .store(keep, std::sync::atomic::Ordering::Relaxed);
         client
             .conversation_store
             .clone_from(&self.conversation_store);

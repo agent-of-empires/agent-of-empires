@@ -769,6 +769,14 @@ async fn report_connection_error(
                 reason: IntegrationLostReason::ProxyExited,
             })
             .await;
+    } else if super::errors::is_fork_refusal(e) {
+        let _ = event_tx
+            .send(Event::AgentStartupError {
+                message: super::errors::public_error_message(e),
+                cause: Some(crate::acp::state::StartupCause::ForkRefused),
+                scheduled_wake: false,
+            })
+            .await;
     } else {
         let _ = event_tx
             .send(Event::startup_error(format!(

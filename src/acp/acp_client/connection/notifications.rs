@@ -119,6 +119,7 @@ pub(super) struct Shared {
     pub(super) adopted_completion_tx: watch::Sender<Option<PromptOutcome>>,
     /// A stored-session rejection already emitted its context reset.
     pub(super) context_reset_emitted: AtomicBool,
+    pub(super) keep_conversation: Arc<AtomicBool>,
     /// Scoped to one turn; see `AgentMessageDedup` (#2281).
     pub(super) agent_msg_dedup: std::sync::Mutex<AgentMessageDedup>,
     pub(super) agent_turn_text: std::sync::Mutex<AgentTurnText>,
@@ -204,6 +205,7 @@ impl Shared {
             transport_settlement_waiting: state.transport_settlement_waiting.clone(),
             adopted_completion_tx: watch::channel(None).0,
             context_reset_emitted: AtomicBool::new(false),
+            keep_conversation: state.keep_conversation.clone(),
             agent_msg_dedup: Default::default(),
             agent_turn_text: Default::default(),
             compaction: Default::default(),

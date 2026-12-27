@@ -411,6 +411,7 @@
     "Instance": {
       "account_pinned": "boolean",
       "acp_effort": "string",
+      "acp_fork_child": "string",
       "acp_mode_id": "string",
       "acp_model_config": {
         "k": "string"

@@ -323,6 +323,18 @@ describe("StartupErrorBanner cause", () => {
   });
 });
 
+describe("StartupErrorBanner refused fork", () => {
+  it("shows only the message and Retry", () => {
+    stubApi({ info: json(claude()) });
+    const message = "This fork did not start. The original session is unchanged.";
+    const { container, getByTestId, queryByTestId } = renderBanner({ message, cause: { kind: "fork_refused" } });
+    expect(container.textContent).toContain(message);
+    expect(container.textContent).not.toMatch(/connector|doctor/i);
+    expect(getByTestId("startup-error-banner-retry")).toBeTruthy();
+    expect(queryByTestId("startup-error-banner-terminal")).toBeNull();
+  });
+});
+
 describe("StartupErrorBanner auth remediation", () => {
   it.each<{ agent: string; profile: AgentProfile; info: AgentInstallInfo; present: string[]; absent: string[] }>([
     {

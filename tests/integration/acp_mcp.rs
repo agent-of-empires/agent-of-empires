@@ -57,6 +57,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         stored_acp_session_id: None,
         fork_from: None,
         fork_origin: None,
+        fork_child: None,
         store_agent: Default::default(),
         seed_history_replay: false,
         prior_conversation: false,

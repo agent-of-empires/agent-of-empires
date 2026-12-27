@@ -306,6 +306,7 @@ pub(crate) fn instance() -> Value {
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
     });
+    row["acp_fork_child"] = json!("child");
     for part in [rest, rest2] {
         row.as_object_mut()
             .unwrap()

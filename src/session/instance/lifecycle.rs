@@ -405,6 +405,7 @@ impl Instance {
             import_pending,
             fork_pending,
             acp_origin,
+            acp_fork_child,
             agent_name,
         );
         restore_group!(command);

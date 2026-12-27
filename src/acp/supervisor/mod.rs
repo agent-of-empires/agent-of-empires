@@ -606,6 +606,8 @@ pub struct SpawnRequest {
     pub fork_from: Option<String>,
     /// `Instance.acp_origin`; compared only when it names `fork_from`.
     pub fork_origin: Option<crate::session::AcpOrigin>,
+    /// `Instance.acp_fork_child`.
+    pub fork_child: Option<String>,
     pub sandbox_continuation: SandboxContinuation,
     pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.
@@ -872,6 +874,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
         lock_recover(&self.orphan_stops).remove(session_id);
+        lock_recover(&self.assigned_origins).remove(session_id);
         Ok(())
     }
 

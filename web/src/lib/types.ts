@@ -607,6 +607,8 @@ export interface CreateSessionRequest {
   import_acp_session_id?: string;
   /** Agent or ACP session id to fork from. */
   fork_from?: string;
+  /** The session picked for a structured `fork_from`. */
+  fork_source_id?: string;
   /** A retry with the same key returns the session the first attempt created;
    *  also keys `fetchCreateProgress`. */
   idempotency_key?: string;

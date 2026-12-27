@@ -575,6 +575,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         import_acp_session_id: None,
         fork_from: None,
         fork_session_id: None,
+        fork_source_id: None,
         callback_url: None,
         idempotency_key: Some(key.clone()),
         retry_origin: None,

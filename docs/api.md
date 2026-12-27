@@ -1160,9 +1160,15 @@ the source counts as sandboxed when every session that records the conversation
 is. An ID no session records does not count as sandboxed, so forking it on the
 host is accepted, and fails when the agent starts if the host does not have that
 conversation. A Structured view fork also fails when the agent starts if its
-adapter or its conversation folder differs from the one the source session last
-ran with; it stays pending, so starting it again after the setup is put back
+adapter differs from the one the source session last ran with, or its folder
+neither is nor shares the `projects` directory of that session's folder while
+that folder still exists; it stays pending, so starting it again after the setup is put back
 forks the conversation. A source with no such record is not checked.
+`fork_source_id` names the session row picked for a Structured `fork_from`, which
+several rows can share: the fork takes that row's record. It returns
+`409 fork_source_unavailable` when that row no longer holds the conversation.
+Once forked, a session whose conversation cannot be loaded fails to start instead
+of starting an empty one.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

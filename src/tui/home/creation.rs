@@ -781,6 +781,10 @@ fn wizard_create_body(
             None => None,
         },
         fork_session_id: None,
+        fork_source_id: match &data.fork_seed {
+            Some(crate::session::ForkSeed::Structured { source_id, .. }) => source_id.clone(),
+            _ => None,
+        },
         callback_url: None,
         idempotency_key: None,
         retry_origin: None,

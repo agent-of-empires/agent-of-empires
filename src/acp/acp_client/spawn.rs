@@ -83,6 +83,8 @@ pub struct SpawnConfig {
     /// What made a conversation of the session's row; a fork is held to it when it names
     /// `fork_from`.
     pub fork_origin: Option<crate::session::AcpOrigin>,
+    /// `Instance.acp_fork_child`.
+    pub fork_child: Option<String>,
     /// The agent whose native store the launch uses, which a custom `agent_key` does not name.
     pub store_agent: String,
     pub sandbox_info: Option<SandboxInfo>,
@@ -1294,6 +1296,41 @@ mod tests {
         );
         assert_eq!(kinds[1], "stopped:stored_session_rejected");
         let _ = client.shutdown().await;
+
+        // A fork's own conversation is kept: the same rejection resets nothing.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let rejected = r#""error":{"code":-32602,"message":"Unsupported ACP session"}"#;
+            let mut client = scripted_agent(
+                dir.path(),
+                true,
+                &[
+                    ("session/load", r#""result":{}"#),
+                    ("session/prompt", rejected),
+                ],
+                Some("sid-stored"),
+            )
+            .await;
+            client
+                .keep_conversation
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            client.send_prompt("continue", &[]).await.unwrap();
+            // The turn ends in an error, so the next start loads the same id again.
+            let mut failed = false;
+            while let Some(event) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), client.next_event())
+                    .await
+                    .expect("timed out waiting for the connection to end")
+            {
+                assert!(
+                    !matches!(event, Event::SessionContextReset { .. }),
+                    "{event:?}"
+                );
+                failed |= matches!(event, Event::AgentStartupError { .. });
+            }
+            assert!(failed);
+            let _ = client.shutdown().await;
+        }
 
         // #3514: a limit hit at `session/new` parks the session instead of
         // failing startup and burning the restart budget.

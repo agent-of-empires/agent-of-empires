@@ -939,7 +939,9 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
   case $line in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"adapter","version":"2.0.0"},"agentCapabilities":{"sessionCapabilities":{"fork":{}}}}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"adapter","version":"2.0.0"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}\n' "$id" ;;
+    *'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"gone"}}\n' "$id" ;;
     *'"method":"session/fork"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"forked"}}\n' "$id" ;;
     *'"method":"session/new"'*)
@@ -950,6 +952,8 @@ done
         )
         .unwrap();
         let used = home.join("used");
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::create_dir_all(home.join("other")).unwrap();
         for (case, store, refused) in [
             ("same", used.clone(), false),
             ("other", home.join("other"), true),
@@ -985,7 +989,38 @@ done
             } else {
                 assert_eq!(outcome.as_deref(), Ok("forked"));
                 assert_eq!(client.origin_of("parent"), origin);
+                assert!(client
+                    .keep_conversation
+                    .load(std::sync::atomic::Ordering::Relaxed));
             }
+            client.shutdown().await.unwrap();
+        }
+
+        // Once forked, a load that fails must not become a new session; other sessions still do.
+        for (case, fork_child, expected) in [
+            ("fork", Some("child"), None),
+            ("plain", None, Some("empty")),
+        ] {
+            let mut config = reset_fake_spawn_config(&script, &home);
+            config.stored_acp_session_id = Some("child".into());
+            config.fork_child = fork_child.map(Into::into);
+            let mut client = AcpClient::spawn(config, AcpSessionId(case.into()))
+                .await
+                .unwrap();
+            let assigned = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match client.next_event().await.expect(case) {
+                        Event::AcpSessionAssigned { acp_session_id } => {
+                            return Some(acp_session_id)
+                        }
+                        Event::AgentStartupError { .. } => return None,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect(case);
+            assert_eq!(assigned.as_deref(), expected, "{case}");
             client.shutdown().await.unwrap();
         }
     }

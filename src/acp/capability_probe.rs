@@ -58,6 +58,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         stored_acp_session_id: None,
         fork_from: None,
         fork_origin: None,
+        fork_child: None,
         store_agent: agent.to_string(),
         sandbox_info: None,
         workspace_info: None,
