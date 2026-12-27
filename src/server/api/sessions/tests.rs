@@ -12524,6 +12524,8 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "unsaved move",
         "unsaved move, then moved out",
         "moved out",
+        "another checkout, first one moved out",
+        "unsaved move, another checkout, first one moved out",
         "moved back",
         "moved back after an unsaved move",
     ] {
@@ -12581,6 +12583,14 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 }
             }
             "moved out" => std::fs::rename(&holding, &moved_out)?,
+            _ if case.contains("another checkout") => {
+                if case.starts_with("unsaved move") {
+                    row.project_path = row.pre_trash_project_path.take().unwrap();
+                }
+                std::fs::rename(&holding, &moved_out)?;
+                let original = original.to_str().unwrap();
+                run_git(&bare, &["worktree", "add", "-f", original, branch]);
+            }
             "moved back" => std::fs::rename(&holding, &original)?,
             "moved back after an unsaved move" => {
                 row.project_path = row.pre_trash_project_path.take().unwrap();
