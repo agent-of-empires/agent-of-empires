@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::serve_launch::launch_file;
-use crate::process::{Service, ServiceState};
+use crate::process::{is_plain_service_name, Service, ServiceState};
 
 /// Outlives the Daemon, unlike the rest of the serve state, so a Client can tell a restart
 /// by the service manager from a Daemon that nobody runs.
@@ -23,26 +23,29 @@ pub fn record_service(service: Option<Service>) -> Result<()> {
 }
 
 /// The service that ran the last Daemon. The app dir can be synced between machines, so a
-/// record from another OS does not count.
+/// record from another OS does not count, nor does a name that is not a plain one.
 pub fn recorded_service() -> Option<Service> {
     let raw = launch_file(SUPERVISOR_FILE).ok()?.read().ok()??;
-    let service: Service = serde_json::from_str(&raw).ok()?;
+    let mut service: Service = serde_json::from_str(&raw).ok()?;
+    service.name = service.name.filter(|name| is_plain_service_name(name));
     service.manager.is_on_this_os().then_some(service)
 }
 
-/// What to do when no local Daemon runs.
+/// What to do when no local Daemon runs. The TUI formats it on its event loop, so it does not
+/// ask the service manager.
 pub fn start_advice() -> String {
-    supervised_advice().unwrap_or_else(|| "start one with `aoe serve --core-only`".into())
+    supervised_advice(|_| ServiceState::Unknown)
+        .unwrap_or_else(|| "start one with `aoe serve --core-only`".into())
 }
 
-/// [`start_advice`] for a command that is about the dashboard.
+/// [`start_advice`] for a CLI command about the dashboard, which can ask the manager.
 pub fn dashboard_start_advice() -> String {
-    supervised_advice().unwrap_or_else(|| "Start one with: aoe serve".into())
+    supervised_advice(Service::state).unwrap_or_else(|| "Start one with: aoe serve".into())
 }
 
-fn supervised_advice() -> Option<String> {
+fn supervised_advice(state: impl FnOnce(&Service) -> ServiceState) -> Option<String> {
     let service = recorded_service()?;
-    Some(service_advice(&service, &service.state(), None))
+    Some(service_advice(&service, &state(&service), None))
 }
 
 /// For a Daemon that its service manager did not bring back within `waited`.

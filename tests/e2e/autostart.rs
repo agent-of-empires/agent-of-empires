@@ -459,16 +459,19 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     service.name_unit();
 
     // Agents run the command an error names, so it must not name one that starts a daemon.
-    for args in [
-        &["--no-autostart", "acp", "status", "no-such-session"][..],
-        &["serve", "--status"],
-        &["url"],
+    for (args, names) in [
+        (
+            &["--no-autostart", "acp", "status", "no-such-session"][..],
+            "service aoe.service",
+        ),
+        (
+            &["serve", "--status"],
+            "`systemctl --user start aoe.service`",
+        ),
+        (&["url"], "`systemctl --user start aoe.service`"),
     ] {
         let advice = service.h.run_cli_err(args);
-        assert!(
-            advice.contains("`systemctl --user start aoe.service`"),
-            "{advice}"
-        );
+        assert!(advice.contains(names), "{advice}");
         assert!(!advice.contains("with: aoe serve"), "{advice}");
         assert!(!advice.contains("`aoe serve"), "{advice}");
     }

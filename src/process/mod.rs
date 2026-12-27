@@ -208,7 +208,7 @@ impl Service {
     /// Asks the service manager, so it can take a few seconds.
     pub fn state(&self) -> ServiceState {
         match self.name.as_deref() {
-            Some(name) if self.manager.is_on_this_os() && is_plain_service_name(name) => {
+            Some(name) if self.manager.is_on_this_os() => {
                 platform::service_state(self.manager, name)
             }
             _ => ServiceState::Unknown,
@@ -216,8 +216,8 @@ impl Service {
     }
 }
 
-/// The name comes from a file and ends up in a command that a user or an agent runs.
-fn is_plain_service_name(name: &str) -> bool {
+/// Whether the name can go into a command that a user or an agent runs.
+pub fn is_plain_service_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
             .chars()
