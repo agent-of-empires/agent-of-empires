@@ -160,6 +160,8 @@ pub(super) enum ConnectMode {
         fork_check: Option<Box<ForkCheck>>,
         /// The conversation a fork made; a failed load of it fails the launch.
         fork_child: Option<String>,
+        /// The claude store that conversation was last used on, when this launch uses it too.
+        fork_store: Option<std::path::PathBuf>,
         /// A conversation existed before this launch, even without a stored id.
         prior_conversation: bool,
         logged_subagents: std::collections::HashSet<String>,

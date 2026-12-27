@@ -775,6 +775,15 @@ impl AcpClient {
                         })
                     }),
                 fork_child: config.fork_child.clone(),
+                fork_store: config
+                    .fork_origin
+                    .as_ref()
+                    .filter(|last| {
+                        config.store_agent == "claude"
+                            && Some(&last.session_id) == config.stored_acp_session_id.as_ref()
+                            && last.store == launched_store.conversation
+                    })
+                    .and_then(|last| last.store.clone()),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
             },

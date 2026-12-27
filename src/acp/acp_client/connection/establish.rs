@@ -7,6 +7,7 @@ use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
 use crate::acp::state::{Event, StartupErrorDetail, TurnIdentity};
 use crate::acp::transcript::LOAD_FAILED_PREFIX;
+use crate::session::capture::claude_transcript_lookup_in_store;
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
@@ -367,6 +368,7 @@ pub(super) async fn establish(
             fork_from,
             fork_check,
             fork_child,
+            fork_store,
             prior_conversation,
             logged_subagents,
         } => {
@@ -387,6 +389,7 @@ pub(super) async fn establish(
                     fork_capable,
                     load_session_capable,
                     fork_child,
+                    fork_store,
                     mcp_servers,
                     prior_conversation,
                 )
@@ -608,6 +611,7 @@ impl Session {
         fork_capable: bool,
         load_session_capable: bool,
         fork_child: Option<String>,
+        fork_store: Option<PathBuf>,
         mcp_servers: Vec<McpServer>,
         prior_conversation: bool,
     ) -> Result<SessionId, agent_client_protocol::Error> {
@@ -752,31 +756,43 @@ impl Session {
                     self.shared.aoe.set_loading_history(false);
                     return Err(e);
                 }
-                Err(mut e) if keep => {
-                    warn!(
-                        target: "acp.protocol",
-                        session = %label,
-                        stored_id = %stored,
-                        "session/load failed for a fork; failing spawn (no session/new fallback): {e}"
-                    );
-                    self.shared.aoe.set_loading_history(false);
-                    // Signing in or waiting recovers these; keep their own handling.
-                    // A load is no prompt: the code counts even where an integration claims
-                    // turn errors.
-                    let sign_in = e.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED;
-                    if sign_in && !crate::acp::acp_client::is_authentication_failure(&e.message) {
-                        e.message = format!("Authentication required: {}", e.message);
+                Err(mut e) => {
+                    if keep {
+                        warn!(
+                            target: "acp.protocol",
+                            session = %label,
+                            stored_id = %stored,
+                            "session/load failed for a fork: {e}"
+                        );
+                        // A load is no prompt: the code counts even where an integration claims
+                        // turn errors. Signing in or waiting recovers these.
+                        let sign_in = e.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+                        if sign_in && !crate::acp::acp_client::is_authentication_failure(&e.message)
+                        {
+                            e.message = format!("Authentication required: {}", e.message);
+                        }
+                        if sign_in
+                            || self.shared.prompt_needs_auth(&e)
+                            || classify_rate_limit_error(&e, None, crate::time::Timestamp::now())
+                                .is_some()
+                        {
+                            self.shared.aoe.set_loading_history(false);
+                            return Err(e);
+                        }
+                        // Only a transcript certainly gone from the folder the fork last used
+                        // leaves nothing to keep.
+                        let cwd = self.agent_cwd.to_string_lossy();
+                        let gone = fork_store.as_deref().is_some_and(|store| {
+                            // An unmounted or unlinked `projects` proves nothing.
+                            store.join("projects").is_dir()
+                                && claude_transcript_lookup_in_store(store, &cwd, &stored)
+                                    == Some(false)
+                        });
+                        if !gone {
+                            self.shared.aoe.set_loading_history(false);
+                            return Err(fork_refusal(FORK_NOT_LOADED));
+                        }
                     }
-                    if sign_in
-                        || self.shared.prompt_needs_auth(&e)
-                        || classify_rate_limit_error(&e, None, crate::time::Timestamp::now())
-                            .is_some()
-                    {
-                        return Err(e);
-                    }
-                    return Err(fork_refusal(FORK_NOT_LOADED));
-                }
-                Err(e) => {
                     warn!(
                         target: "acp.protocol",
                         session = %label,

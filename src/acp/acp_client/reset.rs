@@ -1000,6 +1000,9 @@ done
         }
 
         // Once forked, a load that fails must not become a new session; other sessions still do.
+        std::fs::create_dir_all(used.join("projects/p")).unwrap();
+        std::fs::write(used.join("projects/p/child.jsonl"), "").unwrap();
+        // `deleted` was last used on this store and its transcript is gone, so it starts over.
         for (case, stored, fork_child, expected) in [
             ("fork", "child", Some("child"), Err("could not load")),
             (
@@ -1008,11 +1011,21 @@ done
                 Some("signin"),
                 Err("Authentication required"),
             ),
+            ("deleted", "deleted", Some("deleted"), Ok("empty")),
             ("plain", "child", None, Ok("empty")),
         ] {
             let mut config = reset_fake_spawn_config(&script, &home);
             config.stored_acp_session_id = Some(stored.into());
             config.fork_child = fork_child.map(Into::into);
+            config.host_environment =
+                vec![("CLAUDE_CONFIG_DIR".into(), used.display().to_string())];
+            config.store_agent = "claude".into();
+            config.fork_origin = Some(crate::session::AcpOrigin {
+                session_id: stored.into(),
+                adapter: None,
+                store: Some(used.clone()),
+                other_stores: Vec::new(),
+            });
             let mut client = AcpClient::spawn(config, AcpSessionId(case.into()))
                 .await
                 .unwrap();

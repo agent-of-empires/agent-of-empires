@@ -2447,6 +2447,9 @@ pub(super) fn apply_acp_session_change(
             if assignment_scoped && inst.fork_pending.take().is_some() {
                 inst.import_pending = None;
                 inst.acp_fork_child = Some(new_id.clone());
+            } else if inst.acp_fork_child.is_some() {
+                // A replacement is the fork's conversation now.
+                inst.acp_fork_child = Some(new_id.clone());
             }
             if !assignment_scoped
                 || !matches!(inst.resume_intent, crate::session::ResumeIntent::Default)
@@ -3436,6 +3439,23 @@ mod tests {
             profile.is_some(),
             "a new id assignment must persist regardless of markers"
         );
+    }
+
+    #[test]
+    fn a_fork_replacing_its_lost_conversation_protects_the_new_one() {
+        let mut inst = Instance::new("seed", "/tmp/seed");
+        inst.view = crate::session::View::Structured;
+        inst.acp_fork_child = Some("lost".into());
+
+        apply_acp_session_change(
+            &mut inst,
+            "sess-1",
+            Some(&AcpSessionChange::Assigned("new".into())),
+            true,
+            true,
+        );
+
+        assert_eq!(inst.acp_fork_child.as_deref(), Some("new"));
     }
 
     // A SessionContextReset from a plain session/load failure (no fork pending)

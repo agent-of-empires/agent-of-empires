@@ -1169,7 +1169,8 @@ several rows can share: the fork takes that row's record. It returns
 `409 fork_source_unavailable` when that row no longer holds the conversation, or without
 `fork_source_id` when the rows holding it recorded different setups.
 Once forked, a session whose conversation cannot be loaded fails to start instead
-of starting an empty one.
+of starting an empty one, unless its transcript is certainly gone from the folder
+it last used; it then starts a new conversation and says so.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by
