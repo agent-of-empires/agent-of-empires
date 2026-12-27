@@ -104,6 +104,21 @@ async fn pause_assignment_for_test(
     ack
 }
 
+const LISTENER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until the listener has applied every frame broadcast before this call. The caller must
+/// hold no session lock: applying a frame can take it. Without a listener nothing applies.
+pub(crate) async fn listener_catch_up(state: &AppState) -> anyhow::Result<()> {
+    let Some(listener) = state.acp_listener_barrier.get() else {
+        return Ok(());
+    };
+    let (ack, applied) = tokio::sync::oneshot::channel();
+    listener.send(ack)?;
+    // A dropped `ack` means the listener skipped frames.
+    tokio::time::timeout(LISTENER_CATCH_UP, applied).await??;
+    Ok(())
+}
+
 /// Applies live status, unread and session-id observations.
 /// One line per lifecycle frame. Approval lines carry the call id, never the
 /// title: for Bash-style tools the title is the full command.
@@ -382,23 +397,41 @@ pub(super) fn acp_event_listener(
     state: Arc<AppState>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let rx = state.acp_events_tx.subscribe();
-    listen_to_acp_events(state, rx)
+    let (barrier, barriers) = tokio::sync::mpsc::unbounded_channel();
+    let _ = state.acp_listener_barrier.set(barrier);
+    listen_to_acp_events(state, rx, barriers)
 }
 
 async fn listen_to_acp_events(
     state: Arc<AppState>,
     mut rx: tokio::sync::broadcast::Receiver<super::AcpBroadcastFrame>,
+    mut barriers: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
 ) {
+    // Each waits for the frames that were queued when it arrived.
+    let mut waiting: Vec<(usize, tokio::sync::oneshot::Sender<()>)> = Vec::new();
     loop {
+        for (_, ack) in waiting.extract_if(.., |(left, _)| *left == 0) {
+            let _ = ack.send(());
+        }
         let received = tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => return,
+            Some(ack) = barriers.recv() => {
+                waiting.push((rx.len(), ack));
+                continue;
+            }
             frame = rx.recv() => frame,
         };
         let frame = match received {
-            Ok(f) => f,
+            Ok(f) => {
+                for (left, _) in &mut waiting {
+                    *left = left.saturating_sub(1);
+                }
+                f
+            }
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                waiting.clear();
                 recover_after_lag(&state, skipped).await;
                 continue;
             }
@@ -1051,15 +1084,6 @@ fn assignment_follows_startup_error(
     }
 }
 
-/// Whether a tagged frame's worker was replaced. With no lease its frame still counts,
-/// except during an agent switch, when the row may already be the target's.
-fn stale_assignment(state: &AppState, id: &str, issued: u64) -> bool {
-    match state.acp_supervisor.current_lease(id) {
-        Some(lease) => lease.epoch() != issued,
-        None => state.acp_supervisor.agent_switch_in_progress(id),
-    }
-}
-
 async fn persist_assigned_observation(
     state: &Arc<AppState>,
     frame: &crate::acp::protocol::AcpBroadcastFrame,
@@ -1071,10 +1095,12 @@ async fn persist_assigned_observation(
     let _namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(&frame.session_id).await;
     let _identity = lock.lock().await;
-    if frame
-        .worker_generation
-        .is_some_and(|issued| stale_assignment(state, &frame.session_id, issued))
-    {
+    if frame.worker_generation.is_some_and(|issued| {
+        state
+            .acp_supervisor
+            .current_lease(&frame.session_id)
+            .is_some_and(|lease| lease.epoch() != issued)
+    }) {
         return;
     }
     let (profile, generation, conversation, previous_id, cached_status) = {
@@ -1176,8 +1202,10 @@ async fn persist_assigned_observation(
                             .as_ref()
                             .is_none_or(|intent| intent.stage
                                 == crate::session::TerminalHandoffStage::RetirementPending)
-                        && issuing_epoch
-                            .is_none_or(|issued| !stale_assignment(&owner, &id, issued)),
+                        && issuing_epoch.is_none_or(|issued| owner
+                            .acp_supervisor
+                            .current_lease(&id)
+                            .is_none_or(|lease| lease.epoch() == issued)),
                     crate::session::LifecycleReservationError::Superseded
                 );
                 // Validate the fresh canonical row inside the metadata commit, not
@@ -2785,8 +2813,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_retired_workers_assigned_id_does_not_wake_a_committed_stop() {
-        // During an agent switch the row may already be the target's.
-        for (live, switching) in [(false, false), (true, false), (false, true)] {
+        for live in [false, true] {
             let _app_dir = crate::session::test_support::isolate_app_dir();
             let mut inst = Instance::new("acp-session", "/tmp/acp");
             inst.source_profile = "listener-retired-identity".into();
@@ -2807,12 +2834,6 @@ mod tests {
             if !live {
                 state.acp_supervisor.test_remove_worker(&id).await;
             }
-            let _switch = switching.then(|| {
-                state
-                    .acp_supervisor
-                    .begin_agent_switch_request(&id)
-                    .unwrap()
-            });
             let listener = tokio::spawn(acp_event_listener(state.clone()));
             let gate = pause_assignment_listener_for_test(&id, 1);
             state
@@ -2852,7 +2873,7 @@ mod tests {
                 .into_iter()
                 .find(|row| row.id == id)
                 .expect("row");
-            let expected_id = (!switching).then_some("assigned-acp-id");
+            let expected_id = Some("assigned-acp-id");
             assert_eq!(disk.acp_session_id.as_deref(), expected_id, "live={live}");
             assert_eq!(memory.acp_session_id.as_deref(), expected_id, "live={live}");
             // Retained identity does not grant readiness or change dormancy.
@@ -2864,6 +2885,31 @@ mod tests {
             let _ = listener.await;
         }
     }
+    #[tokio::test]
+    async fn listener_catch_up_fails_when_the_listener_skipped_frames() {
+        let state = test_support::build_test_app_state(vec![]);
+        let listener = acp_event_listener(state.clone());
+        // The test channel holds 8.
+        for seq in 1..=9 {
+            let frame = AcpBroadcastFrame {
+                session_id: "gone".into(),
+                seq,
+                event: Arc::new(crate::acp::Event::SessionCleared),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: None,
+            };
+            state.acp_events_tx.send(frame).unwrap();
+        }
+        let waiter = state.clone();
+        let caught_up = tokio::spawn(async move { listener_catch_up(&waiter).await });
+        tokio::task::yield_now().await;
+        let listener = tokio::spawn(listener);
+
+        assert!(caught_up.await.unwrap().is_err());
+        listener.abort();
+    }
+
     /// End to end over `acp_event_listener` itself, the path that actually
     /// closes #3181. The predicate table and the TUI ownership tests all pass
     /// even if the snapshot is taken *after* `apply_status_intent`, the persist

@@ -1531,6 +1531,34 @@ async fn switch_acp_agent_inner(
         )
             .into_response();
     }
+    // The old worker's last frames must reach the row before it is saved. The listener takes
+    // the session lock to apply them.
+    drop(exclusion);
+    let supervisor = state.acp_supervisor.clone();
+    let flushed = tokio::task::spawn_blocking(move || supervisor.flush_events()).await;
+    let caught_up = match flushed {
+        Ok(()) => crate::server::acp_events::listener_catch_up(&state).await,
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = caught_up {
+        tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
+            "the old agent's events are not applied yet");
+        return super::super::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "events_pending",
+            "The old agent's last events are still being saved. Retry the switch.",
+        );
+    }
+    let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
+        state.clone(),
+        &id,
+        true,
+    )
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(_) => return session_not_found(),
+    };
     {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
@@ -3956,6 +3984,54 @@ mod tests {
         switch_to_codex(state, id).await;
 
         assert_eq!(stored_pick(), pick("claude", None));
+    }
+
+    /// The listener may still hold the old worker's frames when the switch saves; the switch
+    /// waits for them, so a failed launch restores what they say.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_applies_the_old_workers_queued_frames_first() {
+        use crate::acp::Event;
+        let assigned = |id: &str| Event::AcpSessionAssigned {
+            acp_session_id: id.into(),
+        };
+        for (frames, restored) in [
+            (vec![assigned("acp-new")], Some("acp-new")),
+            (vec![assigned("acp-old"), Event::SessionCleared], None),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let generation = state.acp_supervisor.test_insert_worker(&id).await;
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            let gate = crate::server::acp_events::pause_assignment_listener_for_test(&id, 1);
+            for (seq, event) in (1..).zip(frames) {
+                let frame = crate::acp::protocol::AcpBroadcastFrame {
+                    session_id: id.clone(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: Some(generation),
+                    sidebar_status: None,
+                    recorded_at: None,
+                };
+                state.acp_events_tx.send(frame).unwrap();
+            }
+            within("assignment reached the listener", gate.arrived)
+                .await
+                .unwrap();
+
+            let mut switch = tokio::spawn(switch_to_codex(state, id));
+            let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut switch);
+            assert!(early.await.is_err(), "the switch waits for the listener");
+            gate.release.send(()).unwrap();
+            within("the switch ends", switch).await.unwrap();
+
+            assert_eq!(stored_pick(), pick("claude", restored));
+            listener.abort();
+        }
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target
