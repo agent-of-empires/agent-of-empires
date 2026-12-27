@@ -662,12 +662,15 @@ fn session_capture_set(
     let storage = state
         .storage()
         .map_err(|error| DispatchError::internal(error.to_string()))?;
-    let instance = storage
-        .load()
-        .map_err(|error| DispatchError::internal(error.to_string()))?
-        .into_iter()
-        .find(|instance| instance.id == session_id)
-        .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))?;
+    let load = || {
+        storage
+            .load()
+            .map_err(|error| DispatchError::internal(error.to_string()))?
+            .into_iter()
+            .find(|instance| instance.id == session_id)
+            .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))
+    };
+    let mut instance = load()?;
     if !super::agent_integration::owns_capture(&instance, &ctx.plugin_id) {
         return Err(DispatchError::with_kind(
             codes::FORBIDDEN,
@@ -675,18 +678,33 @@ fn session_capture_set(
             "this plugin does not own session-id capture for the session's tool",
         ));
     }
+    let pending_fork = matches!(
+        instance.resume_intent,
+        crate::session::ResumeIntent::Fork { .. }
+    ) && instance
+        .declared_agent()
+        .and_then(|agent| agent.with_definition(|def| def.fork_host_only))
+        .unwrap_or(false);
+    // A retry keeps the old launch id recorded until it publishes its own.
+    let _lifecycle_lock = if pending_fork {
+        let lock = storage
+            .try_acquire_instance_lifecycle_lock(&session_id)
+            .map_err(|error| DispatchError::internal(error.to_string()))?;
+        if lock.is_some() {
+            instance = load()?;
+        }
+        if lock.is_none() || instance.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+        {
+            return Ok(json!({ "applied": false, "reason": "active" }));
+        }
+        lock
+    } else {
+        None
+    };
     let stale = match launch_id {
         Some(id) => super::agent_integration::active_launch(&instance) != Some(id),
         // An unnamed report could be from an earlier attempt at the fork.
-        None => {
-            matches!(
-                instance.resume_intent,
-                crate::session::ResumeIntent::Fork { .. }
-            ) && instance
-                .declared_agent()
-                .and_then(|agent| agent.with_definition(|def| def.fork_host_only))
-                .unwrap_or(false)
-        }
+        None => pending_fork,
     };
     if stale {
         return Ok(json!({ "applied": false, "reason": "stale" }));
@@ -2775,16 +2793,26 @@ method = "{tool}.session_id"
         let pending = crate::session::ResumeIntent::Fork {
             from: "parent".into(),
         };
-        crate::session::Storage::new_unwatched("default")
-            .unwrap()
-            .update(|instances, _groups| {
-                instances[0].resume_intent = pending.clone();
-                instances[0].agent_session_id = None;
-                instances[0].agent_session_binding = None;
-                instances[0].active_execution.as_mut().unwrap().launch_id = "launch-2".into();
-                Ok(())
-            })
-            .unwrap();
+        let edit = |f: &dyn Fn(&mut crate::session::Instance)| {
+            crate::session::Storage::new_unwatched("default")
+                .unwrap()
+                .update(|instances, _groups| {
+                    f(&mut instances[0]);
+                    Ok(())
+                })
+                .unwrap();
+        };
+        edit(&|inst| {
+            inst.resume_intent = pending.clone();
+            inst.agent_session_id = None;
+            inst.agent_session_binding = None;
+            inst.lifecycle_reservation = Some(crate::session::LifecycleReservation {
+                op: crate::session::LifecycleOperation::Launch,
+                generation: 1,
+                at: crate::time::Timestamp::now(),
+                owner: None,
+            });
+        });
         let state = state(tmp.path());
         let set = |launch: Option<&str>| {
             let ctx = ctx_for("acme.capture", &[CAP_SESSION_WRITE]);
@@ -2792,6 +2820,17 @@ method = "{tool}.session_id"
                 json!({ "session_id": id, "agent_session_id": "child", "launch_id": launch });
             dispatch(&state, &ctx, "session.capture.set", &params).unwrap()
         };
+
+        // A retry has reserved and not yet published its launch id.
+        assert_eq!(
+            set(Some("launch-1")),
+            json!({ "applied": false, "reason": "active" })
+        );
+        assert_eq!(row(&id).resume_intent, pending);
+        edit(&|inst| {
+            inst.lifecycle_reservation = None;
+            inst.active_execution.as_mut().unwrap().launch_id = "launch-2".into();
+        });
 
         for launch in [Some("launch-1"), None] {
             assert_eq!(set(launch), json!({ "applied": false, "reason": "stale" }));
