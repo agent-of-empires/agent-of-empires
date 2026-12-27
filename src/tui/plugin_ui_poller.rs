@@ -97,10 +97,20 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
-    // The ui-state snapshot is published independently of the command list:
-    // a failed `/api/plugins/commands` fetch must not discard a successful
-    // snapshot or stop future Home updates.
-    let snapshot = match client.plugin_ui_state().await {
+    combine_ui_fetch(
+        client.plugin_ui_state().await,
+        client.plugin_commands().await,
+    )
+}
+
+/// Combine the two daemon fetches. A successful snapshot is published even
+/// when the command list fetch fails (including a 401), keeping the last
+/// command list; only a snapshot auth rejection stops polling.
+fn combine_ui_fetch(
+    snapshot: Result<UiSnapshot, HttpError>,
+    commands: Result<Vec<PluginCommandView>, HttpError>,
+) -> PluginUiUpdate {
+    let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(HttpError::Unauthorized) => {
             tracing::debug!(
@@ -114,7 +124,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
-    let commands = match client.plugin_commands().await {
+    let commands = match commands {
         Ok(commands) => Some(commands),
         Err(error) => {
             tracing::debug!(
@@ -406,7 +416,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    use super::{HttpError, PluginUiPoller, PluginUiState, PluginUiUpdate};
+    use super::{combine_ui_fetch, HttpError, PluginUiPoller, PluginUiState, PluginUiUpdate};
     use crate::plugin::ui_state::{UiEntry, UiSnapshot};
     use crate::tui::worker::Worker;
     use aoe_plugin_api::UiSlot;
@@ -457,6 +467,25 @@ mod tests {
         assert!(state.stopped);
         assert_eq!(state.snapshot.entries, current.entries);
         assert!(!state.pending);
+    }
+
+    #[test]
+    fn catalog_auth_failure_keeps_publishing_the_snapshot() {
+        let snap = snapshot("fresh", 2);
+        // Commands rejected with 401 after the snapshot succeeded: the
+        // snapshot is published and polling continues.
+        let update = combine_ui_fetch(Ok(snap), Err(HttpError::Unauthorized));
+        let mut ui_state = state(snapshot("current", 1), update);
+        assert!(ui_state.apply_pending());
+        assert!(!ui_state.stopped);
+        assert_eq!(ui_state.snapshot.entries[0], entry("fresh"));
+        assert!(ui_state.commands.is_empty());
+
+        // Snapshot auth rejection still stops the poll.
+        let update = combine_ui_fetch(Err(HttpError::Unauthorized), Ok(Vec::new()));
+        let mut ui_state = state(snapshot("current", 1), update);
+        assert!(!ui_state.apply_pending());
+        assert!(ui_state.stopped);
     }
 
     #[test]
