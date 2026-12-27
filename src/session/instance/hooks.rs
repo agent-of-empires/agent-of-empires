@@ -677,16 +677,7 @@ impl Instance {
                 let config = crate::session::config::profile_config::resolve_config_or_warn(
                     &this.effective_profile(),
                 );
-                let path = |environment: Vec<String>| {
-                    host_home(&environment).and_then(|home| {
-                        let session = &config.session;
-                        host_hook_config_path(&this.tool, agent, &home, session, &environment, None)
-                    })
-                };
-                anyhow::ensure!(
-                    path(this.profile_host_environment()) == path(this.resolved_host_environment()),
-                    "before_session moved the agent hook path"
-                );
+                this.ensure_hook_path_unmoved(agent, &config.session, None)?;
             }
             this.ensure_disclosed_host_hook_path(agent)
         });
@@ -695,6 +686,49 @@ impl Instance {
                 error = %format_args!("{error:#}"), "could not check the carried hook path");
             self.checked_hook_root = checked;
         }
+    }
+
+    /// Refuses when `before_session` changed which file the hooks go to.
+    fn ensure_hook_path_unmoved(
+        &self,
+        agent: &crate::agents::AgentDef<'_>,
+        session: &crate::session::config::SessionConfig,
+        routed_root: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let profile_environment = self.profile_host_environment();
+        let resolved_environment = self.resolved_host_environment();
+        let profile_home = host_home(&profile_environment)
+            .context("home directory unavailable for disclosed hook path")?;
+        let resolved_home = host_home(&resolved_environment)
+            .context("home directory unavailable for resolved hook path")?;
+        let (disclosed, resolved) = (
+            host_hook_config_path(
+                &self.tool,
+                agent,
+                &profile_home,
+                session,
+                &profile_environment,
+                routed_root,
+            ),
+            host_hook_config_path(
+                &self.tool,
+                agent,
+                &resolved_home,
+                session,
+                &resolved_environment,
+                routed_root,
+            ),
+        );
+        if let (Some(disclosed), Some(resolved)) = (disclosed, resolved) {
+            if !same_hook_target(&disclosed, &resolved) {
+                bail!(
+                    "before_session changed the agent hook path from {} to {}; declare the override in the profile environment before approving",
+                    disclosed.display(),
+                    resolved.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     fn ensure_disclosed_host_hook_path(
@@ -711,44 +745,12 @@ impl Instance {
         if !self.host_hook_approval_check(agent, &config)? {
             return Ok(());
         }
-        let profile_environment = self.profile_host_environment();
-        let resolved_environment = self.resolved_host_environment();
-        let profile_home = host_home(&profile_environment)
-            .context("home directory unavailable for disclosed hook path")?;
-        let resolved_home = host_home(&resolved_environment)
-            .context("home directory unavailable for resolved hook path")?;
         // Both sides carry the store this launch routes, so what is compared
         // is what the installer writes: a `before_session` redirect still has
         // to land on one approved file, and a routed store moves both ends
         // together because the agent reads that store, not either environment.
         let routed_root = self.routed_hook_root(agent);
-        let (disclosed, resolved) = (
-            host_hook_config_path(
-                &self.tool,
-                agent,
-                &profile_home,
-                &config.session,
-                &profile_environment,
-                routed_root.as_deref(),
-            ),
-            host_hook_config_path(
-                &self.tool,
-                agent,
-                &resolved_home,
-                &config.session,
-                &resolved_environment,
-                routed_root.as_deref(),
-            ),
-        );
-        if let (Some(disclosed), Some(resolved)) = (disclosed, resolved) {
-            if !same_hook_target(&disclosed, &resolved) {
-                bail!(
-                    "before_session changed the agent hook path from {} to {}; declare the override in the profile environment before approving",
-                    disclosed.display(),
-                    resolved.display()
-                );
-            }
-        }
+        self.ensure_hook_path_unmoved(agent, &config.session, routed_root.as_deref())?;
         self.checked_hook_root = routed_root;
         Ok(())
     }
