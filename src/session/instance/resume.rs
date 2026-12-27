@@ -932,7 +932,7 @@ impl Instance {
     }
 
     /// That plugin says with `session.capture.exists` whether a conversation was written.
-    fn plugin_captures_last_launch(&self) -> bool {
+    pub(super) fn plugin_captures_last_launch(&self) -> bool {
         self.active_execution
             .as_ref()
             .and_then(|active| active.capture_plugin.as_deref())

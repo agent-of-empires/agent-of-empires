@@ -256,10 +256,7 @@ impl Instance {
             // answers a plugin launch unless the last launch ran under a plugin's capture.
             let recorded_by = if backend
                 == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                && self
-                    .active_execution
-                    .as_ref()
-                    .is_none_or(|active| active.capture_plugin.is_none())
+                && !self.plugin_captures_last_launch()
             {
                 crate::plugin::bundled_agents::definition(&self.tool)
                     .and_then(|agent| agent.session_support?.capture)

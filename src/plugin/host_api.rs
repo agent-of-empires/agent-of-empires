@@ -803,7 +803,7 @@ fn session_capture_exists(
                 .as_ref()
                 .filter(|binding| binding.session_id == sid && binding.execution.is_some())
                 .map(|binding| &binding.provenance);
-            // Any known provenance: the minted-launch check below is what guards absence.
+            // Any provenance but Unknown: the minted-launch check below is what guards absence.
             if matches!(provenance, Some(&ConversationProvenance::Unknown) | None) {
                 return Ok(Some("unbound"));
             }

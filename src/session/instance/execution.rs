@@ -2106,11 +2106,7 @@ impl Instance {
         if binding.is_known() {
             return true;
         }
-        let plugin_captured = self
-            .active_execution
-            .as_ref()
-            .is_some_and(|active| active.capture_plugin.is_some());
-        !plugin_captured
+        !self.plugin_captures_last_launch()
             && binding.provenance == ConversationProvenance::Preallocated
             && binding.execution.as_ref().is_some_and(|execution| {
                 execution.agent == "claude"

@@ -599,7 +599,7 @@ impl ConversationCarry {
                 .filter(|_| !unwritten_fork),
             instance.resume_binding.clone(),
         ];
-        let relocated = relocate_known_bindings(instance, &destination, &mut bindings)?;
+        let relocated = relocate_recorded_bindings(instance, &destination, &mut bindings)?;
         if relocated {
             let [agent, resume] = bindings;
             if !unwritten_fork {
@@ -660,7 +660,7 @@ impl ConversationCarry {
 /// first, so a Claude-labeled alias resolving to a codex or opaque wrapper never
 /// receives a Claude transcript. Resolving it without the source binding keeps the recorded store
 /// from masking the configured destination.
-fn relocate_known_bindings(
+fn relocate_recorded_bindings(
     instance: &Instance,
     destination: &ExecutionBinding,
     bindings: &mut [Option<ConversationBinding>],
@@ -752,7 +752,7 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
             return Ok(());
         }
     };
-    if relocate_known_bindings(instance, &destination, &mut binding)? {
+    if relocate_recorded_bindings(instance, &destination, &mut binding)? {
         let [mut resume] = binding;
         if let Some(execution) = resume
             .as_mut()
