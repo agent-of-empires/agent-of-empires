@@ -487,10 +487,7 @@ agent_detect_as = { offline-probe = "omp" }"#,
         String::from_utf8_lossy(&respawn.stderr)
     );
     h.wait_for_timeout("Live mode ended", Duration::from_secs(10));
-    let screen = h.capture_screen();
-    assert!(
-        screen.contains("original pane") && !screen.contains("LIVE"),
-        "{screen}"
-    );
+    h.wait_for_absent("LIVE", Duration::from_secs(10));
+    h.assert_screen_contains("original pane");
     assert!(h.capture_session_screen(other).contains(OTHER));
 }
