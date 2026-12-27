@@ -633,7 +633,7 @@ fn read_native(
     read_native_at(agent_key, path, cwd)
 }
 
-/// Parses the file [`native_config_path`] or [`served_native_path`] named.
+/// Parses the file `native_config_path` or [`served_native_path`] named.
 pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Result<NativeRead> {
     let Some(config) = native_config_for(agent_key) else {
         return Ok(NativeRead::default());
