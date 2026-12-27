@@ -95,15 +95,16 @@ pub async fn get_speech(State(state): State<Arc<AppState>>) -> Response {
         None if !state.read_only => speech::local_server().await,
         _ => None,
     };
-    let suggestions = match &connection {
-        Some(connection) if connection.strategy().my_words() && !state.read_only => {
-            stored_suggestions(suggestions::summary).await.ok()
-        }
-        _ => None,
+    let own = connection.as_ref().is_some_and(|c| c.strategy().my_words());
+    // Without an own server too, since only reading them forgets the old ones.
+    let suggestions = if state.read_only {
+        None
+    } else {
+        stored_suggestions(suggestions::summary).await.ok()
     };
     Json(json!({
         "connection": connection.as_ref().map(describe),
-        "suggestions": suggestions,
+        "suggestions": suggestions.filter(|_| own),
         "local_server": local,
         "cloud_providers": speech::cloud_providers(),
     }))

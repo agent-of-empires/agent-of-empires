@@ -5112,7 +5112,8 @@ export async function addSpeechFix({ heard, wanted }: SpeechFix) {
   const result = await changeWords(
     (words) => {
       before = words.find((known) => sameText(known.word, wanted));
-      if (before) sent = { word: before.word, heard: [...before.heard, heard] };
+      // Only the capitals were fixed: the word in the list gets the user's.
+      if (before) sent = { word: sameText(heard, wanted) ? wanted : before.word, heard: [...before.heard, heard] };
       return jsonInit("PUT", { ...sent, replaces: before?.word, was: before?.heard });
     },
     (words) => words.some((known) => sameText(known.word, wanted) && has(known.heard, heard)),

@@ -619,6 +619,35 @@ fn a_fix_is_kept_as_two_texts_a_count_and_a_date_and_only_with_an_own_server() {
     assert!(!config.speech.suggest_words, "in config.toml");
 }
 
+#[tokio::test]
+async fn old_fixes_are_forgotten_after_the_own_server_is_gone() {
+    let fixture = fixture();
+    let cloud = Connection {
+        provider: Provider::Xai,
+        address: "http://127.0.0.1:9".into(),
+        model: "asr".into(),
+        sign_in: SignIn::None,
+    };
+    assert!(speech::save(&cloud, speech::changes()).unwrap());
+    let file = crate::session::get_app_dir()
+        .unwrap()
+        .join("speech-fixes.json");
+    let old = json!({ "fixes": [{
+        "heard": "crown job", "wanted": "cron job", "times": 2, "last": 0, "dismissed": false,
+    }] });
+    for (stored, left) in [
+        (old.to_string(), Some(json!({ "fixes": [] }))),
+        ("damaged".into(), None),
+    ] {
+        crate::util::secure_store::write_private(&file, stored.as_bytes()).unwrap();
+        let (status, body) = fixture.call(Method::GET, "/api/speech", "", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""suggestions":null"#), "{body}");
+        let kept = std::fs::read(&file).unwrap();
+        assert_eq!(serde_json::from_slice(&kept).ok(), left, "{stored}");
+    }
+}
+
 #[test]
 fn a_damaged_list_is_named_and_its_words_stay_out_of_the_log() {
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -62,7 +62,10 @@ function Row({
   const other = !!known && draft?.word !== undefined && !sameText(cleanSpeechWord(draft.word), known.word);
   const entry =
     before && !other
-      ? { word: before.word, heard: done ? before.heard : [...before.heard, fix.heard] }
+      ? {
+          word: !done && sameText(fix.heard, fix.wanted) ? fix.wanted : before.word,
+          heard: done ? before.heard : [...before.heard, fix.heard],
+        }
       : { word: before?.word ?? word, heard: [fix.heard] };
   const added = (list: SpeechWords, sent: SpeechWord, before: SpeechWord | undefined, left: Left) => {
     onChange(list);

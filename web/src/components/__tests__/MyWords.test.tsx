@@ -371,6 +371,32 @@ it("says what each edit of a word began with, so that the Daemon keeps the texts
   ]);
 });
 
+it.each(["Add GitHub", "Change GitHub"])("%s gives a word in the list the capitals the user wrote", async (first) => {
+  const sent: unknown[] = [];
+  let words = [{ word: "github", heard: [] as string[] }];
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.put("*/api/speech/words", async ({ request }) => {
+      const change = (await request.json()) as (typeof words)[number];
+      sent.push(change);
+      words = [{ word: change.word, heard: change.heard }];
+      return HttpResponse.json({ words, hinted: 1 });
+    }),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [{ heard: "github", wanted: "GitHub", times: 2 }], dismissed: [] }),
+    ),
+  );
+  render(<MyWords showSuggested={{}} />);
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(`^${first}`) }));
+  if (first.startsWith("Change")) fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Undo GitHub" }));
+  await screen.findByRole("button", { name: "Add GitHub" });
+  expect(sent).toEqual([
+    { word: "GitHub", heard: ["github"], replaces: "github", was: [] },
+    { word: "github", heard: [], replaces: "GitHub", was: ["github"] },
+  ]);
+});
+
 it("keeps what is typed in a suggestion opened again before its save is answered", async () => {
   const [started, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<Response>()];
   server.use(
