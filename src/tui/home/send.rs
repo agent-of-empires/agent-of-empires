@@ -375,12 +375,10 @@ impl HomeView {
         if inst.is_structured() {
             return;
         }
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&inst.tool)
-        } else {
-            crate::agents::execution_definition(&inst.tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             return;
         };
         let Some(tokens) = permission_response_tokens(&response, choice) else {

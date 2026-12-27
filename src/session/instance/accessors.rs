@@ -292,6 +292,19 @@ impl Instance {
         self.execution_agent().ok()
     }
 
+    /// The native agent whose quick permission keys fit this pane. A plugin
+    /// takeover keeps them for a direct launch of the native program, flags
+    /// included; a wrapper gets none.
+    pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        if self.declared_agent().is_some() {
+            return crate::agents::get_agent(&self.tool);
+        }
+        crate::agents::execution_definition(&self.tool, &self.command).or_else(|| {
+            crate::agents::native_definition(&self.tool)?;
+            self.execution_agent().ok()
+        })
+    }
+
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
     /// Resolves config only for a non-claude tool paired with a claude agent.
     pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
