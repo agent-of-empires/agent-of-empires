@@ -741,9 +741,25 @@ fn capture_set_from(
     } else {
         None
     };
+    // The row's execution, if the report names its launch and this plugin's capture ran it.
+    let reported_execution = |row: &crate::session::Instance| {
+        row.active_execution
+            .as_ref()
+            .filter(|a| {
+                launch_id == Some(a.launch_id.as_str())
+                    && a.capture_plugin.as_deref() == Some(plugin_id)
+            })
+            .map(|a| a.binding.clone())
+    };
     // Judged again on the live row: `expected` does not cover the fallback sandbox launch id.
     let launch_current = |row: &crate::session::Instance| {
         let active = super::agent_integration::active_launch(row);
+        // A fork is only spent on a child that can be bound.
+        if matches!(row.resume_intent, crate::session::ResumeIntent::Fork { .. })
+            && reported_execution(row).is_none()
+        {
+            return false;
+        }
         match launch_id {
             Some(id) => active == Some(id),
             // An unnamed report could be from an earlier attempt, also after the child is adopted.
@@ -761,6 +777,14 @@ fn capture_set_from(
     // has an active execution. The transaction CAS against `expected` still
     // covers a relaunch that lands between this read and the write.
     observation.execution = expected.active.clone();
+    // Never upgrade a binding the row holds: only `session.capture.exists` promotes it.
+    let held = instance
+        .agent_session_binding
+        .as_ref()
+        .is_some_and(|binding| binding.session_id == captured);
+    if let Some(source) = reported_execution(&instance).filter(|_| !held) {
+        observation.scope_to(source);
+    }
     let commit = crate::session::persist_session_guarded(
         storage,
         &session_id,
@@ -2883,7 +2907,14 @@ method = "{tool}.session_id"
             assert_eq!(row(&id).resume_intent, pending);
         }
         assert_eq!(set(Some("launch-2")), json!({ "applied": true }));
-        assert_eq!(row(&id).agent_session_id.as_deref(), Some("child"));
+        let child = row(&id);
+        assert_eq!(child.agent_session_id.as_deref(), Some("child"));
+        let binding = child.agent_session_binding.as_ref().unwrap();
+        assert!(binding.is_known());
+        let active = child.active_execution.as_ref().unwrap();
+        assert_eq!(binding.execution.as_ref(), Some(&active.binding));
+        let parent = child.fork_parent_ref().unwrap();
+        crate::session::fork::terminal_fork_seed(parent, "next".into(), &child).unwrap();
         // A delayed unnamed report cannot replace the adopted child.
         let late = json!({ "session_id": id, "agent_session_id": "other-child" });
         let ctx = ctx_for("acme.capture", &[CAP_SESSION_WRITE]);
