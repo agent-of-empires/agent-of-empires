@@ -689,6 +689,11 @@ impl Instance {
     /// while `Starting` is bounded by the ~3s `last_start_time` guard in
     /// `update_status_with_metadata_inner` and then re-resolves.
     pub fn has_recent_activity(&self, window: std::time::Duration) -> bool {
+        let shown = self.shown_status();
+        if shown != self.status {
+            // A live session AoE cannot read is never idle.
+            return true;
+        }
         matches!(
             self.status,
             Status::Running | Status::Waiting | Status::Starting | Status::Creating

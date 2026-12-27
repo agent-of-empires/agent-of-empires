@@ -4585,8 +4585,7 @@ impl std::fmt::Display for TerminalPromptBlocker {
                  typed. Open the session once and accept it.",
             ),
             Self::AgentWaiting => f.write_str(
-                "The agent is waiting on a dialog or question in its terminal, so the prompt was not \
-                 typed. Answer it in the session, then send the prompt.",
+                "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
             ),
             Self::InputLineBusy => f.write_str(
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
@@ -4630,6 +4629,17 @@ fn pane_accepts_automatic_input(
         return Err(TerminalPromptBlocker::InputLineBusy.into());
     }
     let markers = instance.ready_markers();
+    let detector_tool = crate::tmux::status_rules::effective_detect_as(
+        &instance.source_profile,
+        &instance.tool,
+        &instance.detect_as,
+    );
+    let detector_name = if detector_tool.is_empty() {
+        instance.tool.clone()
+    } else {
+        detector_tool.into_owned()
+    };
+    let no_pane_detector = crate::tmux::is_bundled_fallback_without_pane_detector(&detector_name);
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
         // agent parked on a question for a person: never type into that. A bundled
@@ -4640,7 +4650,9 @@ fn pane_accepts_automatic_input(
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
-            Some((Some(crate::session::Status::Running | crate::session::Status::Error), _)) => {
+            Some((Some(crate::session::Status::Running | crate::session::Status::Error), _))
+                if no_pane_detector =>
+            {
                 return Ok(false);
             }
             None if crate::tmux::no_detector_verdict(

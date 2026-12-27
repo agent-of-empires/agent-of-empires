@@ -41,7 +41,7 @@ pub fn idle_reap_candidates(
             .is_some_and(|s| attached.contains(s.name()));
         if should_auto_stop_session(
             now,
-            inst.status,
+            inst.shown_status(),
             inst.idle_entered_at,
             inst.last_accessed_at,
             is_attached,
@@ -113,7 +113,7 @@ pub fn claim_idle_stop(
         }
         let eligible = should_auto_stop_session(
             now,
-            inst.status,
+            inst.shown_status(),
             inst.idle_entered_at,
             inst.last_accessed_at,
             false,

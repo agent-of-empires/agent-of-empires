@@ -866,9 +866,7 @@ impl McpServer {
                 false,
                 PromptDelivery::BlockedWaiting,
                 Some(
-                    "The agent is waiting on a dialog in its terminal, such as a folder-trust \
-                     question. Nothing was typed: a person answers it there, then send the \
-                     prompt."
+                    "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal."
                         .to_string(),
                 ),
                 None,
@@ -992,9 +990,7 @@ impl McpServer {
             ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
-                "The agent is waiting on a dialog or question in its terminal, or its pane could \
-                 not be read, so nothing was typed. A person answers a dialog there; retry once \
-                 the pane can be read.",
+                "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
             ))),
             _ => match pane {
                 Some(pane) => Ok(pane),
