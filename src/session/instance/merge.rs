@@ -436,6 +436,8 @@ impl Instance {
     /// lookup rather than a config load, and the row ends up exactly as if it
     /// had been built on the new tool.
     fn adopt_tool(&mut self, new_tool: &str) {
+        // The link belongs to the tool it was saved under.
+        self.agent_switch_undo = None;
         self.tool = new_tool.to_string();
         self.detect_as =
             tmux::status_rules::effective_detect_as(&self.source_profile, new_tool, "")
@@ -1240,6 +1242,7 @@ mod tests {
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
         inst.acp_mode_id = Some("plan".to_string());
+        inst.agent_switch_undo = Some(Default::default());
         inst.unwritten_pin = Some(super::UnwrittenPin {
             session_id: "claude-session-123".into(),
             launch_id: "launch-1".into(),
@@ -1251,6 +1254,7 @@ mod tests {
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
+        assert!(inst.agent_switch_undo.is_none());
         assert!(inst.unwritten_pin.is_none());
         assert!(inst.launch_declaration.is_none());
         assert_eq!(

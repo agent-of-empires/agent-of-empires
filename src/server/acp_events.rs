@@ -2655,6 +2655,7 @@ pub(super) fn apply_acp_session_change(
             inst.acp_session_id = None;
             inst.fork_pending = None;
             inst.import_pending = None;
+            inst.agent_switch_undo = None;
         }
     }
     if let Some(stale) = inst.resume_binding.as_ref().filter(|binding| {
@@ -3676,6 +3677,7 @@ mod tests {
         inst.acp_session_id = Some("pre-clear-id".into());
         inst.fork_pending = Some("parent-acp-id".into());
         inst.import_pending = Some(true);
+        inst.agent_switch_undo = Some(Default::default());
 
         let profile = apply_acp_session_change(
             &mut inst,

@@ -684,6 +684,51 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
+/// What an agent switch overwrote. The row keeps it until the target launches, so a
+/// switch back to `agent` resumes the conversation even after the Daemon died mid-switch.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentSwitchUndo {
+    /// The agent these picks belong to, resolved: `agent_name` may be unset.
+    pub agent: String,
+    pub agent_name: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub import_pending: Option<bool>,
+    pub acp_effort: Option<String>,
+    pub acp_mode_id: Option<String>,
+    #[serde(default)]
+    pub acp_model_config: std::collections::BTreeMap<String, String>,
+    pub agent_model: Option<String>,
+    #[serde(default)]
+    pub terminal_rebind_pending: bool,
+}
+
+impl AgentSwitchUndo {
+    pub fn capture(row: &Instance, agent: &str) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            agent_name: row.agent_name.clone(),
+            acp_session_id: row.acp_session_id.clone(),
+            import_pending: row.import_pending,
+            acp_effort: row.acp_effort.clone(),
+            acp_mode_id: row.acp_mode_id.clone(),
+            acp_model_config: row.acp_model_config.clone(),
+            agent_model: row.agent_model.clone(),
+            terminal_rebind_pending: row.terminal_rebind_pending,
+        }
+    }
+
+    pub fn apply(&self, row: &mut Instance) {
+        row.agent_name = self.agent_name.clone();
+        row.acp_session_id = self.acp_session_id.clone();
+        row.import_pending = self.import_pending;
+        row.acp_effort = self.acp_effort.clone();
+        row.acp_mode_id = self.acp_mode_id.clone();
+        row.acp_model_config = self.acp_model_config.clone();
+        row.agent_model = self.agent_model.clone();
+        row.terminal_rebind_pending = self.terminal_rebind_pending;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1263,6 +1308,10 @@ pub struct Instance {
     /// the agent has no terminal tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_rebind_pending: bool,
+
+    /// Set while an agent switch has not launched its target yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_switch_undo: Option<AgentSwitchUndo>,
 
     // Live process state and durable capture-generation guards.
     /// Latest ACP initialize result for session/load. A daemon restart returns

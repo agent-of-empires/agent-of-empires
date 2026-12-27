@@ -1485,6 +1485,7 @@ fn commit_terminal_in(
         row.adopt_conversation_state(terminal);
         row.view = View::Terminal;
         row.acp_session_id = None;
+        row.agent_switch_undo = None;
         row.import_pending = None;
         row.fork_pending = None;
         row.acp_load_session_capable = None;

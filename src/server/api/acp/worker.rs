@@ -1,5 +1,6 @@
 //! Worker spawn, shutdown, and agent switching.
 
+use crate::session::AgentSwitchUndo;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -1317,22 +1318,19 @@ async fn check_switch_target(
     Ok(from_agent)
 }
 
-/// What the switch commit overwrites, kept to undo it if the target fails to launch.
-#[derive(Default)]
-struct PreviousAgent {
-    agent_name: Option<String>,
-    acp_session_id: Option<String>,
-    import_pending: Option<bool>,
-    acp_effort: Option<String>,
-    acp_mode_id: Option<String>,
-    acp_model_config: std::collections::BTreeMap<String, String>,
-    agent_model: Option<String>,
-    terminal_rebind_pending: bool,
+/// What the switch commit changed.
+struct SwitchCommit {
+    previous: AgentSwitchUndo,
+    /// The saved link before this switch.
+    older: Option<AgentSwitchUndo>,
+    /// The saved row, when the switch went back to the link's agent and resumes it.
+    resumed: Option<crate::session::Instance>,
 }
 
 async fn persist_agent_switch(
     store: Arc<crate::server::session_store::NativeSessionStore>,
     id: &str,
+    from: &str,
     target: &str,
     model: Option<&str>,
     missed: Option<(
@@ -1340,13 +1338,14 @@ async fn persist_agent_switch(
         crate::server::acp_events::AcpSessionChange,
     )>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
-) -> anyhow::Result<(PreviousAgent, crate::server::acp_sandbox::LaunchExclusion)> {
+) -> anyhow::Result<(SwitchCommit, crate::server::acp_sandbox::LaunchExclusion)> {
     use crate::session::SessionStore;
     let id = id.to_owned();
+    let from = from.to_owned();
     let target = target.to_owned();
     let model = model.map(str::to_owned);
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut previous = PreviousAgent::default();
+        let mut saved = None;
         store.commit(&mut |rows, _| {
             let instance = rows
                 .iter_mut()
@@ -1355,23 +1354,41 @@ async fn persist_agent_switch(
             if let Some(missed) = &missed {
                 crate::server::acp_events::repair_identity(instance, missed);
             }
-            previous = PreviousAgent {
-                agent_name: instance.agent_name.replace(target.clone()),
-                acp_session_id: instance.acp_session_id.take(),
-                import_pending: instance.import_pending.take(),
-                acp_effort: instance.acp_effort.take(),
-                acp_mode_id: instance.acp_mode_id.clone(),
-                acp_model_config: std::mem::take(&mut instance.acp_model_config),
-                agent_model: std::mem::replace(&mut instance.agent_model, model.clone()),
-                terminal_rebind_pending: instance.terminal_rebind_pending,
-            };
-            if !instance.yolo_mode {
-                instance.acp_mode_id = None;
+            let older = instance.agent_switch_undo.take();
+            let previous = AgentSwitchUndo::capture(instance, &from);
+            let link = older.as_ref().filter(|link| link.agent == target);
+            if let Some(link) = link {
+                link.apply(instance);
+                if model.is_some() {
+                    instance.agent_model = model.clone();
+                }
+            } else {
+                instance.agent_name = Some(target.clone());
+                instance.acp_session_id = None;
+                instance.import_pending = None;
+                instance.acp_effort = None;
+                instance.acp_model_config.clear();
+                instance.agent_model = model.clone();
+                if !instance.yolo_mode {
+                    instance.acp_mode_id = None;
+                }
             }
             instance.terminal_rebind_pending = true;
+            // A blank row has nothing to resume, so it must not replace a saved link.
+            instance.agent_switch_undo = if previous.acp_session_id.is_some() {
+                Some(previous.clone())
+            } else {
+                older.clone()
+            };
+            saved = Some(SwitchCommit {
+                resumed: link.is_some().then(|| instance.clone()),
+                previous,
+                older,
+            });
             Ok(())
         })?;
-        Ok((previous, exclusion))
+        let saved = saved.ok_or(crate::session::SessionGone)?;
+        Ok((saved, exclusion))
     })
     .await?
 }
@@ -1416,17 +1433,14 @@ fn failed_launch_response(id: &str, error: &SupervisorError, outcome: String) ->
     response
 }
 
-/// Undo the switch commit after a failed launch, while the row is still as the
-/// commit left it. The switch claim keeps other launches out.
-async fn restore_previous_agent(
+/// Edit the row after the target's launch, under a new exclusion.
+async fn edit_switched_row(
     state: &Arc<AppState>,
     launched: &crate::session::Instance,
-    target: &str,
-    previous: PreviousAgent,
+    mut edit: impl FnMut(&mut crate::session::Instance) -> bool + Send + 'static,
 ) -> anyhow::Result<bool> {
     use crate::session::SessionStore;
     let id = launched.id.clone();
-    let target = target.to_owned();
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
     let profile = launched.source_profile.clone();
@@ -1439,29 +1453,42 @@ async fn restore_previous_agent(
             &profile,
             Some(id.clone()),
         )?;
-        let mut restored = false;
+        let mut edited = false;
         store.commit(&mut |rows, _| {
-            if let Some(row) = rows.iter_mut().find(|row| {
-                row.id == id
-                    && row.agent_name.as_deref() == Some(target.as_str())
-                    && row.acp_session_id.is_none()
-                    && row.is_structured()
-            }) {
-                row.agent_name = previous.agent_name.clone();
-                row.acp_session_id = previous.acp_session_id.clone();
-                row.import_pending = previous.import_pending;
-                row.acp_effort = previous.acp_effort.clone();
-                row.acp_mode_id = previous.acp_mode_id.clone();
-                row.acp_model_config = previous.acp_model_config.clone();
-                row.agent_model = previous.agent_model.clone();
-                row.terminal_rebind_pending = previous.terminal_rebind_pending;
-                restored = true;
+            if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
+                edited = edit(row);
             }
             Ok(())
         })?;
-        Ok(restored)
+        Ok(edited)
     })
     .await?
+}
+
+/// Undo the switch commit after a failed launch, while the row is still as the
+/// commit left it. The switch claim keeps other launches out.
+async fn restore_previous_agent(
+    state: &Arc<AppState>,
+    launched: &crate::session::Instance,
+    target: &str,
+    saved: SwitchCommit,
+) -> anyhow::Result<bool> {
+    let target = target.to_owned();
+    let (left_name, left_session) = match &saved.resumed {
+        Some(row) => (row.agent_name.clone(), row.acp_session_id.clone()),
+        None => (Some(target), None),
+    };
+    edit_switched_row(state, launched, move |row| {
+        let untouched = row.agent_name == left_name
+            && row.acp_session_id == left_session
+            && row.is_structured();
+        if untouched {
+            saved.previous.apply(row);
+            row.agent_switch_undo = saved.older.clone();
+        }
+        untouched
+    })
+    .await
 }
 
 /// Move a structured session to another ACP backend, keeping the transcript.
@@ -1632,19 +1659,25 @@ async fn switch_acp_agent_inner(
         };
 
     let model = req.model.clone();
+    let resumes = instance
+        .agent_switch_undo
+        .as_ref()
+        .is_some_and(|link| link.agent == target && link.acp_session_id.is_some());
     let mut switched = instance.clone();
     switched.agent_name = Some(target.clone());
 
     // A new backend starts a fresh session. Effort and mode vocabularies are
     // adapter-specific, so the old picks are dropped too. A yolo session keeps
     // its mode: clearing it would fall back to the new agent's bypass mode.
-    let request = SpawnRequest {
+    let admission = crate::acp::supervisor::LaunchAdmission {
+        store: native.clone(),
+        generation: instance.lifecycle_generation,
+        namespace: Some(state.profile_namespace.clone()),
+    };
+    let resume_sandbox = sandbox_info.clone();
+    let mut request = SpawnRequest {
         account: crate::server::acp_reconciler::launch_account(&switched),
-        launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
-            store: native.clone(),
-            generation: instance.lifecycle_generation,
-            namespace: Some(state.profile_namespace.clone()),
-        }),
+        launch_admission: Some(admission.clone()),
         model: model.clone(),
         effort: None,
         effort_explicit: false,
@@ -1670,7 +1703,7 @@ async fn switch_acp_agent_inner(
         .acp_supervisor
         .reserve_for_switch(
             &id,
-            crate::acp::supervisor::ResumeKind::SpawnFirst,
+            crate::acp::supervisor::ResumeKind::spawn(resumes),
             crate::process::worker_registry::ResumeAuthority::Explicit,
             &switch_request,
         )
@@ -1680,32 +1713,50 @@ async fn switch_acp_agent_inner(
         Err(e) => return supervisor_error_response("spawn failed", &e),
     };
     // Saved before the launch, so nothing the target reports is overwritten.
-    let (previous, exclusion) =
-        match persist_agent_switch(native, &id, &target, model.as_deref(), missed, exclusion).await
-        {
-            Ok(saved) => {
-                crate::server::acp_events::clear_missed_identity(&state, &id);
-                saved
-            }
-            Err(error) => {
-                drop(reservation);
-                if error.is::<crate::session::SessionCommitApplied>() {
-                    state.acp_supervisor.request_respawn(&id);
-                    let outcome = format!(
-                        "The switch to {target} may have been saved, but that could not be \
+    let (saved, exclusion) = match persist_agent_switch(
+        native,
+        &id,
+        &from_agent,
+        &target,
+        model.as_deref(),
+        missed,
+        exclusion,
+    )
+    .await
+    {
+        Ok(saved) => {
+            crate::server::acp_events::clear_missed_identity(&state, &id);
+            saved
+        }
+        Err(error) => {
+            drop(reservation);
+            if error.is::<crate::session::SessionCommitApplied>() {
+                state.acp_supervisor.request_respawn(&id);
+                let outcome = format!(
+                    "The switch to {target} may have been saved, but that could not be \
                          confirmed."
-                    );
-                    return unconfirmed_write_response(&id, &error, &outcome);
-                }
-                if is_store_write_failure(&error) {
-                    return persist_failure_response(&state, &id, "agent switch", &error).await;
-                }
-                return launch_error_response("agent switch", &error);
+                );
+                return unconfirmed_write_response(&id, &error, &outcome);
             }
-        };
+            if is_store_write_failure(&error) {
+                return persist_failure_response(&state, &id, "agent switch", &error).await;
+            }
+            return launch_error_response("agent switch", &error);
+        }
+    };
     drop(exclusion);
+    if let Some(row) = &saved.resumed {
+        request = SpawnRequest {
+            launch_admission: Some(admission),
+            ..spawn_request_for(row, target.clone(), resume_sandbox)
+        };
+    }
+    let had_conversation = saved.previous.acp_session_id.is_some();
+    let link = had_conversation
+        .then(|| saved.previous.clone())
+        .or_else(|| saved.older.clone());
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        return match restore_previous_agent(&state, &instance, &target, previous).await {
+        return match restore_previous_agent(&state, &instance, &target, saved).await {
             Ok(true) => {
                 let outcome =
                     format!("{target} did not start, so the session is back on {from_agent}.");
@@ -1733,16 +1784,36 @@ async fn switch_acp_agent_inner(
                 tracing::error!(target: "acp.switch", session = %id, cause = %e,
                     error = %format_args!("{error:#}"),
                     "failed to restore the previous agent");
+                let recovery = if had_conversation {
+                    format!(" Switching back to {from_agent} recovers it.")
+                } else {
+                    String::new()
+                };
                 super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "persist_failed",
                     format!(
                         "{target} did not start, and the old agent could not be restored. The \
-                         session now uses {target} without its earlier conversation."
+                         session now uses {target} without its earlier conversation.{recovery}"
                     ),
                 )
             }
         };
+    }
+    // The target launched, so the switch is no longer undone.
+    if link.is_some() {
+        let cleared = edit_switched_row(&state, &instance, move |row| {
+            let same = row.agent_switch_undo == link;
+            if same {
+                row.agent_switch_undo = None;
+            }
+            same
+        })
+        .await;
+        if let Err(error) = cleared {
+            tracing::warn!(target: "acp.switch", session = %id,
+                error = %format_args!("{error:#}"), "the switch link was not cleared");
+        }
     }
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
@@ -3730,9 +3801,10 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
-            let _exclusion = persist_agent_switch(native, &id, "codex", requested, None, exclusion)
-                .await
-                .unwrap();
+            let _exclusion =
+                persist_agent_switch(native, &id, "claude", "codex", requested, None, exclusion)
+                    .await
+                    .unwrap();
 
             let on_disk = crate::server::test_support::load_instances_from_disk_for_test(profile);
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
@@ -3772,6 +3844,47 @@ mod tests {
         let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
         (project, state, id)
+    }
+
+    /// The overwritten conversation outlives a Daemon that dies mid-launch, and a
+    /// switch back to its agent resumes it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_back_resumes_the_conversation_an_unfinished_switch_overwrote() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, _release) = held_launcher();
+        let (_project, old_daemon, id) = switch_fixture(launcher).await;
+        let _switching = tokio::spawn(switch_to_codex(old_daemon, id.clone()));
+        within("the target launches", entered.notified()).await;
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        let saved = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(saved["agent_switch_undo"]["acp_session_id"], "acp-old");
+
+        // A new Daemon: one failed switch back, which keeps the link, then one that launches.
+        let resumed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = resumed.clone();
+        let succeed = crate::server::test_support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(config.stored_acp_session_id.clone());
+            if seen.len() == 1 {
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            } else {
+                succeed(config, id)
+            }
+        });
+        let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        for expected in [pick("codex", None), pick("claude", Some("acp-old"))] {
+            switch_agent(state.clone(), id.clone(), "claude").await;
+            assert_eq!(stored_pick(), expected);
+        }
+        assert_eq!(
+            *resumed.lock().unwrap(),
+            vec![Some("acp-old".to_string()); 2]
+        );
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert!(serde_json::to_value(&rows[0]).unwrap()["agent_switch_undo"].is_null());
     }
 
     /// A launch refused by the switch fence must not consume a Stop first.
@@ -3816,8 +3929,12 @@ mod tests {
     }
 
     async fn switch_to_codex(state: Arc<AppState>, id: String) -> Response {
+        switch_agent(state, id, "codex").await
+    }
+
+    async fn switch_agent(state: Arc<AppState>, id: String, target: &str) -> Response {
         let request = crate::acp::protocol::SwitchAgentRequest {
-            target: "codex".to_string(),
+            target: target.to_string(),
             model: None,
             reason: None,
         };

@@ -250,6 +250,17 @@ pub(crate) fn instance() -> Value {
         }],
     });
     let rest2 = json!({
+        "agent_switch_undo": {
+            "agent": "claude",
+            "agent_name": "claude",
+            "acp_session_id": "acp",
+            "import_pending": true,
+            "acp_effort": "high",
+            "acp_mode_id": "plan",
+            "acp_model_config": {"k": "v"},
+            "agent_model": "opus",
+            "terminal_rebind_pending": true,
+        },
         "hidden_at": when,
         "terminal_info": {"created": true},
         "agent_session_id": "sid",

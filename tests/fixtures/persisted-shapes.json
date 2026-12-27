@@ -506,6 +506,19 @@
         "transcript_path": "string"
       },
       "agent_session_id": "string",
+      "agent_switch_undo": {
+        "acp_effort": "string",
+        "acp_mode_id": "string",
+        "acp_model_config": {
+          "k": "string"
+        },
+        "acp_session_id": "string",
+        "agent": "string",
+        "agent_model": "string",
+        "agent_name": "string",
+        "import_pending": "boolean",
+        "terminal_rebind_pending": "boolean"
+      },
       "archived_at": "string",
       "base_branch_override": "string",
       "callback_url": "string",
