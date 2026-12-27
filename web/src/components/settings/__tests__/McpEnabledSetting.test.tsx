@@ -28,6 +28,7 @@ vi.mock("../../../lib/api", () => ({
       keptOnRemoval: [],
       conflicts: [],
       driftPaused: false,
+      nativeStore: "/h/.claude.json",
     }),
   ),
   fetchMcpToggles: vi.fn(() => Promise.resolve({ rows: [], plugins: [] })),
