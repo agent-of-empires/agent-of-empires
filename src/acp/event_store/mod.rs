@@ -58,7 +58,9 @@ pub(super) use replay::ControlReplay;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
-pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
+pub use turns::{
+    CompletedTurn, TerminalRepairLimit, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch,
+};
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// but `PromptHandoffFailed` are also retention-pinned. `TurnStarted` is bookkeeping that every

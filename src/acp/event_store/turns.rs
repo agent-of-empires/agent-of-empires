@@ -59,7 +59,7 @@ pub struct TerminalRepairProbe {
     pub owner: Option<TurnIdentity>,
 }
 
-pub(crate) struct TerminalRepairLimit {
+pub struct TerminalRepairLimit {
     pub info: RateLimitInfo,
     pub autonomous: Option<Arc<NativeAutonomousIdentity>>,
 }
@@ -1227,7 +1227,7 @@ impl EventStore {
 
     /// A sole quota notice and cost marker. Negotiated runs must own the output
     /// through the journal; older Claude adapters can report an idle quota only.
-    pub(crate) fn terminal_repair_limit(
+    pub fn terminal_repair_limit(
         &self,
         session_id: &str,
         latest_seq: u64,

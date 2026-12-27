@@ -396,7 +396,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|(_, stored)| stored)
     }
 
-    pub(crate) fn publish_repaired_rate_limit_if_seq(
+    pub fn publish_repaired_rate_limit_if_seq(
         &self,
         session_id: &str,
         info: crate::acp::state::RateLimitInfo,
