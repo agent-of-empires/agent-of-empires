@@ -934,6 +934,12 @@ async fn handle_terminal_event(
             }
             Ok(false)
         }
+        Intent::GoToPrompt => {
+            if let Some(line) = state.prompt_above.get() {
+                state.scroll_offset.set(line);
+            }
+            Ok(false)
+        }
         Intent::ResolveApproval(decision) => {
             let Some(nonce) = state.selected_approval.as_deref() else {
                 return Ok(false);

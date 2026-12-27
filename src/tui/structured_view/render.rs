@@ -1145,7 +1145,8 @@ fn render_transcript(
         }
     };
 
-    let (plan_area, text_area) = if state.transcript.current_plan.is_empty() || body.height < 2 {
+    let (plan_area, mut text_area) = if state.transcript.current_plan.is_empty() || body.height < 2
+    {
         (Rect::default(), body)
     } else {
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(body);
@@ -1179,6 +1180,30 @@ fn render_transcript(
         pane_top_row(&text.lines, &groups, first as usize, height),
         pane_top_row(&text.lines, &groups, 0, height),
     );
+    let prompt = prompt_above(state.transcript.rows(), &text.lines, &groups, first)
+        .filter(|_| text_area.height > 1);
+    state
+        .prompt_above
+        .set(prompt.as_ref().map(|(line, _)| *line));
+    if let Some((_, prompt)) = prompt {
+        let row = Rect {
+            height: 1,
+            ..text_area
+        };
+        let marker = Style::default()
+            .fg(theme.title)
+            .add_modifier(Modifier::BOLD);
+        let prompt = fit_display(&prompt, row.width.saturating_sub(2) as usize);
+        let line = Line::from(vec![
+            Span::styled("› ", marker),
+            Span::styled(prompt, Style::default().fg(theme.hint)),
+        ]);
+        frame.render_widget(Paragraph::new(line), row);
+        // It covers a line, so that no other one moves when it comes or goes.
+        text_area.y += 1;
+        text_area.height -= 1;
+        first += 1;
+    }
     let para = Paragraph::new(text).scroll((first, 0));
     frame.render_widget(para, text_area);
     TranscriptGeometry {
@@ -1186,6 +1211,47 @@ fn render_transcript(
         first_line: first as usize,
         total_lines: total as usize,
     }
+}
+
+/// The prompt of the Turn being read, while all of it is above the pane that starts at `first`:
+/// the line where it starts, and its first line of text.
+fn prompt_above(
+    rows: &[TranscriptRow],
+    lines: &[Line<'static>],
+    groups: &[Option<String>],
+    first: u16,
+) -> Option<(u16, String)> {
+    let prompts: HashMap<&str, &TranscriptRow> = rows
+        .iter()
+        .filter(|row| is_prompt(row))
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    // The prompt's row covers the line at `first`, so the next one says which Turn that is.
+    let id = groups
+        .iter()
+        .take(first as usize + 2)
+        .rev()
+        .flatten()
+        .find(|id| prompts.contains_key(id.as_str()))?;
+    let (start, end) = group_bounds(groups, id)?;
+    if last_content_row(lines, start, end) >= first as usize {
+        return None;
+    }
+    let text = prompt_text(prompts[id.as_str()]);
+    let text = text.trim_start().lines().next().unwrap_or_default();
+    Some((start as u16, text.to_string()))
+}
+
+/// A prompt that the agent works on, so not one it never got, nor an answer to its own question.
+fn is_prompt(row: &TranscriptRow) -> bool {
+    let refused = row
+        .handoff_failure
+        .as_ref()
+        .is_some_and(|failure| failure.outcome == PromptHandoffOutcome::Refused);
+    matches!(
+        row.kind,
+        TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
+    ) && !refused
 }
 
 /// The topmost row with content in a pane starting at `first`: a blank separator
@@ -2077,6 +2143,7 @@ fn render_status(
             state.focus,
             selected_approval_is_choice(state),
             state.visible_notices().next().is_some(),
+            state.prompt_above.get().is_some(),
         )
     } else {
         " Enter reply · wheel history "
@@ -2273,6 +2340,23 @@ fn render_composer(
     }
 }
 
+/// A prompt's text, with where it came from.
+fn prompt_text(row: &TranscriptRow) -> String {
+    let text = match (&row.origin_plugin, &row.origin_session) {
+        (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
+        (None, Some(session)) => {
+            let short: String = session.chars().take(8).collect();
+            format!("[session {short}] {}", row.text)
+        }
+        (None, None) => row.text.clone(),
+    };
+    if row.attachments.is_empty() {
+        return text;
+    }
+    // So an image-only prompt doesn't look empty.
+    format!("{text} [{} attachment(s)]", row.attachments.len())
+}
+
 fn user_message_lines<'a>(text: &str, theme: &Theme) -> Vec<Line<'a>> {
     text.split('\n')
         .enumerate()
@@ -2463,19 +2547,7 @@ fn transcript_lines(
                 continue;
             }
             TranscriptRowKind::UserPrompt => {
-                // Note attachments so an image-only prompt doesn't look empty.
-                let mut text = match (&row.origin_plugin, &row.origin_session) {
-                    (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
-                    (None, Some(session)) => {
-                        let short: String = session.chars().take(8).collect();
-                        format!("[session {short}] {}", row.text)
-                    }
-                    (None, None) => row.text.clone(),
-                };
-                if !row.attachments.is_empty() {
-                    text = format!("{text} [{} attachment(s)]", row.attachments.len());
-                }
-                out.extend(user_message_lines(&text, theme));
+                out.extend(user_message_lines(&prompt_text(row), theme));
                 if let Some(failure) = &row.handoff_failure {
                     let (label, color) = match failure.outcome {
                         PromptHandoffOutcome::Refused => ("Not sent", theme.error),
@@ -3330,12 +3402,18 @@ fn selected_approval_is_choice(state: &StructuredViewState) -> bool {
         .any(|pending| pending.nonce == selected && pending.choice && !pending.options.is_empty())
 }
 
-fn help_hint(focus: Focus, approval_is_choice: bool, has_notices: bool) -> &'static str {
+fn help_hint(
+    focus: Focus,
+    approval_is_choice: bool,
+    has_notices: bool,
+    prompt_above: bool,
+) -> &'static str {
     match focus {
         Focus::Composer => " Enter to send · Ctrl+Q to exit ",
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.
         Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
+        Focus::Transcript if prompt_above => " u prompt · scroll · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
@@ -3437,6 +3515,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_prompt_being_answered_stays_in_view() {
+        use crate::acp::state::{test_support::prompt, PromptHandoffFailure};
+        use crossterm::event::{Event as TerminalEvent, KeyCode};
+        let answer = |id: &str| Event::AgentMessageChunk {
+            text: "Working on it.\n\n".repeat(10),
+            message_id: Some(id.into()),
+        };
+        let row_id = "user-seq-3".to_string();
+        let failure = PromptHandoffFailure {
+            outcome: PromptHandoffOutcome::Refused,
+            reason: "worker gone".into(),
+            attempt: 3,
+        };
+        let mut state = test_state();
+        state.transcript.set_rows(server_rows(&[
+            prompt("Fix the build\nand the tests"),
+            answer("a-1"),
+            prompt("Never sent"),
+            Event::PromptHandoffFailed { row_id, failure },
+            answer("a-2"),
+            prompt("Write it down"),
+            answer("a-3"),
+        ]));
+
+        // The row right above the transcript, each time that it changes on the way down.
+        let mut above = Vec::new();
+        render_geometry(&state, 60, 20);
+        for line in 0..=state.last_scroll_max.get() {
+            state.scroll_offset.set(line);
+            let view = render_geometry(&state, 60, 20);
+            let top = view.text_area.y as usize;
+            assert_eq!(view.first_line - line as usize, top - 7, "a line moved");
+            let row = render_rows(&state, 60, 20, true).swap_remove(top - 1);
+            if above.last().is_none_or(|(_, last)| *last != row) {
+                above.push((line, row));
+            }
+        }
+        let above = above.iter().map(|(line, row)| (*line, row.trim()));
+        let want = [
+            (0, ""),
+            (2, "› Fix the build"),
+            (45, ""),
+            (47, "› Write it down"),
+        ];
+        assert_eq!(above.collect::<Vec<_>>(), want);
+
+        state.focus = Focus::Transcript;
+        let key = TerminalEvent::Key(KeyCode::Char('u').into());
+        super::super::handle_terminal_event(&mut state, key, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(state.scroll_offset.get(), 46);
+    }
+
     #[test]
     fn a_held_queue_shows_the_recovery_hint() {
         let mut state = test_state();
@@ -3501,9 +3634,9 @@ mod tests {
         assert!(approval_actions_line(&Theme::default(), false, false)
             .1
             .is_empty());
-        assert!(help_hint(Focus::Approval, true, false).contains("a answer"));
-        assert!(!help_hint(Focus::Approval, true, false).contains("always"));
-        assert!(help_hint(Focus::Approval, false, false).contains("A always"));
+        assert!(help_hint(Focus::Approval, true, false, false).contains("a answer"));
+        assert!(!help_hint(Focus::Approval, true, false, false).contains("always"));
+        assert!(help_hint(Focus::Approval, false, false, false).contains("A always"));
     }
 
     /// The wrapped transcript is cached across frames, so it must never serve

@@ -36,6 +36,8 @@ pub enum Intent {
     SubmitPrompt,
     /// Scroll the transcript by N lines (positive = down).
     Scroll(i32),
+    /// Go back to the prompt that the row at the top shows (transcript `u`).
+    GoToPrompt,
     /// Resolve the focused approval card.
     ResolveApproval(ApprovalDecisionWire),
     /// Skip the oldest pending elicitation (ACP `decline`): the agent
@@ -407,6 +409,7 @@ fn transcript_keys(key: &KeyEvent, ctx: InputContext) -> Intent {
         (m, KeyCode::PageUp) if m.is_empty() => Intent::Scroll(-PAGE_SCROLL_LINES),
         (m, KeyCode::Char('g')) if m.is_empty() => Intent::Scroll(i32::MIN),
         (m, KeyCode::Char('G')) if m.contains(KeyModifiers::SHIFT) => Intent::Scroll(i32::MAX),
+        (m, KeyCode::Char('u')) if m.is_empty() => Intent::GoToPrompt,
         // Plain 'o' opens browser only when transcript is focused.
         (m, KeyCode::Char('o')) if m.is_empty() => Intent::OpenInBrowser,
         // Plain 'p' opens the plugin pane panel. Transcript-only (like 'o'),
