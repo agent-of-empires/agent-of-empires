@@ -432,11 +432,14 @@ fn config_may_change_copy(config: &crate::session::Config, tool: Option<&str>) -
         || !config.host_hooks.before_session.is_empty()
         || !config.environment.is_empty()
         || tool.is_some_and(|tool| {
-            session.agent_config_dir.contains_key(tool)
-                || session
-                    .agent_command_override
-                    .get(tool)
-                    .is_some_and(|command| !command.trim().is_empty())
+            session
+                .agent_config_dir
+                .get(tool)
+                .is_some_and(|dir| crate::session::config::is_resolvable_agent_config_dir(dir))
+                || [&session.agent_command_override, &session.custom_agents]
+                    .iter()
+                    .filter_map(|commands| commands.get(tool))
+                    .any(|command| !command.trim().is_empty())
         })
 }
 
@@ -1721,6 +1724,9 @@ mod tests {
             config.session.agent_command_override = named(tool);
             assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
             config.session.agent_command_override.clear();
+            config.session.custom_agents = named(tool);
+            assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
+            config.session.custom_agents.clear();
             config.session.agent_config_dir = named(tool);
             assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
         }
