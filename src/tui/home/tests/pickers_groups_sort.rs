@@ -510,7 +510,6 @@ pub(super) async fn settle_trash(
                 kill_pane: true,
                 expected_generation: Some(generation),
                 expected_profile: Some(expected_profile),
-                remove_container: false,
             },
             expected_epoch,
         },

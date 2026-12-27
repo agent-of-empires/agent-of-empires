@@ -888,7 +888,6 @@ impl HomeView {
                     kill_pane: true,
                     expected_generation: Some(generation),
                     expected_profile: Some(profile),
-                    remove_container: false,
                 },
                 expected_epoch,
             },
@@ -920,7 +919,6 @@ impl HomeView {
             kill_pane: true,
             expected_generation: Some(instance.lifecycle_generation),
             expected_profile: Some(instance.source_profile.clone()),
-            remove_container: false,
         };
         if let Err(error) = self.session_feed.submit_request(
             id,

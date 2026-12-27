@@ -154,7 +154,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       props.onSessionMutation(result);
       // The title persisted; a tmux rekey warning is informational.
       result.warnings?.forEach((warning) => reportInfo(warning));
-    } else {
+    } else if (!result.kept) {
       reportError(result.message ?? "Could not rename this session. Please try again.");
     }
   };

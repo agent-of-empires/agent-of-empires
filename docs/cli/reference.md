@@ -402,7 +402,7 @@ Remove a session
 
 * `--delete-worktree` — With --purge, delete the worktree directory (default: keep it).
 
-   Without --purge, trashing moves a managed worktree into a sibling `.aoe-trash` folder, unless another session uses it.
+   Without --purge, trashing moves a managed worktree into a sibling `.aoe-trash` folder, unless the session has a sandbox container or another session uses the worktree.
 * `--delete-branch` — Delete git branch after worktree removal (default: per config)
 * `--force` — Force worktree removal even with untracked/modified files
 * `--keep-container` — Keep container instead of deleting it (default: delete per config)
@@ -410,7 +410,6 @@ Remove a session
 * `--purge` — Permanently delete instead of moving to trash.
 
    By default `rm` moves the session to the trash (when `session.delete_to_trash` is enabled, the default) so it can be restored; `--purge` forces the irreversible teardown (worktree/branch/container cleanup per the other flags) and removes the session's structured-view transcript. Removing the sandbox container also attempts to remove its private agent stores, including its config home; keeping the container keeps those stores. Host agent conversation history outside these stores is not removed.
-* `--remove-container` — Stop and remove the session's sandbox container when it keeps the worktree from moving to the trash folder. The files the session wrote outside its mounted folders are lost, also if you restore the session. Works on a session that is already in the trash. With this flag AoE does not try to keep the container, so add it only after a refusal
 
 
 

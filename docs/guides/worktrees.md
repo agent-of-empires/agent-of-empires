@@ -41,7 +41,7 @@ Disable `session.tie_workdir_to_name` in settings or configuration to relabel ru
 
 ## Editing the Workdir Name After Creation
 
-With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or set a stopped sandbox container aside, or removed it with your consent. If the session has a sandbox container, AoE [asks before the move](sandbox.md#when-aoe-replaces-a-container). The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
+With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or removed its sandbox container with your consent. If the session has a sandbox container, AoE [asks before the move](sandbox.md#when-aoe-replaces-a-container). The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
 
 | Surface | How |
 |---------|-----|
@@ -98,9 +98,9 @@ Deleting a session prompts to remove an AoE-managed worktree, or pass
 
 ### Trashing relocates the worktree
 
-Trashing a managed worktree session moves its checkout into a sibling `.aoe-trash/<session-id>` holding directory via `git worktree move`. If relocation fails, the session remains in the trash and its recorded path is unchanged. The default branch checkout is protected as described below. A worktree that another session also uses stays where it is.
+Trashing a managed worktree session moves its checkout into a sibling `.aoe-trash/<session-id>` holding directory via `git worktree move`. If relocation fails, the session remains in the trash and its recorded path is unchanged. The default branch checkout is protected as described below. A worktree that another session also uses stays where it is, and so does that of a session with a [sandbox container](sandbox.md#when-aoe-replaces-a-container), which cannot follow it.
 
-Restore moves the worktree back to its original path. If that path is occupied, the session stays in the trash and nothing is overwritten; clear the conflict and retry. Restoring leaves the agent stopped. Start it explicitly when ready to resume. Purging a trashed session removes the worktree from the holding directory. The Daemon reconciles interrupted relocations and publishes the resulting rows to the TUI.
+Restore moves the worktree back to its original path. If that path is occupied, the session stays in the trash and nothing is overwritten; clear the conflict and retry. Restoring leaves the agent stopped. Start it explicitly when ready to resume. Purging a trashed session removes the worktree from where it is. The Daemon reconciles interrupted relocations and publishes the resulting rows to the TUI.
 
 Without Force, purge preserves a dirty worktree and retains its session for retry. A workspace purge also stops when a sibling was restored, preserving the owner and its shared worktree.
 

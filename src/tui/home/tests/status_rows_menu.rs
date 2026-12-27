@@ -900,7 +900,6 @@ async fn d_then_d_confirms_the_trash_and_persists_the_marker() {
                 kill_pane: true,
                 expected_generation: Some(generation),
                 expected_profile: Some("test".into()),
-                remove_container: false,
             },
             expected_epoch,
         },

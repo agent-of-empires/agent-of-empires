@@ -130,8 +130,6 @@ import {
   deleteWorkspaceSessions,
   restoreSessions,
   trashedWorkspaceRestoreIds,
-  moveWorktreesHeldByContainers,
-  trashAskingAboutContainers,
   trashSessions,
   sessionsSharingWorktree,
   workspaceCleanupDefaults,
@@ -160,6 +158,7 @@ import {
   setSessionPin,
   setSessionArchive,
   setSessionSnooze,
+  trashSession,
   retryTrashSession,
   fetchPlugins,
   fetchSessions,
@@ -1849,9 +1848,7 @@ function AppContent({
         return;
       }
       applySessionMutation(result.mutation);
-      const [session] = await moveWorktreesHeldByContainers([result.mutation.session], applySession);
-      if (session !== result.mutation.session) return;
-      if (hasPendingTrash(session)) {
+      if (hasPendingTrash(result.mutation.session)) {
         toastBus.handler?.error(
           result.message ?? "Trash remains unfinished. Its files and cleanup ownership are preserved.",
         );
@@ -1859,7 +1856,7 @@ function AppContent({
         toastBus.handler?.info(result.message);
       }
     },
-    [caps.readOnly, sessions, runtimeEpoch, applySessionMutation, refreshSessions, applySession],
+    [caps.readOnly, sessions, runtimeEpoch, applySessionMutation, refreshSessions],
   );
 
   const stoppingSession = stoppingSessionId ? (sessions.find((s) => s.id === stoppingSessionId) ?? null) : null;
@@ -2650,13 +2647,15 @@ function AppContent({
         archive: () => setSessionArchive(id, true),
         unarchive: () => setSessionArchive(id, false),
         unsnooze: () => setSessionSnooze(id, null),
-        trash: async () => (await trashAskingAboutContainers([id], applySession))[0] ?? null,
+        trash: () => trashSession(id),
       };
       const feature = SESSION_STATE_FEATURE[action];
       if (feature) reportFeatureUse(feature);
       const result = await run[action]();
-      if (result) applySession(result);
-      else reportError(`Failed to ${action} session`);
+      if (result) {
+        applySession(result);
+        result.warnings?.forEach((warning) => reportInfo(warning));
+      } else reportError(`Failed to ${action} session`);
     },
     [applySession, handleRestoreSession],
   );

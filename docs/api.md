@@ -1906,20 +1906,15 @@ Move a session to Trash. Optional JSON fields:
 | `kill_pane` | `true` | Stop the session's terminal panes during the transition. |
 | `expected_generation` | omitted | Require the selected session's `lifecycle_generation`; a mismatch returns `409 lifecycle_superseded` without mutation. |
 | `expected_profile` | omitted | Require the selected profile as well as the generation; a mismatch returns `409 lifecycle_superseded` without mutation. |
-| `remove_container` | `false` | Stop and remove the session's sandbox container when it keeps the worktree from moving. What it holds outside its mounts is lost. AoE then does not try to keep the container, so send it only after a refusal. |
 
-When the container keeps the worktree in place, the session is still trashed and
-the `failed` relocation outcome carries `container_removal_required: true`. Repeat
-the request with `remove_container: true` to move the worktree. The rename,
-worktree name and attach requests take the same field as consent: when they change
-the folders of a session that has a container, they answer
-`409 container_removal_required` without it, on every runtime, and change nothing. The `reason` of a
-`failed` or `teardown_failed` outcome is text to show: it says where the worktree
-is and, after a request with `remove_container` or when the terminals could not be
-stopped, whether the container is still there.
+The worktree of a session that has a sandbox container stays where it is, and the
+container is kept. The relocation outcome is then `skipped` with a `reason` to
+show. The `reason` of a `failed` or `teardown_failed` outcome is also text to
+show: it says where the worktree is and, when the terminals could not be stopped,
+that the container is still there.
 
-Repeating any other completed request for an already-trashed session succeeds
-without repeating teardown or relocation. A fresh lifecycle reservation returns
+Repeating a completed request for an already-trashed session succeeds without
+repeating teardown or relocation. A fresh lifecycle reservation returns
 `409 lifecycle_locked` rather than acknowledging an unfinished transition.
 Generation preconditions are checked before the already-trashed state.
 Restore and Purge return `409 trash_incomplete` while a Trash outcome remains

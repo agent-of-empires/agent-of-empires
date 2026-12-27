@@ -1,18 +1,18 @@
 import { useEffect, useState } from "react";
-import { containerRemovalBus, type ContainerRemovalAsk } from "../lib/containerRemoval";
+import { containerRemovalBus } from "../lib/containerRemoval";
 import { ConfirmCreateDialog } from "./session-wizard/ConfirmCreateDialog";
 
-type Waiting = ContainerRemovalAsk & { id: number; answer: (remove: boolean) => void };
+type Waiting = { reason: string; id: number; answer: (remove: boolean) => void };
 
 let nextId = 0;
 
-/** Asks before a rename, an attached project or a move to the trash removes a Session's container. */
+/** Asks before a rename or an attached project costs a Session its container. */
 export function ContainerRemovalPrompt() {
   const [waiting, setWaiting] = useState<Waiting[]>([]);
 
   useEffect(() => {
-    containerRemovalBus.ask = (ask) =>
-      new Promise((answer) => setWaiting((queue) => [...queue, { ...ask, id: nextId++, answer }]));
+    containerRemovalBus.ask = (reason) =>
+      new Promise((answer) => setWaiting((queue) => [...queue, { reason, id: nextId++, answer }]));
     return () => {
       containerRemovalBus.ask = null;
     };
@@ -24,14 +24,13 @@ export function ContainerRemovalPrompt() {
     current.answer(remove);
     setWaiting((queue) => queue.slice(1));
   };
-  const many = current.sessions > 1;
   return (
     <ConfirmCreateDialog
       key={current.id}
       id="container-removal"
-      title={many ? "Remove the containers?" : "Remove the container?"}
-      confirmLabel={many ? "Remove containers" : "Remove container"}
-      cancelLabel={many ? "Keep containers" : "Keep container"}
+      title="Remove the container?"
+      confirmLabel="Remove container"
+      cancelLabel="Keep container"
       busyLabel="Removing…"
       deliberate
       tone="danger"
@@ -40,9 +39,6 @@ export function ContainerRemovalPrompt() {
       onConfirm={() => answer(true)}
       onCancel={() => answer(false)}
     >
-      {many && (
-        <p className="text-[13px] md:text-body text-text-secondary">This applies to {current.sessions} Sessions.</p>
-      )}
       <p className="text-[13px] md:text-body text-text-secondary">{current.reason}</p>
     </ConfirmCreateDialog>
   );

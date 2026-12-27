@@ -3575,9 +3575,9 @@ async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Resp
   const response = await send({});
   if (response.ok || response.headers.get("AoE-Error-Code") !== "container_removal_required") return response;
   const reason = stringField((await response.json().catch(() => null)) as Payload | null, "message") ?? "";
-  return (await confirmContainerRemoval({ reason, sessions: 1 }))
+  return (await confirmContainerRemoval(reason))
     ? send({ remove_container: true })
-    : Response.json({ message: CONTAINER_KEPT }, { status: 409 });
+    : Response.json({ message: CONTAINER_KEPT, kept: true }, { status: 409 });
 }
 
 /**
@@ -3588,7 +3588,8 @@ async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Resp
  */
 export type SessionEditResult =
   | (SessionMutation & { ok: true; warnings?: string[] })
-  | { ok: false; message?: string; warnings?: never; session?: never; cursor?: never };
+  /** `kept`: the person chose to keep the container, which is no error. */
+  | { ok: false; message?: string; kept?: boolean; warnings?: never; session?: never; cursor?: never };
 
 export async function renameSession(id: string, title: string): Promise<SessionEditResult> {
   try {
@@ -3597,7 +3598,7 @@ export async function renameSession(id: string, title: string): Promise<SessionE
     );
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as Payload | null;
-      return { ok: false, message: stringField(payload, "message") };
+      return { ok: false, message: stringField(payload, "message"), kept: payload?.kept === true };
     }
     const mutation = await sessionMutation(res);
     if (!mutation)
@@ -3979,46 +3980,14 @@ export async function setSessionArchive(
  *  and hides it from the normal list while keeping every durable artifact so
  *  it can be restored. NOT a permanent delete; use `deleteWorkspace` for that. */
 export async function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
-  return withMoveWarning(
-    await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })),
-    relocationWarning,
-  );
+  return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })), relocationNote);
 }
 
-const relocationWarning = (outcome: Payload) => stringField(outcome.relocation as Payload | undefined, "warning");
-
-/** Why the reply to a trash says the Session's worktree stayed in place, null when it does not. */
-export function worktreeLeftInPlace(session: SessionResponse): { reason: string; heldByContainer: boolean } | null {
-  const outcome = (session as SessionResponse & { outcome?: Payload }).outcome;
-  const relocation = outcome?.relocation as Payload | undefined;
-  if (relocation?.status !== "failed" && relocation?.status !== "teardown_failed") return null;
-  return {
-    reason: stringField(relocation, "reason") ?? "",
-    heldByContainer: relocation.container_removal_required === true,
-  };
-}
-
-/** Moves the worktree that `trashed`, the reply to an earlier trash, left in place, removing the container that held
- *  it. "refused": the worktree did not move, such as when the Session was restored since. "unknown": no usable answer came. */
-export async function trashRemovingContainer(
-  trashed: SessionResponse,
-): Promise<SessionResponse | "refused" | "unknown"> {
-  try {
-    const res = await fetch(
-      `/api/sessions/${encodeURIComponent(trashed.id)}/trash`,
-      jsonInit("POST", {
-        kill_pane: true,
-        expected_profile: trashed.profile,
-        expected_generation: trashed.lifecycle_generation,
-        remove_container: true,
-      }),
-    );
-    if (!res.ok) return res.status < 500 ? "refused" : "unknown";
-    return withMoveWarning((await res.json()) as SessionResponse, relocationWarning) ?? "unknown";
-  } catch {
-    return "unknown";
-  }
-}
+/** What to say about the worktree of a trashed Session: git is degraded at its new place, or why it did not move. */
+const relocationNote = (outcome: Payload) => {
+  const relocation = outcome.relocation as Payload | undefined;
+  return stringField(relocation, "warning") ?? stringField(relocation, "reason");
+};
 
 export interface TrashRetryConsent {
   expected_profile: string;

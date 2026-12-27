@@ -17,7 +17,8 @@ use crate::time::Timestamp;
 
 use crate::containers::DockerContainer;
 use crate::git::GitWorktree;
-use crate::session::worktree_edit::{release_sandbox_container, ReleasedContainer};
+use crate::session::rename_transaction::RenameRefusal;
+use crate::session::worktree_edit::release_sandbox_container;
 use crate::session::Instance;
 
 /// Hidden, product-owned holding directory for trashed worktrees. A relocated
@@ -65,9 +66,15 @@ pub enum RelocateOutcome {
     /// dir, locked, cross-device, git error). `project_path` is untouched;
     /// the caller trashes in place and surfaces `reason`. Never blocks trash.
     Failed { reason: String },
-    /// [`Self::Failed`] because the move needs the sandbox container removed.
-    ContainerRemovalRequired { reason: String },
+    /// The session has a sandbox container, which cannot follow the worktree: both stay, so a
+    /// restore gets both back.
+    KeptForContainer,
 }
+
+/// What a client shows for [`RelocateOutcome::KeptForContainer`].
+pub const KEPT_FOR_CONTAINER: &str =
+    "The worktree stays where it is, because the session's sandbox container uses it. A restore \
+     gets both back.";
 
 /// Result of attempting to move a worktree back out of the holding area.
 #[derive(Debug)]
@@ -175,33 +182,11 @@ fn is_sandboxed(inst: &Instance) -> bool {
     inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
 }
 
-/// An error says why, and whether removing the container would settle it.
-fn release_container(
-    inst: &Instance,
-    worktree: &Path,
-    remove: bool,
-) -> Result<ReleasedContainer, (String, bool)> {
-    use super::rename_transaction::RenameRefusal;
-    release_sandbox_container(&inst.id, is_sandboxed(inst), worktree, remove).map_err(|refusal| {
-        match refusal {
-            RenameRefusal::ContainerRemovalRequired(reason) => (reason, true),
-            _ => (
-                "sandbox container still holds the worktree; stop the session first".into(),
-                false,
-            ),
-        }
-    })
-}
-
-/// Move a freshly-trashed session's managed worktree into the holding area and
-/// repoint `project_path`, capturing the original location in
-/// `pre_trash_project_path`. The caller MUST have stopped the live agent first
-/// (a running sandbox container holds the dir and the move fails EBUSY); this
-/// checks that gate and returns [`RelocateOutcome::Failed`] rather than
-/// blocking. Idempotent: a session that already carries
-/// `pre_trash_project_path` is [`RelocateOutcome::Skipped`].
-pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
-    relocate_to_trash(inst, false)
+fn has_container(inst: &Instance) -> crate::containers::error::Result<bool> {
+    if !is_sandboxed(inst) {
+        return Ok(false);
+    }
+    DockerContainer::from_session_id(&inst.id).exists_under_any_name()
 }
 
 /// What a client shows, whole, for a trashed session whose worktree did not move.
@@ -209,7 +194,12 @@ fn not_moved(why: &str) -> String {
     format!("Its worktree could not be moved and is still where it was. {why}")
 }
 
-fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOutcome {
+/// Move a freshly-trashed session's managed worktree into the holding area and
+/// repoint `project_path`, capturing the original location in
+/// `pre_trash_project_path`. The caller MUST have stopped the live agent first.
+/// Idempotent: a session that already carries `pre_trash_project_path` is
+/// [`RelocateOutcome::Skipped`].
+pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return RelocateOutcome::Skipped;
     }
@@ -239,6 +229,17 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
             "leaving a worktree in place that another session uses"
         );
         return RelocateOutcome::Skipped;
+    }
+    match has_container(inst) {
+        Ok(false) => {}
+        Ok(true) => return RelocateOutcome::KeptForContainer,
+        Err(error) => {
+            tracing::warn!(target: "session.trash", session = %inst.id, %error,
+                "could not check for a sandbox container before moving a trashed worktree");
+            return RelocateOutcome::Failed {
+                reason: not_moved("AoE could not check whether it has a sandbox container."),
+            };
+        }
     }
     let Some(target) = trash_holding_path(&current, &inst.id) else {
         return RelocateOutcome::Failed {
@@ -280,31 +281,17 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
             };
         }
     }
-    // Last, so that no step before the move costs the container.
-    let released = match release_container(inst, &current, remove_container) {
-        Ok(released) => released,
-        Err((reason, true)) => return RelocateOutcome::ContainerRemovalRequired { reason },
-        Err((_, false)) => {
-            return RelocateOutcome::Failed {
-                reason: not_moved("The session's sandbox container still holds it."),
-            }
-        }
-    };
     let warning = match git.move_worktree(&current, &target) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
             tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
                 "git could not move a trashed worktree");
-            if let Some(reason) = released.still_holds(&e.to_string()) {
-                return RelocateOutcome::ContainerRemovalRequired { reason };
-            }
             return RelocateOutcome::Failed {
                 reason: not_moved("Git could not move it, and the AoE log has the cause."),
             };
         }
     };
 
-    released.moved();
     inst.pre_trash_project_path = Some(inst.project_path.clone());
     inst.project_path = target.to_string_lossy().into_owned();
     tracing::info!(
@@ -427,29 +414,24 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
 /// Caller holds identity then lifecycle, owns the durable Trash reservation,
 /// and supplies the source profile. Ownership is rechecked after container stop.
 /// Blocking: container stop and git movement must run off the UI/async thread.
-/// `remove_container` deletes the stopped container instead of keeping it.
-pub fn prepare_trashed_worktree(inst: &mut Instance, remove_container: bool) -> RelocateOutcome {
-    if let Err(error) =
-        crate::session::worktree_edit::stop_sandbox_container(&inst.id, is_sandboxed(inst))
-    {
+pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
+    let stopped =
+        crate::session::worktree_edit::stop_sandbox_container(&inst.id, is_sandboxed(inst));
+    if let Err(error) = &stopped {
         tracing::warn!(
             target: "session.trash",
             session = %inst.id,
             "stopping sandbox container before trash relocation failed: {error}"
         );
     }
-    let mut outcome = relocate_to_trash(inst, remove_container);
-    if let RelocateOutcome::Failed { reason } = &mut outcome {
-        if remove_container && is_sandboxed(inst) {
-            let container = crate::containers::DockerContainer::from_session_id(&inst.id);
-            reason.push_str(match container.exists_under_any_name() {
-                Ok(true) => " Its sandbox container is kept.",
-                Ok(false) => " Its sandbox container is gone. The next start creates a new one.",
-                Err(_) => " AoE could not check whether its sandbox container is still there.",
-            });
-        }
+    match relocate_worktree_to_trash(inst) {
+        RelocateOutcome::KeptForContainer if stopped.is_err() => RelocateOutcome::Failed {
+            reason: not_moved(
+                "AoE could not stop the session's sandbox container, so it may still run.",
+            ),
+        },
+        outcome => outcome,
     }
-    outcome
 }
 
 #[cfg(test)]
@@ -486,6 +468,12 @@ pub fn undo_raced_relocation(live: &Instance, relocation: &TrashRelocation) -> R
     restore_worktree_location(&mut tmp)
 }
 
+/// A restore cannot remove the container, so it does not offer to.
+const HELD_IN_TRASH: &str =
+    "The session's sandbox container is in the way of moving its worktree back, so the session \
+     stays in the trash. Remove the container with your container runtime, then restore the \
+     session again. That deletes the files the session wrote outside its mounted folders";
+
 /// Move a trashed session's worktree back to its pre-trash location and clear
 /// `pre_trash_project_path`. Strict: if the original path is now occupied, the
 /// session stays trashed and the caller surfaces the failure, rather than
@@ -502,9 +490,19 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.pre_trash_project_path = None;
         return RestoreOutcome::NoChange;
     }
-    let released = match release_container(inst, &current, false) {
+    // Only a worktree moved without a container gets here, unless one appeared since.
+    let released = match release_sandbox_container(&inst.id, is_sandboxed(inst), &current, false) {
         Ok(released) => released,
-        Err((reason, _)) => return RestoreOutcome::Failed { reason },
+        Err(RenameRefusal::ContainerRemovalRequired(_)) => {
+            return RestoreOutcome::Failed {
+                reason: HELD_IN_TRASH.into(),
+            }
+        }
+        Err(_) => {
+            return RestoreOutcome::Failed {
+                reason: "sandbox container still holds the worktree; stop the session first".into(),
+            }
+        }
     };
     if original.exists() {
         return RestoreOutcome::Failed {
@@ -536,12 +534,8 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
                 "git could not move a trashed worktree back");
             return RestoreOutcome::Failed {
-                // A restore cannot remove the container, so it does not offer to.
                 reason: if released.still_holds(&e.to_string()).is_some() {
-                    "The session's stopped sandbox container probably still holds it, so the \
-                     session stays in the trash. Remove the container with your container \
-                     runtime, then restore the session again. That deletes the files the session \
-                     wrote outside its mounted folders"
+                    HELD_IN_TRASH
                 } else {
                     "Git could not move it, so the session stays in the trash. The AoE log has \
                      the cause"
@@ -684,13 +678,8 @@ fn plan_trashed_reconcile_cached(
         if !inst.has_pending_trash() && has_live_owned_pane(inst) {
             return ReconcilePlan::Nothing;
         }
-        // The user was asked about the container and kept it, or has yet to be asked.
-        if !inst.has_pending_trash()
-            && is_sandboxed(inst)
-            && DockerContainer::from_session_id(&inst.id)
-                .may_need_removal()
-                .unwrap_or(true)
-        {
+        // Stays for its container, see [`RelocateOutcome::KeptForContainer`].
+        if !inst.has_pending_trash() && has_container(inst).unwrap_or(true) {
             return ReconcilePlan::Nothing;
         }
         return ReconcilePlan::Relocate;
@@ -742,8 +731,7 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
         },
         ReconcilePlan::Relocate => match relocate_worktree_to_trash(inst) {
             RelocateOutcome::Relocated { .. } => true,
-            RelocateOutcome::Failed { reason }
-            | RelocateOutcome::ContainerRemovalRequired { reason } => {
+            RelocateOutcome::Failed { reason } => {
                 tracing::warn!(
                     target: "session.trash",
                     session = %inst.id,
@@ -751,7 +739,7 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
                 );
                 false
             }
-            RelocateOutcome::Skipped => false,
+            RelocateOutcome::Skipped | RelocateOutcome::KeptForContainer => false,
         },
         ReconcilePlan::PointAtHolding { holding, original } => {
             inst.project_path = holding.to_string_lossy().into_owned();
@@ -1492,11 +1480,11 @@ mod tests {
         }
     }
 
-    /// "Keep container" leaves the worktree in place, and the next Daemon start does not ask.
+    /// The Daemon start does not move the worktree of a session that has a container.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn a_kept_container_keeps_its_worktree_out_of_the_reconcile() {
+    fn a_container_keeps_its_worktree_out_of_the_reconcile() {
         let _app = crate::session::test_support::isolate_app_dir();
         if !git_available() {
             crate::test_require::skip_or_fail("git not available");
@@ -1519,14 +1507,9 @@ mod tests {
         );
         inst.trash();
         std::fs::write(containers.join(&name), "false").unwrap();
-        // An engine in a VM can hold the folder; another one keeps the container anyway.
-        for (vm, plan) in [
-            (true, ReconcilePlan::Nothing),
-            (false, ReconcilePlan::Relocate),
-        ] {
-            let _engine = crate::session::test_support::docker_engine(vm);
-            assert_eq!(plan_trashed_reconcile(&inst), plan, "{vm}");
-        }
+        assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
+        std::fs::remove_file(containers.join(&name)).unwrap();
+        assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Relocate);
     }
 
     /// A pane that goes live after the scan but before the batch reserves the row must keep its

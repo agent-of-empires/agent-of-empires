@@ -5,7 +5,6 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 
 import { attachSessionProject, renameSession, setWorktreeName } from "../../lib/api";
 import { trashSessions } from "../../lib/trashActions";
-import { toastBus } from "../../lib/toastBus";
 import { ContainerRemovalPrompt } from "../ContainerRemovalPrompt";
 import { ANSWER_DELAY_MS } from "../dialogHooks";
 import { makeSession } from "./fixtures";
@@ -53,7 +52,7 @@ it.each([
   fetchSpy.mockResolvedValueOnce(refusal());
   const kept = send();
   await answer("Keep container");
-  expect(await kept).toEqual({ ok: false, message: "Container kept, so nothing changed." });
+  expect(await kept).toMatchObject({ ok: false, message: "Container kept, so nothing changed." });
   expect(bodies()).toHaveLength(1);
   expect(bodies()[0]).not.toHaveProperty("remove_container");
 
@@ -65,56 +64,11 @@ it.each([
   expect(bodies()[2]).toEqual({ ...bodies()[1], remove_container: true });
 });
 
-it("asks once for all the Sessions of a bulk trash and moves only the worktrees left behind", async () => {
-  const session = (id: string) => makeSession({ id, title: id, lifecycle_generation: 4, profile: "default" });
-  const failed = { status: "failed", reason: REASON, container_removal_required: true };
-  fetchSpy.mockImplementation(async (url, init) => {
-    const id = String(url).split("/")[3]!;
-    const consent = String(init?.body).includes("remove_container");
-    const relocation = id === "free" || consent ? { status: "relocated" } : failed;
-    return reply({ ...session(id), outcome: { relocation } });
-  });
-  const applySession = vi.fn();
-  const done = trashSessions(["a", "free", "b"], { applySession, onError: vi.fn(), notify: null });
-  await answer("Remove containers");
-  expect(await done).toBe(true);
-  const consented = fetchSpy.mock.calls.slice(3).map(([url]) => String(url));
-  expect(consented).toEqual(["/api/sessions/a/trash", "/api/sessions/b/trash"]);
-  expect(bodies()[3]).toEqual({
-    kill_pane: true,
-    expected_profile: "default",
-    expected_generation: 4,
-    remove_container: true,
-  });
-});
-
-it.each([
-  [
-    "a move that still fails",
-    () =>
-      reply({
-        ...makeSession({ id: "a", title: "a" }),
-        outcome: { relocation: { status: "failed", reason: "The Daemon's text." } },
-      }),
-    "a is in the trash. The Daemon's text.",
-  ],
-  ["a refusal", () => reply({ message: "raw" }, 409), "so its worktree was not moved"],
-  [
-    "a lost answer",
-    () => Promise.reject(new TypeError("raw")),
-    "could not confirm whether the container of a was removed",
-  ],
-])("says after the consent what became of the container: %s", async (_name, second, text) => {
-  const error = vi.fn();
-  toastBus.handler = { error, info: vi.fn() } as unknown as typeof toastBus.handler;
-  const relocation = { status: "failed", reason: REASON, container_removal_required: true };
-  fetchSpy
-    .mockResolvedValueOnce(reply({ ...makeSession({ id: "a", title: "a" }), outcome: { relocation } }))
-    .mockImplementationOnce(async () => second());
-  const done = trashSessions(["a"], { applySession: vi.fn(), onError: vi.fn(), notify: null });
-  await answer("Remove container");
-  await done;
-  toastBus.handler = null;
-  expect(error).toHaveBeenCalledTimes(1);
-  expect(error.mock.calls[0]![0]).toContain(text);
+it("says once, as information, that worktrees stay for their containers", async () => {
+  const relocation = { status: "skipped", reason: "The worktree stays." };
+  fetchSpy.mockImplementation(async () => reply({ ...makeSession({ id: "a" }), outcome: { relocation } }));
+  const notify = { info: vi.fn(), error: vi.fn() };
+  expect(await trashSessions(["a", "b"], { applySession: vi.fn(), onError: vi.fn(), notify })).toBe(true);
+  expect(notify.info.mock.calls).toEqual([["The worktree stays."], ["Moved to trash"]]);
+  expect(notify.error).not.toHaveBeenCalled();
 });

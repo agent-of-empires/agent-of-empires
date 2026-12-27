@@ -141,9 +141,9 @@ fn cannot_keep_several() -> DockerError {
 /// The question before a change to the session's folders, whatever the runtime can keep.
 pub(super) fn needs_new_container() -> DockerError {
     DockerError::ContainerRemovalRequired(format!(
-        "A sandbox container cannot follow a change to its session's folders, so AoE left the \
-         folders as they are. To go on, AoE has to stop the container and replace it with a new \
-         one when the session next starts. {REMOVAL_LOSS}"
+        "This change gives the session different folders, and its sandbox container cannot \
+         follow. Nothing has changed yet. If you go on, AoE stops the container, and the session \
+         gets a new one when it next starts. {REMOVAL_LOSS}"
     ))
 }
 
@@ -222,21 +222,12 @@ impl DockerContainer {
         if !agreed && (present || asides.iter().any(|aside| *aside != retired)) {
             return Err(needs_new_container());
         }
-        Ok(agreed && self.blocks_new_mounts(usize::from(present) + asides.len()))
-    }
-
-    /// Whether a change to the session's folders may first need a container deleted, which only
-    /// the user can agree to.
-    pub fn may_need_removal(&self) -> Result<bool> {
-        let containers = usize::from(self.exists()?) + self.asides()?.len();
-        Ok(self.blocks_new_mounts(containers))
-    }
-
-    fn blocks_new_mounts(&self, containers: usize) -> bool {
-        containers > 0
+        let containers = usize::from(present) + asides.len();
+        Ok(agreed
+            && containers > 0
             && (containers > 1
                 || !self.runtime.supports_rename()
-                || self.runtime.shares_folders_with_a_vm())
+                || self.runtime.shares_folders_with_a_vm()))
     }
 
     /// Refuses a change to the session's folders when the container cannot be kept.

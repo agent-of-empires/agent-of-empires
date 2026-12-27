@@ -852,7 +852,7 @@ fn trashed_at(epoch: &str) -> crate::tui::session_feed::SessionCommandOutcome {
             revision: 6,
         },
         outcome: crate::daemon::TrashOutcome {
-            relocation: crate::daemon::TrashRelocationOutcome::Skipped,
+            relocation: crate::daemon::TrashRelocationOutcome::Skipped { reason: None },
         },
     })
 }
@@ -1050,76 +1050,63 @@ fn auto_start_asks_first_says_who_wrote_the_text_and_mentions_yolo() {
     assert_eq!(next_request(&requests), "auto-start gh/assigned true");
 }
 
-/// A change the Daemon refuses, or a worktree a trash leaves behind, because of the Session's
-/// container asks first. Only Remove sends it again, with the consent.
+/// A trash keeps the worktree of a Session with a container, and says so without asking.
+#[test]
+#[serial]
+fn a_trash_that_keeps_the_worktree_says_so() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instances().next().unwrap().id.clone();
+    env.view.info_dialog = None;
+    let mut requests = env.view.session_feed.capture_request_driver_for_test();
+    assert!(env.view.trash_session_by_id(&id));
+    let mut outcome = trashed_at("test");
+    let crate::tui::session_feed::SessionCommandOutcome::Trashed(receipt) = &mut outcome else {
+        unreachable!()
+    };
+    receipt.outcome.relocation = crate::daemon::TrashRelocationOutcome::Skipped {
+        reason: Some("the reason".into()),
+    };
+    requests().expect("Trash was sent").finish(Ok(outcome));
+    publish_revision(&mut env, 6);
+    apply_feed_until(&mut env, |env| env.view.info_dialog.is_some());
+    let text = render_home_to_string(&mut env.view, 120, 40);
+    assert!(text.contains("the reason"), "{text}");
+    assert!(env.view.confirm_dialog.is_none());
+}
+
+/// A change the Daemon refuses because of the Session's container asks first. Only Remove sends
+/// it again, with the consent.
 #[test]
 #[serial]
 fn a_change_blocked_by_the_container_is_sent_again_only_on_consent() {
-    use crate::tui::session_feed::{SessionFeedResult, SessionRequest};
-    for (trash, key_pressed) in [(false, 'y'), (false, 'n'), (true, 'y'), (true, 'n')] {
-        let case = format!("trash={trash} {key_pressed}");
+    use crate::tui::session_feed::SessionRequest;
+    for key_pressed in ['y', 'n'] {
         let mut env = create_test_env_with_sessions(1);
-        let instance = env.view.instances().next().unwrap().clone();
-        let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
-        let publish = |env: &mut TestEnv, row: &crate::daemon::SessionResponse, revision| {
-            let rows = fixture_snapshot(vec![row.clone()], "test", "test", revision);
-            env.view
-                .session_feed
-                .publish_for_test(SessionFeedResult::Snapshot(Arc::new(rows)));
-            env.view.apply_session_feed();
-        };
-        publish(&mut env, &row, 5);
+        let id = env.view.instances().next().unwrap().id.clone();
         env.view.info_dialog = None;
         let mut requests = env.view.session_feed.capture_request_driver_for_test();
-        if trash {
-            assert!(env.view.trash_session_by_id(&instance.id), "{case}");
-            let mut outcome = trashed_at("test");
-            let crate::tui::session_feed::SessionCommandOutcome::Trashed(receipt) = &mut outcome
-            else {
-                unreachable!()
-            };
-            receipt.outcome.relocation = crate::daemon::TrashRelocationOutcome::Failed {
-                reason: "the reason".into(),
-                container_removal_required: true,
-            };
-            requests().expect("Trash was sent").finish(Ok(outcome));
-            row.trashed_at = Some("2026-01-02T03:04:05Z".into());
-            row.lifecycle_generation = 7;
-            publish(&mut env, &row, 6);
-        } else {
-            let project = crate::session::Project::new(
-                "added",
-                "/tmp/added",
-                crate::session::ProjectScope::Global,
-            );
-            env.view.finish_add_project(&instance.id, &project);
-            requests()
-                .expect("Attach was sent")
-                .refuse_for_container("the reason");
-        }
+        let project = crate::session::Project::new(
+            "added",
+            "/tmp/added",
+            crate::session::ProjectScope::Global,
+        );
+        env.view.finish_add_project(&id, &project);
+        requests()
+            .expect("Attach was sent")
+            .refuse_for_container("the reason");
         apply_feed_until(&mut env, |env| env.view.confirm_dialog.is_some());
         let text = render_home_to_string(&mut env.view, 120, 40);
-        assert!(text.contains("the reason"), "{case}: {text}");
-        assert!(requests().is_none(), "{case}: nothing is sent unasked");
-        if trash {
-            // Another Client changed the session while the question was open.
-            row.lifecycle_generation = 9;
-            publish(&mut env, &row, 7);
-        }
+        assert!(text.contains("the reason"), "{key_pressed}: {text}");
+        assert!(requests().is_none(), "nothing is sent unasked");
 
         env.view.handle_key(key(KeyCode::Char(key_pressed)), None);
-        let sent = requests().map(|sent| sent.request);
-        match (key_pressed, sent) {
+        match (key_pressed, requests().map(|sent| sent.request)) {
             ('n', None) => assert!(env.view.pending_container_removal.is_none()),
-            ('y', Some(SessionRequest::Trash { body, .. })) => {
-                assert!(trash && body.remove_container, "{case}");
-                assert_eq!(body.expected_generation, Some(7), "{case}");
-            }
             ('y', Some(SessionRequest::AttachProject(body))) => {
-                assert!(!trash && body.remove_container, "{case}");
-                assert_eq!(body.project, "/tmp/added", "{case}");
+                assert!(body.remove_container);
+                assert_eq!(body.project, "/tmp/added");
             }
-            _ => panic!("{case}: unexpected request"),
+            _ => panic!("{key_pressed}: unexpected request"),
         }
     }
 }

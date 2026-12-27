@@ -3171,7 +3171,7 @@
         "web/src/lib/trashActions.ts",
         "web/src/lib/api.ts"
       ],
-      "notes": "A rename, a worktree name, an attached project or a trash that needs the Session's container removed asks first, and is sent again with remove_container only on consent. A bulk trash asks once. The daemon side is covered by a_folder_change_removes_the_container_only_on_consent."
+      "notes": "A rename, a worktree name or an attached project that needs the Session's container removed asks first, and is sent again with remove_container only on consent. A trash asks nothing and says once that the worktrees stay. The daemon side is covered by a_folder_change_removes_the_container_only_on_consent."
     },
     {
       "id": "sidebar.workspace-ordering",

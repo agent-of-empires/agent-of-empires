@@ -1,6 +1,6 @@
 // Trash, restore, and confirmed-deletion transitions.
 
-import { deleteWorkspace, restoreSession, trashRemovingContainer, trashSession, worktreeLeftInPlace } from "./api";
+import { deleteWorkspace, restoreSession, trashSession } from "./api";
 import type {
   DeleteSessionOptions,
   DeleteWorkspaceResult,
@@ -8,8 +8,6 @@ import type {
   TrashRetryConsent,
   TrashPurgeConsent,
 } from "./api";
-import { confirmContainerRemoval } from "./containerRemoval";
-import { reportError } from "./toastBus";
 import type { SessionResponse, SessionStatus, Workspace } from "./types";
 
 const BUSY_MESSAGE = "Some sessions are busy with another operation and were not changed; retry them when it finishes";
@@ -112,75 +110,25 @@ interface TrashDeps {
   notify: Notifier | null;
 }
 
-/** Asks once about all the worktrees that stayed in place because of their Sessions' containers, and with the
- *  person's consent moves them. Takes the replies to a trash and returns the latest one of each. */
-export async function moveWorktreesHeldByContainers<T extends SessionResponse | null>(
-  replies: T[],
-  applySession: (session: SessionResponse) => void,
-): Promise<(T | SessionResponse)[]> {
-  const latest: (T | SessionResponse)[] = [...replies];
-  const held = replies.flatMap((session: SessionResponse | null, index) => {
-    if (!session) return [];
-    const left = worktreeLeftInPlace(session);
-    return left?.heldByContainer ? [{ session, index, reason: left.reason }] : [];
-  });
-  if (held.length === 0) return latest;
-  const reasons = [...new Set(held.map(({ reason }) => reason))].join(" ");
-  const reason =
-    held.length > 1
-      ? `The Sessions are in the trash, but their worktrees are still where they were. ${reasons}`
-      : `The Session is in the trash, but its worktree is still where it was. ${reasons}`;
-  if (!(await confirmContainerRemoval({ reason, sessions: held.length }))) return latest;
-  for (const { session, index } of held) {
-    const moved = await trashRemovingContainer(session);
-    if (moved === "refused") {
-      reportError(
-        `${session.title} changed in the meantime or is busy, so its worktree was not moved. Check the Session, then try again.`,
-      );
-    } else if (moved === "unknown") {
-      reportError(
-        `AoE could not confirm whether the container of ${session.title} was removed and its worktree moved. Check the Session before you try again.`,
-      );
-    } else {
-      applySession(moved);
-      latest[index] = moved;
-      const left = worktreeLeftInPlace(moved);
-      if (left) reportError(`${session.title} is in the trash. ${left.reason}`);
-    }
-  }
-  return latest;
-}
-
-/** Trashes `ids` and returns each reply, null for one that failed. */
-export async function trashAskingAboutContainers(
-  ids: string[],
-  applySession: (session: SessionResponse) => void,
-): Promise<(SessionResponse | null)[]> {
-  const replies: (SessionResponse | null)[] = [];
-  for (const id of ids) {
-    const session = await trashSession(id);
-    if (session) applySession(session);
-    replies.push(session);
-  }
-  return moveWorktreesHeldByContainers(replies, applySession);
-}
-
 /** On a failed id, calls `onError(id)`. Returns true iff all succeeded. */
 export async function trashSessions(
   ids: string[],
   deps: TrashDeps & { onError: (id: string) => void },
 ): Promise<boolean> {
   let anyFailed = false;
-  const results = await trashAskingAboutContainers(ids, deps.applySession);
-  for (const [i, id] of ids.entries()) {
-    const res = results[i];
+  // Sessions trashed together often share a warning.
+  const warnings = new Set<string>();
+  for (const id of ids) {
+    const res = await trashSession(id);
     if (res) {
-      res.warnings?.forEach((warning) => deps.notify?.info?.(warning));
+      deps.applySession(res);
+      res.warnings?.forEach((warning) => warnings.add(warning));
     } else {
       anyFailed = true;
       deps.onError(id);
     }
   }
+  warnings.forEach((warning) => deps.notify?.info?.(warning));
   if (anyFailed) {
     deps.notify?.error?.("Failed to move session to trash");
   } else {

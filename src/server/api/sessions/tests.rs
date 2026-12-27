@@ -1009,7 +1009,6 @@ async fn trash_preserves_idempotency_and_rejects_stale_generations_or_profiles(
                 kill_pane: true,
                 expected_generation: precondition.then_some(expected_generation),
                 expected_profile: wrong_profile.then(|| "different-profile".into()),
-                remove_container: false,
             })),
         )
         .await
@@ -1480,7 +1479,6 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 kill_pane: true,
                 expected_generation: Some(generation),
                 expected_profile: None,
-                remove_container: false,
             })),
         )
         .await
@@ -9363,9 +9361,9 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
     Ok(())
 }
 
-/// A rename or an attach costs the session its container on every runtime. Moving to the trash
-/// does so on Apple Container, or when the container holds the folder. Every such change keeps
-/// both and says so with one code, and goes on once the request agrees to lose the container.
+/// A rename or an attach costs the session its container on every runtime. It keeps both and
+/// says so with one code, and goes on once the request agrees to lose the container. A move to
+/// the trash and back keeps the container and the folder without asking.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Result<()> {
@@ -9377,7 +9375,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         (AppleContainer, "rename", true),
         (AppleContainer, "worktree", true),
         (AppleContainer, "attach", true),
-        (AppleContainer, "trash", true),
+        (AppleContainer, "trash", false),
         // Its worker leaves the container running, which the consent also covers.
         (AppleContainer, "structured", true),
         // The target folder is taken, which no consent settles.
@@ -9386,17 +9384,14 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         // An engine that shares no folders keeps the container until a new one runs.
         (Docker, "structured", true),
         (Docker, "attach", true),
-        (Docker, "trash", true),
-        // The move still fails after the container is gone.
-        (Docker, "stuck", true),
-        // These fail before the move: at the branch, and at the holding folder.
+        // Fails before the move, at the branch.
         (Docker, "branch", false),
         (Docker, "trash", false),
     ] {
         let case = format!("{runtime:?} {change} {offers}");
         let _home = crate::session::test_support::isolate_app_dir();
         let set_aside = runtime == Docker && matches!(change, "structured" | "attach");
-        let _engine = crate::session::test_support::docker_engine(!set_aside && change != "branch");
+        let _engine = crate::session::test_support::docker_engine(change == "worktree");
         let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(change == "rename");
         crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime)?;
         let root = tempfile::tempdir()?;
@@ -9432,10 +9427,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         };
         let writable =
             |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
-        if runtime == Docker && !set_aside {
-            if offers {
-                std::fs::create_dir_all(root.path().join(".aoe-trash"))?;
-            }
+        if runtime == Docker && matches!(change, "worktree" | "branch") {
             writable(0o555)?;
             if std::fs::write(locked.join("probe"), "").is_ok() {
                 writable(0o755)?;
@@ -9483,11 +9475,17 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                 _ => {
                     let body = TrashSessionBody {
                         kill_pane: false,
-                        remove_container,
                         ..Default::default()
                     };
-                    let response = trash_session(state, id, Some(Json(body)));
-                    response.await.into_response()
+                    let trashed = trash_session(state.clone(), Path(id.clone()), Some(Json(body)));
+                    let trashed = trashed.await.into_response();
+                    let body = start_response_json(trashed).await;
+                    let relocation = &body["outcome"]["relocation"];
+                    assert_eq!(relocation["status"], "skipped", "{case}: {body}");
+                    let reason = relocation["reason"].as_str().unwrap();
+                    assert!(reason.contains("stays where it is"), "{case}: {body}");
+                    assert!(storage.load()?[0].is_trashed(), "{case}");
+                    restore_session(state, id).await.into_response()
                 }
             };
             let status = response.status();
@@ -9499,49 +9497,29 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             let case = format!("{case} {remove_container}: {status} {body}");
             if !offers {
                 assert!(!body.to_string().contains("container_removal"), "{case}");
-                if change == "trash" {
-                    let reason = body["outcome"]["relocation"]["reason"].as_str().unwrap();
-                    assert!(reason.contains("is still where it was"), "{case}");
-                    assert_eq!(reason.contains("is kept"), remove_container, "{case}");
-                    assert!(!reason.contains("ermission denied"), "{case}");
-                } else {
-                    assert!(!status.is_success(), "{case}");
-                }
+                assert_eq!(status.is_success(), change == "trash", "{case}");
                 assert!(old.exists(), "{case}");
                 let kept = container_file_names(&containers);
                 assert_eq!(kept, std::slice::from_ref(&name), "{case}");
-                if change == "branch" {
+                if change == "trash" {
+                    assert!(!storage.load()?[0].is_trashed(), "{case}");
                     break;
                 }
                 continue;
             }
             if remove_container {
                 assert_eq!(status, StatusCode::OK, "{case}");
-                if change == "stuck" {
-                    let reason = body["outcome"]["relocation"]["reason"].as_str().unwrap();
-                    assert!(reason.contains("is still where it was"), "{case}");
-                    assert!(reason.contains("container is gone"), "{case}");
-                    assert!(!reason.contains("ermission denied"), "{case}");
-                }
-                assert_eq!(old.exists(), change == "stuck", "{case}");
+                assert!(!old.exists(), "{case}");
                 let left = Vec::from_iter(set_aside.then(|| format!("moved-{name}")));
                 assert_eq!(container_file_names(&containers), left, "{case}");
                 continue;
             }
-            if matches!(change, "trash" | "stuck") {
-                let relocation = &body["outcome"]["relocation"];
-                assert_eq!(relocation["container_removal_required"], true, "{case}");
-                assert!(storage.load()?[0].is_trashed(), "{case}");
-            } else {
-                assert_eq!(status, StatusCode::CONFLICT, "{case}");
-                assert_eq!(code.unwrap(), "container_removal_required", "{case}");
-            }
+            assert_eq!(status, StatusCode::CONFLICT, "{case}");
+            assert_eq!(code.unwrap(), "container_removal_required", "{case}");
             assert!(old.exists(), "{case}");
             let kept = container_file_names(&containers);
             assert_eq!(kept, std::slice::from_ref(&name), "{case}");
-            if change != "stuck" {
-                writable(0o755)?;
-            }
+            writable(0o755)?;
         }
         writable(0o755)?;
     }

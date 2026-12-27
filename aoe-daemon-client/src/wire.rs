@@ -1493,11 +1493,6 @@ pub struct TrashSessionBody {
     pub expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
-    /// Stop and delete the session's sandbox container when it is in the way of moving the
-    /// worktree out. On a session already in the trash, this moves the worktree that an earlier
-    /// call left in place.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1508,7 +1503,12 @@ pub struct TrashOutcome {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TrashRelocationOutcome {
-    Skipped,
+    /// `reason` is set, as text to show, when the worktree stays in place for the session's
+    /// sandbox container.
+    Skipped {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// `warning` is set when git is left degraded at the new path.
     Relocated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1516,9 +1516,6 @@ pub enum TrashRelocationOutcome {
     },
     Failed {
         reason: String,
-        /// The worktree moves once the session's sandbox container is removed.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        container_removal_required: bool,
     },
     /// The session is trashed but its tmux sessions may still be running.
     TeardownFailed {
@@ -1536,7 +1533,6 @@ impl Default for TrashSessionBody {
             kill_pane: default_kill_pane(),
             expected_generation: None,
             expected_profile: None,
-            remove_container: false,
         }
     }
 }

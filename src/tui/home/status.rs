@@ -1389,7 +1389,7 @@ impl HomeView {
 
     fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
         use crate::daemon::{NamespaceOutcome, ReorderOutcome};
-        use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome, SessionRequest};
+        use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome};
         let row_outcomes = self.session_feed.drain_session_outcomes();
         let namespace = self.session_feed.drain_namespace_result();
         let mut changed = !row_outcomes.is_empty() || namespace.is_some();
@@ -1443,37 +1443,7 @@ impl HomeView {
                         }
                     }
                     match receipt.outcome.relocation {
-                        crate::daemon::TrashRelocationOutcome::Failed {
-                            reason,
-                            container_removal_required: true,
-                        } => {
-                            // The question is about the session as it is now: the Daemon refuses
-                            // the answer once the session was restored or changed since.
-                            let Some(row) = self
-                                .session_feed
-                                .applied_session(&id)
-                                .filter(|row| row.trashed_at.is_some())
-                            else {
-                                continue;
-                            };
-                            let body = crate::daemon::TrashSessionBody {
-                                remove_container: true,
-                                expected_generation: Some(row.lifecycle_generation),
-                                expected_profile: Some(row.profile.clone()),
-                                ..Default::default()
-                            };
-                            self.container_removal_queue.push(ContainerRemoval {
-                                id,
-                                message: format!(
-                                    "The session is in the trash, but its worktree is still where it was. {reason}"
-                                ),
-                                request: SessionRequest::Trash {
-                                    body,
-                                    expected_epoch: receipt.cursor.epoch,
-                                },
-                            });
-                        }
-                        crate::daemon::TrashRelocationOutcome::Failed { reason, .. }
+                        crate::daemon::TrashRelocationOutcome::Failed { reason }
                         | crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
                             let title = self
                                 .get_instance(&id)
@@ -1486,7 +1456,15 @@ impl HomeView {
                             warning: Some(warning),
                         } => self.record_runtime_message(format!("{id}: {warning}")),
                         crate::daemon::TrashRelocationOutcome::Relocated { warning: None }
-                        | crate::daemon::TrashRelocationOutcome::Skipped => {}
+                        | crate::daemon::TrashRelocationOutcome::Skipped { reason: None } => {}
+                        crate::daemon::TrashRelocationOutcome::Skipped {
+                            reason: Some(reason),
+                        } => {
+                            let title = self
+                                .get_instance(&id)
+                                .map_or(id.as_str(), |row| row.title.as_str());
+                            self.record_runtime_message(format!("{title}: {reason}"));
+                        }
                     }
                 }
                 SessionCommandOutcome::Purged(receipt) => {

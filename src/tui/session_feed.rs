@@ -181,7 +181,7 @@ pub(crate) enum SessionRequest {
 
 impl SessionRequest {
     /// This request with the user's consent to remove the session's container, for one that the
-    /// Daemon may refuse without it. A trash that needs it answers with an outcome instead.
+    /// Daemon may refuse without it.
     fn removing_container(&self) -> Option<Self> {
         match self {
             Self::Rename(body) => Some(Self::Rename(crate::daemon::RenameSessionBody {
@@ -3463,7 +3463,6 @@ mod tests {
                     kill_pane: true,
                     expected_generation: None,
                     expected_profile: None,
-                    remove_container: false,
                 },
                 expected_epoch: "test".into(),
             },
