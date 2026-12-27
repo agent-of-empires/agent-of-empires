@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::daemon::{ArchiveUnusedBody, ArchiveUnusedOutcome};
-use crate::server::unused::{look, ArchivedBy};
+use crate::server::unused::{has_work, look, ArchivedBy};
 use crate::session::config::UnusedSessions;
 
 pub async fn archive_unused_sessions(
@@ -44,6 +44,10 @@ pub(crate) async fn archive_unused(
 ) -> ArchiveUnusedOutcome {
     let mut outcome = ArchiveUnusedOutcome::default();
     for id in ids {
+        // The ones before it took their time.
+        if has_work(state, &id).await {
+            continue;
+        }
         let body = UpdateArchiveBody {
             archived: true,
             kill_pane: true,

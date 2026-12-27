@@ -159,9 +159,8 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
     let busy = tokio::task::spawn_blocking(crate::tmux::busy_session_names).await??;
 
     let counted: Vec<&Instance> = rows.iter().filter(|row| old_count(row)).collect();
-    lock(&state.unused.views).retain(|id, view| {
-        view.strong_count() > 0 || counted.iter().any(|row| row.id == *id)
-    });
+    lock(&state.unused.views)
+        .retain(|id, view| view.strong_count() > 0 || counted.iter().any(|row| row.id == *id));
     let (mut found, mut in_use) = (HashMap::new(), HashSet::new());
     for row in counted {
         let start = row.unused_count_start();
@@ -170,7 +169,7 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
             || manages(&rows, &row.id)
             || state.unused.was_opened(&row.id)
             || has_terminal(&busy, &row.id)
-            || row.is_structured() && has_work(state, &row.id).await
+            || has_work(state, &row.id).await
         {
             in_use.insert(row.id.clone());
         } else if now - start >= MARK_AFTER {
@@ -226,10 +225,14 @@ async fn restart_counts(state: &Arc<AppState>, in_use: &HashSet<String>) {
     }
 }
 
-/// Whether the Agent still works in the background, or stopped at a usage limit. What can't be
-/// read counts as work.
-async fn has_work(state: &AppState, id: &str) -> bool {
+/// Whether a structured Agent still works in the background, or stopped at a usage limit. What
+/// can't be read counts as work.
+pub(crate) async fn has_work(state: &AppState, id: &str) -> bool {
     use super::acp_reconciler::{holds_worker, query_store};
+    let structured = |row: &Instance| row.id == id && row.is_structured();
+    if !state.instances.read().await.iter().any(structured) {
+        return false;
+    }
     if state.acp_supervisor.running_lease(id).is_some() && holds_worker(state, id).await {
         return true;
     }
@@ -240,7 +243,8 @@ async fn has_work(state: &AppState, id: &str) -> bool {
 }
 
 /// Decides in the save that archives a Session, on the rows and Groups that save has read. The
-/// rest is as the last look saw it, and every archive starts with one.
+/// rest is as the last look saw it, and every archive starts with one. Only `has_work`, which
+/// waits for the Agent, is asked again before the save.
 pub(crate) fn still_unused(
     state: &Arc<AppState>,
     id: &str,
