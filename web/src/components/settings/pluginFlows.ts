@@ -113,7 +113,7 @@ export function usePluginUpdates(
     let cancelled = false;
     void fetchCachedPluginUpdates().then((res) => {
       announceChange();
-      if (cancelled || checkedHere.current === installedKey || !res || res.updates.length === 0) return;
+      if (cancelled || checkedHere.current === installedKey || !res) return;
       const at = res.checked_at ? Date.parse(res.checked_at) : null;
       setLastCheck({ at, updates: checkedAgainst(res.updates, plugins) });
     });

@@ -433,8 +433,20 @@ fn stage_with_limits(
             )?;
             Ok((manifest, manifest_bytes, tree_hash, publication_hash))
         };
-        let (manifest, manifest_bytes, tree_hash, publication_hash) =
-            inspect().map_err(|e| Rejected(format!("{e:#}")))?;
+        let (manifest, manifest_bytes, tree_hash, publication_hash) = inspect().map_err(|e| {
+            // A read that failed, short of a missing file, says nothing
+            // about the content.
+            let unread = e.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
+            });
+            if unread {
+                e
+            } else {
+                Rejected(format!("{e:#}")).into()
+            }
+        })?;
         #[cfg(any(test, debug_assertions))]
         test_gate::reach_observed(&staging.directory, &tree, "source-prepared");
         Ok(FetchedPlugin {
