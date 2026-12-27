@@ -3882,12 +3882,18 @@ mod tests {
         use crate::session::Status;
         // With the target's lease held the row is not Stopped, and the refusal must still
         // name the switch rather than the running worker.
-        for (status, target_running) in [(Status::Stopped, false), (Status::Idle, true)] {
+        // A prompt waits only when a lease is held; a refused one writes nothing.
+        for (status, target_running) in [
+            (Status::Stopped, false),
+            (Status::Idle, false),
+            (Status::Idle, true),
+        ] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher = crate::server::test_support::succeeding_launcher();
             let (_project, state, id) = switch_fixture(launcher).await;
             for row in state.instances.write().await.iter_mut() {
                 row.status = status;
+                row.snooze(60);
             }
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -3909,16 +3915,16 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let expected = crate::daemon::SWITCH_IN_PROGRESS_MESSAGE;
             assert_eq!(message_of(response).await, expected);
-            if status == Status::Stopped {
-                use crate::server::session_service::PromptTouch;
-                let woke = state
-                    .session_service
-                    .touch_and_wake_on_prompt(&id, false)
-                    .await;
-                assert!(matches!(woke, PromptTouch::WorkerNotReady));
-            }
+            use crate::server::session_service::PromptTouch;
+            let woke = state
+                .session_service
+                .touch_and_wake_on_prompt(&id, false)
+                .await;
+            let refused = matches!(woke, PromptTouch::WorkerNotReady);
+            assert_eq!(refused, !target_running);
             let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
             assert_eq!(rows[0].status, status);
+            assert_eq!(rows[0].is_snoozed(), refused);
         }
     }
 

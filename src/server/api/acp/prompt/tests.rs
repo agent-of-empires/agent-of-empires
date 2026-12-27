@@ -3277,7 +3277,6 @@ async fn a_send_runs_no_hook_while_an_agent_switch_refuses_launches() {
     let id = "sess-switching".to_string();
     let mut inst = structured_instance(&id, true);
     inst.project_path = app_dir.path().to_string_lossy().into_owned();
-    inst.mark_idle_dormant();
     crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
     crate::server::test_support::seed_instances_on_disk_for_test(
         &inst.source_profile,
@@ -3289,19 +3288,33 @@ async fn a_send_runs_no_hook_while_an_agent_switch_refuses_launches() {
         .begin_agent_switch_request(&id)
         .unwrap();
     claim.refuse_other_launches();
-
-    let send = acp_prompt(
-        State(Arc::clone(&state)),
-        Path(id.clone()),
-        axum::http::HeaderMap::new(),
-        prompt_req("hello"),
-    );
-    // The send keeps waiting for the switch's target.
-    if let Ok(response) = tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
-        let status = response.into_response().status();
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    }
+    // A queue drain sends without the prompt's wake, so it reaches the launch check.
+    let turn = crate::server::session_service::SendTurnRequest {
+        resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+        text: "hello",
+        attachments: &[],
+        woke_idle_dormant: false,
+        prompt_ids: Vec::new(),
+        synthesized: false,
+        origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
+        no_revive: false,
+    };
+    let sent = state
+        .session_service
+        .send_turn(
+            &crate::server::session_service::SessionCaller::User,
+            &id,
+            turn,
+        )
+        .await;
     assert!(!marker.exists(), "the hook ran under the switch fence");
+    assert!(matches!(
+        sent,
+        Err(crate::server::session_service::SendTurnError::ResumeFailed(
+            crate::acp::supervisor::SupervisorError::SwitchInProgress(_)
+        ))
+    ));
 }
 
 #[tokio::test]

@@ -1322,15 +1322,17 @@ impl SessionService {
                 row.is_sandboxed(),
             )
         };
-        // The switch resumes the row itself, so a Stop seen under its fence is a newer one.
+        // Under a switch's fence, refuse before writing unless the prompt can wait on a held
+        // lease. A Stop seen here is newer than the switch, which resumed the row itself.
         if view == crate::session::View::Structured
             && state.acp_supervisor.agent_switch_refuses_launches(id)
-            && self
-                .instances
-                .read()
-                .await
-                .iter()
-                .any(|row| row.id == id && row.status == crate::session::Status::Stopped)
+            && (state.acp_supervisor.current_lease(id).is_none()
+                || self
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .any(|row| row.id == id && row.status == crate::session::Status::Stopped))
         {
             return PromptTouch::WorkerNotReady;
         }
