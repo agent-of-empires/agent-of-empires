@@ -357,11 +357,26 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if error.is::<crate::session::NativeStoreUnavailable>() {
         return (StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response();
     }
+    if let Some(response) = crate::server::api::container_kept_response(error) {
+        tracing::warn!(target: "acp.supervisor", context, error = %format_args!("{error:#}"), "the sandbox container was kept");
+        return response;
+    }
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{context}: {error}"),
+        format!(
+            "{context}: {}",
+            crate::server::acp_sandbox::launch_error_text(error)
+        ),
     )
         .into_response()
+}
+
+/// A switch that its sandbox container stopped, and that left the session as it was.
+fn switch_kept_container_response(id: &str, what: &str, error: &anyhow::Error) -> Option<Response> {
+    let text = crate::server::api::switch_kept_container_text(id, what, error)?;
+    tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");
+    let code = crate::daemon::ApiErrorCode::StartFailed;
+    Some(crate::server::api::api_error_with_code_header(code, text))
 }
 
 async fn pick_agent(

@@ -96,19 +96,16 @@ const NOT_NAMED_BACK: &str =
      running";
 
 const NOT_CREATED: &str =
-    "The new sandbox container could not be started, so the session did not start. AoE kept the \
-     old container and its files. Check the sandbox image and settings, then start the session \
-     again";
+    "The new sandbox container could not be started. AoE kept the old container and its files. \
+     Check the sandbox image and settings, then try again";
 
 const STOPPED_AT_ONCE: &str =
-    "The new sandbox container stopped right after it started, so the session did not start. \
-     AoE kept the old container and its files. Check the sandbox image and settings, then start \
-     the session again";
+    "The new sandbox container stopped right after it started. AoE kept the old container and \
+     its files. Check the sandbox image and settings, then try again";
 
 const NOT_CHECKED: &str =
-    "AoE could not check that the new sandbox container runs, so the session did not start. AoE \
-     kept the old container and its files. Try again. If it fails again, check that the \
-     container runtime is running";
+    "AoE could not check that the new sandbox container runs. AoE kept the old container and its \
+     files. Try again. If it fails again, check that the container runtime is running";
 
 fn two_containers(container: &str, asides: &[String]) -> DockerError {
     DockerError::ContainerKept(format!(
@@ -153,17 +150,25 @@ impl DockerContainer {
         if !self.exists()? || self.agent_tool()?.as_deref() == Some(identity) {
             return Ok(false);
         }
-        if !self.runtime.supports_rename() {
-            return Err(DockerError::ContainerKept(format!(
-                "The session stays on its current agent. Another agent needs a new sandbox \
-                 container, and {} cannot keep the old one until the new one works, so AoE kept \
-                 the old one. To switch anyway, stop the session, remove the container {} and \
-                 switch again. That deletes the files the session wrote outside its mounts",
-                self.runtime.base.name, self.name
-            )));
-        }
+        self.ensure_switch_can_replace("agent")?;
         self.ensure_replaceable()?;
         Ok(true)
+    }
+
+    /// Refuses a switch to another `what` (agent, provider) when the runtime cannot keep this
+    /// container next to the one the switch needs. Recreate container is no way out: it builds
+    /// one for what the session has now, which the switch would have to replace again.
+    pub fn ensure_switch_can_replace(&self, what: &str) -> Result<()> {
+        if self.runtime.supports_rename() {
+            return Ok(());
+        }
+        Err(DockerError::ContainerKept(format!(
+            "The session stays on its current {what}. Another {what} needs a new sandbox \
+             container, and {} cannot keep the old one until the new one works, so AoE kept \
+             the old one. To switch anyway, stop the session, remove the container {} and \
+             switch again. That deletes the files the session wrote outside its mounts",
+            self.runtime.base.name, self.name
+        )))
     }
 
     /// [`Self::yields_to_agent`] before a switch stops anything, on a runtime that never sets a

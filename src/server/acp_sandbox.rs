@@ -479,6 +479,9 @@ case "$0:$1" in
         if [ -n "$providers" ]; then
             printf '"com.agent-of-empires.provider-inputs":"%s",' "$providers"
         fi
+        if [ -e "$resource/shared" ]; then
+            printf '"com.agent-of-empires.shared-credential-mounts":"%s",' "$(cat "$resource/shared")"
+        fi
         printf '"com.agent-of-empires.agent-tool":"%s"},' "$(cat "$resource/agent")"
         printf '"initProcess":{"environment":["%s"]},"mounts":[]}}]\n' "$(cat "$resource/env" 2>/dev/null || echo OTHER=1)"
         exit ;;
@@ -998,8 +1001,7 @@ mod tests {
         })
         .await
         .unwrap()
-        .err()
-        .expect("the Structured launch is refused")
+        .expect_err("the Structured launch is refused")
         .to_string();
         assert!(error.contains("extra_volumes"), "{error}");
         assert!(
@@ -1734,6 +1736,214 @@ mod tests {
         }
     }
 
+    /// A switch its container stops leaves the session on what it has and says so: before the
+    /// worker is stopped, or with a `before_start` hook after it, and then the worker is asked
+    /// back.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_structured_switch_its_container_stops_changes_nothing() {
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        use axum::{extract::Path, extract::State, response::IntoResponse, Json};
+        const PICK: &str = "CLAUDE_CODE_USE_VERTEX";
+        let _env =
+            crate::session::test_support::unset_claude_auth_routes().and_set("SHELL", "/bin/sh");
+        // (runtime, what is switched, the pick before it, a hook runs, what the user reads).
+        let rows = [
+            (
+                AppleContainer,
+                "provider",
+                None,
+                false,
+                "remove the container",
+            ),
+            (
+                AppleContainer,
+                "agent",
+                Some("vertex"),
+                false,
+                "remove the container",
+            ),
+            (
+                AppleContainer,
+                "provider",
+                None,
+                true,
+                "remove the container",
+            ),
+            (
+                AppleContainer,
+                "agent",
+                Some("vertex"),
+                true,
+                "remove the container",
+            ),
+            (Docker, "provider", None, false, "\"gone.env\""),
+        ];
+        for (runtime_name, what, pick, hook, says) in rows {
+            let case = format!("{runtime_name:?} {what} hook={hook}");
+            let _app = crate::session::test_support::isolate_app_dir();
+            let configure = |runtime_name, gone: bool| {
+                crate::session::config::update_config(|config| {
+                    config.sandbox.container_runtime = runtime_name;
+                    if hook {
+                        config.host_hooks.before_start = vec!["echo FOO=bar".into()];
+                    }
+                    if gone {
+                        config.sandbox.extra_run_args =
+                            vec!["--env-file".into(), "/private-dir/gone.env".into()];
+                    }
+                })
+                .unwrap()
+            };
+            configure(Docker, false);
+            let (runtime, _path) = construction_runtime();
+            let bin = runtime.path().join("bin");
+            std::os::unix::fs::symlink(bin.join("docker"), bin.join("container")).unwrap();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
+            instance.agent_provider = pick.map(String::from);
+            instance.agent_model = Some("a-model".into());
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let id = instance.id.clone();
+            let (state, store) = native(&instance).await;
+            construct_for_test(store, instance).await;
+            let env = pick.map_or("OTHER=1".into(), |_| format!("{PICK}=1"));
+            let resource = runtime.path().join("resources/built-original");
+            std::fs::write(resource.join("env"), env).unwrap();
+            std::fs::write(resource.join("shared"), "/root/.claude/.credentials.json").unwrap();
+            configure(runtime_name, runtime_name == Docker);
+            state
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(&id)
+                .await;
+
+            let (at, path) = (State(state.clone()), Path(id.clone()));
+            let response = if what == "agent" {
+                let body = serde_json::json!({ "target": "codex" });
+                let body = Json(serde_json::from_value(body).unwrap());
+                let switch = crate::server::api::switch_acp_agent(at, path, Ok(body));
+                switch.await.into_response()
+            } else {
+                let body = serde_json::json!({ "provider": "vertex" });
+                let body = Json(serde_json::from_value(body).unwrap());
+                let switch = crate::server::api::switch_acp_provider(at, path, Ok(body));
+                switch.await.into_response()
+            };
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| panic!("{case}: {}", String::from_utf8_lossy(&body)));
+            let message = body["message"].as_str().unwrap();
+            let stays = format!("The session stays on its current {what}.");
+            assert!(message.starts_with(&stays), "{case}: {message}");
+            assert!(message.contains(says), "{case}: {message}");
+            assert!(message.contains("switch again"), "{case}: {message}");
+            assert!(!message.contains("private-dir"), "{case}: {message}");
+            assert_eq!(state.acp_supervisor.is_running(&id).await, !hook, "{case}");
+            let asked_back = state.acp_supervisor.take_respawn_requests();
+            assert_eq!(asked_back.contains(&id), hook, "{case}");
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(row.agent_provider.as_deref(), pick, "{case}");
+            assert_eq!(row.agent_model.as_deref(), Some("a-model"), "{case}");
+            assert_eq!(row.agent_name.as_deref(), Some("claude"), "{case}");
+            assert!(resource.exists(), "{case}");
+        }
+    }
+
+    /// A Terminal launch keeps the container it replaced until its pane exists, so a switch
+    /// that fails in its `on_launch` hooks can take it back. Any other launch is not undone.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_terminal_switch_keeps_the_old_container_past_its_hooks() {
+        use crate::session::{LifecycleOperation, OldContainer, ResumeAttemptPolicy};
+        for switched in [true, false] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            instance.view = crate::session::View::Terminal;
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let name = instance
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_name
+                .clone();
+            seed_running_resource(runtime.path(), "old", &name);
+            let old = runtime.path().join("resources/old");
+            std::fs::write(old.join("agent"), "another-tool").unwrap();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![instance.clone()],
+            );
+            let store = crate::session::Storage::open_unwatched("default").unwrap();
+            tokio::task::spawn_blocking(move || {
+                let old_container = if switched {
+                    OldContainer::Replace { built_for: None }
+                } else {
+                    OldContainer::Keep
+                };
+                let title_lock = crate::session::acquire_session_title_lock(&instance.id)?;
+                let lifecycle_lock = store.acquire_instance_lifecycle_lock(&instance.id)?;
+                let generation = instance.acquire_lifecycle_reservation(
+                    &store,
+                    LifecycleOperation::Launch,
+                    None,
+                )?;
+                let reservation = instance.prepare_reserved_launch_hooks(
+                    &store,
+                    switched,
+                    old_container.clone(),
+                    crate::session::LaunchReservation {
+                        generation,
+                        revival: None,
+                        title_lock,
+                        lifecycle_lock,
+                    },
+                )?;
+                instance.run_agent_launch_hooks(true, &store, None, Some(generation))?;
+                assert!(
+                    old.exists(),
+                    "switched={switched}: kept past the new one's start"
+                );
+                let options = crate::session::ResumeLaunchOptions {
+                    resume_policy: ResumeAttemptPolicy::HonorAutoResumeSetting,
+                    restart: switched,
+                    old_container,
+                    conversation_carry: None,
+                };
+                let timed_out = Err(anyhow::anyhow!("an on_launch hook timed out"));
+                instance
+                    .finish_reserved_launch(&store, None, options, reservation, timed_out)
+                    .expect_err("the launch failed");
+                assert_eq!(old.exists(), switched, "switched={switched}");
+                if switched {
+                    let identity = instance.container_agent_identity()?;
+                    crate::containers::DockerContainer::from_session_id(&instance.id)
+                        .undo_switch(&identity)?;
+                    assert_eq!(std::fs::read_to_string(old.join("name"))?, name);
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+
     /// A result resolved before a running container is replaced, after the admitted one
     /// expired, is gated as the admission gates it.
     /// Here the gate refuses it, so the writable layer stays. Not a row of the restart test:
@@ -1788,8 +1998,7 @@ mod tests {
         })
         .await
         .unwrap()
-        .err()
-        .expect("the gate refuses the replacement");
+        .expect_err("the gate refuses the replacement");
         assert!(
             error.is::<crate::session::SandboxLoginRequired>(),
             "{error:#}"

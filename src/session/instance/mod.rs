@@ -1134,6 +1134,11 @@ pub struct Instance {
     #[serde(skip)]
     pub launch_created_pane: bool,
 
+    /// Runtime-only, launch-scoped: the container this launch runs in, while the one it replaced
+    /// is kept until the launch has its pane.
+    #[serde(skip)]
+    pub(crate) unsettled_container: Option<Box<crate::containers::DockerContainer>>,
+
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.
     #[serde(skip)]

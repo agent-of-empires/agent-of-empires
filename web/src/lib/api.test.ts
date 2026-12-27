@@ -251,12 +251,12 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "codex", "opus-4.7"),
-    { body: { target: "codex", model: "opus-4.7" } },
+    { body: { target: "codex", model: "opus-4.7" }, respond: json(switched), result: switched },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "claude", null, "manual"),
-    { body: { target: "claude", reason: "manual" } },
+    { body: { target: "claude", reason: "manual" }, respond: json(switched), result: switched },
   ],
   [
     "POST /api/sessions/s-1/acp/enable",
@@ -863,6 +863,18 @@ const requestCases: RequestCase[] = [
 ];
 
 describe("request shapes", () => {
+  it.each([
+    ["switch-agent", () => api.switchAcpAgent("s-1", "codex")],
+    ["switch-provider", () => api.switchAcpProvider("s-1", "vertex")],
+  ])("a refused %s throws the server's whole reason", async (_action, call) => {
+    const message = `The session stays on what it has. ${"x".repeat(300)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ error: "start_failed", message }, 500)),
+    );
+    await expect(call()).rejects.toThrow(message);
+  });
+
   it.each(requestCases)("%s", async (route, call, { body, respond, result } = {}) => {
     fetchSpy.mockResolvedValueOnce(respond ?? empty());
     const out = await call();

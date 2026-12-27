@@ -104,10 +104,6 @@ export function SwitchAgentModal({
     setError(null);
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
-      if (!result) {
-        setError("Switch failed: server returned no response.");
-        return;
-      }
       const controller = new AbortController();
       abortRef.current = controller;
       const primer = await fetchContextPrimer(sessionId, result.before_seq, controller.signal);

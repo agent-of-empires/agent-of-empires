@@ -142,6 +142,7 @@ impl Instance {
             command_delivered_turns: None,
             replaced_command: None,
             launch_created_pane: false,
+            unsettled_container: None,
             recovered_fork_child: None,
             source_profile: String::new(),
             notify_on_waiting: None,

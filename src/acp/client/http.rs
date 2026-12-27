@@ -1208,7 +1208,7 @@ impl HttpClient {
             reason: reason.map(str::to_string),
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        let res = check_status(res, session_id)?;
+        let res = check_switch_status(res, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchAgentResponse>(res).await?)
     }
 
@@ -1226,7 +1226,7 @@ impl HttpClient {
             provider: provider.to_owned(),
         };
         let response = self.execute(self.http.post(&url).json(&body)).await?;
-        let response = check_status(response, session_id)?;
+        let response = check_switch_status(response, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
     }
 
@@ -1736,6 +1736,18 @@ fn check_status(res: reqwest::Response, session_id: &str) -> Result<reqwest::Res
     } else {
         Err(status_error(&res, Some(session_id), false))
     }
+}
+
+/// [`check_status`] for a switch, whose refusal says in its body what became of the session.
+async fn check_switch_status(
+    res: reqwest::Response,
+    session_id: &str,
+) -> Result<reqwest::Response, HttpError> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let error = status_error(&res, Some(session_id), false);
+    Err(brief_server_error(error, res).await)
 }
 
 /// The daemon's own message reads best for config commands; the typed error

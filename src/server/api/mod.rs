@@ -343,6 +343,46 @@ pub(crate) fn api_error(
         .into_response()
 }
 
+/// The answer to a launch that kept the session's sandbox container, in the words of the
+/// refusal. The raw cause is in the log.
+pub(crate) fn container_kept_response(error: &anyhow::Error) -> Option<axum::response::Response> {
+    use crate::containers::error::DockerError;
+    match error.downcast_ref()? {
+        cause @ (DockerError::ContainerKept(_) | DockerError::ProviderInputUnknown { .. }) => {
+            let code = crate::daemon::ApiErrorCode::StartFailed;
+            Some(api_error_with_code_header(code, cause.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// What a user reads when the sandbox container of session `id` stopped a switch to another
+/// `what` (agent, provider) and is still the one it had. `None` for any other error.
+pub(crate) fn switch_kept_container_text(
+    id: &str,
+    what: &str,
+    error: &anyhow::Error,
+) -> Option<String> {
+    use crate::containers::error::DockerError;
+    let cause = error.downcast_ref()?;
+    if matches!(cause, DockerError::ContainerKept(_)) {
+        // A launch's own way out, Recreate container, does not help a switch.
+        let container = crate::containers::DockerContainer::from_session_id(id);
+        if let Err(refused) = container.ensure_switch_can_replace(what) {
+            return Some(refused.to_string());
+        }
+    }
+    matches!(
+        cause,
+        DockerError::NotInstalled
+            | DockerError::DaemonNotRunning
+            | DockerError::PermissionDenied
+            | DockerError::ProviderInputUnknown { .. }
+            | DockerError::ContainerKept(_)
+    )
+    .then(|| format!("The session stays on its current {what}. {cause}. To retry, switch again."))
+}
+
 /// [`api_error`] for a caller that switches on the code header: the header
 /// stays, and the body carries the same code and an actionable message, so a
 /// client that only reads the body still learns the cause.

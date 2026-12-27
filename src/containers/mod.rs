@@ -168,6 +168,7 @@ fn classify_running_probe(result: Result<bool>) -> Probe {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct DockerContainer {
     pub name: String,
     pub image: String,

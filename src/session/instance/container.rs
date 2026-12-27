@@ -521,8 +521,11 @@ impl Instance {
             run_hook,
             agent_launch,
         )?;
-        // A structured launch still has to record the container.
-        if !structured {
+        // A structured launch still has to record the container, and a Terminal one to run its
+        // `on_launch` hooks and create its pane.
+        if agent_launch && !structured && container.has_aside() {
+            self.unsettled_container = Some(Box::new(container.clone()));
+        } else if !structured {
             container.settle_aside();
         }
         Ok((container, created))
@@ -1073,6 +1076,44 @@ impl Instance {
         if self.is_sandboxed() {
             DockerContainer::from_session_id(&self.id)
                 .ensure_agent_can_change(&self.container_agent_identity()?)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a Structured switch to `agent` or `provider`, before anything is stopped, when its
+    /// launch would have to replace the container and the runtime cannot keep it, or when AoE
+    /// cannot tell. The launch decides again. It plans the container as a launch into a running
+    /// one does, and runs no hook: with a `before_start` hook, whose values may settle it, only
+    /// the launch decides.
+    pub fn ensure_switch_keeps_container(&self, agent: &str, provider: Option<&str>) -> Result<()> {
+        let config = crate::session::storage::local_launch_configuration(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        );
+        if !config.profile.host_hooks.before_start.is_empty() || self.sandbox_store_move_pending() {
+            return Ok(());
+        }
+        let mut switched = self.clone();
+        switched.launch_admission = Some(LaunchAdmission {
+            agent: Some(agent.to_owned()),
+            request_env: Vec::new(),
+        });
+        if let Some(provider) = provider {
+            switched.agent_provider = Some(provider.to_owned());
+        }
+        let Some(sandbox) = switched.sandbox_info.as_mut().filter(|s| s.enabled) else {
+            return Ok(());
+        };
+        sandbox.provider.clone_from(&switched.agent_provider);
+        let runtime = config.global.sandbox.container_runtime.into();
+        let container = DockerContainer::new(&self.id, &sandbox.image, runtime);
+        if !container.exists()? {
+            return Ok(());
+        }
+        let fold = container_config::CredentialFold::SeedOnly;
+        let plan = switched.build_container_config_with(&config, fold)?;
+        if !container.provider_inputs_match(&plan)? {
+            container.ensure_switch_can_replace(provider.map_or("agent", |_| "provider"))?;
         }
         Ok(())
     }
@@ -3565,8 +3606,7 @@ mod tests {
 
             let error = instance
                 .get_container_for_instance()
-                .err()
-                .expect("the fake runtime fails every launch");
+                .expect_err("the fake runtime fails every launch");
 
             let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
             let replacements = calls

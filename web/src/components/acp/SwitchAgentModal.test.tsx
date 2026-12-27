@@ -115,15 +115,11 @@ describe("SwitchAgentModal (rate_limit)", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    ["a rejection", () => mockSwitch.mockRejectedValue(new Error("boom")), /boom/],
-    // The api helper returns null on 4xx/5xx without throwing.
-    ["a null response", () => mockSwitch.mockResolvedValue(null), /server returned no response/i],
-  ])("surfaces a switch failure (%s) and keeps the modal open", async (_label, arrange, message) => {
-    arrange();
+  it("surfaces a switch failure and keeps the modal open", async () => {
+    mockSwitch.mockRejectedValue(new Error("boom"));
     const { findByText, onPrefill, onClose } = mount();
     fireEvent.click(await findByText(/Continue in Codex/));
-    await findByText(message);
+    await findByText(/boom/);
     expect(mockPrimer).not.toHaveBeenCalled();
     expect(onPrefill).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();

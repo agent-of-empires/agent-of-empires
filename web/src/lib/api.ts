@@ -2341,8 +2341,8 @@ export interface SwitchAgentResponse {
 /** Hand off an acp session from its current ACP backend to
  *  `target` (registry key, e.g. "codex"). Backend stops the old
  *  worker, spawns the new one, persists the agent change, and emits
- *  an AgentSwitched event. On failure (unknown target, spawn error)
- *  the instance is left untouched. `reason` is recorded on the event
+ *  an AgentSwitched event. On failure the agent stays and this throws, see
+ *  {@link postSwitch}. `reason` is recorded on the event
  *  and shown in the transcript divider: "rate_limited" for the
  *  recovery flow, "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
@@ -2350,14 +2350,11 @@ export async function switchAcpAgent(
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<SwitchAgentResponse> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  return postSwitch<SwitchAgentResponse>(sessionId, "switch-agent", body);
 }
 
 export interface SwitchProviderResponse {
@@ -2368,17 +2365,17 @@ export interface SwitchProviderResponse {
   status: string;
 }
 
-/** Re-route a Claude session to `provider`, keeping the transcript. Throws with
- *  the server's reason rather than collapsing to null: the refusals worth
- *  reading (an agent that does not route through a provider, a respawn that
- *  failed after the worker stopped) exist only in the body, and the second kind
- *  leaves the session changed, so the caller must not read a failure as a
- *  no-op. */
+/** Re-route a session to `provider`, keeping the transcript. A respawn that failed
+ *  after the worker stopped leaves the session changed, so the caller must not read
+ *  a failure as a no-op. */
 export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
-  const res = await fetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
-    jsonInit("POST", { provider }),
-  );
+  return postSwitch<SwitchProviderResponse>(sessionId, "switch-provider", { provider });
+}
+
+/** Throws with the server's reason rather than collapsing to null: what became of the
+ *  session and what to do next exist only in the body. */
+async function postSwitch<T>(sessionId: string, action: string, payload: unknown): Promise<T> {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
   const body = await res.text();
   if (!res.ok) {
     // Structured refusals carry `message`; the respawn failures are plain text.
@@ -2390,7 +2387,7 @@ export async function switchAcpProvider(sessionId: string, provider: string): Pr
     }
     throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
   }
-  return JSON.parse(body) as SwitchProviderResponse;
+  return JSON.parse(body) as T;
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view

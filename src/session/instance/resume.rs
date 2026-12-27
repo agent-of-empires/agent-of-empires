@@ -1174,6 +1174,36 @@ impl Instance {
         prior_session_id: Option<&mut Option<String>>,
         check_admission: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
+        let switched = reservation.set_aside;
+        let finished = self.create_reserved_pane(
+            storage,
+            size,
+            options,
+            reservation,
+            hook_result,
+            prior_session_id,
+            check_admission,
+        );
+        if let Some(container) = self.unsettled_container.take() {
+            // A switch that failed without a pane takes the old container back.
+            if finished.is_ok() || self.launch_created_pane || !switched {
+                container.settle_aside();
+            }
+        }
+        finished
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_reserved_pane(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        options: ResumeLaunchOptions,
+        reservation: PreparedLaunchReservation,
+        hook_result: Result<()>,
+        prior_session_id: Option<&mut Option<String>>,
+        check_admission: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
         let PreparedLaunchReservation {
             generation,
             revival,
