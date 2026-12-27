@@ -741,9 +741,10 @@ pub struct ArchiveUnusedBody {
 }
 
 /// A session used in the meantime is left alone and is in neither list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchiveUnusedOutcome {
     pub archived: Vec<String>,
+    /// Not archived, or not known to be.
     pub failed: Vec<String>,
     /// The daemon already archives unused sessions by itself, so a client need not offer it.
     pub automatic: bool,

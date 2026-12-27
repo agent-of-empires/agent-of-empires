@@ -462,6 +462,8 @@ pub(super) async fn publish_receipt(
     crate::daemon::RuntimeCursor,
     crate::session::LegacyToolObservation,
 )> {
+    // A side terminal just opened is a use now, not from the next look on.
+    drop(super::unused::open_view(state, id));
     let snapshot = state.runtime.publish(state).await?;
     let receipt = receipt?;
     anyhow::ensure!(

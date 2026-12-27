@@ -907,7 +907,8 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let unused_sessions = patch.0.pointer("/session/unused_sessions").is_some();
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -916,7 +917,12 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    if unused_sessions {
+        // So the list a Client reads next has the marks this setting gives.
+        crate::server::unused::look(&state).await;
+    }
+    response
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
@@ -1082,7 +1088,6 @@ async fn save_settings_patch(
         let recorded = machine.clone();
         let stamp = stamp.clone();
         let host = state.plugin_host.clone();
-        let saved_state = state.clone();
         // Its own task, so a write that lands after its handler is cancelled still applies the
         // logging filter and notifies plugins: a retry of its stamp is refused as stale.
         let landed = tokio::spawn(async move {
@@ -1101,10 +1106,6 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
-                // Which Sessions are unread, and so in use, hangs on this one.
-                crate::session::set_unread_enabled(config.session.unread_indicator);
-                let unused_sessions = config.session.unused_sessions;
-                crate::server::unused::setting_saved(&saved_state, unused_sessions).await;
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {

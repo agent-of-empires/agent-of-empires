@@ -80,7 +80,7 @@ _Avoid_: dismissed, ignored
 A Session with output the user has not looked at since it last changed.
 
 **Unused**:
-A Session that for 3 days nobody opened and whose Agent did nothing. The Daemon decides it, and the dashboard and the TUI show it. A Session never counts while its workspace holds a Pin, while it is hidden, dismissed or needs the user, while it is open in a Client, while work runs or a message waits in it, or while it manages a Session that is in use. Unarchive, Restore and the end of a Snooze start its days over.
+A Session that for 3 days nobody opened and whose Agent did nothing. The Daemon decides it, and the dashboard and the TUI show it. A Session never counts while its workspace holds a Pin, while it is hidden, dismissed or needs the user, while it or one of its side terminals is open, while its Agent works or is stopped at a usage limit, while a message waits in it, or while it manages a Session in the list. Unarchive, Restore and the end of a Snooze start its days over.
 _Avoid_: idle (a Status), inactive, stale
 
 ### Where sessions run

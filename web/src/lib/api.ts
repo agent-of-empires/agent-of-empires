@@ -3845,11 +3845,11 @@ export async function setSessionArchive(
 }
 
 /** Archives these unused Sessions. One used in the meantime is in neither list. */
-export function archiveUnusedSessions(
-  ids: string[],
-): Promise<{ archived: string[]; failed: string[]; automatic: boolean } | null> {
-  return fetchJson("/api/sessions/archive-unused", jsonInit("POST", { ids }));
-}
+export const archiveUnusedSessions = (ids: string[]) =>
+  fetchJson<{ archived: string[]; failed: string[]; automatic: boolean }>(
+    "/api/sessions/archive-unused",
+    jsonInit("POST", { ids }),
+  );
 
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)

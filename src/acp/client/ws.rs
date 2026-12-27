@@ -34,7 +34,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{self, HeaderName, HeaderValue};
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
@@ -117,7 +117,7 @@ pub struct WsHandle {
     /// codebase (`state.shutdown`, tunnel watchdog) and avoids the
     /// `Option<Sender>` dance because cancellation is idempotent.
     shutdown: tokio_util::sync::CancellationToken,
-    opened: watch::Sender<bool>,
+    opened: mpsc::UnboundedSender<bool>,
     /// Drop-cancel: restores the prior `mpsc::Sender`-drop semantics
     /// from before #1295. Without this, dropping a `WsHandle` without
     /// an explicit `shutdown().await` would leave `reader_loop` parked
@@ -144,7 +144,7 @@ impl WsHandle {
             task: tokio::spawn(async {}),
             _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
-            opened: watch::Sender::default(),
+            opened: mpsc::unbounded_channel().0,
         }
     }
 
@@ -160,8 +160,7 @@ impl WsHandle {
 
     /// Tell the server when this stream turns from a preview into the open session, or back.
     pub fn set_opened(&self, opened: bool) {
-        self.opened
-            .send_if_modified(|was| std::mem::replace(was, opened) != opened);
+        let _ = self.opened.send(opened);
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -292,13 +291,8 @@ where
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
-    let opened = watch::Sender::default();
-    let task = tokio::spawn(reader_loop(
-        stream,
-        frame_tx,
-        shutdown.clone(),
-        opened.subscribe(),
-    ));
+    let (opened, opened_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone(), opened_rx));
     Ok(WsHandle {
         rx: frame_rx,
         task,
@@ -374,13 +368,19 @@ async fn reader_loop<S>(
     mut stream: WebSocketStream<S>,
     tx: mpsc::Sender<Result<WsMessage, WsError>>,
     shutdown: tokio_util::sync::CancellationToken,
-    mut opened: watch::Receiver<bool>,
+    mut opened: mpsc::UnboundedReceiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
         tokio::select! {
             biased;
+            // Before the shutdown, so an opening right before it still arrives.
+            Some(opened) = opened.recv() => {
+                if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
+                    let _ = stream.send(Message::text(frame)).await;
+                }
+            }
             _ = shutdown.cancelled() => {
                 let _ = stream
                     .send(Message::Close(Some(CloseFrame {
@@ -389,12 +389,6 @@ async fn reader_loop<S>(
                     })))
                     .await;
                 return;
-            }
-            Ok(()) = opened.changed() => {
-                let opened = *opened.borrow_and_update();
-                if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
-                    let _ = stream.send(Message::text(frame)).await;
-                }
             }
             next = stream.next() => {
                 match next {
@@ -564,13 +558,10 @@ mod tests {
             axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
-                assert_eq!(
-                    uri.query(),
-                    Some(
-                        format!("since=42&frames=0&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}")
-                            .as_str()
-                    )
+                let query = format!(
+                    "since=42&frames=0&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}"
                 );
+                assert_eq!(uri.query(), Some(query.as_str()));
                 assert_eq!(
                     headers.get("authorization").unwrap(),
                     format!("Bearer {}", "b".repeat(64)).as_str()

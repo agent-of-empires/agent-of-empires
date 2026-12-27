@@ -1486,6 +1486,17 @@ impl HomeView {
                 }
                 None
             }
+            "archive_unused" => {
+                if let Err(e) = self.archive_unused() {
+                    self.info_dialog =
+                        Some(InfoDialog::new("Could Not Archive Sessions", &e.to_string()));
+                }
+                None
+            }
+            "stop_marking_unused" => {
+                self.save_unused_setting(crate::session::config::UnusedSessions::Off);
+                None
+            }
             "approve_suggestion_hooks" => {
                 self.suggestions_feed.approve_held_trust();
                 None
@@ -2634,7 +2645,11 @@ impl HomeView {
 
         // Handle settings view (full-screen takeover)
         if let Some(ref mut settings) = self.settings_view {
-            match settings.handle_key(key) {
+            let action = settings.handle_key(key);
+            if let Some(setting) = settings.unused_sessions_edit.take() {
+                self.save_unused_setting(setting);
+            }
+            match action {
                 SettingsAction::Continue => {
                     return None;
                 }
@@ -3630,7 +3645,7 @@ impl HomeView {
             // After the registry, so a user binding on `+` or `-` still wins. Only a
             // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
-                if self.asked.is_some()
+                if !self.home_ask_targets.is_empty()
                     && !self.home_takes_char(c)
                     && !key
                         .modifiers

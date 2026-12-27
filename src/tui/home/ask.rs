@@ -1,15 +1,15 @@
-//! The one question the line above the status bar asks, answered with `+`, `-` or a click.
+//! The question in the line above the status bar, answered with `+`, `-` or a click.
 
 use super::*;
 use crate::daemon::{ArchiveUnusedBody, ArchiveUnusedOutcome, NamespaceMutation};
 use crate::session::config::UnusedSessions;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum HomeAsk {
     ShareUsageCounts,
     /// The Sessions the list shows as unused.
     ArchiveUnused(Vec<String>),
-    /// How many the user just archived by hand.
+    /// How many the user just archived.
     ArchiveAutomatically(usize),
 }
 
@@ -22,9 +22,12 @@ pub(super) struct AskText {
     pub(super) remark: &'static str,
 }
 
+fn count_sessions(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "Session" } else { "Sessions" })
+}
+
 impl HomeAsk {
     pub(super) fn text(&self) -> AskText {
-        let noun = |count| if count == 1 { "Session" } else { "Sessions" };
         match self {
             Self::ShareUsageCounts => AskText {
                 question: "Share anonymous usage counts?".into(),
@@ -34,14 +37,14 @@ impl HomeAsk {
                 remark: "counts only, never prompts or paths",
             },
             Self::ArchiveUnused(ids) => AskText {
-                question: format!("{} unused {}:", ids.len(), noun(ids.len())),
+                question: format!("{} unused:", count_sessions(ids.len())),
                 short: format!("{} unused:", ids.len()),
-                yes: if ids.len() == 1 { "archive" } else { "archive all" },
+                yes: "archive",
                 no: "don't mark these",
                 remark: "archiving deletes nothing",
             },
             Self::ArchiveAutomatically(count) => AskText {
-                question: format!("Archived {count} {}.", noun(*count)),
+                question: format!("Archived {}.", count_sessions(*count)),
                 short: "Archived.".into(),
                 yes: "archive automatically",
                 no: "no",
@@ -71,12 +74,10 @@ impl HomeView {
         (!ids.is_empty()).then_some(HomeAsk::ArchiveUnused(ids))
     }
 
-    /// Answers the question on screen, also when the list has changed since.
     pub(super) fn answer_home_ask(&mut self, yes: bool) {
-        match self.asked.take() {
+        match self.home_ask() {
             Some(HomeAsk::ShareUsageCounts) => self.answer_telemetry_ask(yes),
-            Some(HomeAsk::ArchiveUnused(ids)) if yes => self.archive_unused(ids),
-            Some(HomeAsk::ArchiveUnused(_)) => self.save_unused_setting(UnusedSessions::Off),
+            Some(HomeAsk::ArchiveUnused(ids)) => self.confirm_unused(ids, yes),
             Some(HomeAsk::ArchiveAutomatically(_)) => {
                 self.archived_unused = None;
                 if yes {
@@ -85,6 +86,25 @@ impl HomeView {
             }
             None => {}
         }
+    }
+
+    /// Both answers are confirmed first, so a key held down can't give one of them.
+    fn confirm_unused(&mut self, ids: Vec<String>, archive: bool) {
+        let dialog = if archive {
+            let sessions = count_sessions(ids.len());
+            let message =
+                format!("Archive {sessions}? Nothing is deleted, and Unarchive brings them back.");
+            // Pin the set the count describes: it can change while the dialog is open.
+            self.pending_archive_group_ids = Some(ids);
+            ConfirmDialog::new("Archive Unused Sessions", &message, "archive_unused")
+        } else {
+            ConfirmDialog::new(
+                "Stop Marking Unused Sessions",
+                "Stop marking them? That stops automatic archiving too. Settings can undo it.",
+                "stop_marking_unused",
+            )
+        };
+        self.confirm_dialog = Some(dialog.neutral());
     }
 
     pub(super) fn is_marked_unused(&self, id: &str) -> bool {
@@ -110,53 +130,39 @@ impl HomeView {
             .collect()
     }
 
-    fn archive_unused(&mut self, ids: Vec<String>) {
-        if let Err(error) = self.submit_namespace_intent(
+    pub(super) fn archive_unused(&mut self) -> anyhow::Result<()> {
+        let ids = self.pending_archive_group_ids.take().unwrap_or_default();
+        self.submit_namespace_intent(
             NamespaceMutation::ArchiveUnused(ArchiveUnusedBody { ids }),
             NamespaceIntent::ArchiveUnused,
-        ) {
-            self.unused_not_archived(&error.to_string());
-        }
-    }
-
-    pub(super) fn unused_not_archived(&mut self, cause: &str) {
-        tracing::warn!(target: "tui.runtime_outcome", cause, "unused sessions not archived");
-        self.info_dialog = Some(InfoDialog::new(
-            "Nothing Archived",
-            "The unused Sessions are still in the list. Try again in a moment.",
-        ));
+        )
     }
 
     pub(super) fn unused_archived(&mut self, outcome: ArchiveUnusedOutcome) {
-        for id in outcome.failed {
-            let title = self
-                .get_instance(&id)
-                .map_or("A Session", |inst| &inst.title);
+        if !outcome.failed.is_empty() {
+            let sessions = count_sessions(outcome.failed.len());
             self.record_runtime_message(format!(
-                "{title} could not be archived and is still in the list. Try again in a moment."
+                "{sessions} may not be archived. Check the list, then try again."
             ));
         }
         match outcome.archived.len() {
             0 => {}
             count if outcome.automatic => {
-                self.flash_status(format!("Archived {count} unused"));
+                self.flash_status(format!("Archived {}", count_sessions(count)));
             }
             count => self.archived_unused = Some(count),
         }
     }
 
     /// The Daemon reads this setting, so the change goes through it.
-    fn save_unused_setting(&mut self, setting: UnusedSessions) {
+    pub(super) fn save_unused_setting(&mut self, setting: UnusedSessions) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let saved = async {
                 let daemon = crate::acp::client::locate_daemon().await?;
                 let patch = serde_json::json!({ "session": { "unused_sessions": setting } });
                 daemon.daemon_client()?.patch_settings(&patch).await?;
-                anyhow::Ok(match setting {
-                    UnusedSessions::Off => "Unused Sessions are no longer marked",
-                    _ => "Unused Sessions are archived after 7 days",
-                })
+                anyhow::Ok(setting)
             };
             let _ = tx.send(saved.await);
         });
@@ -169,13 +175,29 @@ impl HomeView {
         };
         self.unused_setting_save = None;
         match saved {
-            Ok(done) => self.flash_status(done),
+            Ok(setting) => {
+                if let Some(view) = &mut self.settings_view {
+                    view.unused_sessions_saved(setting);
+                }
+                self.flash_status(match setting {
+                    UnusedSessions::Mark => "Unused Sessions are marked after 3 days",
+                    UnusedSessions::MarkAndArchive => "Unused Sessions are archived after 7 days",
+                    UnusedSessions::Off => "Unused Sessions are no longer marked",
+                });
+            }
             Err(error) => {
                 tracing::warn!(target: "tui.runtime_outcome", "unused sessions setting: {error:#}");
-                self.info_dialog = Some(InfoDialog::new(
-                    "Setting May Not Be Saved",
-                    "AoE didn't confirm it. Check Unused Sessions in Settings, then try again.",
-                ));
+                let message = "AoE didn't confirm the change to Unused Sessions. Try again.";
+                match &mut self.settings_view {
+                    Some(view) => {
+                        view.success_message = None;
+                        view.error_message = Some(message.into());
+                    }
+                    None => {
+                        self.info_dialog =
+                            Some(InfoDialog::new("Setting May Not Be Saved", message));
+                    }
+                }
             }
         }
         true

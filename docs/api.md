@@ -1465,9 +1465,10 @@ restarted. Inspect the same Daemon and profile before issuing another restart.
 ## POST /api/sessions/archive-unused
 
 Archives the unused sessions in `{"ids": [...]}` and stops what runs in them. The Daemon checks each one
-again right before. Returns `{"archived": [...], "failed": [...], "automatic": false}`; a session that is
-gone, or in use since the client read its `unused_since`, is in neither list. `automatic` is true when the
-Daemon archives unused sessions by itself. Read-only and CityHall Daemons refuse with `403`.
+again right before. Returns `{"archived": [...], "failed": [...], "automatic": false}`. `failed` has those
+that aren't archived, or not known to be; a session that is gone, or in use since the client read its
+`unused_since`, is in neither list. `automatic` is true when the Daemon archives unused sessions by itself.
+Read-only and CityHall Daemons refuse with `403`.
 
 ## POST /api/sessions/{id}/restart
 

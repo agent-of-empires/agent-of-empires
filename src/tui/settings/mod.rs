@@ -6,6 +6,7 @@ mod render;
 
 use tui_input::Input;
 
+use crate::session::config::UnusedSessions;
 use crate::session::{
     list_profiles_for_display, load_profile_config, load_repo_config, merge_configs,
     profile_to_repo_config, repo_config_to_profile, save_repo_config, sort_profiles_for_display,
@@ -193,6 +194,10 @@ pub struct SettingsView {
     pub(super) baseline_profile: serde_json::Value,
     pub(super) baseline_repo: serde_json::Value,
 
+    /// A saved change to Unused Sessions, for Home to send to the Daemon. Until the Daemon has
+    /// confirmed it, it counts as an unsaved edit.
+    pub(super) unused_sessions_edit: Option<UnusedSessions>,
+
     pub(super) show_help: bool,
 
     pub(super) error_message: Option<String>,
@@ -308,6 +313,7 @@ impl SettingsView {
             baseline_global,
             baseline_profile,
             baseline_repo,
+            unused_sessions_edit: None,
             show_help: false,
             error_message: None,
             success_message: None,
@@ -903,6 +909,25 @@ impl SettingsView {
         self.error_message = Some(message);
     }
 
+    /// The Daemon has saved this. A view without an edit of its own adopts it.
+    pub(in crate::tui) fn unused_sessions_saved(&mut self, setting: UnusedSessions) {
+        let shown = serde_json::json!(self.global_config.session.unused_sessions);
+        if self.baseline_global.pointer("/session/unused_sessions") == Some(&shown) {
+            self.global_config.session.unused_sessions = setting;
+            self.rebuild_fields();
+        }
+        self.set_saved_unused_sessions(setting);
+        self.success_message = Some("Settings saved".to_string());
+        self.success_message_expires_at = Some(std::time::Instant::now() + SUCCESS_MESSAGE_TTL);
+    }
+
+    fn set_saved_unused_sessions(&mut self, saved: UnusedSessions) {
+        if let Some(slot) = self.baseline_global.pointer_mut("/session/unused_sessions") {
+            *slot = serde_json::json!(saved);
+        }
+        self.recompute_dirty();
+    }
+
     /// Adopt the live configs as the new baseline and mark the view clean.
     /// Called after a save or a reload, when on-disk state matches memory.
     pub(super) fn snapshot_baseline(&mut self) {
@@ -927,6 +952,7 @@ impl SettingsView {
 
         let mut accepted_toggles = Vec::new();
         let mut consent_pending = false;
+        let mut saved_unused = None;
         match self.scope {
             SettingsScope::Global => {
                 // Saving the Telemetry page counts as answering the opt-in
@@ -948,16 +974,15 @@ impl SettingsView {
                 // clobber the removed `save_config` caused.
                 let mut edited = config_to_json(&self.global_config);
                 let baseline = self.baseline_global.clone();
-                // The Daemon owns consent, so the toggle is sent to it, never written here.
+                // The Daemon writes these two, so a change is sent to it, never written here.
                 let consent = self.global_config.telemetry.enabled;
-                let consent_changed =
-                    edited.pointer("/telemetry/enabled") != baseline.pointer("/telemetry/enabled");
-                if let (Some(slot), Some(saved)) = (
-                    edited.pointer_mut("/telemetry/enabled"),
-                    baseline.pointer("/telemetry/enabled"),
-                ) {
-                    *slot = saved.clone();
-                }
+                let unused = self.global_config.session.unused_sessions;
+                let mut restore = |path| match (edited.pointer_mut(path), baseline.pointer(path)) {
+                    (Some(slot), Some(saved)) => std::mem::replace(slot, saved.clone()) != *saved,
+                    _ => false,
+                };
+                let consent_changed = restore("/telemetry/enabled");
+                let unused_changed = restore("/session/unused_sessions");
                 let baseline_plugins: std::collections::BTreeMap<
                     String,
                     crate::session::PluginConfig,
@@ -1018,6 +1043,11 @@ impl SettingsView {
                     self.global_config.telemetry.enabled = consent;
                     crate::tui::telemetry::set_consent(consent);
                     consent_pending = true;
+                }
+                if unused_changed {
+                    let shown = &mut self.global_config.session.unused_sessions;
+                    saved_unused = Some(std::mem::replace(shown, unused));
+                    self.unused_sessions_edit = Some(unused);
                 }
                 self.resolved_base =
                     merge_configs(self.global_config.clone(), &self.profile_config);
@@ -1082,9 +1112,15 @@ impl SettingsView {
 
         // The just-written state is the new clean baseline.
         self.snapshot_baseline();
+        if let Some(saved) = saved_unused {
+            self.set_saved_unused_sessions(saved);
+        }
         if consent_pending || crate::tui::telemetry::consent_in_flight() {
             // Held until the Daemon answers; see `consent_saved` and `consent_not_saved`.
             self.success_message = Some("Saving telemetry setting…".to_string());
+            self.success_message_expires_at = None;
+        } else if saved_unused.is_some() {
+            self.success_message = Some("Saving Unused Sessions…".to_string());
             self.success_message_expires_at = None;
         } else {
             self.consent_saved();
@@ -1404,6 +1440,26 @@ mod dirty_tracking_tests {
         view.global_config.default_profile = "other".into();
         view.consent_not_saved("again".into());
         assert!(view.has_changes, "an unrelated edit stays unsaved");
+    }
+
+    /// The Daemon writes this setting, so a save here leaves the file alone.
+    #[test]
+    #[serial]
+    fn unused_sessions_stays_an_edit_until_the_daemon_has_saved_it() {
+        let (_home, _temp, mut view) = fresh_view();
+        view.global_config.session.unused_sessions = UnusedSessions::Off;
+        view.save().unwrap();
+        let on_disk = crate::session::Config::load().unwrap().session;
+        assert_eq!(on_disk.unused_sessions, UnusedSessions::Mark);
+        assert_eq!(view.unused_sessions_edit, Some(UnusedSessions::Off));
+        assert!(view.has_changes);
+
+        // The second one was changed elsewhere, so the view adopts it.
+        for saved in [UnusedSessions::Off, UnusedSessions::MarkAndArchive] {
+            view.unused_sessions_saved(saved);
+            assert_eq!(view.global_config.session.unused_sessions, saved);
+            assert!(!view.has_changes);
+        }
     }
 
     /// Cycling to another profile adopts that profile as the baseline, so

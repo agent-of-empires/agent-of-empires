@@ -479,11 +479,10 @@ pub struct HomeView {
     pub(super) telemetry_ask: bool,
     /// How many unused Sessions the user just archived, while the line offers to do it for them.
     pub(super) archived_unused: Option<usize>,
-    /// What to say once the setting that line changed is saved.
-    pub(super) unused_setting_save:
-        Option<tokio::sync::oneshot::Receiver<anyhow::Result<&'static str>>>,
-    /// The question that line shows.
-    pub(super) asked: Option<ask::HomeAsk>,
+    /// The Daemon's answer to a change of what happens to unused Sessions.
+    pub(super) unused_setting_save: Option<
+        tokio::sync::oneshot::Receiver<anyhow::Result<crate::session::config::UnusedSessions>>,
+    >,
     /// Click targets on that line: `true` for its `+` answer, `false` for `-`.
     pub(super) home_ask_targets: Vec<(bool, Rect)>,
     /// Pending setting notices the schema can describe, oldest first; the first one shows.

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
+use crate::server::unused::{still_unused, ArchivedBy};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -601,17 +602,17 @@ pub async fn update_session_archive(
         return crate::server::api::read_only_response();
     }
     match body {
-        Ok(Json(body)) => set_archived(state, id, body, false).await,
+        Ok(Json(body)) => set_archived(state, id, body, None).await,
         Err(rejection) => rejection.into_response(),
     }
 }
 
-/// With `if_unused`, a Session in use again is refused as `StaleTarget`.
+/// With `if_unused`, a Session in use after all counts as not found.
 pub(super) async fn set_archived(
     state: Arc<AppState>,
     id: String,
     body: UpdateArchiveBody,
-    if_unused: bool,
+    if_unused: Option<ArchivedBy>,
 ) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -646,7 +647,11 @@ pub(super) async fn set_archived(
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
         let mut candidate = None;
-        let reserved = store.update(|rows, _| {
+        let reserved = store.update(|rows, groups| {
+            if let Some(by) = if_unused {
+                let unused = still_unused(&worker_state, &worker_id, by, rows, groups)?;
+                anyhow::ensure!(unused, LifecycleTargetError::Missing);
+            }
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
             if worker_state.cityhall_mode && !row.is_structured() {
@@ -662,15 +667,6 @@ pub(super) async fn set_archived(
             if matches!(row.status, Status::Creating | Status::Deleting)
                 || row.has_fresh_lifecycle_reservation(now) {
                 return Err(LifecycleTargetError::Busy.into());
-            }
-            if if_unused {
-                let live = worker_state.instances.blocking_read();
-                let pinned = crate::session::pinned_workspaces(live.iter());
-                let live = live.iter().find(|live| live.id == worker_id);
-                let since = live.and_then(|live| worker_state.unused.since(live, &pinned));
-                if since.is_none() {
-                    return Err(LifecycleTargetError::NoLongerUnused.into());
-                }
             }
             if !body.archived {
                 row.unarchive();
@@ -1513,8 +1509,6 @@ pub(super) enum LifecycleTargetError {
     NotStructured,
     #[error("the selected Terminal session changed")]
     TerminalTargetStale,
-    #[error("the session is in use again")]
-    NoLongerUnused,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1563,12 +1557,6 @@ pub(crate) fn lifecycle_rejection(
             return Some(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::StaleTarget,
                 "The selected Terminal session changed",
-            ))
-        }
-        Some(LifecycleTargetError::NoLongerUnused) => {
-            return Some(crate::server::api::api_error_with_code_header(
-                ApiErrorCode::StaleTarget,
-                "The Session is in use again",
             ))
         }
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {

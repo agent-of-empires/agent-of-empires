@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { archiveUnusedSessions, fetchSettings, updateSettings } from "../../lib/api";
+import { archiveUnusedSessions, updateSettings } from "../../lib/api";
 import { REJECTED_ERROR, UNCERTAIN_ERROR } from "../../lib/settingsStore";
 import { reportError, reportInfo, toastBus } from "../../lib/toastBus";
 
@@ -21,43 +21,30 @@ export function UnusedLine({ ids, offline, onRefresh }: Props) {
     setBusy(true);
     await action();
     setBusy(false);
-  };
-
-  const save = async (setting: unknown, onSaved?: () => void) => {
-    const outcome = await updateSettings({ session: { unused_sessions: setting } });
-    if (outcome !== "committed") {
-      reportError(outcome === "rejected" ? REJECTED_ERROR : UNCERTAIN_ERROR);
-      return;
-    }
     onRefresh?.();
-    onSaved?.();
   };
-  const archiveAutomatically = () =>
-    void save("mark_and_archive", () => reportInfo("Unused Sessions are now archived after 7 days"));
 
-  const stopMarking = async () => {
-    const before = (await fetchSettings())?.session?.unused_sessions;
-    const done = "Unused Sessions are no longer marked";
-    await save("off", () => {
-      if (before) toastBus.handler?.infoAction(done, "Undo", () => void save(before));
-      else reportInfo(done);
-    });
+  const save = async (setting: string, done: string) => {
+    const outcome = await updateSettings({ session: { unused_sessions: setting } });
+    if (outcome === "committed") reportInfo(done);
+    else reportError(outcome === "rejected" ? REJECTED_ERROR : UNCERTAIN_ERROR);
   };
+  const archiveAutomatically = () => void save("mark_and_archive", "Unused Sessions are now archived after 7 days");
+  const stopMarking = () => save("off", "Unused Sessions are no longer marked. You can change this in Settings.");
 
   const archiveAll = async () => {
     const outcome = await archiveUnusedSessions(ids);
-    onRefresh?.();
     if (!outcome) {
-      reportError("AoE didn't answer, so some Sessions may be archived already. Check the list before you try again.");
+      reportError("AoE didn't confirm this. Some Sessions may be archived. Check the list before you try again.");
       return;
     }
-    if (outcome.failed.length > 0) {
-      const failed = countSessions(outcome.failed.length);
-      reportError(`Could not archive ${failed}, still in the list. Try again in a moment.`);
+    const { archived, failed, automatic } = outcome;
+    if (failed.length > 0) {
+      reportError(`${countSessions(failed.length)} may not be archived. Check the list, then try again.`);
     }
-    if (outcome.archived.length === 0) return;
-    const done = `Archived ${countSessions(outcome.archived.length)}`;
-    if (outcome.automatic) reportInfo(done);
+    if (archived.length === 0) return;
+    const done = `Archived ${countSessions(archived.length)}`;
+    if (automatic) reportInfo(done);
     else toastBus.handler?.infoAction(done, "Archive automatically", archiveAutomatically);
   };
 

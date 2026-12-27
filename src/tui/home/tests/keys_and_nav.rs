@@ -547,7 +547,7 @@ async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
 
 #[tokio::test]
 #[serial]
-async fn one_key_archives_the_unused_sessions_on_screen_then_offers_to_do_it_automatically() {
+async fn plus_archives_the_unused_sessions_it_counted_then_offers_to_do_it_automatically() {
     use super::super::ask::HomeAsk;
     use crate::daemon::{ArchiveUnusedBody, NamespaceMutation};
     let days_ago = |days| crate::time::Timestamp::now() - crate::time::Duration::days(days);
@@ -566,6 +566,11 @@ async fn one_key_archives_the_unused_sessions_on_screen_then_offers_to_do_it_aut
     assert!(row("forgotten").contains("unused"));
     assert!(!row("current").contains("unused"));
 
+    // Held down, the key only asks to confirm.
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(env.view.confirm_dialog.is_some());
+
     // Another one becomes unused before the answer.
     for row in state.instances.write().await.iter_mut() {
         row.created_at = days_ago(4);
@@ -577,16 +582,16 @@ async fn one_key_archives_the_unused_sessions_on_screen_then_offers_to_do_it_aut
     let ids = vec![id.clone()];
     let archive = NamespaceMutation::ArchiveUnused(ArchiveUnusedBody { ids });
     super::pickers_groups_sort::settle_namespace(&state, &mut env.view, archive, |view| {
-        view.handle_key(key(KeyCode::Char('+')), None);
+        view.handle_key(key(KeyCode::Char('y')), None);
         Ok(())
     })
     .await
     .unwrap();
     assert!(env.view.get_instance(&id).unwrap().is_archived());
 
-    render_home_to_string(&mut env.view, 140, 24);
     let offer = Some(HomeAsk::ArchiveAutomatically(1));
-    assert_eq!(env.view.asked, offer);
+    assert_eq!(env.view.home_ask(), offer);
+    render_home_to_string(&mut env.view, 140, 24);
     env.view.handle_key(key(KeyCode::Char('-')), None);
     assert_ne!(env.view.home_ask(), offer);
 }
