@@ -60,6 +60,8 @@ const CONFLICT = {
   fingerprint: "fp-123",
 };
 
+const SERVER = { name: "docs", transport: "stdio", command: "d", provenance: "global" };
+
 async function openConflictModal() {
   fetchMcpServers.mockResolvedValue(response({ conflicts: [CONFLICT] }));
   render(<McpServers />);
@@ -92,6 +94,22 @@ describe("McpServers conflict resolution", () => {
     render(<McpServers />);
     fireEvent.click(await screen.findByLabelText("resolve fs"));
     expect(await screen.findByText(/A global server named "fs" also exists/)).toBeTruthy();
+  });
+
+  it("sends the agent and store the dialog opened with after the list refreshes", async () => {
+    // A pending login check makes the surface reload itself.
+    const checking = { ...SERVER, loginSupportReason: "pending" };
+    fetchMcpServers.mockResolvedValue(response({ conflicts: [CONFLICT], effective: [checking] }));
+    resolveMcpConflict.mockResolvedValue("applied");
+    render(<McpServers />);
+    fireEvent.click(await screen.findByLabelText("resolve fs"));
+    const moved = { ...SERVER, name: "moved" };
+    fetchMcpServers.mockResolvedValue(response({ agent: "codex", nativeStore: "/other", effective: [moved] }));
+    await screen.findByText("moved", undefined, { timeout: 4000 });
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("Use native"));
+    await waitFor(() =>
+      expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", "/h/.claude.json", "native", "fp-123"),
+    );
   });
 
   it.each([
