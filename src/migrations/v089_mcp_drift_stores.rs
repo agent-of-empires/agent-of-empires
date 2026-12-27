@@ -3,6 +3,7 @@
 //! home default.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -25,18 +26,33 @@ pub fn run() -> Result<()> {
 
 fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     let path = app_dir.join("mcp_state.json");
-    if !path.exists() {
+    // An I/O error aborts boot with no version recorded, so the next start retries.
+    let unreadable = || {
+        format!(
+            "AoE could not read its saved MCP server state at {}. Nothing was changed. \
+             Make sure it is a file you can read and write, then start AoE again.",
+            path.display()
+        )
+    };
+    if !path.try_exists().with_context(unreadable)? {
         return Ok(());
     }
-    // Drift state is not worth blocking startup: leave a bad file as it is. The
-    // drift store keeps keys it does not know.
-    let loaded = LockedDataFile::open(&path).and_then(|lock| {
-        let content = lock.read()?.unwrap_or_default();
-        let state: Map<String, Value> = serde_json::from_str(&content)?;
-        Ok((lock, state))
-    });
-    let (lock, mut state) = match loaded {
-        Ok(loaded) => loaded,
+    let lock = LockedDataFile::open(&path).with_context(unreadable)?;
+    // Content that can never parse would block every start, so leave it as it is.
+    let parsed = match lock.read() {
+        Ok(content) => serde_json::from_str::<Map<String, Value>>(&content.unwrap_or_default())
+            .map_err(anyhow::Error::from),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::InvalidData) =>
+        {
+            Err(error)
+        }
+        Err(error) => return Err(error).with_context(unreadable),
+    };
+    let mut state = match parsed {
+        Ok(state) => state,
         Err(error) => {
             warn!(target: "migrations.v089", %error, path = %path.display(), "MCP drift state not migrated");
             return Ok(());
@@ -98,6 +114,14 @@ mod tests {
 
             assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
         }
+    }
+
+    #[test]
+    fn an_unreadable_state_file_fails_so_the_next_start_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("mcp_state.json")).unwrap();
+
+        assert!(run_in(dir.path(), Path::new("/aoe-v089-test/u")).is_err());
     }
 
     #[test]
