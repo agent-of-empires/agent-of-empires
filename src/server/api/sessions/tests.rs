@@ -14740,6 +14740,11 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
     let (mut row, _a, _b, _c) =
         carry_ready_row("claude", crate::session::View::Structured, false, true);
     row.agent_name = Some("a".into());
+    row.acp_origin = Some(crate::session::AcpOrigin {
+        session_id: "acp".into(),
+        adapter: None,
+        store: Some("/a".into()),
+    });
     crate::server::test_support::seed_instances_on_disk_for_test(
         &row.source_profile,
         vec![row.clone()],
@@ -14800,6 +14805,11 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
     assert_eq!(
         (on_disk.agent_name.as_deref(), live.agent_name.as_deref()),
         (Some("a"), Some("a"))
+    );
+    assert_eq!(
+        (&on_disk.acp_origin, &live.acp_origin),
+        (&row.acp_origin, &row.acp_origin),
+        "a fork of the restored conversation is still checked"
     );
     assert!(
         !on_disk.is_idle_dormant() && !live.is_idle_dormant(),

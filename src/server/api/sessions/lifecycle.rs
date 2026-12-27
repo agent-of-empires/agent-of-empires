@@ -4320,6 +4320,7 @@ struct AccountIdentity {
     account_pinned: bool,
     agent_session_binding: Option<crate::session::ConversationBinding>,
     resume_binding: Option<crate::session::ConversationBinding>,
+    acp_origin: Option<crate::session::AcpOrigin>,
 }
 
 impl AccountIdentity {
@@ -4331,6 +4332,7 @@ impl AccountIdentity {
             account_pinned: row.account_pinned,
             agent_session_binding: row.agent_session_binding.clone(),
             resume_binding: row.resume_binding.clone(),
+            acp_origin: row.acp_origin.clone(),
         }
     }
 }
@@ -4392,6 +4394,7 @@ async fn restore_account(
                 row.account_pinned = before.account_pinned;
                 row.agent_session_binding = before.agent_session_binding;
                 row.resume_binding = before.resume_binding;
+                row.acp_origin = before.acp_origin;
             }
             Ok(())
         })
