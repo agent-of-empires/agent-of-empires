@@ -1081,6 +1081,26 @@ mod tests {
         );
     }
 
+    /// The launch's caller publishes the newest error, so it has to repeat the typed cause.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_resume_keeps_the_typed_cause() {
+        use crate::server::test_support as fixtures;
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Idle);
+        let id = row.id.clone();
+        let launcher = fixtures::unauthenticated_launcher();
+        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+        fixtures::seed_native_rows_for_test(&state).await;
+
+        Tick::default().run(&state).await;
+
+        assert_eq!(
+            test_fixtures::newest_startup_cause(&state, &id),
+            Some(StartupCause::AuthRequired)
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
