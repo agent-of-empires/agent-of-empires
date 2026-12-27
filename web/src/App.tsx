@@ -201,7 +201,7 @@ import {
 } from "./lib/sessionRoute";
 import {
   dispatchFocusTerminal,
-  hasPendingSessionInputFocus,
+  focusSidebarFallback,
   requestSessionInputFocus,
   setPendingTerminalFocus,
 } from "./lib/terminalFocus";
@@ -1144,14 +1144,11 @@ function AppContent({
     if (!target || (sidebarOpen && target.getClientRects().length && getComputedStyle(target).visibility !== "hidden"))
       return;
     if (document.activeElement !== target && document.activeElement !== document.body) return;
-    // Selecting a Session closes the phone drawer before its terminal can mount. Focusing the toggle
-    // would cancel the pending handoff.
-    if (!sidebarOpen && hasPendingSessionInputFocus()) return;
     // A Plugin page's own handoff or a newly opened dialog wins.
     const toggle = [...document.querySelectorAll<HTMLButtonElement>("[data-sidebar-toggle]")].find(
       (button) => !button.hidden && button.getClientRects().length > 0,
     );
-    toggle?.focus({ preventScroll: true });
+    if (toggle) focusSidebarFallback(toggle);
   }, [sidebarOpen, isMdUp]);
 
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
