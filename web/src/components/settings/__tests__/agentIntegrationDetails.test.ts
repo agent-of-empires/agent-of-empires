@@ -234,6 +234,24 @@ describe("agentIntegrationDetails", () => {
     ]);
   });
 
+  it.each([
+    [true, ["ACP Structured view fork: yes"]],
+    [false, ["ACP Structured view fork: no"]],
+    [undefined, []],
+  ])("discloses the ACP structured fork declaration %s", (structured_fork, expected) => {
+    const lines = agentIntegrationDetails({
+      tool: "agent",
+      acp: {
+        id: "min",
+        display_name: "Min",
+        proxy: { command: "bin/p" },
+        failure_policy: "refuse",
+        structured_fork,
+      },
+    });
+    expect(lines.filter((line) => line.startsWith("ACP Structured view fork"))).toEqual(expected);
+  });
+
   it("omits absent ACP sections and an empty launch table", () => {
     expect(
       agentIntegrationDetails({

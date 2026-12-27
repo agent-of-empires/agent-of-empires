@@ -5423,6 +5423,21 @@ api_version = 36
             );
         }
         assert!(!lines.contains('\u{202e}') && !lines.contains('\u{1b}'));
+        for (declared, answer) in [
+            (None, None),
+            (Some(true), Some("yes")),
+            (Some(false), Some("no")),
+        ] {
+            let mut forking = integration.clone();
+            forking.acp.as_mut().unwrap().structured_fork = declared;
+            let lines = consent_lines("acme.helper", &forking);
+            assert_eq!(
+                lines
+                    .iter()
+                    .find_map(|line| line.strip_prefix("  ACP Structured view fork: ")),
+                answer
+            );
+        }
         let plain = AgentIntegrationContribution {
             acp: None,
             ..integration

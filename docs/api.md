@@ -1137,6 +1137,12 @@ is. An ID no session records does not count as sandboxed, so forking it on the
 host is accepted, and fails when the agent starts if the host does not have that
 conversation.
 
+The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
+session is on the host and its ACP adapter forks, independently of terminal
+fork. A user `agent_acp_cmd` that replaces a plugin's adapter makes it `false`,
+unless that tool also sets `agent_config_dir` and an `agent_execution_as` naming
+a built-in agent whose adapter forks (Claude).
+
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by
 an AoE session”. Frozen cleanup ownership covers all tools' current and parked
