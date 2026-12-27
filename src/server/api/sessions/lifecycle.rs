@@ -4852,7 +4852,12 @@ async fn prepare_agent_session_inner(
         }
         // What the worker logged until it stopped is its own tool's, so it lands before a swap.
         if !crate::server::acp_events::drain_unstored_session_changes(&state, &id).await {
-            return crate::server::api::acp::session_changes_unsaved_response();
+            return crate::server::api::api_error_with_code_header(
+                ApiErrorCode::SessionChangesUnsaved,
+                "The agent was stopped, but this Session's latest conversation change could not \
+                 be saved, so it was not restarted and its tool was not changed. Your messages \
+                 are kept. Restart it again in a moment. If it happens again, run `aoe logs`.",
+            );
         }
     }
     #[cfg(test)]

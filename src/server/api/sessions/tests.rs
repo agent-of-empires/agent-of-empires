@@ -15284,13 +15284,15 @@ async fn restart_with(
     (status, body)
 }
 
-/// A clear the outgoing tool logs while a restart onto another tool waits to stop its worker
-/// ends that tool's conversation, not the one the swap restores.
+/// A clear the outgoing tool logs before a restart stops its worker, and the conversation it
+/// then starts, are that tool's: neither replaces the conversation the swap restores.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_clear_logged_before_a_tool_swap_never_ends_the_restored_conversation() {
+async fn a_clear_logged_before_a_tool_swap_leaves_the_restored_conversation() {
+    use crate::acp::Event;
+    use crate::server::{acp_events, test_support};
     use lifecycle::launch_hook_gate::{arm, Stage};
-    for target in [None, Some("target")] {
+    for target in ["target", "default"] {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)
             .unwrap();
@@ -15303,53 +15305,53 @@ async fn a_clear_logged_before_a_tool_swap_never_ends_the_restored_conversation(
         row.swap_tool("claude");
         row.acp_session_id = Some("cleared".into());
         let id = row.id.clone();
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         crate::session::Storage::new_unwatched("target").unwrap();
-        let launcher = crate::server::test_support::succeeding_launcher();
-        let state =
-            crate::server::test_support::build_test_app_state_with_launcher(vec![row], launcher);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        state.acp_supervisor.test_insert_worker(&id).await;
-        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        let launcher = test_support::succeeding_launcher();
+        let state = test_support::build_test_app_state_with_launcher(vec![row], launcher);
+        test_support::refresh_canonical_metadata_for_test(&state).await;
+        let epoch = state.acp_supervisor.test_insert_worker(&id).await;
+        let gate = acp_events::pause_assignment_listener_for_test(&id, 3);
+        let listener = tokio::spawn(acp_events::acp_event_listener(state.clone()));
 
         let (entered, release) = arm(&id, Stage::BeforeReservation);
         let body = crate::daemon::RestartSessionBody {
             tool: Some("codex".into()),
-            profile: target.map(Into::into),
+            profile: (target != "default").then(|| target.into()),
             ..Default::default()
         };
         let clear = async {
             entered.await.unwrap();
-            let last = state.acp_supervisor.latest_seq(&id);
-            let cleared = crate::acp::Event::SessionCleared;
-            assert!(state.acp_supervisor.publish_if_seq(&id, &cleared, last));
+            let reason = "cleared".into();
+            let acp_session_id = "post".into();
+            let events = [
+                Event::SessionCleared,
+                Event::SessionContextReset { reason },
+                Event::AcpSessionAssigned { acp_session_id },
+            ];
+            state.acp_supervisor.observe_stored_seq(&id, 3);
+            for (seq, event) in (1..).zip(events) {
+                state.acp_event_store.record(&id, seq, &event).unwrap();
+                let frame = crate::acp::protocol::AcpBroadcastFrame {
+                    session_id: id.clone(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: Some(epoch),
+                    sidebar_status: None,
+                    recorded_at: None,
+                };
+                state.acp_events_tx.send(frame).unwrap();
+            }
+            gate.release.send(()).unwrap();
             release.send(()).unwrap();
-            state.acp_supervisor.latest_seq(&id)
         };
-        let ((status, response), seq) = tokio::join!(restart_with(&state, &id, body), clear);
-        assert!(status.is_success(), "{target:?}: {status}: {response}");
+        let ((status, response), ()) = tokio::join!(restart_with(&state, &id, body), clear);
+        assert!(status.is_success(), "{target}: {status}: {response}");
+        gate.applied.await.unwrap();
 
-        let stored = || {
-            crate::server::test_support::load_instances_from_disk_for_test(
-                target.unwrap_or("default"),
-            )
-            .remove(0)
-        };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while stored().acp_change_seq < Some(seq) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{target:?}: never recorded"
-            );
-            tokio::task::yield_now().await;
-        }
-        let row = stored();
-        assert_eq!(
-            row.acp_session_id.as_deref(),
-            Some("restored"),
-            "{target:?}"
-        );
-        assert!(!row.parks_acp_session("cleared"), "{target:?}");
+        let row = test_support::load_instances_from_disk_for_test(target).remove(0);
+        assert_eq!(row.acp_session_id.as_deref(), Some("restored"), "{target}");
+        assert!(row.parks_acp_session("post"), "{target}");
         listener.abort();
     }
 }
