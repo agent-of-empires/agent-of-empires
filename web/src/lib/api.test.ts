@@ -2235,6 +2235,17 @@ it.each([
   expect(JSON.parse(String(put?.[1]?.body))).toEqual({ ...back, replaces: now.word, was: ["github"] });
 });
 
+it.each([
+  ["still there", [speechWord("GitHub")], false],
+  ["gone", [], true],
+  ["kept for a text added elsewhere", [speechWord("GitHub", "get hub")], true],
+])("judges Undo of a word added without texts, when no answer came, by the list: %s", async (_, list, ok) => {
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("GitHub")], hinted: 1 }));
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: list, hinted: list.length }));
+  expect((await api.undoSpeechWord(speechWord("GitHub"), undefined)).ok).toBe(ok);
+});
+
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
