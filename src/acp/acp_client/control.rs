@@ -608,12 +608,13 @@ pub(super) async fn connect_runner_control_v3(
                                     }
                                 }
                                 PromptCompletion::Adopted => {
-                                    if !reader_prompt_in_flight.load(AtomicOrdering::Relaxed)
-                                        || terminal_claim.claimed()
-                                    {
+                                    if !reader_prompt_in_flight.load(AtomicOrdering::Relaxed) {
+                                        CompletionDelivery::Dropped
+                                    } else if terminal_claim.claimed() {
+                                        // The claimer already cleared the kept windows.
                                         reader_prompt_in_flight
                                             .store(false, AtomicOrdering::Relaxed);
-                                        CompletionDelivery::Dropped
+                                        continue;
                                     } else {
                                         CompletionDelivery::Adopted(outcome)
                                     }
