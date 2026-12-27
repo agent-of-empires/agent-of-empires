@@ -7,7 +7,7 @@ use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
@@ -19,6 +19,8 @@ struct Frame {
     admit_leases: bool,
     /// The prompt epoch when the frame arrived, not when it is released.
     epoch: u64,
+    /// The last turn a report on this frame may count for, taken on arrival too.
+    turn: u64,
     envelope: Option<Envelope>,
 }
 
@@ -35,6 +37,7 @@ pub(super) struct Delivered {
     pub(super) admitted: Admitted,
     pub(super) local_prompt_signals: bool,
     pub(super) epoch: u64,
+    pub(super) turn: u64,
     /// Set when its lifecycle primitives may be applied: live, not replayed
     /// history, and the lease they derive was taken.
     pub(super) lifecycle: Option<Lifecycle>,
@@ -85,6 +88,7 @@ pub(super) struct AoeIngress {
     claims: Arc<Claims>,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
+    arrival_turn: AtomicU64,
     order: Mutex<ArrivalOrder<Frame>>,
     /// Orders lifecycle events with the lapse that closes them, so a stale
     /// `Finished` cannot land after the `Started` of a renewal.
@@ -152,6 +156,11 @@ impl AoeIngress {
         finished
     }
 
+    /// The turn the frames ingested next arrived in, or else the one that opens next.
+    pub(super) fn note_arrival_turn(&self, turn: u64) {
+        self.arrival_turn.store(turn, Ordering::Relaxed);
+    }
+
     pub(super) fn ingest(
         &self,
         admitted: Admitted,
@@ -162,6 +171,7 @@ impl AoeIngress {
         let update = serde_json::to_value(&admitted.notification.update);
         // A tailer frame carries an anchor even when its envelope is invalid,
         // and takes no adapter frame number.
+        let turn = self.arrival_turn.load(Ordering::Relaxed);
         let is_adapter_frame = !update.as_ref().is_ok_and(aoe_meta::is_anchored);
         if self.claims.lost.load(Ordering::Relaxed) {
             // Nothing is delivered, but the proxy keeps numbering adapter
@@ -190,6 +200,7 @@ impl AoeIngress {
                     admitted,
                     local_prompt_signals,
                     epoch,
+                    turn,
                     lifecycle: None,
                     ephemeral: false,
                 }]);
@@ -221,6 +232,7 @@ impl AoeIngress {
             local_prompt_signals,
             admit_leases: local_prompt_signals && !self.loading_history.load(Ordering::Relaxed),
             epoch,
+            turn,
             envelope: envelope.clone(),
         };
         let mut order = self.order.lock().expect("aoe ordering mutex poisoned");
@@ -232,6 +244,7 @@ impl AoeIngress {
                 admitted: frame.admitted,
                 local_prompt_signals,
                 epoch,
+                turn,
                 lifecycle: None,
                 ephemeral: false,
             }]);
@@ -280,6 +293,7 @@ impl AoeIngress {
                 admitted: frame.admitted,
                 local_prompt_signals: frame.local_prompt_signals,
                 epoch: frame.epoch,
+                turn: frame.turn,
                 lifecycle,
                 ephemeral: frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true),
             });

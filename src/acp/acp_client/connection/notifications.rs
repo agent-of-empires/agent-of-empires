@@ -124,6 +124,7 @@ pub(super) struct Shared {
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     /// Epoch-ms the latest turn opened; an adopted turn's real start is unknown.
     turn_started_ms: AtomicI64,
+    turns_opened: AtomicU64,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
@@ -213,6 +214,7 @@ impl Shared {
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
             turn_started_ms: AtomicI64::new(0),
+            turns_opened: AtomicU64::new(0),
             cancel_deadline: state.cancel_deadline.clone(),
             turn_error: Default::default(),
             #[cfg(test)]
@@ -296,6 +298,7 @@ impl Shared {
     /// first event. `started_ms` is when the runner received the opening frame,
     /// or now for a turn no frame opens.
     pub(super) async fn start_turn(&self, started_ms: i64) -> TurnIdentity {
+        self.turns_opened.fetch_add(1, Ordering::Relaxed);
         self.claim_unowned_windows(started_ms);
         // Kept frames of an adopted turn are older than its attach.
         if !self.adopted_turn_active.load(Ordering::Relaxed) {
@@ -440,10 +443,18 @@ impl Shared {
         self.settle_discarded().await;
         let _gate = self.aoe.lifecycle_gate.lock().await;
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
+        let next = u64::from(!self.turn_open());
+        self.aoe
+            .note_arrival_turn(self.turns_opened.load(Ordering::Relaxed) + next);
         let ingested = self
             .aoe
             .ingest(admitted, local_prompt_signals, epoch, now_ms());
         self.handle_ingested(ingested).await;
+    }
+
+    fn turn_open(&self) -> bool {
+        self.between_prompt.is_active()
+            || (self.prompt_in_flight.load(Ordering::Acquire) && !self.terminal_claim.claimed())
     }
 
     /// Frames the session identity dropped still count in the proxy's
@@ -477,11 +488,11 @@ impl Shared {
                 && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
             {
                 if let Some(lifecycle) = &frame.lifecycle {
-                    self.capture_limits(&lifecycle.envelope, meta);
+                    self.capture_limits(&lifecycle.envelope, meta, Some(frame.turn));
                 } else if let Some(envelope) =
                     self.adopted_backlog_envelope(&frame.admitted, frame.local_prompt_signals)
                 {
-                    self.capture_limits(&envelope, meta);
+                    self.capture_limits(&envelope, meta, None);
                 }
             }
             if frame.ephemeral {
@@ -907,9 +918,10 @@ impl Shared {
         &self,
         envelope: &crate::acp::aoe_meta::Envelope,
         meta: &Option<agent_client_protocol::v1::schema::Meta>,
+        turn: Option<u64>,
     ) {
         if let Some(report) = &envelope.rate_limit {
-            let retained = self.record_window(report, received_at(meta), now_ms());
+            let retained = self.record_window(report, received_at(meta), now_ms(), turn);
             debug!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -928,14 +940,18 @@ impl Shared {
         report: &crate::acp::aoe_meta::RateLimit,
         received_at: Option<i64>,
         now_ms: i64,
+        turn: Option<u64>,
     ) -> bool {
         let received_ms = received_ms(received_at, now_ms);
-        // The ordering gate can hold a report until a turn it was too old for has opened.
+        // The ordering gate can hold a report until its turn is over, or until a turn it
+        // was too old for has opened.
+        let opened = self.turns_opened.load(Ordering::Relaxed);
         if report.status == RateLimitStatus::Rejected
             && report.overage != Some(OverageStatus::Allowed)
             && report.resets_at.is_none()
-            && received_ms.saturating_add(UNOWNED_WINDOW_MS)
-                < self.turn_started_ms.load(Ordering::Relaxed)
+            && (turn.is_some_and(|turn| opened > turn || (opened == turn && !self.turn_open()))
+                || received_ms.saturating_add(UNOWNED_WINDOW_MS)
+                    < self.turn_started_ms.load(Ordering::Relaxed))
         {
             return false;
         }
@@ -946,9 +962,7 @@ impl Shared {
             .expect("unowned windows mutex poisoned");
         let retained =
             record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
-        let open = self.between_prompt.is_active()
-            || (self.prompt_in_flight.load(Ordering::Acquire) && !self.terminal_claim.claimed());
-        if retained && report.resets_at.is_none() && !open {
+        if retained && report.resets_at.is_none() && !self.turn_open() {
             unowned.insert(window, received_ms.saturating_add(UNOWNED_WINDOW_MS));
         } else {
             unowned.remove(&window);
@@ -1327,21 +1341,34 @@ mod tests {
     async fn an_undated_window_waits_only_briefly_for_a_turn() {
         let report: crate::acp::aoe_meta::RateLimit =
             serde_json::from_value(serde_json::json!({"status": "rejected"})).unwrap();
-        for (open, started, stamp, seen_at, turn_at, parks) in [
-            (false, 0, None, 0, UNOWNED_WINDOW_MS, true),
-            (false, 0, None, 0, UNOWNED_WINDOW_MS + 1, false),
-            (false, 0, Some(0), 120_000, 130_000, false),
-            (true, 0, None, 0, 86_400_000, true),
+        // `held` is the turn the report may count for and the turns opened by its release.
+        for (open, held, started, stamp, seen_at, turn_at, parks) in [
+            (false, None, 0, None, 0, UNOWNED_WINDOW_MS, true),
+            (false, None, 0, None, 0, UNOWNED_WINDOW_MS + 1, false),
+            (false, None, 0, Some(0), 120_000, 130_000, false),
+            (true, None, 0, None, 0, 86_400_000, true),
             // Held until a later turn had opened.
-            (true, 120_000, Some(0), 121_000, 121_000, false),
+            (true, None, 120_000, Some(0), 121_000, 121_000, false),
+            // Released in its own turn, after it, and in the next one.
+            (true, Some((1, 1)), 0, None, 0, 0, true),
+            (false, Some((1, 1)), 0, None, 0, 0, false),
+            (true, Some((1, 2)), 0, None, 0, 0, false),
         ] {
             let (shared, _event_rx) = echo_shared(open);
             shared.turn_started_ms.store(started, Ordering::Relaxed);
-            shared.record_window(&report, stamp, seen_at);
+            let turn = held.map(|(turn, opened)| {
+                shared.turns_opened.store(opened, Ordering::Relaxed);
+                turn
+            });
+            shared.record_window(&report, stamp, seen_at, turn);
             shared.claim_unowned_windows(turn_at);
             let ok = Ok(PromptResponse::new(StopReason::EndTurn));
             let got = shared.completion_rate_limit(&ok, false);
-            assert_eq!(got.is_some(), parks, "open {open}, turn at {turn_at}");
+            assert_eq!(
+                got.is_some(),
+                parks,
+                "open {open}, {held:?}, turn at {turn_at}"
+            );
         }
     }
 
@@ -1352,7 +1379,7 @@ mod tests {
         let report: crate::acp::aoe_meta::RateLimit =
             serde_json::from_value(json!({"status": "rejected"})).unwrap();
         let (shared, _event_rx) = echo_shared(false);
-        shared.record_window(&report, Some(1_000), now_ms());
+        shared.record_window(&report, Some(1_000), now_ms(), None);
         let notification = serde_json::from_value(json!({
             "sessionId": "native",
             "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: 1_010},
