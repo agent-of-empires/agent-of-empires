@@ -2195,7 +2195,8 @@ mod tests {
         let sid = "11111111-2222-3333-4444-555555555555";
         let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
         std::fs::remove_dir_all(store.join("projects")).unwrap();
-        inst.set_agent_conversation(None, None, None);
+        inst.agent_session_binding.as_mut().unwrap().provenance =
+            ConversationProvenance::Preallocated;
         crate::plugin::host_api::tests::install_plugin_manifest(
             "aoe.capture",
             "id = \"aoe.capture\"\nname = \"Launch\"\nversion = \"1.0.0\"\napi_version = 75\n\
@@ -2205,9 +2206,10 @@ mod tests {
         let mut prepared = inst
             .prepare_launch_command(inst.conversation_state())
             .unwrap();
+        assert!(!prepared.is_existing);
         inst.apply_prepared_launch_state(&mut prepared, None);
         assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
-        assert!(inst.agent_session_id.is_some());
+        assert_eq!(inst.agent_session_id.as_deref(), Some(sid));
 
         crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
         let prepared = inst
