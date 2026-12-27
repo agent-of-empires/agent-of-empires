@@ -16,12 +16,6 @@ import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
 import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
 
-const INTEGRATION_FAILURE = {
-  hold_overflow: "too many messages were held back",
-  lease_overflow: "too many requests were left open",
-  proxy_exited: "the connection closed",
-};
-
 /** Worker lifecycle and triage banners stacked above the transcript. */
 export function SessionBanners({
   sessionId,
@@ -58,14 +52,8 @@ export function SessionBanners({
   dismissError: () => void;
 }) {
   const nativeReady = nativeInputAvailable(state);
-  // A prior current input receipt changes the diagnostic, never today's control authority.
-  const startupDiagnosticOnly = (nativeReady || state.sessionAssigned) && state.startupCause?.kind !== "auth_required";
+  const startupDiagnosticOnly = nativeReady && state.startupCause?.kind !== "auth_required";
   const reason = state.integrationLost;
-  const integrationError = reason
-    ? `The agent's connection to a plugin stopped working: ${
-        reason.kind === "contract_violation" ? reason.detail : INTEGRATION_FAILURE[reason.kind]
-      }`
-    : null;
   const startupError = state.startupError;
   const needsRecovery =
     state.establishmentRevision !== null &&
@@ -90,7 +78,6 @@ export function SessionBanners({
   const errorMessage = state.interactionError?.message ?? state.lastError;
   return (
     <>
-      {integrationError && <InteractionErrorBanner title="Agent connection problem" message={integrationError} />}
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
       {startupError &&
         !startupDiagnosticOnly &&
@@ -112,9 +99,7 @@ export function SessionBanners({
             onSwitchToTerminal={onSwitchToTerminal}
           />
         )}
-      {startupError && startupDiagnosticOnly && !needsRecovery && (
-        <InteractionErrorBanner message={startupError} onDismiss={dismissError} />
-      )}
+      {startupError && startupDiagnosticOnly && !needsRecovery && <InteractionErrorBanner message={startupError} />}
       {state.connectionUnavailable ? (
         <NativeChannelNotice observation={state.connectionUnavailable} current>
           {state.connectionUnavailable.source === "runner_record" &&

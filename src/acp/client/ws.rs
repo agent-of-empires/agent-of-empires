@@ -585,18 +585,16 @@ mod tests {
 
         let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
         let text = |frame: String| ServerMessage::Text(frame.into());
-        let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        let unversioned_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
         for (first_frame, refused) in [
             (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
             (
                 text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
                 Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
             ),
-            (
-                text(hello(RUNTIME_PROTOCOL_VERSION - 1)),
-                Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
-            ),
-            (text(v4_first_frame), Some(None)),
+            // v1.31.0 snapshots lack connection_ready and may carry empty_output rows.
+            (text(hello(9)), Some(Some(9))),
+            (text(unversioned_first_frame), Some(None)),
             (
                 ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
                 Some(None),

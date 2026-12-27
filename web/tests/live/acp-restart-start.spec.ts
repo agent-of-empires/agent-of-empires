@@ -13,7 +13,18 @@ import {
   seedSessionViaAoeAdd,
   waitForSessions,
 } from "../helpers/aoeServe";
-import { chunk, endTurn, openSession, postAcp, replayJson, sessionIdByTitle, waitForAcpReady } from "../helpers/acp";
+import {
+  chunk,
+  endTurn,
+  openSession,
+  postAcp,
+  replayJson,
+  sessionIdByTitle,
+  spawnAcpAgent,
+  startAcpSession,
+  waitForAcpReady,
+  waitForReplayContains,
+} from "../helpers/acp";
 import { showMoreOptions } from "../helpers/wizard";
 
 recordedTest(
@@ -67,9 +78,10 @@ recordedTest(
     );
     await expect(retry).toBeEnabled();
     await expect(fresh).toBeEnabled();
-    await expect(page.getByTestId("composer-reason")).toHaveText(reason);
+    await expect(page.getByTestId("composer-reason")).toHaveCount(0);
     const composer = page.locator('textarea[name="input"]');
     await expect(composer).toBeDisabled();
+    await expect(composer).toHaveAttribute("placeholder", reason);
     await expect(page.getByRole("button", { name: reason, exact: true })).toBeDisabled();
     await info.attach("interrupted-start-retry-start-fresh-composer", {
       body: await page.screenshot({ fullPage: true, animations: "disabled" }),
@@ -100,6 +112,64 @@ recordedTest(
     expect(log).not.toMatch(/handleRequest method=session\/new/);
   },
 );
+
+recordedTest("Retry same reopens the saved conversation after a refused Load", async ({ page, spawnServe }, info) => {
+  const savedReply = "This message stays in the saved conversation.";
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "Retry a saved conversation",
+    tool: "claude",
+    fakeAcpScript: { refuseFirstLoad: true, turns: [endTurn(chunk(savedReply))] },
+  });
+  const currentSid = async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id;
+  await expect.poll(currentSid).toEqual(expect.any(String));
+  const savedSid = await currentSid();
+  expect(savedSid).toBeTruthy();
+
+  const prompt = await postAcp(serve.baseUrl, sessionId, "/prompt", { text: "Remember the conversation context." });
+  expect(prompt.status, await prompt.text()).toBe(202);
+  await waitForReplayContains(serve.baseUrl, sessionId, [savedReply, "prompt_complete"], { mode: "all" });
+
+  const stopped = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
+  expect(stopped.status, await stopped.text()).toBe(204);
+  await spawnAcpAgent(serve.baseUrl, sessionId);
+  await openSession(page, serve, sessionId);
+
+  const recovery = page.getByTestId("conversation-recovery-line");
+  const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
+  const composer = page.locator('textarea[name="input"]');
+  await expect(retry).toBeEnabled({ timeout: 15_000 });
+  await expect(recovery).toContainText("The agent could not open this conversation. Your messages are saved.");
+  await expect(recovery.getByRole("button", { name: "Start fresh", exact: true })).toBeEnabled();
+  await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
+  await expect(composer).toBeDisabled();
+  const refusedSid = await currentSid();
+  expect(refusedSid).toBe(savedSid);
+  await info.attach("refused-load-retry-same", { body: await page.screenshot(), contentType: "image/png" });
+
+  const restarted = page.waitForResponse(
+    (r) => r.url().endsWith(`/api/sessions/${sessionId}/acp/restart`) && r.request().method() === "POST",
+  );
+  await retry.click();
+  const response = await restarted;
+  expect(response.status(), await response.text()).toBe(200);
+  const request = response.request().postDataJSON();
+  expect(request).toMatchObject({ recovery: { action: "same", revision: expect.any(Array) } });
+  expect(request.recovery.revision).toHaveLength(32);
+  await expect(recovery).toBeHidden();
+  await expect(composer).toBeEnabled({ timeout: 15_000 });
+  await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
+
+  const loadedSid = await currentSid();
+  expect(loadedSid).toBe(savedSid);
+  const agentLog = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+  expect(agentLog.match(/handleRequest method=session\/new id=/g)).toHaveLength(1);
+  const loads = agentLog.match(/session\/load (?:refused|accepted) sessionId=[^\s]+/g);
+  expect(loads).toEqual([`session/load refused sessionId=${savedSid}`, `session/load accepted sessionId=${savedSid}`]);
+  await info.attach("refused-load-retry-same-proof", {
+    body: JSON.stringify({ savedSid, refusedSid, loadedSid, loads, request }, null, 2),
+    contentType: "application/json",
+  });
+});
 
 recordedTest(
   "Restart on the startup line replaces a start stuck in session/new, again if the replacement stalls too",

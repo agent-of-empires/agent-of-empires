@@ -199,10 +199,10 @@ impl PendingRequestPublication {
             .context
             .as_ref()
             .ok_or(super::AcpError::UnknownNonce)?;
-        let guard = if nonblocking {
-            context.try_decision_guard()
+        let guard = if self.published_at(u64::MAX) {
+            context.decision_guard(nonblocking)
         } else {
-            context.decision_guard(false)
+            context.decision_publication_guard(nonblocking)
         }?;
         anyhow::ensure!(self.callback.is_live(), super::AcpError::UnknownNonce);
         connection.admit(|| ())?;

@@ -70,6 +70,10 @@ pub enum ApiErrorCode {
     ResumeFailed,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
+    /// The agent connection could not accept an ACP request.
+    AcpConnectionUnavailable,
+    /// The Daemon could not read the current control state safely.
+    AcpControlStateUnavailable,
     LaunchIndeterminate,
     RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
@@ -261,6 +265,8 @@ impl ApiErrorCode {
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
             Self::WorkerNotReady => "worker_not_ready",
+            Self::AcpConnectionUnavailable => "acp_connection_unavailable",
+            Self::AcpControlStateUnavailable => "control_state_unavailable",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -392,6 +398,7 @@ impl ApiErrorCode {
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
+            | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
             | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
@@ -524,7 +531,8 @@ impl ApiErrorCode {
             Self::OutcomeUnconfirmed
             | Self::CleanupInventoryUnavailable
             | Self::RenameNotApplied
-            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::WorkerNotReady
+            | Self::AcpControlStateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -607,6 +615,8 @@ impl ApiErrorCode {
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
             b"worker_not_ready" => Self::WorkerNotReady,
+            b"acp_connection_unavailable" => Self::AcpConnectionUnavailable,
+            b"control_state_unavailable" => Self::AcpControlStateUnavailable,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
@@ -1159,6 +1169,8 @@ mod tests {
             RuntimeEpochMismatch,
             ResumeFailed,
             WorkerNotReady,
+            AcpConnectionUnavailable,
+            AcpControlStateUnavailable,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
             RestoredShellCollision,

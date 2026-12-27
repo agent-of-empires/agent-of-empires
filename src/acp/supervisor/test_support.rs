@@ -653,7 +653,7 @@ mod capture {
             self.capture_completed();
             receipt
         }
-        fn publish_from_worker(
+        async fn publish_from_worker(
             &self,
             publication: crate::acp::supervisor::WorkerPublication,
         ) -> Option<crate::acp::supervisor::WorkerPublication> {
@@ -662,7 +662,7 @@ mod capture {
                 Some(wrap) => wrap(publication),
                 None => publication,
             };
-            let result = self.durable.publish_from_worker(publication);
+            let result = self.durable.publish_from_worker(publication).await;
             if result.is_none() {
                 let queued = self.worker_queued.lock().unwrap().take();
                 if let Some(queued) = queued {

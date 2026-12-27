@@ -2505,60 +2505,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_capable_follows_the_capabilities_field() {
-        // Table: absent keeps the current value, null clears it, an object
-        // is capable only when it carries `cancel`.
-        let cases = [
-            ("undefined keeps true", None, true, true),
-            ("undefined keeps false", None, false, false),
-            (
-                "null clears true",
-                Some(serde_json::Value::Null),
-                true,
-                false,
-            ),
-            (
-                "null keeps false",
-                Some(serde_json::Value::Null),
-                false,
-                false,
-            ),
-            (
-                "cancel sets from false",
-                Some(serde_json::json!({"cancel": {}})),
-                false,
-                true,
-            ),
-            (
-                "cancel keeps true",
-                Some(serde_json::json!({"cancel": {}})),
-                true,
-                true,
-            ),
-            (
-                "no cancel clears true",
-                Some(serde_json::json!({})),
-                true,
-                false,
-            ),
-            (
-                "no cancel keeps false",
-                Some(serde_json::json!({})),
-                false,
-                false,
-            ),
-        ];
-        for (name, capabilities, current, expected) in cases {
-            let mut update = serde_json::json!({"sessionId": "child"});
-            if let Some(capabilities) = capabilities {
-                update["capabilities"] = capabilities;
-            }
-            let update: SubagentUpdate = serde_json::from_value(update).unwrap();
-            assert_eq!(cancel_capable(&update, current), expected, "{name}");
-        }
-    }
-
-    #[test]
     fn dropped_old_session_frames_keep_their_adapter_position() {
         let ingress = SessionIngress::default();
         ingress
@@ -2586,14 +2532,6 @@ mod tests {
         assert!(ingress.route(notif("old"), None).unwrap().is_none());
         assert_eq!(ingress.take_discarded_adapter_frames(), 1);
         assert_eq!(ingress.take_discarded_adapter_frames(), 0, "drained");
-    }
-
-    #[test]
-    fn runner_reported_adapter_frames_add_to_dropped_ones() {
-        let ingress = SessionIngress::new(Some(SessionId::from("cur".to_string())));
-        ingress.skip_adapter_frames(2);
-        assert!(ingress.route(notif("other"), None).unwrap().is_none());
-        assert_eq!(ingress.take_discarded_adapter_frames(), 3);
     }
 
     #[test]

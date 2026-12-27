@@ -1483,7 +1483,10 @@ impl Session {
                             reason:
                                 EstablishmentBlockReason::NotIssued
                                 | EstablishmentBlockReason::Unsupported,
-                        } => ResetFailure::Failed(message()),
+                        } => ResetFailure::Failed(
+                            "The agent did not start a new conversation. Your current conversation was not replaced."
+                                .into(),
+                        ),
                         _ => ResetFailure::Unknown(message()),
                     }
                 }

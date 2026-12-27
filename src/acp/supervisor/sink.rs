@@ -58,10 +58,17 @@ pub trait BroadcastSink: Send + Sync + 'static {
         Persisted(Receipt::Ready(Some((seq, stored))))
     }
 
-    /// Transfer the original owned SDK item and completion to the writer.
-    /// `None` transfers ownership; `Some` returns it for real inline completion.
-    fn publish_from_worker(&self, publication: WorkerPublication) -> Option<WorkerPublication> {
-        Some(publication)
+    /// Queue a single nonwaiting authority check and append. Queue saturation
+    /// backpressures the submitting session without blocking its runtime thread.
+    /// `Some` returns the attempt for inline execution when no writer is available.
+    fn publish_from_worker(
+        &self,
+        publication: WorkerPublication,
+    ) -> impl Future<Output = Option<WorkerPublication>> + Send
+    where
+        Self: Sized,
+    {
+        std::future::ready(Some(publication))
     }
 
     /// Called only inside ordered completion, returning the actual durable seq and outcome.
@@ -197,21 +204,18 @@ impl Persisted {
     }
 }
 
-/// One owned, sequential completion. The future owns the original SDK frame,
-/// including every metadata/context Arc, journal sender and pending responder.
-/// Borrowed processing and replay are created only while this item is executed.
+/// One writer attempt. It may inspect authority and append, but never wait
+/// for authority: any contention goes back to the submitting session.
 pub struct WorkerPublication {
-    runtime: tokio::runtime::Handle,
-    completion: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    completion: Box<dyn FnOnce() + Send>,
     #[cfg(any(test, debug_assertions))]
     submission: Option<TestSdkSubmission>,
 }
 
 impl WorkerPublication {
-    pub(super) fn new(completion: impl Future<Output = ()> + Send + 'static) -> Self {
+    pub(super) fn new(completion: impl FnOnce() + Send + 'static) -> Self {
         Self {
-            runtime: tokio::runtime::Handle::current(),
-            completion: Box::pin(completion),
+            completion: Box::new(completion),
             #[cfg(any(test, debug_assertions))]
             submission: None,
         }
@@ -223,13 +227,30 @@ impl WorkerPublication {
         self
     }
 
-    pub(super) async fn complete(self) {
-        self.completion.await;
+    pub(super) fn run(self) {
+        (self.completion)();
     }
+}
 
-    fn run(self) {
-        self.runtime.block_on(self.completion);
+pub(super) async fn write_worker<S, T>(
+    sink: &S,
+    attempt: impl FnOnce() -> T + Send + 'static,
+    #[cfg(any(test, debug_assertions))] submission: Option<TestSdkSubmission>,
+) -> Result<T, tokio::sync::oneshot::error::RecvError>
+where
+    S: BroadcastSink,
+    T: Send + 'static,
+{
+    let (done, completion) = tokio::sync::oneshot::channel();
+    let publication = WorkerPublication::new(move || {
+        let _ = done.send(attempt());
+    });
+    #[cfg(any(test, debug_assertions))]
+    let publication = publication.with_test_submission(submission);
+    if let Some(publication) = sink.publish_from_worker(publication).await {
+        blocking_io(|| publication.run());
     }
+    completion.await
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -242,13 +263,7 @@ pub(super) struct TestSdkSubmission {
 
 #[cfg(any(test, debug_assertions))]
 impl TestSdkSubmission {
-    pub(super) fn from_incoming(
-        session_id: &str,
-        incoming: &crate::acp::event_sender::SdkEvent,
-    ) -> Option<Self> {
-        let crate::acp::event_sender::SdkEvent::Data(data) = incoming else {
-            return None;
-        };
+    pub(super) fn from_data(session_id: &str, data: &AcpEventData) -> Option<Self> {
         if data.metadata.scope != crate::acp::event_sender::EventScope::OperationCurrent
             || !matches!(data.event.as_ref(), crate::acp::state::Event::Stopped { reason, .. } if reason == "prompt_complete")
         {
@@ -276,7 +291,7 @@ const WRITE_QUEUE_CAPACITY: usize = 4096;
 /// then broadcast, in seq order on one writer thread.
 pub struct ChannelSink {
     persister: Arc<Persister>,
-    jobs: Option<std::sync::mpsc::SyncSender<Job>>,
+    jobs: Option<tokio::sync::mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(any(test, debug_assertions))]
     topic_deletes: std::sync::atomic::AtomicUsize,
@@ -349,12 +364,12 @@ impl ChannelSink {
             launch_accounts: Default::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         });
-        let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
+        let (jobs, mut queue) = tokio::sync::mpsc::channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
         let writer = std::thread::Builder::new()
             .name("acp-event-writer".into())
             .spawn(move || {
-                for job in queue {
+                while let Some(job) = queue.blocking_recv() {
                     // The job moves into the guarded call, so keep what names its gap.
                     let publication = match &job {
                         Job::Publish(p) => Some(p.session_id.clone()),
@@ -407,7 +422,7 @@ impl ChannelSink {
 
     /// Queue `job` behind earlier publications; run it inline if the writer is gone.
     fn submit(&self, job: Job) {
-        use std::sync::mpsc::TrySendError;
+        use tokio::sync::mpsc::error::TrySendError;
         if self
             .writer
             .as_ref()
@@ -420,12 +435,21 @@ impl ChannelSink {
         };
         let job = match jobs.try_send(job) {
             Ok(()) => return,
-            Err(TrySendError::Disconnected(job)) => job,
+            Err(TrySendError::Closed(job)) => job,
             Err(TrySendError::Full(job)) => {
                 tracing::warn!(target: "acp.event_store", "event write queue full; waiting for the writer");
-                match blocking_io(|| jobs.send(job).err().map(|error| error.0)) {
-                    None => return,
-                    Some(job) => job,
+                let send = || jobs.blocking_send(job);
+                let result = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor())
+                {
+                    Ok(tokio::runtime::RuntimeFlavor::CurrentThread) => {
+                        // This synchronous host API also runs in current-thread tests.
+                        std::thread::scope(|scope| scope.spawn(send).join().unwrap())
+                    }
+                    _ => blocking_io(send),
+                };
+                match result {
+                    Ok(()) => return,
+                    Err(error) => error.0,
                 }
             }
         };
@@ -454,16 +478,39 @@ impl ChannelSink {
 }
 
 impl super::Supervisor<ChannelSink> {
-    /// Probe turn state after this sink's queued publications reach the store.
-    pub fn has_in_flight_turn(
+    /// Probe after both the writer barrier and this session's earlier SDK work.
+    pub(crate) async fn has_in_flight_turn(
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
-        self.sink.flushed_store().has_in_flight_turn(session_id)
+        self.flush_session_events(session_id).await?;
+        let sink = Arc::clone(&self.sink);
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || sink.store().has_in_flight_turn(&id)).await?
     }
 
-    /// Wait until every queued worker event is in the store, before a probe that
-    /// decides whether to stop or replace a worker.
+    /// A gated SDK item may be between writer attempts. Wait only for this
+    /// session's captured completion, not for authority waits on other drains.
+    pub(crate) async fn flush_session_events(
+        &self,
+        id: &str,
+    ) -> Result<(), tokio::task::JoinError> {
+        let lease = super::lock_recover(&self.lifecycle).current_lease(id);
+        let pending = async {
+            if let Some(lease) = lease {
+                lease.retirement().wait_for_pending_publication().await;
+            }
+            Ok(())
+        };
+        let sink = Arc::clone(&self.sink);
+        let flush = async { tokio::task::spawn_blocking(move || sink.flush()).await };
+        // Register with this drain before handing the barrier to the writer.
+        tokio::try_join!(biased; pending, flush)?;
+        Ok(())
+    }
+
+    /// Wait until every earlier writer job has completed. This does not wait
+    /// for SDK items that are still acquiring authority to publish.
     pub fn flush_events(&self) {
         self.sink.flush();
     }
@@ -540,9 +587,10 @@ impl BroadcastSink for ChannelSink {
         let _ = self.publish_persisted(session_id, seq, data);
     }
 
-    /// Queue original owned completion without a per-frame task or durable wait.
-    fn publish_from_worker(&self, publication: WorkerPublication) -> Option<WorkerPublication> {
-        use std::sync::mpsc::TrySendError;
+    async fn publish_from_worker(
+        &self,
+        publication: WorkerPublication,
+    ) -> Option<WorkerPublication> {
         #[cfg(any(test, debug_assertions))]
         let (publication, submission) = {
             let mut publication = publication;
@@ -559,28 +607,15 @@ impl BroadcastSink for ChannelSink {
         let Some(jobs) = &self.jobs else {
             return Some(publication);
         };
-        let job = match jobs.try_send(Job::Worker(publication)) {
-            Ok(()) => {
+        match jobs.reserve().await {
+            Ok(permit) => {
+                permit.send(Job::Worker(publication));
                 #[cfg(any(test, debug_assertions))]
                 self.notify_submission(submission);
-                return None;
+                None
             }
-            Err(TrySendError::Disconnected(job)) => job,
-            Err(TrySendError::Full(job)) => {
-                match blocking_io(|| jobs.send(job).err().map(|error| error.0)) {
-                    None => {
-                        #[cfg(any(test, debug_assertions))]
-                        self.notify_submission(submission);
-                        return None;
-                    }
-                    Some(job) => job,
-                }
-            }
-        };
-        let Job::Worker(publication) = job else {
-            unreachable!("worker submission changed kind");
-        };
-        Some(publication)
+            Err(_) => Some(publication),
+        }
     }
 
     fn publish_replay_from_worker(
@@ -1238,7 +1273,7 @@ mod tests {
         let (mut sink, store, _rx, _tmp) = channel_sink();
         Arc::get_mut(&mut sink).unwrap().jobs = None;
         let inline = Arc::clone(&sink);
-        let publication = WorkerPublication::new(async move {
+        let publication = WorkerPublication::new(move || {
             let data = AcpEventData::from_history(Event::ThinkingStarted);
             assert_eq!(
                 inline.publish_replay_from_worker("s-1", 1, &data, 7, None, None),
@@ -1246,9 +1281,9 @@ mod tests {
             );
         });
         sink.publish_from_worker(publication)
+            .await
             .expect("inline completion")
-            .complete()
-            .await;
+            .run();
         assert!(
             matches!(store.replay_from("s-1",0).unwrap().as_slice(), [stored] if matches!(stored.event.as_ref(),Event::ThinkingStarted))
         );
@@ -1445,30 +1480,23 @@ mod tests {
             panic!("injected writer failure");
         })));
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         for seq in 1..=2 {
             let persister = Arc::clone(&sink.persister);
-            let publication = {
-                let _entered = runtime.enter();
-                WorkerPublication::new(async move {
-                    assert!(
-                        persister
-                            .publish_tagged(
-                                "writer-panic",
-                                seq,
-                                &AcpEventData::from_history(Event::ThinkingStarted),
-                                Some(7),
-                                None,
-                                None
-                            )
-                            .1
-                    );
-                })
-            };
-            assert!(sink.publish_from_worker(publication).is_none());
+            let publication = WorkerPublication::new(move || {
+                assert!(
+                    persister
+                        .publish_tagged(
+                            "writer-panic",
+                            seq,
+                            &AcpEventData::from_history(Event::ThinkingStarted),
+                            Some(7),
+                            None,
+                            None
+                        )
+                        .1
+                );
+            });
+            sink.submit(Job::Worker(publication));
         }
         // This barrier is also queued before the panic, so a later inline
         // fallback cannot hide the loss of buffered publications.
@@ -1570,6 +1598,45 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn saturated_worker_submission_yields_on_a_current_thread_runtime() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let release = stall_writer(&sink);
+        let jobs = sink.jobs.as_ref().unwrap();
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            assert!(jobs.try_send(Job::Test(Box::new(|| {}))).is_ok());
+        }
+        let persister = Arc::clone(&sink.persister);
+        let pending = write_worker(
+            sink.as_ref(),
+            move || {
+                persister.publish_tagged(
+                    "saturated",
+                    1,
+                    &AcpEventData::from_history(Event::ThinkingStarted),
+                    Some(1),
+                    None,
+                    None,
+                )
+            },
+            None,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(store.highest_seq("saturated").unwrap(), 0);
+        release
+            .send(())
+            .expect("saturated submission did not block the runtime");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap(),
+            (1, true)
+        );
+        assert_eq!(store.highest_seq("saturated").unwrap(), 1);
+    }
+
     /// A synchronous receipt waiter never owns the seq lock while the writer is blocked.
     #[test]
     fn a_stalled_sync_publish_leaves_the_seq_lock_to_the_drain() {
@@ -1625,26 +1692,25 @@ mod tests {
             );
             let persister = Arc::clone(&sink.persister);
             let seqs = Arc::clone(&sup.next_seqs);
-            let publication = {
-                let _entered = runtime.enter();
-                WorkerPublication::new(async move {
-                    let seq = super::super::with_publication_seq(&seqs, "stalled", |seq| seq);
-                    assert!(
-                        persister
-                            .publish_tagged(
-                                "stalled",
-                                seq,
-                                &AcpEventData::from_history(Event::ThinkingEnded),
-                                Some(1),
-                                None,
-                                None
-                            )
-                            .1
-                    );
-                })
-            };
+            let publication = WorkerPublication::new(move || {
+                let seq = super::super::with_publication_seq(&seqs, "stalled", |seq| seq);
+                assert!(
+                    persister
+                        .publish_tagged(
+                            "stalled",
+                            seq,
+                            &AcpEventData::from_history(Event::ThinkingEnded),
+                            Some(1),
+                            None,
+                            None
+                        )
+                        .1
+                );
+            });
             assert!(
-                sink.publish_from_worker(publication).is_none(),
+                runtime
+                    .block_on(sink.publish_from_worker(publication))
+                    .is_none(),
                 "the owned drain publication queues while the writer is stalled"
             );
             assert_eq!(

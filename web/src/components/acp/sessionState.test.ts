@@ -28,10 +28,7 @@ describe("sessionState", () => {
   it("blocks Send rather than promising to wake a stopped worker with an unresolved conversation", () => {
     expect(sessionState({ ...ready, conversationUnresolved: true, stopped: true, workerDown: true })).toMatchObject({
       card: null,
-      reason: {
-        ...blocking("Messages can't be sent until the conversation is ready."),
-        showBlockedLine: true,
-      },
+      reason: blocking("Messages can't be sent until the conversation is ready."),
     });
   });
 

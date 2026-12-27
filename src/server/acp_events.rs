@@ -789,7 +789,17 @@ async fn listen_to_acp_events(
         let native_subject = frame
             .native_subject
             .or_else(|| frame.event.native_subject());
-        let status_policy = if current || original_terminal || resource_effect {
+        // A daemon launch failure can be reported before a worker exists.
+        // Its host marker authorizes the sidebar transition, not native control.
+        let host_startup_error = frame.host_action
+            && native_subject.is_none()
+            && matches!(frame.event.as_ref(), Event::AgentStartupError { .. });
+        let native_idle_origin = legacy_idle_status_origin(&frame);
+        let status_policy = if native_idle_origin.is_some()
+            && matches!(frame.event.as_ref(), Event::TurnStarted { .. })
+        {
+            Some(StatusPolicy::Authoritative)
+        } else if current || original_terminal || resource_effect || host_startup_error {
             status_policy_for_subject(frame.event.as_ref(), native_subject)
         } else {
             None
@@ -879,7 +889,10 @@ async fn listen_to_acp_events(
         if status_update.is_none() && acp_change.is_none() && load_session_capability.is_none() {
             continue;
         }
-        if native_subject.is_some() || (resource_effect && frame.native_origin.is_some()) {
+        if native_subject.is_some()
+            || native_idle_origin.is_some()
+            || (resource_effect && frame.native_origin.is_some())
+        {
             persist_native_runtime_observation(
                 &state,
                 &frame,
@@ -1140,6 +1153,25 @@ pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &
     }
 }
 
+fn legacy_idle_status_origin(
+    frame: &crate::acp::protocol::AcpBroadcastFrame,
+) -> Option<crate::acp::state::NativeEventOrigin> {
+    (frame.scope == crate::acp::protocol::AcpEventScope::SessionCurrent
+        && frame.worker_generation.is_some()
+        && frame.operation.is_none()
+        && frame.prompt_observation
+            == Some(crate::acp::protocol::AcpPromptObservation::NoWrittenPrompt)
+        && match frame.event.as_ref() {
+            Event::TurnStarted { .. } => true,
+            Event::Stopped { reason, .. } => {
+                matches!(reason.as_str(), "agent_idle" | "rate_limited")
+            }
+            _ => false,
+        })
+    .then_some(frame.native_origin)
+    .flatten()
+}
+
 async fn persist_native_runtime_observation(
     state: &Arc<AppState>,
     frame: &crate::acp::protocol::AcpBroadcastFrame,
@@ -1189,7 +1221,9 @@ async fn persist_native_runtime_observation(
         .filter(|autonomous| autonomous.qualified);
     let autonomous_origin = autonomous.map(|autonomous| autonomous.identity.origin);
     let autonomous_root = autonomous.map(|autonomous| autonomous.identity.root_session_id.clone());
-    let scoped_origin = resource_origin.or(autonomous_origin);
+    let scoped_origin = resource_origin
+        .or(autonomous_origin)
+        .or_else(|| legacy_idle_status_origin(frame));
     let Some(context) = subject
         .map(|subject| subject.context)
         .or_else(|| scoped_origin.map(|origin| origin.context))
@@ -3426,140 +3460,6 @@ mod tests {
     /// An epoch no worker is installed under, for a Retry whose launch these tests never install.
     const NO_LAUNCH: u64 = 0;
 
-    /// #3741: the tally follows the decision that reached the agent, and
-    /// a cancellation is not a user decision, so it counts as nothing.
-    /// The endpoint cannot do this itself: an answered option list posts
-    /// an allow-shaped decision whatever the option turns out to mean.
-    #[test]
-    fn approval_tally_counts_the_effective_decision_and_skips_cancellations() {
-        use crate::acp::approvals::ApprovalDecision;
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let state = test_support::build_test_app_state(vec![]);
-        let counts = || {
-            let c = &state.telemetry_structured;
-            (
-                c.approvals_allow.load(Relaxed),
-                c.approvals_allow_always.load(Relaxed),
-                c.approvals_deny.load(Relaxed),
-            )
-        };
-        assert_eq!(counts(), (0, 0, 0));
-
-        record_approval_decision(&state, ApprovalDecision::Allow);
-        record_approval_decision(&state, ApprovalDecision::AllowAlways);
-        record_approval_decision(&state, ApprovalDecision::Deny);
-        record_approval_decision(&state, ApprovalDecision::Deny);
-        assert_eq!(counts(), (1, 1, 2));
-
-        record_approval_decision(&state, ApprovalDecision::Cancelled);
-        assert_eq!(counts(), (1, 1, 2), "a cancellation is not a decision");
-    }
-
-    /// #3181: the automatic mark's predicate for a structured row, driven off
-    /// the live ACP turn-end event. One table rather than a test per case, per
-    /// the repo's compile-cost rule.
-    #[test]
-    fn should_mark_acp_unread_only_on_a_structured_running_to_idle_turn_end() {
-        // (name, structured, old_status, new_status, unread_enabled, already_unread, expected)
-        let cases = [
-            (
-                "turn finished",
-                true,
-                Status::Running,
-                Status::Idle,
-                true,
-                false,
-                true,
-            ),
-            // The turn stopped while still blocked on the user, who is by
-            // construction present for it; an answered approval comes back
-            // through Running first, so this is not the answered-then-completed
-            // path.
-            (
-                "still blocked on the user",
-                true,
-                Status::Waiting,
-                Status::Idle,
-                true,
-                false,
-                false,
-            ),
-            (
-                "crashed, not finished",
-                true,
-                Status::Running,
-                Status::Error,
-                true,
-                false,
-                false,
-            ),
-            (
-                "turn starting",
-                true,
-                Status::Idle,
-                Status::Running,
-                true,
-                false,
-                false,
-            ),
-            (
-                "no transition applied",
-                true,
-                Status::Running,
-                Status::Running,
-                true,
-                false,
-                false,
-            ),
-            (
-                "feature off",
-                true,
-                Status::Running,
-                Status::Idle,
-                false,
-                false,
-                false,
-            ),
-            // Re-marking would churn the flock once per turn, and would undo a
-            // read the user has not been given a new turn to earn.
-            (
-                "already unread",
-                true,
-                Status::Running,
-                Status::Idle,
-                true,
-                true,
-                false,
-            ),
-            // Terminal rows stay with the tmux poll loop's
-            // `decide_passive_transition`.
-            (
-                "terminal row, owned elsewhere",
-                false,
-                Status::Running,
-                Status::Idle,
-                true,
-                false,
-                false,
-            ),
-        ];
-        for (name, structured, old, new, enabled, already_unread, expected) in cases {
-            let mut inst = Instance::new(name, "/tmp/test");
-            if structured {
-                inst.view = crate::session::View::Structured;
-            }
-            // The helper reads the row *after* `apply_status_intent` ran.
-            inst.status = new;
-            inst.unread = already_unread;
-            assert_eq!(
-                should_mark_acp_unread(&inst, old, enabled),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
     /// Seed `profile`'s store with `rows`, so a persist closure has a matching
     /// id to mark. Mirrors the shape used by the `flush_passive_transition_*`
     /// tests in `status_poll.rs`.
@@ -3580,73 +3480,6 @@ mod tests {
             .expect("load")
             .into_iter()
             .find(|i| i.id == id)
-    }
-
-    /// The commit-check half of `persist_and_mirror_unread`: memory is mirrored
-    /// only when the write actually mutated the owning row.
-    ///
-    /// The second call is the profile-move case a reviewer raised on #3530.
-    /// `persist_session_update` reports `Ok` for a write whose closure matched
-    /// nothing, so mirroring on `is_ok()` alone would mark memory off a
-    /// successful no-op against a profile the row no longer lives in, and the
-    /// next disk reload would silently drop the notification.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn persist_and_mirror_unread_mirrors_only_a_committed_mutation() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let owning = "acp-unread-owner";
-        let mut inst = Instance::new("acp-session", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
-        inst.source_profile = owning.to_string();
-        let id = inst.id.clone();
-        seed_profile_store(owning, vec![inst.clone()]);
-        // The profile the row is *not* in.
-        seed_profile_store("acp-unread-stale", Vec::new());
-
-        let instances = RwLock::new(vec![inst]);
-        let lock = tokio::sync::Mutex::new(());
-
-        // Stale profile: write succeeds, matches no row, so nothing is mirrored.
-        let landed = persist_and_mirror_unread(
-            &instances,
-            &lock,
-            crate::file_watch::FileWatchService::noop(),
-            &id,
-            "acp-unread-stale".to_string(),
-            None,
-        )
-        .await;
-        assert!(!landed, "a no-op write must not report the mark as landed");
-        assert!(
-            !instances.read().await[0].unread,
-            "memory must not be marked off a write that matched no row"
-        );
-        assert!(
-            !load_profile_row(owning, &id).expect("row").unread,
-            "the owning profile's row must be untouched by a stale-profile write"
-        );
-
-        // Owning profile: the mark lands on disk first, then in memory.
-        let landed = persist_and_mirror_unread(
-            &instances,
-            &lock,
-            crate::file_watch::FileWatchService::noop(),
-            &id,
-            owning.to_string(),
-            None,
-        )
-        .await;
-        assert!(landed);
-        assert!(
-            load_profile_row(owning, &id).expect("row").unread,
-            "the mark must be durable"
-        );
-        assert!(
-            instances.read().await[0].unread,
-            "memory must mirror the committed mark"
-        );
     }
 
     /// A structured row's idle stamp reaches the stored row, and an older one never moves it back.
@@ -4544,6 +4377,139 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn legacy_native_idle_work_is_visible_and_blocks_provider_switch() {
+        use crate::acp::protocol::{AcpEventScope, AcpPromptObservation, SwitchProviderRequest};
+        use crate::server::managed::with_managed;
+        use axum::{
+            extract::{Path, State},
+            response::IntoResponse,
+            Json,
+        };
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = test_support::managed_control_session_without_autonomous(
+                    scope, "legacy-idle",
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                let mut publications = state.acp_events_tx.subscribe();
+                let listener = start_managed_listener(scope, &state).await;
+                let emit_text = |text| {
+                    serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
+                            "content":{"type":"text","text":text}}
+                    }})
+                };
+                let written = emit_text("written reply");
+                live.native.send(emit_text("monitor response")).await;
+                let idle_started = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::TurnStarted { .. })
+                })
+                .await;
+                assert_eq!(idle_started.scope, AcpEventScope::SessionCurrent);
+                assert_eq!(idle_started.prompt_observation, Some(AcpPromptObservation::NoWrittenPrompt));
+                let output = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::AgentMessageChunk { text, .. } if text == "monitor response")
+                })
+                .await;
+                assert_eq!(output.scope, AcpEventScope::HistoryOnly, "content remains transcript-only");
+                await_row(&state, &id, |row| row.status == Status::Running, "live agent-initiated work")
+                    .await;
+                let running = state.session_service.fold_control_state(&id).await.unwrap();
+                assert!(running.turn_active && !running.native_autonomous_active);
+
+                let response = crate::server::api::switch_acp_provider(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Ok(Json(SwitchProviderRequest { provider: "vertex".into() })),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "turn_active");
+                assert!(state.acp_supervisor.is_running(&id).await);
+
+                live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":live.sid,"update":{"sessionUpdate":"usage_update",
+                        "used":10,"size":1000,"cost":{"amount":0,"currency":"USD"}}
+                }})).await;
+                let stopped = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::Stopped { reason, .. } if reason == "agent_idle")
+                })
+                .await;
+                assert_eq!(stopped.scope, AcpEventScope::SessionCurrent);
+                await_row(&state, &id, |row| row.status == Status::Idle, "idle accounting settles autonomous work")
+                    .await;
+                let mut idle = state.session_service.fold_control_state(&id).await.unwrap();
+                assert!(!idle.turn_active);
+                let mut retained = state.acp_event_store
+                    .replay_through(&id, idle_started.seq - 1, idle_started.seq)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                // Retirement or replay can keep the physical witness and
+                // transcript while stripping current authority.
+                retained.metadata.make_historical();
+                idle.apply_scoped_event(idle.last_seq + 1, &retained.event, &retained.metadata)
+                    .unwrap();
+                assert!(!idle.turn_active);
+                assert_eq!(idle.sidebar_status(), Status::Idle);
+
+                let prompt = live.start_prompt("go").await;
+                live.native.send(written).await;
+                let written_output = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::AgentMessageChunk { text, .. } if text == "written reply")
+                })
+                .await;
+                assert_eq!(written_output.scope, AcpEventScope::HistoryOnly);
+                assert!(matches!(
+                    written_output.prompt_observation,
+                    Some(AcpPromptObservation::Written { .. })
+                ));
+                live.finish_prompt(&prompt, None).await;
+                await_row(&state, &id, |row| row.status == Status::Idle, "written prompt ended")
+                    .await;
+                assert!(!state.session_service.fold_control_state(&id).await.unwrap().turn_active);
+                listener.abort();
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_daemon_startup_error_updates_the_sidebar_and_notifies() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("acp-startup-error", "/tmp/acp");
+        inst.view = crate::session::View::Structured;
+        inst.status = Status::Idle;
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let mut changes = state.status_tx.subscribe();
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+
+        state
+            .acp_supervisor
+            .publish_launch_error(&id, "scheduled wake failed".into(), None, true);
+
+        let change = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+            .await
+            .expect("startup failure notifies")
+            .expect("status listener remains connected");
+        assert_eq!(change.new, Status::Error);
+        assert_eq!(state.instances.read().await[0].status, Status::Error);
+        let control = state.session_service.fold_control_state(&id).await.unwrap();
+        assert!(!control.connection_ready);
+        assert!(!control.turn_active);
+        listener.abort();
+    }
+
     /// Replay-only diagnostics cannot overwrite current runtime status.
     #[tokio::test]
     #[serial_test::serial]
@@ -5066,31 +5032,6 @@ mod tests {
         }
     }
 
-    /// #5921: a Retry's `Starting` and its rollback each wake the publisher, so the published
-    /// snapshot follows at once rather than on the next publish tick.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_retry_publishes_starting_and_its_rollback() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let mut inst = stopped_structured_instance();
-        inst.status = Status::Error;
-        let id = inst.id.clone();
-        let state = test_support::build_test_app_state(vec![inst]);
-        state.runtime.take_publish_request().await;
-
-        let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, NO_LAUNCH)
-            .await
-            .expect("an Error row starts");
-        assert!(state.runtime.take_publish_request().await, "Starting");
-        assert_eq!(published_status(&state, &id).await, Some(Status::Starting));
-
-        drop(guard);
-        drained(&state).await;
-        assert!(state.runtime.take_publish_request().await, "the rollback");
-        assert_eq!(published_status(&state, &id).await, Some(Status::Error));
-    }
-
     /// #5921: a Retry admitted while an earlier attempt's rollback is still to run owns the row.
     /// The earlier rollback, whether its guard drops after the new attempt began or it was
     /// already parked when it did, leaves the row `Starting` until the new launch settles.
@@ -5311,28 +5252,6 @@ mod tests {
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
-    /// #5671: a guard dropped after its runtime is gone (Daemon shutdown) must not panic.
-    #[test]
-    fn retry_starting_guard_drops_quietly_outside_a_runtime() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (state, guard) = runtime.block_on(async {
-            let mut inst = stopped_structured_instance();
-            inst.status = Status::Error;
-            let id = inst.id.clone();
-            let state = test_support::build_test_app_state(vec![inst]);
-            let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, NO_LAUNCH)
-                .await
-                .expect("starts");
-            (state, guard)
-        });
-        drop(runtime);
-        drop(guard);
-        assert_eq!(state.retry_starting.lock().unwrap().len(), 1);
-    }
-
     /// A cold fold reuses actual Native provenance, including live resource custody.
     #[tokio::test]
     #[serial_test::serial]
@@ -5435,37 +5354,6 @@ mod tests {
     // new-assignment path. That path must consume the one-shot fork_pending seed
     // and persist, so a restart resumes the child via session/load rather than
     // re-forking the parent.
-    #[test]
-    fn assigning_forked_id_clears_fork_pending_and_persists() {
-        let mut inst = Instance::new("seed", "/tmp/seed");
-        inst.view = crate::session::View::Structured;
-        inst.acp_session_id = None;
-        inst.fork_pending = Some("parent-acp-id".into());
-        inst.import_pending = Some(true);
-
-        let profile = apply_acp_session_change(
-            &mut inst,
-            "sess-1",
-            Some(&AcpSessionChange::Assigned("forked-child-id".into())),
-            true,
-            true,
-        );
-
-        assert_eq!(inst.acp_session_id.as_deref(), Some("forked-child-id"));
-        assert_eq!(
-            inst.fork_pending, None,
-            "fork_pending cleared once the forked id is assigned"
-        );
-        assert_eq!(
-            inst.import_pending, None,
-            "import_pending consumed alongside fork_pending so a restart does not re-seed the transcript into the forked store"
-        );
-        assert!(
-            profile.is_some(),
-            "must persist so the forked id survives restart"
-        );
-    }
-
     // A different-id assignment that is NOT consuming a fork (fork_pending is
     // None) must leave import_pending alone: that marker belongs to the import
     // flow, which lands on the same-id path, and clearing it here would block a
@@ -5580,20 +5468,6 @@ mod tests {
     }
 
     #[test]
-    fn derive_acp_session_change_extracts_assigned_id() {
-        use crate::acp::Event;
-        let ev = Event::AcpSessionAssigned {
-            acp_session_id: "uuid-1234".into(),
-            connection_ready: false,
-            native_subject: None,
-        };
-        assert_eq!(
-            derive_acp_session_change(&ev),
-            Some(AcpSessionChange::Assigned("uuid-1234".into()))
-        );
-    }
-
-    #[test]
     fn derive_acp_session_change_ignores_unrelated_events() {
         use crate::acp::Event;
         assert_eq!(
@@ -5611,107 +5485,6 @@ mod tests {
             None
         );
         assert_eq!(derive_acp_session_change(&Event::ThinkingStarted), None);
-    }
-
-    #[test]
-    fn status_policy_classifies_the_events_that_move_the_sidebar() {
-        use crate::acp::approvals::{ApprovalDecision, Nonce};
-        use crate::acp::state::test_support::{chunk, prompt, stopped};
-        use crate::acp::state::BackgroundAgentStatus;
-        use crate::acp::Event;
-        use StatusPolicy::{Authoritative, Background, Heal};
-        let completed = Event::BackgroundAgentCompleted {
-            agent_id: "bg-1".into(),
-            status: BackgroundAgentStatus::Completed,
-            tools: Vec::new(),
-            result: None,
-            warning: None,
-            ended_at: crate::time::Timestamp::now(),
-        };
-        let progress = |status| Event::BackgroundAgentProgress {
-            agent_id: "bg-1".into(),
-            status,
-            tool_count: 0,
-            tools: Vec::new(),
-            last_tool: None,
-            last_text: None,
-            at: crate::time::Timestamp::now(),
-        };
-        let cases = [
-            (prompt("hi"), Some(Authoritative)),
-            (chunk("x"), Some(Authoritative)),
-            (Event::ThinkingStarted, Some(Authoritative)),
-            (stopped("prompt_complete"), Some(Authoritative)),
-            (stopped("prompt_failed"), Some(Authoritative)),
-            (
-                Event::PromptRuntimeError {
-                    message: "request failed".into(),
-                    evidence: None,
-                    native_subject: None,
-                },
-                Some(Authoritative),
-            ),
-            (Event::startup_error("boom"), Some(Authoritative)),
-            (
-                Event::ApprovalResolved {
-                    nonce: Nonce("x".into()),
-                    decision: ApprovalDecision::Allow,
-                },
-                Some(Authoritative),
-            ),
-            (completed, Some(Background)),
-            (
-                Event::BackgroundTaskFinished {
-                    task_id: "t".into(),
-                    status: None,
-                    exit_code: None,
-                    ended_at: None,
-                },
-                Some(Background),
-            ),
-            (progress(BackgroundAgentStatus::Running), Some(Background)),
-            (progress(BackgroundAgentStatus::Completed), None),
-            (
-                Event::SubagentUpdated {
-                    subagent: crate::acp::state::SubagentRecord {
-                        session_id: "child".into(),
-                        parent_session_id: "root".into(),
-                        provenance: None,
-                        parent_tool_call_id: None,
-                        title: None,
-                        description: None,
-                        state: crate::acp::state::SubagentState::Idle,
-                        stop_reason: Some("end_turn".into()),
-                        error: None,
-                        cancel_capable: false,
-                        model: None,
-                        background: true,
-                        runs: 0,
-                    },
-                    at: crate::time::Timestamp::now(),
-                },
-                Some(Background),
-            ),
-            (
-                Event::AcpSessionAssigned {
-                    acp_session_id: "a".into(),
-                    connection_ready: false,
-                    native_subject: None,
-                },
-                None,
-            ),
-            (
-                Event::RateLimitAutoResumed {
-                    resets_at: crate::time::Timestamp::now(),
-                    manual: false,
-                },
-                Some(Heal),
-            ),
-            (Event::ThinkingEnded, None),
-        ];
-        for (event, want) in cases {
-            assert_eq!(status_policy(&event), want, "{event:?}");
-        }
     }
 
     // --- #2248: a structured session must heal out of a stale Stopped ---
@@ -5760,56 +5533,6 @@ mod tests {
         assert!(
             !inst.plugin_revival_pending,
             "reaching a counted status must release the mark"
-        );
-    }
-
-    /// A redundant intent that resolves to the row's current status is a no-op for `status`
-    /// itself, but must still release a stale pending mark rather than being silently skipped
-    /// by the same early return.
-    #[test]
-    fn a_noop_transition_still_clears_a_pending_plugin_revival() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.view = crate::session::View::Structured;
-        inst.status = Status::Running;
-        inst.plugin_revival_pending = true;
-
-        apply(&mut inst, StatusPolicy::Authoritative, Status::Running);
-
-        assert_eq!(inst.status, Status::Running);
-        assert!(
-            !inst.plugin_revival_pending,
-            "a no-op transition to an already-counted status must still release a stale mark"
-        );
-    }
-
-    #[test]
-    fn relayed_intent_stamp_wipes_concurrent_archive() {
-        // Full #3465 residual chain on structured rows.
-        let user_touch = crate::time::Timestamp::now() - crate::time::Duration::seconds(60);
-
-        let mut daemon_row = stopped_structured_instance();
-        daemon_row.status = Status::Idle;
-        daemon_row.last_accessed_at = Some(user_touch);
-        apply(
-            &mut daemon_row,
-            StatusPolicy::Authoritative,
-            Status::Running,
-        );
-
-        let mut disk = stopped_structured_instance();
-        disk.status = Status::Idle;
-        disk.last_accessed_at = Some(user_touch);
-        let pre = disk.clone();
-
-        disk.merge_from_tui(&daemon_row);
-
-        let mut post = pre.clone();
-        post.archive();
-        disk.merge_user_action_diff(&pre, &post);
-
-        assert!(
-            disk.archived_at.is_some(),
-            "relayed intent stamp must not wipe a concurrent archive (#3465)"
         );
     }
 

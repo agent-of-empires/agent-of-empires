@@ -45,6 +45,7 @@ pub enum ControlKind<'a> {
     Prompt,
     DiffPrompt,
     AgentWork,
+    TurnStart,
     Switched,
     Cleared,
     ContextReset,
@@ -68,6 +69,7 @@ impl<'a> ControlKind<'a> {
             Event::AgentMessageChunk { .. }
             | Event::AgentThoughtChunk { .. }
             | Event::ToolCallStarted { .. } => Self::AgentWork,
+            Event::TurnStarted { .. } => Self::TurnStart,
             Event::AgentSwitched { .. } => Self::Switched,
             Event::SessionCleared => Self::Cleared,
             Event::SessionContextReset { .. } => Self::ContextReset,
@@ -294,6 +296,14 @@ impl OperationEffects {
         {
             return if self.last_admission.is_none() {
                 ControlEffect::Indeterminate
+            } else {
+                ControlEffect::Historical
+            };
+        }
+
+        if kind == ControlKind::TurnStart && metadata.observes_native_idle_boundary() {
+            return if self.active.is_none() && !self.autonomous_open() {
+                ControlEffect::Current
             } else {
                 ControlEffect::Historical
             };

@@ -48,6 +48,7 @@ enum ControlPayload<'a> {
         #[serde(rename = "tool_call")]
         _tool_call: IgnoredAny,
     },
+    TurnStarted {},
     AgentSwitched {},
     SessionCleared,
     SessionContextReset {},
@@ -92,6 +93,7 @@ impl ControlPayload<'_> {
             Self::AgentMessageChunk { .. } => "AgentMessageChunk",
             Self::AgentThoughtChunk { .. } => "AgentThoughtChunk",
             Self::ToolCallStarted { .. } => "ToolCallStarted",
+            Self::TurnStarted {} => "TurnStarted",
             Self::AgentSwitched { .. } => "AgentSwitched",
             Self::SessionCleared => "SessionCleared",
             Self::SessionContextReset { .. } => "SessionContextReset",
@@ -138,6 +140,7 @@ impl ControlPayload<'_> {
             Self::AgentMessageChunk { .. }
             | Self::AgentThoughtChunk { .. }
             | Self::ToolCallStarted { .. } => ControlKind::AgentWork,
+            Self::TurnStarted {} => ControlKind::TurnStart,
             Self::AgentSwitched { .. } => ControlKind::Switched,
             Self::SessionCleared => ControlKind::Cleared,
             Self::SessionContextReset { .. } => ControlKind::ContextReset,
@@ -186,7 +189,7 @@ fn scan_controls(
         "SELECT seq, created_at, discriminant, scope, qualification_json, event_json
          FROM acp_events WHERE session_id = ?1 AND seq >= ?2
            AND (discriminant IN (
-               'ThinkingStarted', 'PromptRuntimeError', 'Stopped', 'RateLimit',
+               'ThinkingStarted', 'TurnStarted', 'PromptRuntimeError', 'Stopped', 'RateLimit',
                'UserPromptSent', 'UserDiffCommentsPrompt', 'AgentMessageChunk', 'AgentThoughtChunk', 'ToolCallStarted',
                'AgentSwitched', 'SessionCleared', 'SessionContextReset',
                'AcpConnectionUnavailable', 'AgentStartupError', 'RateLimitAutoResumed',
@@ -509,6 +512,9 @@ impl ControlProjection {
                 self.unsuccessful_main = Known(false);
                 self.park = Known(None);
                 self.agent_work = false;
+            }
+            ControlKind::TurnStart if metadata.observes_native_idle_boundary() => {
+                self.agent_open = Known(true);
             }
             ControlKind::AgentWork => {
                 self.agent_open = Known(true);

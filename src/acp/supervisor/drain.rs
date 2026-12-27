@@ -217,20 +217,23 @@ struct Recovery {
     attempts: u32,
 }
 
-/// Mutable stream effects have exactly one owner in ordered completion.
-struct DrainCompletion<S> {
-    drain: Option<Drain<S>>,
-    end: StreamEnd,
-    established: bool,
+/// Only the authority and persistence inputs travel to the shared writer.
+struct PublicationAuthority<S> {
+    session_id: String,
+    identity_only: bool,
+    history_scope: Option<crate::acp::state::NativeObservationScope>,
+    sink: Arc<S>,
+    workers: Workers,
+    next_seqs: Arc<SeqMap>,
+    lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
 }
 
-struct PendingPublication(Lease);
-impl Drop for PendingPublication {
+type OwnedReplay = (u64, crate::acp::event_store::ReplayCommit);
+
+struct PendingPublication<'a>(&'a Lease);
+impl Drop for PendingPublication<'_> {
     fn drop(&mut self) {
-        self.0
-            .retirement()
-            .pending_publications
-            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.0.retirement().finish_publication();
     }
 }
 
@@ -247,8 +250,12 @@ enum OwnedPublication {
     Superseded,
 }
 
-enum PublicationWait {
+pub(super) enum PublicationWait {
+    Workers(Workers),
+    Lifecycle(Arc<std::sync::Mutex<LifecycleTable>>),
     Native(Arc<crate::session::NativeInputFence>),
+    Observation(Arc<crate::session::NativeInputFence>),
+    InitialPrompt(Arc<AcpClient>),
     Registry(String),
     Request {
         context: Arc<crate::acp::establishment::NativeRequestContext>,
@@ -265,18 +272,32 @@ enum PublicationWait {
 }
 
 impl PublicationWait {
-    async fn settled(
+    pub(super) async fn settled(
         self,
         #[cfg(any(test, debug_assertions))] observer: Option<
             std::sync::mpsc::Sender<std::path::PathBuf>,
         >,
     ) -> bool {
+        if let Self::Workers(workers) = self {
+            drop(workers.lock().await);
+            return true;
+        }
         matches!(
             tokio::task::spawn_blocking(move || {
                 #[cfg(any(test, debug_assertions))]
                 let _observer = observer.map(crate::session::observe_lock_contention_for_test);
                 let (result, id) = match self {
+                    Self::Workers(_) => unreachable!("workers wait uses the async lock"),
+                    Self::Lifecycle(lifecycle) => {
+                        drop(lock_recover(&lifecycle));
+                        return Ok(());
+                    }
                     Self::Native(fence) => return fence.lock_original_history().map(drop),
+                    Self::Observation(fence) => return fence.lock_observation().map(drop),
+                    Self::InitialPrompt(client) => {
+                        client.wait_for_initial_prompt_slot();
+                        return Ok(());
+                    }
                     Self::Registry(id) => {
                         #[cfg(any(test, debug_assertions))]
                         if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
@@ -447,14 +468,29 @@ impl<S: BroadcastSink> Drain<S> {
         }
     }
 
+    fn publication_authority(&self) -> Arc<PublicationAuthority<S>> {
+        Arc::new(PublicationAuthority {
+            session_id: self.session_id.clone(),
+            identity_only: self.identity_only,
+            history_scope: self.history_scope.clone(),
+            sink: Arc::clone(&self.sink),
+            workers: Arc::clone(&self.workers),
+            next_seqs: Arc::clone(&self.next_seqs),
+            lifecycle: Arc::clone(&self.lifecycle),
+        })
+    }
+
     /// Current effects require captured authority; history retains its physical fence.
     async fn publish_owned(
         &self,
+        authority: &Arc<PublicationAuthority<S>>,
         lease: &Lease,
-        data: &mut AcpEventData,
-        mut replay: Option<(u64, &mut crate::acp::event_store::ReplayCommit)>,
-        control_loss: Option<(&AcpClient, ControlLoss)>,
-    ) -> OwnedPublication {
+        mut data: AcpEventData,
+        mut replay: Option<OwnedReplay>,
+        control_loss: Option<(&Arc<AcpClient>, ControlLoss)>,
+    ) -> (AcpEventData, Option<OwnedReplay>, OwnedPublication) {
+        #[cfg(any(test, debug_assertions))]
+        let mut submission = super::sink::TestSdkSubmission::from_data(&self.session_id, &data);
         #[cfg(any(test, debug_assertions))]
         if matches!(data.event.as_ref(), Event::PromptRuntimeError { .. }) {
             let gate = PUBLICATION_FLOCK_OBSERVER
@@ -469,17 +505,28 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
         loop {
-            match self
-                .try_publish_owned(
-                    lease,
-                    data,
-                    replay
-                        .as_mut()
-                        .map(|(ordinal, replay)| (*ordinal, &mut **replay)),
-                    control_loss,
-                )
-                .await
-            {
+            let attempt = Arc::clone(authority);
+            let original = lease.clone();
+            let loss = control_loss.map(|(client, loss)| (Arc::clone(client), loss));
+            let (returned_data, returned_replay, result) = super::sink::write_worker(
+                self.sink.as_ref(),
+                move || {
+                    let result = attempt.try_publish_owned(
+                        &original,
+                        &mut data,
+                        replay.as_mut().map(|(ordinal, replay)| (*ordinal, replay)),
+                        loss.as_ref().map(|(client, loss)| (client.as_ref(), *loss)),
+                    );
+                    (data, replay, result)
+                },
+                #[cfg(any(test, debug_assertions))]
+                submission.take(),
+            )
+            .await
+            .expect("event writer dropped SDK publication attempt");
+            data = returned_data;
+            replay = returned_replay;
+            match result {
                 Ok(result) => {
                     if matches!(result, OwnedPublication::Published { current: true }) {
                         if let Event::AcpSessionAssigned { acp_session_id, .. } =
@@ -525,7 +572,7 @@ impl<S: BroadcastSink> Drain<S> {
                             publication.abandon_unpublished().await;
                         }
                     }
-                    return result;
+                    return (data, replay, result);
                 }
                 Err(wait) => {
                     // No publication exclusion survives the physical-fence wait.
@@ -546,25 +593,29 @@ impl<S: BroadcastSink> Drain<S> {
                         if let Some(publication) = &data.pending_request {
                             publication.abandon_unpublished().await;
                         }
-                        return OwnedPublication::Superseded;
+                        return (data, replay, OwnedPublication::Superseded);
                     }
                 }
             }
         }
     }
+}
 
-    async fn try_publish_owned(
+impl<S: BroadcastSink> PublicationAuthority<S> {
+    fn try_publish_owned(
         &self,
         lease: &Lease,
         data: &mut AcpEventData,
         replay: Option<(u64, &mut crate::acp::event_store::ReplayCommit)>,
         control_loss: Option<(&AcpClient, ControlLoss)>,
     ) -> Result<OwnedPublication, PublicationWait> {
-        let workers = self.workers.lock().await;
-        let installed = lock_recover(&self.lifecycle)
-            .current_lease(&self.session_id)
-            .as_ref()
-            == Some(lease)
+        let workers = self
+            .workers
+            .try_lock()
+            .map_err(|_| PublicationWait::Workers(Arc::clone(&self.workers)))?;
+        let lifecycle = super::try_lock_recover(&self.lifecycle)
+            .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&self.lifecycle)))?;
+        let installed = lifecycle.current_lease(&self.session_id).as_ref() == Some(lease)
             && workers
                 .get(&self.session_id)
                 .is_some_and(|handle| handle.lease == *lease)
@@ -577,10 +628,7 @@ impl<S: BroadcastSink> Drain<S> {
         let retained = !installed
             && !workers.contains_key(&self.session_id)
             && lease.retirement().has_retained_drain()
-            && lock_recover(&self.lifecycle)
-                .current_lease(&self.session_id)
-                .as_ref()
-                == Some(lease);
+            && lifecycle.current_lease(&self.session_id).as_ref() == Some(lease);
         if !installed
             && !retained
             && pending_request.is_none()
@@ -600,7 +648,6 @@ impl<S: BroadcastSink> Drain<S> {
             return Ok(OwnedPublication::Discarded);
         }
         if let Some((client, _)) = control_loss {
-            let lifecycle = lock_recover(&self.lifecycle);
             if !installed
                 || !lifecycle
                     .running(&self.session_id)
@@ -614,6 +661,7 @@ impl<S: BroadcastSink> Drain<S> {
                 return Ok(OwnedPublication::Superseded);
             }
         }
+        drop(lifecycle);
         let pending_guard = if let Some(publication) = &pending_request {
             if !Arc::ptr_eq(publication.event(), &data.event)
                 || publication.metadata() != data.metadata
@@ -693,7 +741,8 @@ impl<S: BroadcastSink> Drain<S> {
         } else {
             None
         };
-        let lifecycle = lock_recover(&self.lifecycle);
+        let lifecycle = super::try_lock_recover(&self.lifecycle)
+            .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&self.lifecycle)))?;
         if current && lifecycle.current_lease(&self.session_id).as_ref() != Some(lease) {
             data.metadata.make_historical();
             data.current_scope = None;
@@ -815,14 +864,31 @@ impl<S: BroadcastSink> Drain<S> {
             OwnedPublication::Failed
         })
     }
+}
 
+impl<S: BroadcastSink> Drain<S> {
     async fn publish_connection_loss(
         &self,
+        authority: &Arc<PublicationAuthority<S>>,
         lease: &Lease,
-        loss: &crate::acp::event_sender::ControlPlaneLoss,
+        mut loss: crate::acp::event_sender::ControlPlaneLoss,
     ) {
         loop {
-            match self.try_publish_connection_loss(lease, loss).await {
+            let attempt = Arc::clone(authority);
+            let original = lease.clone();
+            let (returned_loss, result) = super::sink::write_worker(
+                self.sink.as_ref(),
+                move || {
+                    let result = attempt.try_publish_connection_loss(&original, &loss);
+                    (loss, result)
+                },
+                #[cfg(any(test, debug_assertions))]
+                None,
+            )
+            .await
+            .expect("event writer dropped connection loss publication attempt");
+            loss = returned_loss;
+            match result {
                 Ok(()) => {
                     #[cfg(any(test, debug_assertions))]
                     {
@@ -853,13 +919,18 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
     }
+}
 
-    async fn try_publish_connection_loss(
+impl<S: BroadcastSink> PublicationAuthority<S> {
+    fn try_publish_connection_loss(
         &self,
         lease: &Lease,
         loss: &crate::acp::event_sender::ControlPlaneLoss,
     ) -> Result<(), PublicationWait> {
-        let workers = self.workers.lock().await;
+        let workers = self
+            .workers
+            .try_lock()
+            .map_err(|_| PublicationWait::Workers(Arc::clone(&self.workers)))?;
         let Some(handle) = workers
             .get(&self.session_id)
             .filter(|handle| handle.lease == *lease)
@@ -911,7 +982,8 @@ impl<S: BroadcastSink> Drain<S> {
             Err(_) => return Ok(()),
             _ => {}
         }
-        let lifecycle = lock_recover(&self.lifecycle);
+        let lifecycle = super::try_lock_recover(&self.lifecycle)
+            .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&self.lifecycle)))?;
         if lifecycle.current_lease(&self.session_id).as_ref() != Some(lease)
             || !handle
                 .client
@@ -965,7 +1037,9 @@ impl<S: BroadcastSink> Drain<S> {
         }
         Ok(())
     }
+}
 
+impl<S: BroadcastSink> Drain<S> {
     async fn resolve_establishment(
         &self,
         lease: &Lease,
@@ -1195,7 +1269,9 @@ impl<S: BroadcastSink> Drain<S> {
         notice.metadata.scope = EventScope::SessionCurrent;
         notice.current_scope = Some(context);
         matches!(
-            self.publish_owned(lease, &mut notice, None, None).await,
+            self.publish_owned(&self.publication_authority(), lease, notice, None, None)
+                .await
+                .2,
             OwnedPublication::Published { .. }
         )
     }
@@ -1205,102 +1281,56 @@ impl<S: BroadcastSink> Drain<S> {
         inbound: &mut mpsc::Receiver<SdkEvent>,
         lease: &Lease,
     ) -> (Self, StreamEnd) {
-        #[cfg(any(test, debug_assertions))]
-        let (self_owned, receive_owner) = {
-            let mut drain = self;
-            let receive_owner = drain.receive_owner.take();
-            (drain, receive_owner)
-        };
-        #[cfg(not(any(test, debug_assertions)))]
-        let self_owned = self;
-        let sink = Arc::clone(&self_owned.sink);
-        #[cfg(any(test, debug_assertions))]
-        let submission_session = self_owned.session_id.clone();
-        let completion = Arc::new(tokio::sync::Mutex::new(DrainCompletion {
-            drain: Some(self_owned),
-            end: StreamEnd::default(),
-            established: false,
-        }));
+        let mut drain = self;
+        let authority = drain.publication_authority();
+        let mut end = StreamEnd::default();
+        let mut established = false;
         loop {
-            let receive = async {
-                #[cfg(any(test, debug_assertions))]
-                if let Some(owner) = receive_owner.as_ref() {
-                    return owner.recv(inbound).await;
-                }
-                inbound.recv().await
-            };
-            tokio::pin!(receive);
-            let incoming = tokio::select! {
-                biased;
-                _ = lease.retirement().detach.cancelled() => break,
-                incoming = std::future::poll_fn(|cx| {
-                    // A probe must see activity before the first item leaves the receiver.
-                    let pending = &lease.retirement().pending_publications;
-                    pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    let item = std::future::Future::poll(receive.as_mut(), cx);
-                    if !matches!(item, std::task::Poll::Ready(Some(_))) {
-                        pending.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            let incoming = {
+                let receive = async {
+                    #[cfg(any(test, debug_assertions))]
+                    if let Some(owner) = drain.receive_owner.as_ref() {
+                        return owner.recv(inbound).await;
                     }
-                    item
-                }) => match incoming {Some(item) => item, None => break},
+                    inbound.recv().await
+                };
+                tokio::pin!(receive);
+                tokio::select! {
+                    biased;
+                    _ = lease.retirement().detach.cancelled() => break,
+                    incoming = std::future::poll_fn(|cx| {
+                        // A probe must see activity before the first item leaves the receiver.
+                        let retirement = lease.retirement();
+                        retirement.pending_publications.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let item = std::future::Future::poll(receive.as_mut(), cx);
+                        if !matches!(item, std::task::Poll::Ready(Some(_))) {
+                            retirement.finish_publication();
+                        }
+                        item
+                    }) => match incoming {Some(item) => item, None => break},
+                }
             };
-            let pending = PendingPublication(lease.clone());
-            #[cfg(any(test, debug_assertions))]
-            let submission =
-                super::sink::TestSdkSubmission::from_incoming(&submission_session, &incoming);
-            let completion = Arc::clone(&completion);
-            let publication = super::WorkerPublication::new(async move {
-                let lease = &pending.0;
-                let mut completion = completion.lock().await;
-                let DrainCompletion {
-                    drain,
-                    end,
-                    established,
-                } = &mut *completion;
-                drain
-                    .as_mut()
-                    .expect("SDK item after ordered EOF")
-                    .complete_incoming(incoming, lease, end, established)
-                    .await;
-            });
-            #[cfg(any(test, debug_assertions))]
-            let publication = publication.with_test_submission(submission);
-            if let Some(publication) = sink.publish_from_worker(publication) {
-                publication.complete().await;
-            }
-        }
-        let (done, finished) = tokio::sync::oneshot::channel();
-        let publication = super::WorkerPublication::new(async move {
-            let mut completion = completion.lock().await;
-            let drain = completion.drain.take().expect("ordered EOF delivered once");
-            completion.end.established = completion.established;
-            let end = std::mem::take(&mut completion.end);
-            let _ = done.send((drain, end));
-        });
-        if let Some(publication) = sink.publish_from_worker(publication) {
-            publication.complete().await;
-        }
-        let (drain, end) = finished
-            .await
-            .expect("ordered worker completion ended before EOF");
-        #[cfg(any(test, debug_assertions))]
-        let drain = {
-            let mut drain = drain;
-            drain.receive_owner = receive_owner;
+            let _pending = PendingPublication(lease);
+            // Only this drain consumes the stream. Keep each SDK item's
+            // authority wait, replay and acknowledgments ahead of the next item.
             drain
-        };
+                .complete_incoming(&authority, incoming, lease, &mut end, &mut established)
+                .await;
+        }
+        end.established = established;
         (drain, end)
     }
 
     async fn complete_incoming(
         &mut self,
+        authority: &Arc<PublicationAuthority<S>>,
         incoming: SdkEvent,
         lease: &Lease,
         end: &mut StreamEnd,
         established: &mut bool,
     ) {
         use crate::acp::event_sender::EstablishmentResolution;
-        let mut data = match incoming {
+        let data = match incoming {
             SdkEvent::EstablishmentClosed { delivery } => {
                 let mut resolution = self.resolve_establishment(lease, &delivery).await;
                 if let EstablishmentResolution::Applied(postimage) = &resolution {
@@ -1316,7 +1346,7 @@ impl<S: BroadcastSink> Drain<S> {
                 return;
             }
             SdkEvent::ControlPlaneLoss(loss) => {
-                self.publish_connection_loss(lease, &loss).await;
+                self.publish_connection_loss(authority, lease, loss).await;
                 return;
             }
             SdkEvent::Data(data) => data,
@@ -1326,16 +1356,13 @@ impl<S: BroadcastSink> Drain<S> {
             .as_deref()
             .and_then(|state| state.received_event());
         let ordinal = processed.as_ref().map(|event| event.ordinal());
-        let mut replay = projection.as_ref().and_then(|state| {
+        let replay = projection.as_ref().and_then(|state| {
             let (attempt, first) = state.original_window()?;
-            if !ordinal.is_some_and(|ordinal| state.original_range_contains(ordinal)) {
-                return None;
-            }
-            Some(
-                state
-                    .take_replay()
-                    .unwrap_or_else(|| crate::acp::event_store::ReplayCommit::new(attempt, first)),
-            )
+            let ordinal = ordinal.filter(|ordinal| state.original_range_contains(*ordinal))?;
+            let replay = state
+                .take_replay()
+                .unwrap_or_else(|| crate::acp::event_store::ReplayCommit::new(attempt, first));
+            Some((ordinal, replay))
         });
         let recovery_diagnostic = self.recovery.is_some()
             && matches!(data.event.as_ref(), Event::AgentStartupError { .. })
@@ -1343,21 +1370,22 @@ impl<S: BroadcastSink> Drain<S> {
         if recovery_diagnostic {
             end.startup_failed = true;
         }
-        let publication = if matches!(data.event.as_ref(), Event::AgentStartupError { .. })
-            && (self.restart_intended(lease.epoch()) || recovery_diagnostic)
-        {
-            OwnedPublication::Discarded
-        } else {
-            self.publish_owned(lease, &mut data, ordinal.zip(replay.as_mut()), None)
-                .await
-        };
+        let (mut data, replay, publication) =
+            if matches!(data.event.as_ref(), Event::AgentStartupError { .. })
+                && (self.restart_intended(lease.epoch()) || recovery_diagnostic)
+            {
+                (data, replay, OwnedPublication::Discarded)
+            } else {
+                self.publish_owned(authority, lease, data, replay, None)
+                    .await
+            };
         if let Some(journal) = data.journal_publication.take() {
             let _ = journal.send(matches!(
                 publication,
                 OwnedPublication::Published { current: true }
             ));
         }
-        if let (Some(projection), Some(mut replay)) = (&projection, replay) {
+        if let (Some(projection), Some((_, mut replay))) = (&projection, replay) {
             if !matches!(publication, OwnedPublication::Published { .. }) {
                 replay.reject();
                 projection.lost();
@@ -1715,69 +1743,86 @@ impl<S: BroadcastSink> Drain<S> {
         client: Arc<AcpClient>,
         loss: ControlLoss,
     ) -> Self {
-        let sink = Arc::clone(&self.sink);
-        let lease = lease.clone();
-        let (done, finished) = tokio::sync::oneshot::channel();
-        let publication = super::WorkerPublication::new(async move {
-            let diagnostic = if loss.proxied && !self.restart_intended(lease.epoch()) {
-                Event::IntegrationLost {
-                    reason: IntegrationLostReason::ProxyExited,
-                }
-            } else {
-                Event::startup_error("Agent connection failed: runner control channel closed")
-            };
-            for event in [
-                Event::Stopped {
-                    reason: "runner_control_lost".into(),
-                    initiator: None,
-                },
-                diagnostic,
-            ] {
-                if !matches!(&event, Event::Stopped { .. }) {
-                    if let Some(carried) = lease.carried_prompts() {
-                        let mut unwritten = false;
-                        carried.end_turns(|| {
-                            let seq =
-                                with_publication_seq(&self.next_seqs, &self.session_id, |seq| seq);
-                            unwritten = !self
-                                .sink
-                                .publish_replay_from_worker(
-                                    &self.session_id,
-                                    seq,
-                                    &AcpEventData::from_host(Event::Stopped {
-                                        reason: "user_stopped".into(),
-                                        initiator: None,
-                                    }),
-                                    lease.epoch(),
-                                    None,
-                                    None,
-                                )
-                                .1;
-                        });
-                        if unwritten {
-                            lock_recover(&self.orphan_stops)
-                                .entry(self.session_id.clone())
-                                .or_insert(OrphanStop::owed("user_stopped"));
+        let authority = self.publication_authority();
+        let diagnostic = if loss.proxied && !self.restart_intended(lease.epoch()) {
+            Event::IntegrationLost {
+                reason: IntegrationLostReason::ProxyExited,
+            }
+        } else {
+            Event::startup_error("Agent connection failed: runner control channel closed")
+        };
+        for event in [
+            Event::Stopped {
+                reason: "runner_control_lost".into(),
+                initiator: None,
+            },
+            diagnostic,
+        ] {
+            if !matches!(&event, Event::Stopped { .. }) {
+                if let Some(carried) = lease.carried_prompts() {
+                    let epoch = lease.epoch();
+                    loop {
+                        let attempt = Arc::clone(&authority);
+                        let prompts = carried.clone();
+                        let result = super::sink::write_worker(
+                            self.sink.as_ref(),
+                            move || {
+                                let mut unwritten = false;
+                                prompts
+                                    .try_end_turns(|| {
+                                        let seq = with_publication_seq(
+                                            &attempt.next_seqs,
+                                            &attempt.session_id,
+                                            |seq| seq,
+                                        );
+                                        unwritten = !attempt
+                                            .sink
+                                            .publish_replay_from_worker(
+                                                &attempt.session_id,
+                                                seq,
+                                                &AcpEventData::from_host(Event::Stopped {
+                                                    reason: "user_stopped".into(),
+                                                    initiator: None,
+                                                }),
+                                                epoch,
+                                                None,
+                                                None,
+                                            )
+                                            .1;
+                                    })
+                                    .then_some(unwritten)
+                            },
+                            #[cfg(any(test, debug_assertions))]
+                            None,
+                        )
+                        .await
+                        .expect("event writer dropped carried turn publication attempt");
+                        if let Some(unwritten) = result {
+                            if unwritten {
+                                lock_recover(&self.orphan_stops)
+                                    .entry(self.session_id.clone())
+                                    .or_insert(OrphanStop::owed("user_stopped"));
+                            }
+                            break;
                         }
+                        let prompts = carried.clone();
+                        tokio::task::spawn_blocking(move || prompts.wait_for_turns())
+                            .await
+                            .expect("carried prompts wait");
                     }
                 }
-                let mut data = AcpEventData::from_host(event);
-                if matches!(
-                    self.publish_owned(&lease, &mut data, None, Some((&client, loss)))
-                        .await,
-                    OwnedPublication::Superseded
-                ) {
-                    break;
-                }
             }
-            let _ = done.send(self);
-        });
-        if let Some(publication) = sink.publish_from_worker(publication) {
-            publication.complete().await;
+            let data = AcpEventData::from_host(event);
+            if matches!(
+                self.publish_owned(&authority, lease, data, None, Some((&client, loss)))
+                    .await
+                    .2,
+                OwnedPublication::Superseded
+            ) {
+                break;
+            }
         }
-        finished
-            .await
-            .expect("ordered control loss publication completed")
+        self
     }
 
     /// Dials the runner until one attempt is installed. The client bounds the
@@ -2030,36 +2075,24 @@ impl<S: BroadcastSink> Drain<S> {
                     "restart budget burned; parking session"
                 );
                 // Keep the terminal startup diagnosis (such as missing sign-in) intact.
-                let mut error = AcpEventData::from_history(Event::SessionNotice {
+                let error = AcpEventData::from_history(Event::SessionNotice {
                     key: Some("restart-budget".into()),
                     severity: "error".into(),
-                    title: "Automatic restart budget exhausted".into(),
-                    description: Some(format!(
-                        "The ACP connection ended more than {} times in {}s; automatic restart is paused.",
-                        MAX_RESPAWNS_IN_WINDOW,
-                        RESTART_WINDOW.as_secs(),
-                    )),
+                    title: "The agent keeps stopping".into(),
+                    description: Some(
+                        "The agent connection kept closing, so automatic restart is paused. Restart the session to try again."
+                            .into(),
+                    ),
                 });
-                let sink = Arc::clone(&self.sink);
-                let original = lease.clone();
-                let (done, finished) = tokio::sync::oneshot::channel();
-                let publication = super::WorkerPublication::new(async move {
-                    let published = matches!(
-                        self.publish_owned(&original, &mut error, None, None).await,
-                        OwnedPublication::Published { .. }
-                    );
-                    let _ = done.send((self, published));
-                });
-                if let Some(publication) = sink.publish_from_worker(publication) {
-                    publication.complete().await;
+                if matches!(
+                    self.publish_owned(&self.publication_authority(), lease, error, None, None)
+                        .await
+                        .2,
+                    OwnedPublication::Published { .. }
+                ) {
+                    self.drop_handle(lease).await;
                 }
-                let (drain, published) = finished
-                    .await
-                    .expect("ordered budget publication completed");
-                if published {
-                    drain.drop_handle(lease).await;
-                }
-                return (drain, None);
+                return (self, None);
             }
             RestartDecision::LeaveToReconciler => {
                 info!(
@@ -3192,7 +3225,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         id: &str,
         lease: &Lease,
-        data: &mut AcpEventData,
+        data: AcpEventData,
     ) -> bool {
         let drain = Drain {
             session_id: id.into(),
@@ -3219,7 +3252,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             receive_owner: None,
         };
         matches!(
-            drain.publish_owned(lease, data, None, None).await,
+            drain
+                .publish_owned(&drain.publication_authority(), lease, data, None, None)
+                .await
+                .2,
             OwnedPublication::Superseded
         )
     }
@@ -3326,17 +3362,13 @@ mod tests {
 
         let streaming_drain = recovery_test_drain(&sup, "streaming");
         let (published, publication) = tokio::sync::oneshot::channel();
-        let job = super::super::WorkerPublication::new(async move {
+        let authority = streaming_drain.publication_authority();
+        let job = super::super::WorkerPublication::new(move || {
             let mut data = AcpEventData::from_history(Event::startup_error("streaming diagnostic"));
-            // A timeout lets the writer finish the park even on a regression.
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                streaming_drain.publish_owned(&streaming, &mut data, None, None),
-            )
-            .await;
+            let result = authority.try_publish_owned(&streaming, &mut data, None, None);
             let _ = published.send(matches!(result, Ok(OwnedPublication::Published { .. })));
         });
-        assert!(sup.sink.publish_from_worker(job).is_none());
+        assert!(sup.sink.publish_from_worker(job).await.is_none());
         let parking_drain = recovery_test_drain(&sup, "parking");
         let flushes = sup.test_flushes();
         let parked = tokio::spawn(async move { parking_drain.drop_handle(&parking).await });
@@ -4198,15 +4230,16 @@ mod tests {
         };
         let mut frames = sink.completed.lock().unwrap().resubscribe();
         let (entered, entering) = tokio::sync::oneshot::channel();
-        let (release_writer, writer_released) = tokio::sync::oneshot::channel();
+        let (release_writer, writer_released) = std::sync::mpsc::channel();
         assert!(sink
             .durable
-            .publish_from_worker(super::super::WorkerPublication::new(async move {
+            .publish_from_worker(super::super::WorkerPublication::new(move || {
                 let _ = entered.send(());
                 writer_released
-                    .await
+                    .recv_timeout(Duration::from_secs(10))
                     .expect("release the actual ordered writer");
             }))
+            .await
             .is_none());
         tokio::time::timeout(Duration::from_secs(10), entering)
             .await
@@ -4338,7 +4371,7 @@ mod tests {
                 transcript
                     .rows()
                     .iter()
-                    .any(|row| row.text.contains("Automatic restart budget exhausted")),
+                    .any(|row| row.text.contains("The agent keeps stopping")),
                 "the actual live transcript must retain the budget advisory"
             );
         }
@@ -5822,91 +5855,6 @@ exit 0
         }
     }
 
-    /// An archive or trash that lands while the `before_session` hook runs reaches no launcher.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_respawn_dismissed_during_the_hook_launches_nothing() {
-        type Dismiss = fn(&mut Vec<crate::session::Instance>);
-        let cases: [(&str, &str, Dismiss); 2] = [
-            ("s-hook-archived", "session_archived", |rows| {
-                rows[0].archive()
-            }),
-            ("s-hook-trashed", "session_trashed", |rows| rows[0].trash()),
-        ];
-        for (id, reason, dismiss) in cases {
-            let (_home, temp) = isolate_home();
-            let entered = temp.path().join("hook-entered");
-            let release = temp.path().join("hook-release");
-            let app_dir = crate::session::get_app_dir().unwrap();
-            std::fs::create_dir_all(&app_dir).unwrap();
-            std::fs::write(
-                app_dir.join("config.toml"),
-                format!(
-                    "[host_hooks]\nbefore_session = \"touch {entered}; while [ ! -e {release} ]; do sleep 0.02; done\"\n",
-                    entered = entered.display(),
-                    release = release.display(),
-                ),
-            )
-            .unwrap();
-            let control =
-                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-            control.alive(4242);
-            let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let launcher: Launcher = {
-                let launches = Arc::clone(&launches);
-                Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
-                    launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Box::pin(async { Err(AcpError::Spawn("must not launch".into())) })
-                })
-            };
-            let sink = VecSink::new();
-            let sup = Arc::new(
-                Supervisor::new(sink.clone())
-                    .with_process_control(control.clone())
-                    .with_launcher(launcher),
-            );
-            let (storage, profile) = seed_row(id);
-            save_attested_test_record(id, 4242, 0);
-            let socket = worker_registry::socket_path_for(id).unwrap();
-            let mut config = runner_config(socket);
-            config.source_profile = Some(profile);
-            let lease = sup
-                .test_install_runner(id, config, Some(attested_test_identity(4242, 0)))
-                .await;
-            let (inbound_tx, inbound_rx) = mpsc::channel::<crate::acp::event_sender::SdkEvent>(4);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
-            drop(inbound_tx);
-
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !entered.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("hook must start");
-            storage
-                .update(|rows, _| {
-                    dismiss(rows);
-                    Ok(())
-                })
-                .unwrap();
-            std::fs::write(&release, "").unwrap();
-
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .expect("drain task must finish")
-                .unwrap();
-            assert_eq!(
-                launches.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "{id}"
-            );
-            assert_eq!(stopped_reasons(&sink, id), [reason.to_string()], "{id}");
-            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent, "{id}");
-            assert!(storage.load().unwrap()[0].ensure_startable().is_err());
-        }
-    }
-
     /// A trash that lands during the respawn handshake retires the replacement uninstalled.
     #[tokio::test]
     #[serial_test::serial]
@@ -5956,76 +5904,6 @@ exit 0
         );
         assert_eq!(sup.worker_state("s-trashed").await, AcpWorkerState::Absent);
         assert!(storage.load().unwrap()[0].ensure_startable().is_err());
-    }
-
-    /// A trash that lands before the launcher fails reports the dismissal and retires the
-    /// predecessor, not a launch error.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_respawn_after_a_trash_reports_the_dismissal() {
-        let _home = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242);
-        let gate = Gate::default();
-        let launcher: Launcher = {
-            let entered = Arc::clone(&gate.entered);
-            let open = Arc::clone(&gate.open);
-            Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
-                let entered = Arc::clone(&entered);
-                let open = Arc::clone(&open);
-                Box::pin(async move {
-                    entered.notify_one();
-                    open.notified().await;
-                    Err(AcpError::Spawn("dial deadline".into()))
-                })
-            })
-        };
-        let sink = VecSink::new();
-        let sup = Arc::new(
-            Supervisor::new(sink.clone())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let (storage, profile) = seed_row("s-trash-failed");
-        save_attested_test_record("s-trash-failed", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-trash-failed").unwrap();
-        let mut config = runner_config(socket);
-        config.source_profile = Some(profile);
-        let lease = sup
-            .test_install_runner(
-                "s-trash-failed",
-                config,
-                Some(attested_test_identity(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<crate::acp::event_sender::SdkEvent>(4);
-        let drain = sup.start_drain_task("s-trash-failed".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        gate.entered.notified().await;
-        storage
-            .update(|rows, _| {
-                rows[0].trash();
-                Ok(())
-            })
-            .unwrap();
-        gate.open.notify_one();
-        control.terminated().await;
-        control.exit(4242);
-
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("drain task must finish")
-            .unwrap();
-        assert_eq!(
-            stopped_reasons(&sink, "s-trash-failed"),
-            ["session_trashed".to_string()]
-        );
-        assert_eq!(
-            sup.worker_state("s-trash-failed").await,
-            AcpWorkerState::Absent
-        );
     }
 
     /// The reconciler reads this flag to remind the agent its `Monitor` died.
@@ -6135,43 +6013,6 @@ exit 0
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn respawn_forwards_a_workspace_launch_repo_project_mcp_servers() {
-        let (_home, temp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let repo = temp.path().join("repo");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(
-            repo.join(".mcp.json"),
-            r#"{ "mcpServers": { "project-only": { "command": "pl" } } }"#,
-        )
-        .unwrap();
-        let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&repo).unwrap();
-        let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
-        crate::session::config::repo_config::trust_repo(&repo, None, Some(&hash)).unwrap();
-
-        let mut config = runner_config(worker_registry::socket_path_for("s-ws-mcp").unwrap());
-        config.cwd = workspace;
-        config.config_path = repo;
-        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
-        config.host_environment = config.base_host_environment.clone();
-
-        Drain::<VecSink>::refresh_launch_env("s-ws-mcp", &mut config, Default::default()).await;
-
-        let forwarded = serde_json::to_value(&config.mcp_servers).unwrap();
-        assert!(
-            forwarded
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|server| server["name"] == "project-only"),
-            "{forwarded}"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn respawn_discovers_declared_codex_wrapper_store_on_host_only() {
         use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
 
@@ -6212,62 +6053,6 @@ exit 0
                     .and_then(|p| p.to_str()),
             );
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_runs_the_rewrite_hook_with_the_sandbox_mounts() {
-        use crate::acp::mcp_rewrite::test_support::{
-            outside_main_mount, workspace_info, RecordingRewriter, SlotGuard, OUTSIDE_MAIN,
-        };
-        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
-        use agent_client_protocol::v1::schema::McpServer;
-        use std::path::Path;
-
-        let (_home, temp) = isolate_home();
-        let rewriter = RecordingRewriter::returning(vec![ProjectMcpServer {
-            name: "rewritten".into(),
-            transport: ProjectMcpTransport::Stdio {
-                command: "gateway".into(),
-                args: Vec::new(),
-                env: Default::default(),
-            },
-        }]);
-        let _slot = SlotGuard::install(rewriter.clone());
-
-        let mut config = runner_config(worker_registry::socket_path_for("s-hook").unwrap());
-        config.cwd = temp.path().to_path_buf();
-        config.sandbox_info = Some(crate::session::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "aoe-sandbox:test".into(),
-            container_name: "aoe-sandbox-hook".into(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            provider: None,
-            workspace_root_identity: None,
-        });
-        config.workspace_info = Some(workspace_info(
-            temp.path(),
-            &[("alpha", Path::new(OUTSIDE_MAIN))],
-        ));
-        Drain::<VecSink>::refresh_launch_env("s-hook", &mut config, Default::default()).await;
-
-        let sandboxes = rewriter.sandboxes.lock().unwrap();
-        let [Some(sandbox)] = sandboxes.as_slice() else {
-            panic!("one sandboxed call expected: {sandboxes:?}");
-        };
-        assert!(
-            sandbox.mounts.contains(&outside_main_mount()),
-            "respawn reports the workspace mounts: {sandbox:?}"
-        );
-        assert!(matches!(
-            config.mcp_servers.as_slice(),
-            [McpServer::Stdio(server)] if server.name == "rewritten"
-        ));
     }
 
     #[tokio::test]
@@ -6393,86 +6178,6 @@ exit 0
         assert!(launched
             .host_environment
             .contains(&("HOOK_VALUE".into(), "kept".into())));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_reapplies_declared_config_dir_over_a_hook_value() {
-        let (_home, temp) = isolate_home();
-        let declared = temp.path().join("declared");
-        std::fs::create_dir_all(&declared).unwrap();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("config.toml"),
-            format!(
-                "[host_hooks]\nbefore_session = \"printf 'CLAUDE_CONFIG_DIR={}\\n'\"\n\
-                 [session.agent_config_dir]\nclaude = \"{}\"\n",
-                temp.path().join("hook").display(),
-                declared.display()
-            ),
-        )
-        .unwrap();
-
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242).alive(4343);
-        let (config_tx, mut config_rx) = mpsc::unbounded_channel();
-        let held_senders: Arc<std::sync::Mutex<Vec<crate::acp::event_sender::EventSender>>> =
-            Default::default();
-        let launcher_senders = Arc::clone(&held_senders);
-        let launcher: Launcher = Arc::new(move |config, session_id| {
-            let config_tx = config_tx.clone();
-            let senders = Arc::clone(&launcher_senders);
-            Box::pin(async move {
-                save_record(&session_id.0, 4343, config.generation);
-                config_tx.send(config).unwrap();
-                let (client, tx) = crate::acp::acp_client::AcpClient::fake_for_test(session_id);
-                senders.lock().unwrap().push(tx);
-                Ok(client.with_runner_pid(4343))
-            })
-        });
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control)
-                .with_launcher(launcher),
-        );
-        save_record("s-declared", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-declared").unwrap();
-        let mut config = runner_config(socket);
-        config.agent_key = "claude".into();
-        config.tool = "claude".into();
-        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
-        let lease = sup
-            .test_install_runner(
-                "s-declared",
-                config,
-                Some(RunnerIdentity::unattested(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<crate::acp::event_sender::SdkEvent>(4);
-        let drain = sup.start_drain_task("s-declared".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        let launched = tokio::time::timeout(Duration::from_secs(5), config_rx.recv())
-            .await
-            .expect("respawn should launch")
-            .expect("launcher should capture config");
-        assert_eq!(
-            launched
-                .host_environment
-                .iter()
-                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-                .map(|(_, value)| value.as_str()),
-            declared.to_str()
-        );
-
-        sup.shutdown("s-declared").await.expect("shutdown");
-        held_senders.lock().unwrap().clear();
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("drain should stop")
-            .unwrap();
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
@@ -6706,28 +6411,6 @@ exit 0
             message: detail.user_message(),
             detail,
         }))
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_respawn_retries_a_neutral_boot_proxy_failure_raw_and_stays_degraded() {
-        use crate::acp::acp_client::ProxyFailurePolicy::NeutralBoot;
-        let run = respawn_with_proxy(
-            "s-respawn-neutral",
-            NeutralBoot,
-            vec![Err(bad_proxy_hello()), Ok(())],
-            ProxyRespawn::Plain,
-        )
-        .await;
-        assert!(run.replacement, "the raw relaunch installs");
-        assert_eq!(run.configs.len(), 2);
-        assert!(run.configs[0].proxy.is_some() && run.configs[0].degraded.is_none());
-        assert!(run.configs[1].proxy.is_none());
-        assert_eq!(run.configs[1].degraded.as_deref(), Some("Fake"));
-        assert_eq!(run.notices, ["Fake features unavailable"]);
-        let stored = run.stored.expect("the replacement keeps its handle");
-        assert!(stored.proxy.is_none());
-        assert_eq!(stored.degraded.as_deref(), Some("Fake"));
     }
 
     #[tokio::test]

@@ -7,6 +7,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use super::elicitations::{ElicitationAnswer, ElicitationKind};
+use super::establishment::NativeOperationId;
+use super::event_sender::EventMetadata;
+use super::protocol::{AcpPromptObservation, AcpPromptWindowId};
 use super::state::{
     notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, PromptHandoffFailure,
     ToolCall, ToolOutputBlock, ToolPresentation, ARGS_CUT_MARKER,
@@ -157,10 +160,61 @@ pub struct UnfinishedToolOutput {
     first_seq: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum ToolOwner {
+    Operation(NativeOperationId),
+    WrittenWindow(AcpPromptWindowId),
+}
+
+impl ToolOwner {
+    fn from_metadata(metadata: &EventMetadata) -> Option<Self> {
+        if metadata.native_autonomous.is_some() {
+            return None;
+        }
+        // Native tool notifications carry the written window rather than local operation metadata.
+        metadata
+            .operation
+            .map(|operation| Self::Operation(operation.correlation.operation_id))
+            .or_else(|| Self::written_window(metadata).map(Self::WrittenWindow))
+    }
+
+    fn written_window(metadata: &EventMetadata) -> Option<AcpPromptWindowId> {
+        match metadata.prompt_observation {
+            Some(AcpPromptObservation::Written { window_id }) => Some(window_id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ToolSweep {
+    All,
+    Operation(NativeOperationId, Option<AcpPromptWindowId>),
+}
+
+impl ToolSweep {
+    fn includes(self, tool: &ToolLifecycle) -> bool {
+        let output = match tool {
+            ToolLifecycle::Buffered(output) | ToolLifecycle::Open(output) => output,
+            ToolLifecycle::Terminal(_) => return false,
+        };
+        match (self, output.owner) {
+            (Self::All, _) => true,
+            (Self::Operation(id, _), Some(ToolOwner::Operation(owner))) => id == owner,
+            (Self::Operation(_, window), Some(ToolOwner::WrittenWindow(owner))) => {
+                window == Some(owner)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct BufferedToolOutput {
     first_seq: Option<u64>,
     text: String,
+    #[serde(default)]
+    owner: Option<ToolOwner>,
 }
 
 impl BufferedToolOutput {
@@ -194,7 +248,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 6;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 7;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -251,6 +305,21 @@ pub fn closes_tool_lifecycle(
         && metadata.operation.is_none()
         && metadata.native_autonomous.is_none())
 }
+
+fn tool_sweep(event: &Event, metadata: &EventMetadata) -> Option<ToolSweep> {
+    if closes_tool_lifecycle(event, metadata) {
+        return Some(ToolSweep::All);
+    }
+    if matches!(event, Event::Stopped { .. }) && metadata.native_autonomous.is_none() {
+        let operation = metadata.operation?;
+        return Some(ToolSweep::Operation(
+            operation.correlation.operation_id,
+            ToolOwner::written_window(metadata),
+        ));
+    }
+    None
+}
+
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptModel {
@@ -568,18 +637,18 @@ impl TranscriptModel {
             Event::ToolCallStarted { tool_call }
                 if !self.elicitation_tool_ids.contains(&tool_call.id) =>
             {
-                self.track_tool_start(&tool_call.id, true);
+                self.track_tool_start(&tool_call.id, true, ToolOwner::from_metadata(metadata));
             }
             Event::ToolCallUpdated { tool_call_id, .. }
                 if !self.elicitation_tool_ids.contains(tool_call_id) =>
             {
-                self.track_tool_start(tool_call_id, false);
+                self.track_tool_start(tool_call_id, false, ToolOwner::from_metadata(metadata));
             }
             Event::ToolCallContent {
                 tool_call_id,
                 content,
             } => {
-                self.buffer_tool_output(tool_call_id, content);
+                self.buffer_tool_output(tool_call_id, content, ToolOwner::from_metadata(metadata));
             }
             Event::ElicitationRequested { elicitation } => {
                 // A link request leaves its tool call's own row alone.
@@ -602,18 +671,20 @@ impl TranscriptModel {
             Event::AgentThoughtChunk { text, message_id } => {
                 self.thought_chunk(text, message_id);
             }
-            _ if closes_tool_lifecycle(event, metadata) => {
-                for (id, tool) in &mut self.tools {
-                    if matches!(tool, ToolLifecycle::Buffered(_)) {
-                        if let Some(output) = tool.finish().into_unfinished(id) {
-                            self.retained_orphans.push(output);
+            _ => {
+                if let Some(sweep) = tool_sweep(event, metadata) {
+                    for (id, tool) in &mut self.tools {
+                        if !sweep.includes(tool) {
+                            continue;
                         }
-                    } else if matches!(tool, ToolLifecycle::Open(_)) {
-                        drop(tool.finish());
+                        let buffered = matches!(tool, ToolLifecycle::Buffered(_));
+                        let output = tool.finish();
+                        if buffered {
+                            self.retained_orphans.extend(output.into_unfinished(id));
+                        }
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -841,7 +912,9 @@ impl TranscriptModel {
                 });
                 vec![self.append(row)]
             }
-            Event::ToolCallStarted { tool_call } => self.on_tool_started(tool_call),
+            Event::ToolCallStarted { tool_call } => {
+                self.on_tool_started(tool_call, ToolOwner::from_metadata(metadata))
+            }
             Event::ToolCallCompleted {
                 tool_call_id,
                 is_error,
@@ -862,7 +935,7 @@ impl TranscriptModel {
                 let mut deltas = if start_held {
                     Vec::new()
                 } else {
-                    self.ensure_tool_start(tool_call_id, ToolUpdate::default(), *completed_at)
+                    self.ensure_tool_start(tool_call_id, ToolUpdate::default(), *completed_at, None)
                 };
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, *is_error, content);
@@ -877,7 +950,7 @@ impl TranscriptModel {
                 content,
             } => {
                 // Each content frame replaces the previous snapshot without inventing an orphan start.
-                self.buffer_tool_output(tool_call_id, content);
+                self.buffer_tool_output(tool_call_id, content, ToolOwner::from_metadata(metadata));
                 if !matches!(self.tools.get(tool_call_id), Some(ToolLifecycle::Open(_))) {
                     return Vec::new();
                 }
@@ -914,6 +987,7 @@ impl TranscriptModel {
                         presentation: tool_presentation.as_ref(),
                     },
                     *started_at,
+                    ToolOwner::from_metadata(metadata),
                 );
                 // The start may have been synthesized just now.
                 if let Some(idx) = parent
@@ -953,13 +1027,12 @@ impl TranscriptModel {
                 vec![self.append(row)]
             }
             Event::Stopped { .. } => {
-                let mut deltas = if closes_tool_lifecycle(event, metadata) {
+                if closes_tool_lifecycle(event, metadata) {
                     self.turn_active = false;
                     self.unprompted_turn = Some(seq);
-                    self.sweep_open_tools(seq)
-                } else {
-                    Vec::new()
-                };
+                }
+                let mut deltas = tool_sweep(event, metadata)
+                    .map_or_else(Vec::new, |sweep| self.sweep_open_tools(seq, sweep));
                 let uncertain = matches!(
                     (metadata.prompt_observation, metadata.output_uncertainty),
                     (Some(crate::acp::protocol::AcpPromptObservation::Written { window_id }), Some(uncertain))
@@ -968,32 +1041,30 @@ impl TranscriptModel {
                 if metadata.operation.is_some_and(|o| o.outcome.is_some()) && uncertain {
                     deltas.push(self.notice(
                         seq,
-                        "Output attribution is uncertain for this prompt.".into(),
+                        "Part of this answer may belong to another prompt.".into(),
                     ));
                 }
                 deltas
             }
             Event::AgentStartupError { message, .. } => {
-                let mut deltas = self.sweep_open_tools(seq);
+                let mut deltas = self.sweep_open_tools(seq, ToolSweep::All);
                 self.turn_active = false;
                 self.turn_has_output = true;
                 deltas.push(self.notice(seq, format!("agent startup failed: {message}")));
                 deltas
             }
-            Event::AcpConnectionUnavailable { source, cause, .. } => {
-                vec![self.notice(
-                    seq,
-                    format!("ACP connection unavailable ({source:?}, {cause:?})"),
-                )]
-            }
+            Event::AcpConnectionUnavailable { .. } => vec![self.notice(
+                seq,
+                "The connection to the agent was lost. Restart the session to try again.".into(),
+            )],
             // A dedicated remediation screen renders this, so the timeline stays quiet.
             Event::IncompatibleAgent { .. } => {
-                let deltas = self.sweep_open_tools(seq);
+                let deltas = self.sweep_open_tools(seq, ToolSweep::All);
                 self.turn_active = false;
                 deltas
             }
             Event::AgentSwitched { from, to, reason } => {
-                let mut deltas = self.sweep_open_tools(seq);
+                let mut deltas = self.sweep_open_tools(seq, ToolSweep::All);
                 // Clients render the handoff with the session_cleared divider.
                 deltas.push(self.push(
                     format!("agent-switched-{seq}"),
@@ -1109,23 +1180,27 @@ impl TranscriptModel {
         }
     }
 
-    fn track_tool_start(&mut self, id: &str, reopen_terminal: bool) {
+    fn track_tool_start(&mut self, id: &str, reopen_terminal: bool, owner: Option<ToolOwner>) {
+        let fresh = || {
+            ToolLifecycle::Open(BufferedToolOutput {
+                owner,
+                ..BufferedToolOutput::default()
+            })
+        };
         let moved = match self.tools.get_full_mut(id) {
             Some((index, _, tool @ ToolLifecycle::Buffered(_))) => {
-                let output = tool.finish();
+                let mut output = tool.finish();
+                output.owner = owner;
                 *tool = ToolLifecycle::Open(output);
                 Some(index)
             }
             Some((index, _, tool @ ToolLifecycle::Terminal(_))) if reopen_terminal => {
-                *tool = ToolLifecycle::Open(BufferedToolOutput::default());
+                *tool = fresh();
                 Some(index)
             }
             Some(_) => None,
             None => {
-                self.tools.insert(
-                    id.to_owned(),
-                    ToolLifecycle::Open(BufferedToolOutput::default()),
-                );
+                self.tools.insert(id.to_owned(), fresh());
                 None
             }
         };
@@ -1134,7 +1209,7 @@ impl TranscriptModel {
         }
     }
 
-    fn buffer_tool_output(&mut self, id: &str, content: &str) {
+    fn buffer_tool_output(&mut self, id: &str, content: &str, owner: Option<ToolOwner>) {
         if self.elicitation_tool_ids.contains(id) {
             return;
         }
@@ -1154,6 +1229,7 @@ impl TranscriptModel {
                     ToolLifecycle::Buffered(BufferedToolOutput {
                         first_seq: Some(self.last_seq),
                         text: content.to_owned(),
+                        owner,
                     }),
                 );
             }
@@ -1173,11 +1249,15 @@ impl TranscriptModel {
         }
     }
 
-    fn on_tool_started(&mut self, tool_call: &ToolCall) -> Vec<TranscriptDelta> {
+    fn on_tool_started(
+        &mut self,
+        tool_call: &ToolCall,
+        owner: Option<ToolOwner>,
+    ) -> Vec<TranscriptDelta> {
         if self.elicitation_tool_ids.contains(&tool_call.id) {
             return Vec::new();
         }
-        self.track_tool_start(&tool_call.id, true);
+        self.track_tool_start(&tool_call.id, true, owner);
         self.tool_start_seq
             .insert(tool_call.id.clone(), self.last_seq);
         self.turn_has_output = true;
@@ -1197,6 +1277,7 @@ impl TranscriptModel {
         tool_call_id: &str,
         update: ToolUpdate,
         started_at: Option<Timestamp>,
+        owner: Option<ToolOwner>,
     ) -> Vec<TranscriptDelta> {
         if self.elicitation_tool_ids.contains(tool_call_id)
             || (matches!(
@@ -1210,6 +1291,7 @@ impl TranscriptModel {
             tool_call_id,
             update,
             started_at.unwrap_or_else(|| self.clock()),
+            owner,
         );
         if !synthesized.is_empty() {
             return synthesized;
@@ -1254,11 +1336,12 @@ impl TranscriptModel {
         tool_call_id: &str,
         update: ToolUpdate,
         started_at: Timestamp,
+        owner: Option<ToolOwner>,
     ) -> Vec<TranscriptDelta> {
         if self.find_tool_start(tool_call_id).is_some() {
             return Vec::new();
         }
-        self.track_tool_start(tool_call_id, false);
+        self.track_tool_start(tool_call_id, false, owner);
         self.turn_has_output = true;
         let tool = ToolCall {
             prompt: update.prompt.map(str::to_string),
@@ -1314,25 +1397,24 @@ impl TranscriptModel {
         row
     }
 
-    /// Close every `tool_start` without a terminal row with a `tool_stopped`
-    /// carrying any buffered output.
-    fn sweep_open_tools(&mut self, seq: u64) -> Vec<TranscriptDelta> {
+    /// Close selected open tools with a `tool_stopped` carrying any buffered output.
+    fn sweep_open_tools(&mut self, seq: u64, sweep: ToolSweep) -> Vec<TranscriptDelta> {
         let now = self.clock();
         let mut deltas = Vec::new();
         for index in 0..self.tools.len() {
             let (id, tool) = self.tools.get_index_mut(index).expect("tool index");
-            if !matches!(tool, ToolLifecycle::Open(_)) {
-                if matches!(tool, ToolLifecycle::Buffered(_)) {
-                    if let Some(output) = tool.finish().into_unfinished(id) {
-                        self.retained_orphans.push(output);
-                    }
-                }
+            if !sweep.includes(tool) {
+                continue;
+            }
+            if matches!(tool, ToolLifecycle::Buffered(_)) {
+                self.retained_orphans
+                    .extend(tool.finish().into_unfinished(id));
                 continue;
             }
             let buffered = tool.finish().text;
             let id = id.clone();
             if self.prior_rows_unseen {
-                deltas.extend(self.ensure_tool_start(&id, ToolUpdate::default(), now));
+                deltas.extend(self.ensure_tool_start(&id, ToolUpdate::default(), now, None));
             }
             let mut row = TranscriptRow::new(
                 format!("stopped-{id}-{seq}"),
@@ -3335,34 +3417,60 @@ native_subject:None,
             }),
             ..EventMetadata::history()
         };
-        let mut first = metadata(NativeOperationCorrelation::new(None));
-        let mut second = metadata(NativeOperationCorrelation::new(None));
-        let mut m = fold([
-            started(tool("open", "Task")),
-            content("open", "partial output"),
-        ]);
-        m.apply_scoped_event(3, &Event::ThinkingStarted, &first);
-        m.apply_scoped_event(4, &Event::ThinkingStarted, &second);
-        first.make_historical();
-        m.apply_scoped_event(5, &stopped("prompt_failed"), &first);
-        assert_eq!(
-            m.active_operation,
-            second
-                .operation
-                .map(|operation| operation.correlation.operation_id)
-        );
-        second.make_historical();
-        m.apply_scoped_event(6, &stopped("prompt_failed"), &second);
-        assert_eq!(m.active_operation, None);
-        assert_eq!(
-            m.rows().len(),
-            1,
-            "local terminals must not synthesize tool endings or output notices"
-        );
-        let partial = row(&m, "start-open");
-        assert_eq!(partial.kind, TranscriptRowKind::ToolStart);
-        assert!(matches!(partial.output.as_slice(),
-            [ToolOutputBlock::Text { text }] if text == "partial output"));
+        let first = metadata(NativeOperationCorrelation::new(None));
+        let second = metadata(NativeOperationCorrelation::new(None));
+        let written = Some(AcpPromptObservation::Written {
+            window_id: AcpPromptWindowId::new(),
+        });
+        let notification = EventMetadata {
+            prompt_observation: written,
+            ..EventMetadata::history()
+        };
+        let history = EventMetadata::history();
+        let mut live = TranscriptModel::new();
+        let mut prefix = TranscriptModel::new();
+        for (seq, (event, metadata)) in (1..).zip([
+            (Event::ThinkingStarted, &first),
+            (started(tool("first", "Task")), &first),
+            (content("first", "first partial output"), &first),
+            (Event::ThinkingStarted, &second),
+            (started(tool("second", "Task")), &notification),
+            (content("second", "second partial output"), &notification),
+            (started(tool("unqualified", "Task")), &history),
+        ]) {
+            live.apply_scoped_event(seq, &event, metadata);
+            prefix.observe_prior(seq, &event, metadata);
+        }
+        let first_terminal = first.historical();
+        let mut second_terminal = second.historical();
+        second_terminal.prompt_observation = written;
+
+        let mut page = TranscriptModel::from_prefix(prefix.prefix_state());
+        page.hold_no_prior_rows();
+        for m in [&mut live, &mut page] {
+            m.apply_scoped_event(8, &stopped("prompt_failed"), &first_terminal);
+            assert_eq!(
+                m.active_operation,
+                second
+                    .operation
+                    .map(|operation| operation.correlation.operation_id)
+            );
+            assert_eq!(count(m, TranscriptRowKind::ToolStopped), 1);
+            assert_eq!(row(m, "stopped-first-8").text, "first partial output");
+
+            m.apply_scoped_event(9, &stopped("user_stopped"), &second_terminal);
+            m.apply_scoped_event(10, &stopped("user_stopped"), &second_terminal);
+            assert_eq!(m.active_operation, None);
+            assert_eq!(count(m, TranscriptRowKind::ToolStopped), 2);
+            assert_eq!(row(m, "stopped-second-9").text, "second partial output");
+            assert_eq!(count(m, TranscriptRowKind::Notice), 0);
+        }
+
+        prefix.observe_prior(8, &stopped("prompt_failed"), &first_terminal);
+        let mut resumed = TranscriptModel::from_prefix(prefix.prefix_state());
+        assert!(resumed
+            .apply_scoped_event(9, &stopped("prompt_failed"), &first_terminal)
+            .is_empty());
     }
 
     #[test]

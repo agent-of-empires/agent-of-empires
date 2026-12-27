@@ -1997,6 +1997,13 @@ impl EventSender {
         self.metadata.output_uncertainty = evidence.uncertain_output.then_some(evidence.window_id);
     }
 
+    /// Retain the written window for visual tool settlement without claiming a Native result.
+    pub(super) fn set_native_stop_window(&mut self, window_id: AcpPromptWindowId) {
+        self.metadata
+            .prompt_observation
+            .get_or_insert(AcpPromptObservation::Written { window_id });
+    }
+
     pub fn historical(&self) -> Self {
         self.with_metadata(self.metadata.clone().historical())
     }

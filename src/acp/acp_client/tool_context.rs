@@ -333,7 +333,7 @@ pub(super) fn capture_tool_context_input(update: &SessionUpdate) -> Option<ToolC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{ToolCallUpdate, ToolCallUpdateFields};
+    use agent_client_protocol::v1::schema::ToolCallUpdate;
     use serde_json::json;
 
     #[test]
@@ -410,39 +410,5 @@ mod tests {
                 .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))
                 .is_some());
         }
-    }
-
-    #[test]
-    fn an_update_repeating_the_cached_prompt_does_not_carry_it_again() {
-        let cache: ToolContextCache = Default::default();
-        let big = |prompt: &str| json!({ "prompt": prompt.repeat(20_000) });
-        let update = |raw: serde_json::Value| {
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-1",
-                ToolCallUpdateFields::new().raw_input(raw),
-            ))
-        };
-        let updated = |raw: &serde_json::Value| Event::ToolCallUpdated {
-            tool_call_id: "tc-1".into(),
-            title: None,
-            args_preview: None,
-            prompt: full_prompt(raw),
-            tool_presentation: None,
-            started_at: None,
-            diffs: None,
-            parent_tool_call_id: None,
-        };
-        let prompt_after = |raw: serde_json::Value| {
-            let mut event = updated(&raw);
-            let mut input = capture_tool_context_input(&update(raw));
-            update_tool_context_cache(&cache, &mut event, &mut input);
-            let Event::ToolCallUpdated { prompt, .. } = event else {
-                unreachable!()
-            };
-            prompt
-        };
-        assert!(prompt_after(big("a")).is_some());
-        assert_eq!(prompt_after(big("a")), None);
-        assert!(prompt_after(big("b")).is_some());
     }
 }

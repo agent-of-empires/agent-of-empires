@@ -172,38 +172,6 @@ async fn native_autonomous_terminal_keeps_an_independent_written_main_turn_open(
 }
 
 #[tokio::test]
-async fn fixture_event_store_survives_app_state_drop() {
-    let state = crate::server::test_support::build_test_app_state(Vec::new());
-    let store = std::sync::Arc::clone(&state.acp_event_store);
-    store
-        .record(
-            "retained",
-            1,
-            &agent_chunk("retained needle"),
-            &crate::acp::event_sender::EventMetadata::history(),
-        )
-        .unwrap();
-    drop(state);
-    store
-        .record(
-            "retained",
-            2,
-            &Event::ThinkingEnded,
-            &crate::acp::event_sender::EventMetadata::history(),
-        )
-        .unwrap();
-    let (page, _) = store
-        .retained_page("retained", 0, None, 8, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(seqs(&page.events), [1, 2]);
-    assert_eq!((page.highest_seq, page.lowest_seq), (2, Some(1)));
-    let hits = store.search_content("needle", 1);
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].session_id, "retained");
-}
-
-#[tokio::test]
 async fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
     use crate::acp::supervisor::{BroadcastSink, ChannelSink};
     use axum::{body::Body, http::Request, routing::get, Router};

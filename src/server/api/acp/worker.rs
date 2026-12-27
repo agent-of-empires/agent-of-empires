@@ -2414,7 +2414,7 @@ async fn switch_acp_agent_inner(
 
 /// The adapter's always-present model entry, which the CLI resolves to the
 /// running provider's own default.
-const PROVIDER_DEFAULT_MODEL: &str = "default";
+const PROVIDER_DEFAULT_MODEL: &str = crate::session::Instance::ACP_PROVIDER_DEFAULT_MODEL;
 
 /// Pin the provider default explicitly so a loaded transcript cannot restore
 /// a model id that belongs to the previous provider.
@@ -2444,7 +2444,7 @@ async fn persist_provider_switch(
             anyhow::ensure!(
                 row.lifecycle_generation == expected.lifecycle_generation
                     && row.title == expected.title
-                    && row.agent_provider == expected.agent_provider
+                    && row.agent_model == expected.agent_model
                     && source.matches(row)
                     && row.acp_establishment == expected.acp_establishment
                     && row.is_structured()
@@ -2453,9 +2453,7 @@ async fn persist_provider_switch(
                 crate::session::LifecycleReservationError::Superseded
             );
             row.ensure_startable()?;
-            row.agent_provider = Some(provider.clone());
-            row.agent_model = Some(PROVIDER_DEFAULT_MODEL.to_owned());
-            prepared = Some(row.arm_acp_establishment(store.storage(), None)?);
+            prepared = Some(row.arm_acp_provider_switch(store.storage(), &provider)?);
             Ok(())
         })?;
         let attempt = prepared
@@ -2471,9 +2469,8 @@ async fn persist_provider_switch(
 ///
 /// Unlike an agent switch the pick is persisted before the respawn, because
 /// both the sandbox container reconcile and the spawn request read it from the
-/// row. A failed spawn therefore leaves the pick in place, which is what lets
-/// the user see the error and switch back rather than silently landing on the
-/// old provider.
+/// row. Restore the source only while the durable attempt proves no
+/// establishment RPC could have been sent.
 pub async fn switch_acp_provider(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2589,7 +2586,10 @@ async fn switch_acp_provider_inner(
         Ok(control) => control,
         Err(_) => return super::prompt::control_state_unavailable(),
     };
-    if control.turn_active || control.has_active_background_agent() {
+    if control.turn_active
+        || control.native_autonomous_active
+        || control.has_active_background_agent()
+    {
         return super::super::api_error(
             StatusCode::CONFLICT,
             "turn_active",
@@ -2770,53 +2770,7 @@ async fn switch_acp_provider_inner(
 mod tests {
     use super::*;
     use crate::acp::agent_policy::AgentPolicy;
-    use crate::acp::state::RateLimitInfo;
     use crate::session::SessionStore as _;
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn restart_and_switch_accept_a_workspace_launch_repo_agent() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|config| {
-            config
-                .session
-                .custom_agents
-                .insert("my-pi".into(), "pi".into());
-        })
-        .unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let checkout = workspace.path().join("repo");
-        std::fs::create_dir_all(checkout.join(".agent-of-empires")).unwrap();
-        std::fs::write(
-            checkout.join(".agent-of-empires/config.toml"),
-            "[session.agent_detect_as]\nmy-pi = \"pi\"\n",
-        )
-        .unwrap();
-        let mut row = crate::session::Instance::new("ws", workspace.path().to_str().unwrap());
-        row.source_profile = "default".into();
-        row.workspace_info = Some(crate::session::WorkspaceInfo {
-            branch: "feat".into(),
-            workspace_dir: row.project_path.clone(),
-            repos: vec![crate::session::WorkspaceRepo {
-                name: "repo".into(),
-                source_path: checkout.to_string_lossy().into_owned(),
-                branch: "feat".into(),
-                worktree_path: checkout.to_string_lossy().into_owned(),
-                main_repo_path: checkout.to_string_lossy().into_owned(),
-                managed_by_aoe: true,
-                branch_preexisting: false,
-                base_branch: None,
-                base_branch_override: None,
-                diff_base_generation: 0,
-            }],
-            created_at: crate::time::Timestamp::now(),
-            cleanup_on_delete: true,
-        });
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-
-        assert!(validate_restart_agent(&state, &row, "my-pi").await.is_ok());
-        assert!(check_switch_target(&state, &row, "my-pi").await.is_ok());
-    }
-
     async fn durable_stop_state(row: crate::session::Instance) -> Arc<AppState> {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row]);
@@ -4322,44 +4276,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_concurrent_restart_request_returns_conflict() {
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let id = "restart-in-flight".to_string();
-        let first = state
-            .acp_supervisor
-            .try_begin_restart_with_reason(&id)
-            .await
-            .expect("the first restart claims the session");
-
-        let response = restart_acp(
-            State(Arc::clone(&state)),
-            Path(id.clone()),
-            Ok(Json(SpawnAcpRequest {
-                recovery: None,
-                agent: None,
-                model: None,
-                additional_dirs: Vec::new(),
-                provider_env: Vec::new(),
-            })),
-        )
-        .await
-        .into_response();
-
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert!(String::from_utf8_lossy(&body).starts_with("restart_in_progress:"));
-
-        drop(first);
-        assert!(state
-            .acp_supervisor
-            .try_begin_restart_with_reason(&id)
-            .await
-            .is_ok());
-    }
-
-    #[tokio::test]
     #[serial_test::serial]
     async fn restart_returns_purge_conflict_at_claim_and_replacement_admission() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -4798,117 +4714,6 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!pending.cancellation().is_cancelled());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_cancels_a_pre_admission_spawn_before_the_launcher() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut instance = crate::session::Instance::new("pre-admission", "/tmp/aoe-pre-admission");
-        instance.view = crate::session::View::Structured;
-        instance.source_profile = "default".into();
-        let id = instance.id.clone();
-        crate::server::test_support::seed_instances_on_disk_for_test(
-            "default",
-            vec![instance.clone()],
-        );
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let launcher: crate::acp::supervisor::Launcher = {
-            let calls = Arc::clone(&calls);
-            Arc::new(move |_config, _session_id| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(std::future::pending())
-            })
-        };
-        let state = crate::server::test_support::build_test_app_state_with_launcher(
-            vec![instance],
-            launcher,
-        );
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let delivering = state.session_service.prompt_submission(&id).await;
-        let mut claims = state.session_service.watch_submission_claims();
-        let spawning = {
-            let state = Arc::clone(&state);
-            let id = id.clone();
-            tokio::spawn(async move {
-                spawn_acp(
-                    State(state),
-                    Path(id),
-                    Ok(Json(SpawnAcpRequest {
-                        recovery: None,
-                        agent: None,
-                        model: None,
-                        additional_dirs: Vec::new(),
-                        provider_env: Vec::new(),
-                    })),
-                )
-                .await
-                .into_response()
-            })
-        };
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), claims.recv())
-                .await
-                .expect("spawn reaches the submission barrier")
-                .expect("submission claimant remains alive"),
-            id
-        );
-
-        let stopping = {
-            let state = Arc::clone(&state);
-            let id = id.clone();
-            tokio::spawn(async move {
-                shutdown_acp(
-                    State(state),
-                    Path(id),
-                    axum::extract::Query(Default::default()),
-                )
-                .await
-                .into_response()
-            })
-        };
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), claims.recv())
-                .await
-                .expect("shutdown reaches the submission barrier")
-                .expect("shutdown claimant remains alive"),
-            id
-        );
-        let spawn_response = tokio::time::timeout(std::time::Duration::from_secs(1), spawning)
-            .await
-            .expect("stop fence cancels the pre-admission spawn without the guard dropping")
-            .expect("spawn task panicked");
-        assert_eq!(spawn_response.status(), StatusCode::CONFLICT);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        state
-            .instances
-            .write()
-            .await
-            .retain(|instance| instance.id != id);
-        crate::session::Storage::open_unwatched("default")
-            .unwrap()
-            .update(|rows, _| {
-                rows.retain(|instance| instance.id != id);
-                Ok(())
-            })
-            .unwrap();
-        drop(delivering);
-
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), stopping)
-                .await
-                .expect("shutdown completes after the submission releases")
-                .expect("shutdown task panicked")
-                .status(),
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(
-            state.acp_supervisor.worker_state(&id).await,
-            crate::daemon::AcpWorkerState::Absent
-        );
     }
 
     #[tokio::test]
@@ -5864,6 +5669,101 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_switch_recovery_requires_an_exact_durable_unissued_attempt() {
+        use crate::acp::establishment::AcpEstablishment;
+        use crate::server::test_support as support;
+
+        for (bound, dispatched) in [(false, false), (true, false), (true, true)] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let profile = "default";
+            let mut row = crate::session::Instance::new("claude", "/tmp/aoe-provider-recovery");
+            row.source_profile = profile.into();
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            row.agent_provider = Some("bedrock".into());
+            row.agent_model = Some("claude-fable-5-1".into());
+            row.acp_effort = Some("high".into());
+            row.acp_session_id = Some("acp-retained".into());
+            row.acp_establishment = Some(AcpEstablishment::Applied {
+                attempt_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
+            });
+            let id = row.id.clone();
+            let state = durable_stop_state(row).await;
+            let source = find_instance(&state, &id).await.unwrap();
+            let live_request = state.acp_supervisor.begin_switch_request(&id).unwrap();
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                    .await
+                    .unwrap();
+            let (store, exclusion) = launch_store_for(&state, &source, exclusion).await.unwrap();
+            let (exclusion, attempt) =
+                persist_provider_switch(store.clone(), &source, "vertex", exclusion)
+                    .await
+                    .unwrap();
+            if bound {
+                let store = store.clone();
+                let id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let storage = store.storage();
+                    let _lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+                    let producer = uuid::Uuid::new_v4();
+                    let mut bound_attempt = None;
+                    store
+                        .commit_unissued_selection(&mut |rows, _| {
+                            let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                            bound_attempt =
+                                Some(row.bind_acp_producer(storage, &attempt, producer)?);
+                            Ok(())
+                        })
+                        .unwrap();
+                    if dispatched {
+                        bound_attempt.unwrap().persist_dispatch(storage).unwrap();
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            drop(exclusion);
+
+            crate::server::acp_reconciler::recover_unissued_provider_switches(&state).await;
+            let disk = support::load_instances_from_disk_for_test(profile);
+            assert_eq!(disk[0].agent_provider.as_deref(), Some("vertex"));
+            drop(live_request);
+            if dispatched {
+                // Dispatch updates disk directly. Recovery must reject the stale memory witness.
+                crate::server::acp_reconciler::recover_unissued_provider_switches(&state).await;
+                let saved = support::load_instances_from_disk_for_test(profile);
+                assert_eq!(saved[0].acp_establishment, disk[0].acp_establishment);
+            }
+            drop(store);
+            drop(state);
+            let restarted = support::build_test_app_state(disk);
+            support::refresh_canonical_metadata_for_test(&restarted).await;
+            crate::server::acp_reconciler::recover_unissued_provider_switches(&restarted).await;
+
+            let saved = support::load_instances_from_disk_for_test(profile);
+            let live = find_instance(&restarted, &id).await.unwrap();
+            for recovered in [&saved[0], &live] {
+                assert_eq!(recovered.acp_session_id, source.acp_session_id);
+                assert_eq!(recovered.acp_effort, source.acp_effort);
+                if dispatched {
+                    assert_eq!(recovered.agent_provider.as_deref(), Some("vertex"));
+                    assert_eq!(
+                        recovered.agent_model.as_deref(),
+                        Some(PROVIDER_DEFAULT_MODEL)
+                    );
+                    assert!(recovered.require_resolved_acp_selection().is_err());
+                } else {
+                    assert_eq!(recovered.agent_provider, source.agent_provider);
+                    assert_eq!(recovered.agent_model, source.agent_model);
+                    assert_eq!(recovered.acp_establishment, source.acp_establishment);
+                }
+            }
+        }
+    }
+
     /// A status poll that read `sessions.json` before the switch committed must
     /// not land after it: the spawn request is built from the memory row, so
     /// the stale reload would respawn on the old routing and model.
@@ -5915,6 +5815,66 @@ mod tests {
         let request = spawn_request_for(&instance, "claude".to_string(), None);
         assert_eq!(request.provider.as_deref(), Some("vertex"));
         assert_eq!(request.model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_provider_switch_refuses_a_negotiated_autonomous_turn() {
+        use crate::server::{managed::with_managed, test_support};
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = test_support::managed_control_session(
+                    scope,
+                    "provider-autonomous",
+                    "claude",
+                    None,
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                let run = uuid::Uuid::new_v4();
+                live.native
+                    .send(
+                        serde_json::json!({"jsonrpc":"2.0","method":"_omp/autonomous_turn/start",
+                    "params":{"version":1,"sessionId":live.sid,"runId":run,"source":"irc"}}),
+                    )
+                    .await;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let event = live
+                            .client
+                            .next_event()
+                            .await
+                            .expect("Native stream is open");
+                        if matches!(event, Event::ThinkingStarted) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("autonomous start reaches the journal");
+                let control = state.session_service.fold_control_state(&id).await.unwrap();
+                assert!(!control.turn_active && control.native_autonomous_active);
+
+                let response = switch_acp_provider(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Ok(Json(SwitchProviderRequest {
+                        provider: "vertex".into(),
+                    })),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "turn_active");
+                assert!(state.acp_supervisor.is_running(&id).await);
+            })
+        })
+        .await;
     }
 
     /// The switch tears the worker down, so a busy worker, or one whose last
@@ -6023,95 +5983,6 @@ mod tests {
                 );
             }
             state.acp_supervisor.test_settle_stopping(&lease);
-        }
-    }
-
-    #[test]
-    fn acp_agent_entries_follow_policy_and_wire_shape() {
-        let registry = crate::acp::AgentRegistry::with_defaults();
-        let names = |p: &AgentPolicy| -> Vec<String> {
-            acp_agent_entries(&registry, p)
-                .into_iter()
-                .map(|e| e.name)
-                .collect()
-        };
-
-        let all = names(&AgentPolicy::for_test(false, &[]));
-        assert_eq!(all.len(), registry.agents.len());
-        assert!(all.windows(2).all(|w| w[0] <= w[1]), "sorted: {all:?}");
-        // A listed name missing from the registry does not invent an entry.
-        assert_eq!(
-            names(&AgentPolicy::for_test(
-                true,
-                &["opencode", "claude", "not-a-real-agent"]
-            )),
-            vec!["claude".to_string(), "opencode".to_string()]
-        );
-        assert!(names(&AgentPolicy::for_test(true, &[])).is_empty());
-
-        let entries = acp_agent_entries(
-            &registry,
-            &AgentPolicy::for_test(true, &["claude", "gemini"]),
-        );
-        let claude = serde_json::to_value(&entries[0]).unwrap();
-        assert_eq!(claude["command"], "claude-agent-acp");
-        assert!(!entries[0].description.is_empty());
-        // Lifecycle is omitted while active.
-        assert!(claude.get("lifecycle").is_none(), "{claude}");
-        let gemini = serde_json::to_value(&entries[1]).unwrap();
-        assert_eq!(gemini["lifecycle"]["state"], "deprecated");
-        assert_eq!(gemini["lifecycle"]["replacement"], "antigravity");
-    }
-
-    #[test]
-    fn rate_limit_resume_marker_follows_the_durable_park() {
-        use crate::acp::event_store::RateLimitPark;
-        let ts = |raw| Timestamp::parse_rfc3339(raw).unwrap();
-        let fallback = ts("2099-01-01T00:00:00Z");
-        let resets_at = ts("2099-02-03T04:05:06Z");
-        let info = |resets_at| RateLimitInfo {
-            status: "limited".to_string(),
-            resets_at,
-            kind: "rate_limit".to_string(),
-        };
-        let park = |info, cap_reached| RateLimitPark {
-            account: None,
-            seq: 1,
-            info,
-            recorded_at_ms: 0,
-            observed_at_ms: 0,
-            inherited_window: None,
-            legacy_unqualified: false,
-            cap_reached,
-            last_resume_attempt_ms: None,
-            scheduled_wake_failures: 0,
-            last_scheduled_wake_failure_ms: None,
-        };
-        let cases = [
-            ("no park", None, None),
-            (
-                "reported reset",
-                Some(park(Some(info(Some(resets_at))), false)),
-                Some(resets_at),
-            ),
-            (
-                "reset unknown",
-                Some(park(Some(info(None)), false)),
-                Some(fallback),
-            ),
-            ("limit row pruned", Some(park(None, false)), Some(fallback)),
-            (
-                "cap park",
-                Some(park(Some(info(Some(resets_at))), true)),
-                Some(fallback),
-            ),
-        ];
-        for (label, park, expected) in cases {
-            assert_eq!(
-                rate_limit_resume_marker_resets_at(park.as_ref(), fallback),
-                expected,
-                "{label}"
-            );
         }
     }
 

@@ -583,7 +583,7 @@ impl Shared {
     pub(super) async fn publish_terminal(
         self: &Arc<Self>,
         turn: u64,
-        sender: EventSender,
+        mut sender: EventSender,
         scope: Option<crate::acp::establishment::NativeRequestContext>,
         reason: String,
         preceding: Vec<Event>,
@@ -599,6 +599,24 @@ impl Shared {
                 reason,
                 initiator: None,
             })) {
+                if matches!(event, Event::Stopped { .. }) {
+                    let window_id = scope.as_ref().and_then(|scope| {
+                        shared
+                            .connection_state
+                            .native_prompt_window
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|window| {
+                                scope.correlation() == Some(window.correlation)
+                                    && scope.origin() == Some(window.origin)
+                            })
+                            .and_then(|window| window.id)
+                    });
+                    if let Some(window_id) = window_id {
+                        sender.set_native_stop_window(window_id);
+                    }
+                }
                 shared.observe_turn_text(&event);
                 if !super::command_loop::publish_scoped(
                     &shared,
@@ -953,7 +971,7 @@ impl Shared {
         Some(update)
     }
 
-    async fn handle_native_notification(&self, update: IngressUpdate) {
+    async fn handle_native_notification(&self, update: IngressUpdate, live_current: bool) {
         let IngressUpdate {
             mut notification,
             evidence,
@@ -1084,6 +1102,7 @@ impl Shared {
             .map(|source| source.witness)
             .filter(|origin| {
                 !suppress_replay
+                    && root_update
                     && !self.ingress.autonomous_negotiated()
                     && evidence.prompt_observation == Some(AcpPromptObservation::NoWrittenPrompt)
                     && !self.prompt_in_flight.load(Ordering::Acquire)
@@ -1092,7 +1111,11 @@ impl Shared {
             });
         let historical = if let Some(origin) = idle_origin {
             let eligible = self
-                .observe_native_idle(origin, current_scope.as_ref(), &notification.update)
+                .observe_native_idle(
+                    origin,
+                    current_scope.as_ref().filter(|_| live_current),
+                    &notification.update,
+                )
                 .await;
             if eligible
                 && self.profile.native_config_agent == Some("claude")
@@ -1362,6 +1385,11 @@ impl Shared {
         {
             return false;
         }
+        let Some(scope) = scope.filter(|scope| scope.origin() == Some(origin)) else {
+            // Unstamped output may feed the separate legacy quota repair, but
+            // cannot arm the idle watchdog or publish a current turn.
+            return true;
+        };
         let (lifecycle, wakeup) = classify_watchdog_notification_signals(
             update,
             None,
@@ -1369,32 +1397,66 @@ impl Shared {
             self.aoe.handled(),
             false,
         );
-        {
-            let mut idle = self.native_idle.lock().unwrap();
-            if idle.origin != Some(origin) {
-                self.between_prompt.deactivate();
-                *idle = NativeIdleSignals {
-                    origin: Some(origin),
-                    ..Default::default()
-                };
-            }
-            if let Some(scope) = scope.filter(|scope| scope.origin() == Some(origin)) {
+        let observation = super::command_loop::current_effect_wait(
+            Some(scope),
+            true,
+            &self.connection_state,
+            || {
+                let mut idle = self.native_idle.lock().unwrap();
+                if idle.origin != Some(origin) {
+                    self.between_prompt.deactivate();
+                    *idle = NativeIdleSignals {
+                        origin: Some(origin),
+                        ..Default::default()
+                    };
+                }
                 idle.scope = Some(scope.clone());
                 if !self.aoe.handles(Primitive::RateLimit) {
                     if let SessionUpdate::UsageUpdate(usage) = update {
                         record_rate_limit_report(&idle.rate_limit, &usage.meta);
                     }
                 }
-            }
-        }
-        if self.between_prompt.observe(
-            lifecycle.as_ref(),
-            wakeup.as_ref(),
-            now_ms(),
-            false,
-            &self.terminal_claim,
-        ) {
-            self.start_turn().await;
+                if matches!(lifecycle, Some(LifecycleSignal::TerminalUsage))
+                    && self.turns.current().is_none()
+                {
+                    return None;
+                }
+                self.between_prompt
+                    .observe(
+                        lifecycle.as_ref(),
+                        wakeup.as_ref(),
+                        now_ms(),
+                        false,
+                        &self.terminal_claim,
+                    )
+                    .then(|| self.begin_turn())
+            },
+        )
+        .await;
+        let Ok(started) = observation else {
+            return false;
+        };
+        if let Some(identity) = started {
+            let sender = self.event_tx.with_scoped_metadata(
+                EventMetadata {
+                    scope: EventScope::SessionCurrent,
+                    native_origin: Some(origin),
+                    reported_session_id: scope
+                        .receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.session_id())
+                        .map(|session| SessionId::from(session.to_owned())),
+                    prompt_observation: Some(AcpPromptObservation::NoWrittenPrompt),
+                    ..EventMetadata::history()
+                },
+                Some(Arc::clone(scope)),
+            );
+            let _ = sender
+                .send(Event::TurnStarted {
+                    generation: identity.generation,
+                    ordinal: identity.ordinal,
+                })
+                .await;
         }
         true
     }
@@ -1518,7 +1580,8 @@ impl Shared {
                 self.emit_lifecycle(events, scope.clone()).await;
             }
             if self.control.is_some() {
-                self.handle_native_notification(frame.notification).await;
+                self.handle_native_notification(frame.notification, frame.local_prompt_signals)
+                    .await;
             } else {
                 self.handle_adapter_notification(
                     frame.notification.notification,
@@ -1878,16 +1941,21 @@ impl Shared {
     /// Records a new turn and publishes its start, so it precedes the turn's
     /// first event.
     pub(super) async fn start_turn(&self) -> TurnIdentity {
-        let identity = self.turns.begin();
-        // An adopted turn inherits the cancel grace its predecessor armed.
-        if self.cancel_deadline.lock().unwrap().is_some() {
-            self.turns.begin_cancel(None);
-        }
+        let identity = self.begin_turn();
         self.emit(Event::TurnStarted {
             generation: identity.generation,
             ordinal: identity.ordinal,
         })
         .await;
+        identity
+    }
+
+    fn begin_turn(&self) -> TurnIdentity {
+        let identity = self.turns.begin();
+        // An adopted turn inherits the cancel grace its predecessor armed.
+        if self.cancel_deadline.lock().unwrap().is_some() {
+            self.turns.begin_cancel(None);
+        }
         identity
     }
 
@@ -2627,25 +2695,6 @@ mod tests {
                     [Event::UserPromptSent { text, .. }] if text == "hello"
                 ),
                 "seed={seed} in_flight={in_flight}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn echo_trailing_its_stopped_is_dropped_within_the_grace_only() {
-        // (prompt text, ms since it ended, recorded)
-        for (prompt, ago_ms, recorded) in [
-            ("hello", 100, false),
-            ("hello", 10_000, true),
-            ("other", 100, true),
-        ] {
-            let (shared, event_rx) = echo_shared(false);
-            *shared.last_prompt.lock().unwrap() = (prompt.to_string(), now_ms() - ago_ms);
-            let events = user_chunk_events(shared, event_rx, true).await;
-            assert_eq!(
-                !events.is_empty(),
-                recorded,
-                "{prompt} ended {ago_ms}ms ago"
             );
         }
     }

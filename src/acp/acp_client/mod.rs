@@ -2009,20 +2009,32 @@ impl AcpClient {
             .map(|pending| pending.id)
     }
 
-    pub fn take_cancelled_initial_prompt(&self, id: uuid::Uuid, seq: u64) -> bool {
-        let mut slot = self.connection_state.initial_prompt.lock().unwrap();
-        if slot.as_ref().is_some_and(|pending| {
+    /// `None` leaves the cancellation right untouched if the prompt slot is busy.
+    pub(crate) fn try_take_cancelled_initial_prompt(
+        &self,
+        id: uuid::Uuid,
+        seq: u64,
+    ) -> Option<bool> {
+        let mut slot = match self.connection_state.initial_prompt.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(err)) => panic!("{err}"),
+        };
+        let matches = slot.as_ref().is_some_and(|pending| {
             pending.id == id
                 && pending.seq == Some(seq)
                 && pending.correlation.is_none()
                 && !pending.issued
                 && pending.cancellation.is_cancelled()
-        }) {
+        });
+        if matches {
             slot.take();
-            true
-        } else {
-            false
         }
+        Some(matches)
+    }
+
+    pub(crate) fn wait_for_initial_prompt_slot(&self) {
+        drop(self.connection_state.initial_prompt.lock().unwrap());
     }
 
     pub(crate) fn take_initial_prompt_for_restart(&self) -> Option<PromptInput> {

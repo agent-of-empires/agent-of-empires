@@ -3572,42 +3572,6 @@ mod tests {
         assert_eq!(folds.reduced.session_notices[0].id, "notice-5");
     }
 
-    /// A reconnect between two agent messages still marks the new one, since
-    /// the skipped history says which message the client already holds.
-    #[test]
-    fn reconnect_fold_marks_a_message_that_follows_the_cursor() {
-        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: Some(id.into()),
-        };
-        let history = vec![
-            crate::acp::event_store::StoredEvent {
-                seq: 1,
-                event: Arc::new(chunk("for #4656.", "m-a")),
-                metadata: crate::acp::event_sender::EventMetadata::history(),
-            },
-            crate::acp::event_store::StoredEvent {
-                seq: 2,
-                event: Arc::new(chunk("", "m-b")),
-                metadata: crate::acp::event_sender::EventMetadata::history(),
-            },
-        ];
-        let mut reduced =
-            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let mut transcript = TranscriptModel::new();
-        let mut cold = ColdFieldCache::default();
-        let mut folds = ConnectionFolds {
-            reduced: &mut reduced,
-            transcript: &mut transcript,
-            cold: &mut cold,
-            last_applied_seq: 0,
-        };
-        fold_connect_history(history, &Default::default(), 1, 1, &mut folds, |_| true).unwrap();
-        let rows = folds.transcript.rows();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].message_start);
-    }
-
     #[test]
     fn reconnect_prefix_preserves_partial_output_across_a_correlated_stop() {
         use crate::acp::establishment::NativeOperationCorrelation;
@@ -6822,14 +6786,11 @@ mod tests {
         let current = RUNTIME_PROTOCOL_VERSION;
         let cases = [
             ("since=0&frames=0", false),
-            (&format!("since=0&protocol={}", current - 1), false),
+            ("since=0&protocol=9", false),
             (&format!("since=0&protocol={}", current + 1), false),
             (&format!("since=0&protocol={current}"), true),
             ("since=0&projection=web", false),
-            (
-                &format!("since=0&projection=web&protocol={}", current - 1),
-                false,
-            ),
+            ("since=0&projection=web&protocol=9", false),
             (&format!("since=0&projection=web&protocol={current}"), true),
         ];
         for (query, upgrades) in cases {

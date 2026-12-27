@@ -1209,34 +1209,6 @@ async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
     assert_eq!(body["highest_seq"], 3);
 }
 
-/// With no worker, a matching token passes the gate and the supervisor answers
-/// it as a stale target; an unconditional cancel is a 404. A body that is not
-/// JSON is a 400.
-#[tokio::test]
-async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
-    let _app_dir = crate::session::test_support::isolate_app_dir();
-    let id = "sess-cancel-body".to_string();
-    let state = state_with_live_turn(&id).await;
-    for (body, expected) in [
-        (axum::body::Bytes::new(), StatusCode::NOT_FOUND),
-        (axum::body::Bytes::from_static(b"{}"), StatusCode::NOT_FOUND),
-        (if_turn_seq(2), StatusCode::CONFLICT),
-    ] {
-        let response = acp_cancel(State(state.clone()), Path(id.clone()), body)
-            .await
-            .into_response();
-        assert_eq!(response.status(), expected);
-    }
-    let response = acp_cancel(
-        State(state.clone()),
-        Path(id),
-        axum::body::Bytes::from_static(b"not json"),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
 /// A named cancel whose runner write fails is a retryable 503, never the 409
 /// that says the turn is gone: the turn is still live.
 #[tokio::test]
@@ -1302,67 +1274,6 @@ async fn a_misspelled_turn_condition_is_refused_and_leaves_the_turn_live() {
             .turn_seq,
         Some(2)
     );
-}
-
-/// #3859: both turn-starting handlers claim the submission guard before they
-/// wake the session (`last_accessed_at` is what the wake stamps).
-#[tokio::test]
-#[serial_test::serial]
-async fn prompt_handlers_claim_the_submission_guard_before_they_wake() {
-    for diff_comments in [false, true] {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let id = "sess-3859".to_string();
-        let state = structured_state(&id, false).await;
-        assert!(state.instances.read().await[0].last_accessed_at.is_none());
-
-        let held = state
-            .session_service
-            .prompt_submission_for_session(&id)
-            .await
-            .expect("seeded session must admit a submission");
-        let mut claims = state.session_service.watch_submission_claims();
-
-        let handler = tokio::spawn({
-            let state = Arc::clone(&state);
-            let id = id.clone();
-            async move {
-                if diff_comments {
-                    acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
-                        .await
-                        .into_response()
-                } else {
-                    acp_prompt(
-                        State(state),
-                        Path(id),
-                        axum::http::HeaderMap::new(),
-                        prompt_req("think about this"),
-                    )
-                    .await
-                    .into_response()
-                }
-            }
-        });
-
-        let claimed = tokio::time::timeout(Duration::from_secs(10), claims.recv())
-            .await
-            .expect("handler must reach its submission claim")
-            .expect("the tap outlives the handler");
-        assert_eq!(claimed, id);
-        assert!(
-            state.instances.read().await[0].last_accessed_at.is_none(),
-            "diff_comments={diff_comments}: claim must precede the wake"
-        );
-
-        drop(held);
-        tokio::time::timeout(Duration::from_secs(30), handler)
-            .await
-            .expect("the handler must finish once the guard drops")
-            .expect("handler task must not panic");
-        assert!(
-            state.instances.read().await[0].last_accessed_at.is_some(),
-            "diff_comments={diff_comments}: the handler must wake under the guard"
-        );
-    }
 }
 
 /// #4081 review: `no_revive` must refuse a prompt to a fully stopped worker
@@ -2186,33 +2097,6 @@ async fn a_manual_prompt_cannot_overtake_a_continuation_install() {
         })
     })
     .await;
-}
-
-#[test]
-fn prompt_persist_tiers() {
-    // The recency-only tier does not clear a peer's archive by itself.
-    // Neither tier clears a peer's archive, but both are direct engagement and
-    // clear Ignore.
-    let mut disk = crate::session::Instance::new("s", "/tmp/x");
-    disk.view = crate::session::View::Structured;
-    disk.last_accessed_at =
-        Some(crate::time::Timestamp::now() - crate::time::Duration::seconds(60));
-    disk.archived_at = Some(crate::time::Timestamp::now() - crate::time::Duration::seconds(30));
-    disk.ignored_at = Some(crate::time::Timestamp::now());
-    crate::server::session_service::apply_prompt_persist_to_disk(&mut disk, false);
-    assert!(disk.archived_at.is_some());
-    assert!(disk.ignored_at.is_none());
-    assert!(disk.last_accessed_at > disk.archived_at);
-
-    // A wake persist lifts a sunk row.
-    let mut disk = crate::session::Instance::new("s", "/tmp/x");
-    disk.view = crate::session::View::Structured;
-    disk.snoozed_until = Some(crate::time::Timestamp::now() + crate::time::Duration::minutes(10));
-    disk.ignored_at = Some(crate::time::Timestamp::now());
-    crate::server::session_service::apply_prompt_persist_to_disk(&mut disk, true);
-    assert!(disk.snoozed_until.is_none());
-    assert!(disk.ignored_at.is_none());
-    assert!(disk.last_accessed_at.is_some());
 }
 
 /// Send now on a queued plugin message keeps the sender the server stored, and the
@@ -3498,10 +3382,19 @@ async fn native_loss_after_publication_consumes_pending_but_preserves_named_queu
                     .unwrap()
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::CONFLICT, "{text}");
+                assert_eq!(
+                    response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                    "acp_connection_unavailable",
+                );
                 let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
                     .unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "acp_connection_unavailable");
+                assert_eq!(
+                    body["message"],
+                    "The connection to the agent is unavailable. Your message was not sent. Send it again when the agent is ready.",
+                );
                 assert_eq!(body["disposition"], "unavailable");
                 assert_eq!(body["unavailability"]["cause"], "stdout_eof");
                 assert!(
@@ -3545,6 +3438,68 @@ async fn native_loss_after_publication_consumes_pending_but_preserves_named_queu
                         .as_deref(),
                     Some(live.sid.as_str())
                 );
+            }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn builtin_new_commands_establish_and_select_a_new_native_conversation() {
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            for agent in ["opencode", "omp", "kimi"] {
+                let project = scope.tempdir();
+                let mut new_count = 0;
+                let (config, peer) = scope.native_peer(
+                    project.path().into(),
+                    agent,
+                    agent,
+                    move |request| {
+                        let id = request.get("id")?;
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({
+                                "protocolVersion": 1, "agentCapabilities": {}
+                            }),
+                            "session/new" => {
+                                new_count += 1;
+                                serde_json::json!({"sessionId": format!("conversation-{new_count}")})
+                            }
+                            "session/prompt" => {
+                                serde_json::json!({"stopReason": "end_turn"})
+                            }
+                            method => panic!("unexpected Native request: {method}"),
+                        };
+                        Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                    },
+                );
+                let managed = scope.spawn(config, format!("slash-new-{agent}")).await.unwrap();
+                managed.ready().await;
+                let state = scope.state.clone();
+                let response = acp_prompt(
+                    State(state.clone()),
+                    Path(managed.id.clone()),
+                    axum::http::HeaderMap::new(),
+                    prompt_req("/new"),
+                )
+                .await
+                .into_response();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::ACCEPTED,
+                    "{agent}: {}",
+                    body_text(response).await
+                );
+                assert_eq!(peer.requests(), ["initialize", "session/new", "session/new"]);
+                let row = crate::session::Storage::new_unwatched("test")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == managed.id)
+                    .unwrap();
+                assert_eq!(row.acp_session_id.as_deref(), Some("conversation-2"), "{agent}");
+                managed.stop_and_forget().await;
             }
         })
     })

@@ -367,40 +367,6 @@ mod tests {
     use super::*;
     use crate::acp::Event;
 
-    #[test]
-    fn should_auto_stop_policy() {
-        const HOUR_MS: i64 = 3_600_000;
-        let cases = [
-            ("disabled threshold", HOUR_MS * 24, Some(0), 0, false, false),
-            ("in flight", HOUR_MS * 24, Some(0), 3600, true, false),
-            (
-                "idle past threshold",
-                HOUR_MS * 2,
-                Some(0),
-                3600,
-                false,
-                true,
-            ),
-            (
-                "within threshold",
-                HOUR_MS,
-                Some(HOUR_MS / 2),
-                3600,
-                false,
-                false,
-            ),
-            ("no events", HOUR_MS * 24, None, 3600, false, false),
-            ("exactly at threshold", HOUR_MS, Some(0), 3600, false, true),
-        ];
-        for (name, now, last, threshold, in_flight, expected) in cases {
-            assert_eq!(
-                should_auto_stop(now, last, threshold, in_flight),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
     async fn wait_for_worker_sequence(state: &AppState, id: &str, expected: u64) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

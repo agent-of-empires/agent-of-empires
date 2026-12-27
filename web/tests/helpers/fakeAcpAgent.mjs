@@ -555,6 +555,17 @@ async function handleRequest(msg) {
         return;
       }
       const sessionId = params?.sessionId ?? makeSessionId();
+      if (method === "session/load" && script.refuseFirstLoad === true) {
+        // Keep the marker across Native replacements in this isolated test home.
+        const marker = `${process.env.FAKE_ACP_SCRIPT}.load-refused`;
+        if (!existsSync(marker)) {
+          writeFileSync(marker, "");
+          fakeDebug(`session/load refused sessionId=${sessionId}`);
+          sendError(id, -32001, "adapter refused to open the saved conversation");
+          return;
+        }
+        fakeDebug(`session/load accepted sessionId=${sessionId}`);
+      }
       // FAKE_ACP_COMMANDS: emit available_commands_update after session/new.
       const commandsJson = process.env.FAKE_ACP_COMMANDS;
       if (commandsJson) {

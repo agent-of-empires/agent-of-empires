@@ -81,7 +81,7 @@ pub struct TurnCondition {
 /// `turn_seq` and `highest_seq` let the client see what it missed.
 pub(crate) async fn stale_target_response(state: &AppState, id: &str) -> Response {
     let Ok(fold) = state.session_service.fold_control_state(id).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return prompt::control_state_unavailable();
     };
     (
         StatusCode::CONFLICT,
@@ -106,7 +106,7 @@ pub(crate) async fn resolve_turn(
         .session_service
         .fold_control_state(id)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        .map_err(|_| prompt::control_state_unavailable())?;
     match (fold.turn_seq, fold.turn_identity) {
         (Some(live), Some(identity)) if live == seq => Ok(identity),
         _ => Err(stale_target_response(state, id).await),
@@ -148,7 +148,25 @@ fn worker_not_ready_response(body: impl Into<String>) -> Response {
         .into_response()
 }
 
-/// Plain-text status mapping for a `SupervisorError`. The dashboard matches
+fn connection_unavailable_response(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+    message: &str,
+) -> Response {
+    let code = crate::daemon::ApiErrorCode::AcpConnectionUnavailable;
+    (
+        code.status(),
+        code.header(),
+        Json(serde_json::json!({
+            "error": code.as_str(),
+            "message": message,
+            "disposition": "unavailable",
+            "unavailability": unavailability,
+        })),
+    )
+        .into_response()
+}
+
+/// Status mapping for a `SupervisorError`. The dashboard also matches legacy
 /// body prefixes (`worker_not_ready`, `rate_limited`, `spawn_cancelled`).
 pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
     if matches!(
@@ -197,8 +215,8 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         SupervisorError::Establishment(_) | SupervisorError::Acp(AcpError::Establishment(_)) => {
             (StatusCode::CONFLICT, err.to_string())
         }
-        SupervisorError::ControlStateUnavailable
-        | SupervisorError::CapacityFull { .. }
+        SupervisorError::ControlStateUnavailable => return prompt::control_state_unavailable(),
+        SupervisorError::CapacityFull { .. }
         | SupervisorError::TeardownPending(_)
         | SupervisorError::PurgeInProgress(_)
         | SupervisorError::EventStoreUnavailable(_)
@@ -212,13 +230,10 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"));
         }
         SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(crate::acp::dispatch::PromptDispatch::Unavailable {
-                    unavailability: *unavailability,
-                }),
-            )
-                .into_response();
+            return connection_unavailable_response(
+                *unavailability,
+                "The connection to the agent is unavailable. Try again when the agent is ready.",
+            );
         }
         SupervisorError::Acp(AcpError::RateLimited(_)) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -611,21 +626,6 @@ mod tests {
         .await;
     }
 
-    #[test]
-    fn spawn_request_for_carries_the_workspace_layout() {
-        let instance = crate::server::test_support::workspace_instance(
-            "ws-spawn-request",
-            std::path::Path::new("/tmp/aoe-ws-spawn-request"),
-        );
-        let req = spawn_request_for(&instance, "claude".into(), None);
-        crate::server::test_support::assert_carries_workspace(
-            req.workspace_info.as_ref(),
-            &instance,
-            "spawn_request_for",
-        );
-        assert_eq!(req.cwd, PathBuf::from(&instance.project_path));
-    }
-
     #[tokio::test]
     async fn agent_exited_maps_to_the_retryable_status_not_a_fault() {
         let cases = [
@@ -672,35 +672,6 @@ mod tests {
         .into_body();
         let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
         assert!(String::from_utf8_lossy(&bytes).starts_with("worker_not_ready"));
-    }
-
-    #[tokio::test]
-    async fn missing_session_does_not_create_instance_lock() {
-        for which in ["spawn", "enable", "disable"] {
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            let (state_arg, id) = (State(state.clone()), Path("missing".to_string()));
-            let response = match which {
-                "spawn" => spawn_acp(
-                    state_arg,
-                    id,
-                    Ok(Json(worker::SpawnAcpRequest {
-                        recovery: None,
-                        agent: None,
-                        model: None,
-                        additional_dirs: Vec::new(),
-                        provider_env: Vec::new(),
-                    })),
-                )
-                .await
-                .into_response(),
-                "enable" => acp_enable(state_arg, id).await.into_response(),
-                _ => acp_disable(state_arg, id, Default::default())
-                    .await
-                    .into_response(),
-            };
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{which}");
-            assert!(state.instance_locks.read().await.is_empty(), "{which}");
-        }
     }
 
     /// #4116: a peer can archive or purge the stored row after the handler's memory check; the
@@ -1193,106 +1164,6 @@ mod tests {
                 })
             })
             .await;
-        }
-    }
-
-    /// #5671: Retry on an Error row shows `Starting`, and a failed launch puts the row back.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_retry_shows_starting_then_returns_to_error() {
-        use crate::session::Status::{Error, Starting};
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        for endpoint in ["spawn", "restart"] {
-            let id = format!("sess-5671-{endpoint}");
-            let state = errored_retry_state(project.path(), &id).await;
-            let mut changes = state.status_tx.subscribe();
-            let response = if endpoint == "spawn" {
-                spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
-                    .await
-                    .into_response()
-            } else {
-                restart_acp(State(state.clone()), Path(id.clone()), retry_request())
-                    .await
-                    .into_response()
-            };
-            assert!(
-                !response.status().is_success(),
-                "{endpoint}: {}",
-                response.status()
-            );
-            assert_eq!(
-                next_change(&mut changes).await,
-                (Error, Starting),
-                "{endpoint}"
-            );
-            assert_eq!(
-                next_change(&mut changes).await,
-                (Starting, Error),
-                "{endpoint}"
-            );
-            assert_eq!(state.instances.read().await[0].status, Error, "{endpoint}");
-            assert_eq!(rolled_back(&state, &id), Some(true), "{endpoint}");
-        }
-    }
-
-    /// #5921: restart takes its capacity slot before it shows `Starting`. With the only slot held
-    /// by another session it is refused with no status change; its own worker in that slot is
-    /// stopped first, so it restarts.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_restart_is_admitted_at_capacity_before_it_shows_starting() {
-        use crate::acp::supervisor::ResumeKind;
-        use crate::process::worker_registry::ResumeAuthority;
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        for held_by_another in [true, false] {
-            let id = format!("sess-5921-capacity-{held_by_another}");
-            let launcher = crate::server::test_support::succeeding_launcher();
-            let state = errored_retry_state_with(project.path(), &id, launcher, None).await;
-            let _other = if held_by_another {
-                Some(
-                    state
-                        .acp_supervisor
-                        .reserve_spawn("other", ResumeKind::SpawnFirst, ResumeAuthority::Explicit)
-                        .await
-                        .expect("the other session takes the only slot"),
-                )
-            } else {
-                state.acp_supervisor.test_insert_worker(&id).await;
-                None
-            };
-            let mut changes = state.status_tx.subscribe();
-            let response = restart_acp(State(state.clone()), Path(id.clone()), retry_request())
-                .await
-                .into_response();
-            if held_by_another {
-                let status = response.status();
-                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                assert!(
-                    String::from_utf8_lossy(&body).contains("capacity"),
-                    "{status}: {}",
-                    String::from_utf8_lossy(&body)
-                );
-                // Every status change is sent before the handler returns.
-                assert!(matches!(
-                    changes.try_recv(),
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                ));
-                assert_eq!(
-                    state.instances.read().await[0].status,
-                    crate::session::Status::Error
-                );
-                assert_eq!(rolled_back(&state, &id), None);
-            } else {
-                assert!(response.status().is_success(), "{}", response.status());
-                assert_ne!(
-                    state.acp_supervisor.worker_state(&id).await,
-                    crate::daemon::AcpWorkerState::Absent
-                );
-            }
         }
     }
 

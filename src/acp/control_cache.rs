@@ -1222,7 +1222,7 @@ mod tests {
             EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecovery,
             EstablishmentRecoveryAction,
         };
-        use crate::session::{Instance, ResumeIntent, SessionStore, Storage, View};
+        use crate::session::{Instance, ResumeIntent, Storage, View};
 
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();

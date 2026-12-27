@@ -322,16 +322,55 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                         "the diagnostic releases worker custody before its physical wait");
                     assert!(supervisor.test_drain_lifecycle_available(),
                         "the diagnostic releases lifecycle custody before its physical wait");
-                    assert!(tokio::time::timeout(Duration::from_millis(100), async {
+                    let streaming_id = "independent-stdio-publication";
+                    let streaming = supervisor.test_install_stdio(streaming_id).await;
+                    let (events, inbound) = mpsc::channel(1);
+                    let drain = supervisor.test_empty_drain(streaming_id.into(), streaming, inbound);
+                    let events = crate::acp::event_sender::EventSender::from(events);
+                    events
+                        .send(Event::ThinkingStarted).await.unwrap();
+                    let independent = tokio::time::timeout(Duration::from_secs(5), async {
                         loop {
                             let frame = frames.recv().await.unwrap();
-                            if frame.session_id == client.id && matches!(frame.event.as_ref(),
-                                Event::PromptRuntimeError { message, .. } if message == "retain this completed outcome exactly once")
-                            {
-                                break;
+                            if frame.session_id == streaming_id {
+                                break frame;
                             }
                         }
-                    }).await.is_err(), "physical exclusion delays this captured diagnostic");
+                    }).await.expect("another session's SDK event must reach live delivery while the original flock is held");
+                    assert!(matches!(independent.event.as_ref(), Event::ThinkingStarted));
+                    assert!(matches!(
+                        store.replay_from(streaming_id, 0).unwrap().as_slice(),
+                        [entry] if entry.seq == independent.seq
+                            && matches!(entry.event.as_ref(), Event::ThinkingStarted)
+                    ));
+                    drain.abort();
+                    let _ = drain.await;
+                    drop(events);
+                    supervisor.test_remove_worker(streaming_id).await;
+                    let flushes = supervisor.test_flushes();
+                    let mut probe = tokio::spawn({
+                        let supervisor = supervisor.clone();
+                        let id = client.id.clone();
+                        async move { supervisor.flush_session_events(&id).await }
+                    });
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while supervisor.test_flushes() == flushes {
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.expect("the control probe reaches the plain writer barrier");
+                    tokio::select! {
+                        result = &mut probe => panic!("a session control probe passed the deferred diagnostic: {result:?}"),
+                        diagnostic = tokio::time::timeout(Duration::from_millis(100), async {
+                            loop {
+                                let frame = frames.recv().await.unwrap();
+                                if frame.session_id == client.id && matches!(frame.event.as_ref(),
+                                    Event::PromptRuntimeError { message, .. } if message == "retain this completed outcome exactly once")
+                                {
+                                    break;
+                                }
+                            }
+                        }) => assert!(diagnostic.is_err(), "physical exclusion delays this captured diagnostic"),
+                    }
                     assert!(!store.replay_from(&client.id, prefix).unwrap().iter().any(|stored|
                         matches!(stored.event.as_ref(), Event::PromptRuntimeError { .. } | Event::Stopped { .. })),
                         "neither the original outcome nor its terminal fold crosses the held flock");
@@ -342,6 +381,9 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                         }).unwrap();
                     }
                     drop(native);
+                    tokio::time::timeout(Duration::from_secs(5), probe)
+                        .await.expect("the control probe follows the captured completion")
+                        .unwrap().unwrap();
                     let terminal_reason = if profile_writer { "prompt_failed" } else { "prompt_rejected" };
                     let terminal = tokio::time::timeout(Duration::from_secs(10), async {
                         loop {
@@ -355,6 +397,7 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                     let errors: Vec<_> = suffix.iter().filter(|stored| matches!(stored.event.as_ref(),
                         Event::PromptRuntimeError { message, .. } if message == "retain this completed outcome exactly once")).collect();
                     assert_eq!(errors.len(), 1, "Original is neither dropped nor duplicated");
+                    assert!(errors[0].seq < terminal.seq, "the terminal cannot overtake the original outcome");
                     assert_eq!(errors[0].metadata.scope,
                         if supersede || profile_writer { EventScope::HistoryOnly } else { EventScope::OperationCurrent });
                     assert_eq!(terminal.scope,
@@ -460,14 +503,14 @@ async fn an_absent_worker_without_retained_custody_cannot_publish() {
                 let prefix = store.highest_seq(&id).unwrap();
                 let mut frames = live.state.acp_events_tx.subscribe();
 
-                let mut data = AcpEventData::from_history(Event::AcpSessionAssigned {
+                let data = AcpEventData::from_history(Event::AcpSessionAssigned {
                     acp_session_id: "uncaptured-native-sid".into(),
                     connection_ready: false,
                     native_subject: None,
                 });
                 assert!(
                     supervisor
-                        .test_publication_superseded(&id, &lease, &mut data)
+                        .test_publication_superseded(&id, &lease, data)
                         .await
                 );
                 supervisor.flush_events();
@@ -541,8 +584,8 @@ async fn superseded_worker_errors_never_allocate_persist_or_fold() {
                     native_subject: None,
                 };
                 for event in [error(), Event::Stopped { reason: "prompt_failed".into(), initiator: None }] {
-                    let mut data = AcpEventData::from_history(event);
-                    assert!(supervisor.test_publication_superseded(&id,&old,&mut data).await);
+                    let data = AcpEventData::from_history(event);
+                    assert!(supervisor.test_publication_superseded(&id, &old, data).await);
                 }
                 let (closed, inbound) = mpsc::channel(1);
                 drop(closed);

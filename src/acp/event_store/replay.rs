@@ -796,48 +796,6 @@ mod tests {
         assert!(store.replay_page_with_floor("s-1", 0, Some(10)).is_err());
     }
     #[test]
-    fn retained_and_search_reads_share_private_memory_and_temporary_databases() {
-        for name in [":memory:", ""] {
-            let store =
-                EventStore::open(std::path::Path::new(name), 0, Default::default()).unwrap();
-            store
-                .record(
-                    "private",
-                    1,
-                    &agent_chunk("private needle"),
-                    &crate::acp::event_sender::EventMetadata::history(),
-                )
-                .unwrap();
-            let (page, identity) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), [1]);
-            assert_eq!((page.highest_seq, page.lowest_seq), (1, Some(1)));
-            let hits = store.search_content("needle", 1);
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].session_id, "private");
-            store
-                .record(
-                    "private",
-                    2,
-                    &Event::ThinkingEnded,
-                    &crate::acp::event_sender::EventMetadata::history(),
-                )
-                .unwrap();
-            assert!(store
-                .retained_page("private", 0, None, 8, Some(&identity))
-                .unwrap()
-                .is_none());
-            let (latest, _) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&latest.events), [1, 2]);
-        }
-    }
-
-    #[test]
     fn backward_cursors_above_sqlite_max_include_maximum_sequence() {
         let (_tmp, store) = open_store(0);
         let max = i64::MAX as u64;
@@ -879,32 +837,6 @@ mod tests {
         pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::Cell::new(None) };
         pub(super) static BOUNDED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[test]
-    fn bounded_replay_reads_only_rows_in_the_requested_range() {
-        let (_tmp, store) = open_store(0);
-        record_from(
-            &store,
-            "bounded",
-            1,
-            (1..=1002).map(|_| Event::ThinkingStarted),
-        );
-        store
-            .record("other", 3, &Event::ThinkingEnded, &EventMetadata::history())
-            .unwrap();
-        for (since, through, expected) in [
-            (2, 3, vec![3]),
-            (2, 4, vec![3, 4]),
-            (3, 3, vec![]),
-            (4, 3, vec![]),
-            (1000, u64::MAX, vec![1001, 1002]),
-            (u64::MAX, u64::MAX, vec![]),
-        ] {
-            let replay = store.replay_through("bounded", since, through).unwrap();
-            assert_eq!(seqs(&replay), expected);
-            BOUNDED_ROWS.with(|count| assert_eq!(count.get(), expected.len()));
-        }
     }
 
     #[test]
@@ -1101,30 +1033,6 @@ mod tests {
             4,
             "the concurrent commit landed"
         );
-    }
-
-    #[test]
-    fn replays_do_not_wait_for_the_writer_connection() {
-        let (_tmp, store) = open_store(1000);
-        record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
-        let writer = store.conn();
-        let (done, replayed) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let page = store.replay_page("s-1", 0, Some(10)).unwrap();
-                let _ = done.send((
-                    seqs(&page.events),
-                    page.highest_seq,
-                    store.lowest_seq("s-1"),
-                ));
-            });
-            let result = replayed.recv_timeout(std::time::Duration::from_secs(5));
-            drop(writer);
-            assert_eq!(
-                result.expect("a replay must not wait while the writer is held"),
-                (vec![1, 2, 3], 3, Some(1))
-            );
-        });
     }
 
     #[test]

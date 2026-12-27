@@ -324,7 +324,7 @@ function AcpChrome({
     incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
-      !nativeReady && !state.sessionAssigned && state.startupError && state.startupCause?.kind === "container_missing"
+      !nativeReady && state.startupError && state.startupCause?.kind === "container_missing"
         ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
         : null,
     readOnly: !!view.serverReadOnly,
@@ -908,7 +908,7 @@ function ComposerDock({
           currentProvider={acpProvider}
           waitingFor={startingAgent}
           blockedReason={blockedReason}
-          sendReason={reason && (!reason.blocking || reason.showBlockedLine) ? reason.text : null}
+          sendReason={reason && !reason.blocking ? reason.text : null}
           serverDown={serverDown}
           connecting={connecting}
           availableModes={state.availableModes}

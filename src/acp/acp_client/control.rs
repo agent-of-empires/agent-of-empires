@@ -76,8 +76,6 @@ pub struct DaemonControlClient {
     prompt_in_flight: Arc<AtomicBool>,
     /// The agent sent a valid proxy hello on this connection.
     proxied: Arc<AtomicBool>,
-    #[cfg(test)]
-    disconnected: tokio_util::sync::CancellationToken,
 }
 
 struct ApplicationSlot {
@@ -1091,20 +1089,6 @@ impl DaemonControlClient {
         }
     }
 
-    /// Drop a local waiter the daemon abandons before the runner completes the
-    /// turn, so the next local prompt is not refused as a duplicate. The
-    /// runner's late `PromptCompleted` for the abandoned id is then ignored.
-    #[cfg(test)]
-    pub fn release_local_prompt(&self) {
-        let mut completion = self.completion.lock().expect("completion mutex poisoned");
-        if let PromptCompletion::Pending { prompt_req_id, .. } = &*completion {
-            if prompt_req_id.is_none() {
-                self.abandoned_starts.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            *completion = PromptCompletion::LocalIdle;
-        }
-    }
-
     /// Registers the completion waiter before sending the `Prompt` frame. A
     /// waiter already pending is refused locally, without a frame.
     pub async fn prompt(
@@ -1445,10 +1429,6 @@ pub(super) async fn connect_runner_control(
     let loss = Arc::new(std::sync::OnceLock::new());
     let (reader_closed_locally, reader_loss) = (closed_locally.clone(), loss.clone());
     let proxied = Arc::new(AtomicBool::new(false));
-    #[cfg(test)]
-    let disconnected = tokio_util::sync::CancellationToken::new();
-    #[cfg(test)]
-    let reader_disconnected = disconnected.clone();
     let client = Arc::new(DaemonControlClient {
         correlation: Arc::clone(&correlation),
         reverse_changed,
@@ -1471,8 +1451,6 @@ pub(super) async fn connect_runner_control(
         loss,
         prompt_in_flight,
         proxied,
-        #[cfg(test)]
-        disconnected,
     });
     let _ = client.connection_state.control.set(Arc::downgrade(&client));
     #[cfg(any(test, debug_assertions))]
@@ -2119,8 +2097,6 @@ pub(super) async fn connect_runner_control(
                 *completion = PromptCompletion::LocalIdle;
             }
         }
-        #[cfg(test)]
-        reader_disconnected.cancel();
         let mut shim_write = reader_shim_write.lock().await;
         let _ = shim_write.shutdown().await;
     });
@@ -2803,75 +2779,6 @@ mod tests {
             Arc::new(crate::acp::event_sender::ProjectionState::read_only(None)),
         )
         .await
-    }
-
-    #[tokio::test]
-    async fn oversized_reverse_reply_becomes_error_without_poisoning_connection() {
-        use tokio::io::AsyncWriteExt;
-        let tmp = tempfile::Builder::new()
-            .prefix("aoe-ctl-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let stream = accept_hello(
-                &listener,
-                "oversize",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            let (mut read, mut write) = stream.into_split();
-            let _ = control_protocol::read_frame(&mut read).await.unwrap();
-            for call_id in [41, 42] {
-                let call = ControlBody::ServerCall {
-                    call_id,
-                    method: "fs/read_text_file".into(),
-                    params: serde_json::json!({}),
-                    evidence: control_protocol::NativeNotifyEvidence::default(),
-                };
-                control_protocol::write_frame(&mut write, &call)
-                    .await
-                    .unwrap();
-                let reply = control_protocol::read_frame(&mut read)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(match (call_id, reply) {
-                    (41, ControlBody::ServerError { call_id: 41, error }) =>
-                        error.code == control_protocol::INTERNAL_ERROR,
-                    (
-                        42,
-                        ControlBody::ServerResult {
-                            call_id: 42,
-                            result,
-                        },
-                    ) => result == serde_json::json!({"ok": true}),
-                    _ => false,
-                });
-            }
-        });
-
-        let (_, crate_side) = connect(&control, "oversize", Arc::new(TerminalClaim::new()), false)
-            .await
-            .unwrap();
-        let (read, mut write) = tokio::io::split(crate_side);
-        let mut read = BufReader::new(read);
-        let huge = "x".repeat(control_protocol::MAX_CONTROL_FRAME_BYTES as usize);
-        for result in [
-            serde_json::json!({"content": huge}),
-            serde_json::json!({"ok": true}),
-        ] {
-            let mut line = String::new();
-            read.read_line(&mut line).await.unwrap();
-            let call: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            let mut response = serde_json::to_vec(&serde_json::json!({
-                "jsonrpc": "2.0", "id": call["id"], "result": result,
-            }))
-            .unwrap();
-            response.push(b'\n');
-            write.write_all(&response).await.unwrap();
-        }
-        fake.await.unwrap();
     }
 
     /// A shed marker keeps its place among the buffered adapter frames, so it

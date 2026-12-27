@@ -330,11 +330,10 @@ fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
 
 /// Include queued worker events before deciding whether attachment is safe.
 async fn turn_in_flight(state: &Arc<AppState>, id: &str) -> Result<bool, AttachError> {
-    let supervisor = Arc::clone(&state.acp_supervisor);
-    let id = id.to_owned();
-    let control = tokio::task::spawn_blocking(move || supervisor.has_in_flight_turn(&id))
+    let control = state
+        .acp_supervisor
+        .has_in_flight_turn(id)
         .await
-        .map_err(|error| AttachError::Rejected(error.into()))?
         .map_err(AttachError::Rejected)?;
     match control {
         crate::acp::event_store::ControlKnowledge::Known(in_flight) => Ok(in_flight),

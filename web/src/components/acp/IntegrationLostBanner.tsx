@@ -10,11 +10,11 @@ function integrationLostLine(reason: IntegrationLostReason): string {
     case "lease_overflow":
       return "The plugin left too many requests open.";
     case "proxy_exited":
-      return "The plugin stopped running.";
+      return "The plugin connection closed.";
   }
 }
 
-/** The Agent's plugin integration failed mid-session. The session itself keeps running. */
+/** Reports plugin loss separately from the current Agent connection status. */
 export function IntegrationLostBanner({ reason }: { reason: IntegrationLostReason }) {
   return (
     <section
@@ -25,7 +25,7 @@ export function IntegrationLostBanner({ reason }: { reason: IntegrationLostReaso
       <div role="alert">
         <h2 className="text-sm font-semibold">Agent plugin disconnected</h2>
         <p data-testid="integration-lost-line" className="mt-1 text-meta text-text-secondary">
-          {integrationLostLine(reason)} Messages you send stay queued.
+          {integrationLostLine(reason)} Messages accepted by the Daemon stay queued.
         </p>
       </div>
     </section>

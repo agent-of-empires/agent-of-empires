@@ -1214,7 +1214,18 @@ async fn release_real_prompt_and_keep_the_next_owner(release_before_start: bool)
                 let (scope, window) = real_pending_scope(&control, &old).await;
                 (scope, Some(window))
             };
-            control.release_local_prompt();
+            {
+                let mut completion = control.completion.lock().unwrap();
+                let PromptCompletion::Pending { prompt_req_id, .. } = &*completion else {
+                    panic!("fixture must have a pending prompt to abandon");
+                };
+                if prompt_req_id.is_none() {
+                    control
+                        .abandoned_starts
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                *completion = PromptCompletion::LocalIdle;
+            }
             assert!(matches!(
                 *control.completion.lock().unwrap(),
                 PromptCompletion::LocalIdle

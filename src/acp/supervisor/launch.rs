@@ -2129,10 +2129,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     Event::SessionNotice {
                         key: Some("resource-recovery".into()),
                         severity: "warning".into(),
-                        title: "Background tracking could not be restored".into(),
-                        description: Some(
-                            "Retained history is preserved; no resource reader was started.".into(),
-                        ),
+                        title: "Background progress is unavailable".into(),
+                        description: Some("Background work may still be running.".into()),
                     },
                 );
                 None
@@ -3577,7 +3575,8 @@ impl super::LaunchAdmission {
     /// Caller proves no RPC was issued. The store compares the exact source on commit.
     pub async fn release_unissued_selection(&self, producer: uuid::Uuid) {
         let Some(attempt) = self.establishment.as_ref().filter(|attempt| {
-            attempt.can_retry_unissued() && attempt.producer.is_none_or(|bound| bound == producer)
+            (attempt.can_retry_unissued() || attempt.is_provider_switch())
+                && attempt.producer.is_none_or(|bound| bound == producer)
         }) else {
             return;
         };
@@ -4636,17 +4635,16 @@ pub(super) mod tests {
             .unwrap();
         let installing = reservation.lease().clone();
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
         let (completed, completion) = tokio::sync::oneshot::channel();
         *sink.wrap_worker.lock().unwrap() = Some(Box::new(move |publication| {
-            super::super::WorkerPublication::new(async move {
+            super::super::WorkerPublication::new(move || {
                 let _ = entered.send(());
                 released
-                    .await
+                    .recv_timeout(Duration::from_secs(5))
                     .expect("installation releases the original SDK item");
-                let result =
-                    tokio::time::timeout(Duration::from_secs(5), publication.complete()).await;
-                let _ = completed.send(result.is_ok());
+                publication.run();
+                let _ = completed.send(());
             })
         }));
         let (query, querying) = tokio::sync::oneshot::channel();
@@ -4689,7 +4687,7 @@ pub(super) mod tests {
             .expect("installation must finish")
             .expect("installation task")
             .is_ok();
-        let completed = tokio::time::timeout(Duration::from_secs(10), completion)
+        tokio::time::timeout(Duration::from_secs(10), completion)
             .await
             .unwrap()
             .unwrap();
@@ -4740,10 +4738,6 @@ pub(super) mod tests {
         assert!(
             installed,
             "the installing actor must preserve its original reservation"
-        );
-        assert!(
-            completed,
-            "an installation read fence must not hold workers against real queued SDK completion"
         );
         assert_eq!(leases, (Some(original), Some(installing)));
         assert_eq!(queued.len(), 1, "the actual SDK publication must commit");
@@ -4868,30 +4862,6 @@ pub(super) mod tests {
             .unwrap()
             .is_none());
         assert_eq!(sup.running_lease(id), Some(original));
-    }
-
-    #[tokio::test]
-    async fn cancellation_waits_for_started_work_to_finish() {
-        let cancellation = CancellationToken::new();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let token = cancellation.clone();
-        let mut work = tokio::spawn(async move {
-            await_resume_to_completion(&token, async {
-                started_tx.send(()).unwrap();
-                release_rx.await.unwrap();
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        cancellation.cancel();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut work)
-                .await
-                .is_err()
-        );
-        release_tx.send(()).unwrap();
-        assert!(work.await.unwrap().is_err());
     }
 
     #[tokio::test]

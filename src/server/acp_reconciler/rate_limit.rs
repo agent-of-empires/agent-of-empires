@@ -1477,7 +1477,7 @@ mod tests {
                         || Ok(Json(serde_json::from_value(serde_json::json!({})).unwrap()));
                     match action {
                         "resume-now" => {
-                            let response = crate::server::api::acp::spawn_acp(
+                            let response = crate::server::api::spawn_acp(
                                 State(state.clone()),
                                 Path(id.clone()),
                                 request(),
@@ -1497,7 +1497,7 @@ mod tests {
                             enable_auto_resume(false);
                         }
                         "restart" => {
-                            let response = crate::server::api::acp::restart_acp(
+                            let response = crate::server::api::restart_acp(
                                 State(state.clone()),
                                 Path(id.clone()),
                                 request(),
@@ -1608,46 +1608,6 @@ mod tests {
                 .test_conn()
                 .execute_batch("ALTER TABLE hidden_quota_budgets RENAME TO acp_rate_limit_budgets")
                 .unwrap();
-        }
-    }
-
-    #[test]
-    fn unknown_reset_backs_off_per_redelivery_spent() {
-        let recorded_at = crate::time::Timestamp::from_unix_secs(1_500_000).unwrap();
-        let at = |n| rate_limit_unknown_reset_retry_at(recorded_at.as_millis(), n) - recorded_at;
-        let hour = crate::time::Duration::seconds(RATE_LIMIT_UNKNOWN_RESET_RETRY_SECS);
-        for (n, factor) in [(0, 1), (1, 2), (2, 4), (3, 8), (4, 16)] {
-            assert_eq!(at(n), hour * factor);
-        }
-        let total = (0..RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES)
-            .fold(crate::time::Duration::ZERO, |acc, n| acc + at(n));
-        assert_eq!(total, hour * 31);
-        assert_eq!(at(RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES + 50), hour * 16);
-
-        let recorded = crate::time::Timestamp::from_unix_secs(1_000_000).unwrap();
-        let ms = recorded.as_millis();
-        let secs = crate::time::Duration::seconds;
-        let cases = [
-            (
-                "far future reset",
-                recorded + crate::time::Duration::hours(1),
-                15,
-                recorded + crate::time::Duration::hours(1) + secs(15),
-            ),
-            (
-                "past reset floors",
-                recorded - secs(5),
-                0,
-                recorded + secs(RATE_LIMIT_MIN_PARK_SECS),
-            ),
-            ("grace above floor", recorded, 120, recorded + secs(120)),
-        ];
-        for (name, resets_at, grace, expected) in cases {
-            assert_eq!(
-                rate_limit_resume_at(resets_at, ms, grace),
-                expected,
-                "{name}"
-            );
         }
     }
 

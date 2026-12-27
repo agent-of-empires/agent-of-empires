@@ -1068,7 +1068,7 @@ impl RunnerShared {
                         | "available_commands_update"
                 )
             );
-        let needs_session = matches!(
+        let mut needs_session = matches!(
             update_kind,
             Some(
                 "usage_update"
@@ -1079,7 +1079,8 @@ impl RunnerShared {
                     | "available_commands_update"
                     | "session_info_update"
             )
-        ) || update.is_some_and(crate::acp::acp_client::native_compaction_cue)
+        ) || update
+            .is_some_and(crate::acp::acp_client::native_compaction_cue)
             || notification
                 .as_ref()
                 .is_some_and(|(method, _)| method == crate::acp::state::AUTH_STATUS_UPDATE_METHOD)
@@ -1104,29 +1105,47 @@ impl RunnerShared {
                 "session/request_permission" | "elicitation/create"
             )
         });
-        let source = if needs_session || resource_start {
+        let idle_content = matches!(
+            update_kind,
+            Some("agent_message_chunk" | "agent_thought_chunk" | "plan")
+        );
+        let source = if needs_session || resource_start || idle_content {
             let native = self.native_channel.lock().expect("native channel lock");
+            // Ordinary Written-prompt text stays on the history fast path.
+            // Legacy autonomous work needs a stamp captured at frame ingress,
+            // not a current receipt retrofitted by the daemon after replay.
+            if idle_content
+                && native.postimage.is_some()
+                && !native.autonomous_negotiated
+                && !native.calls.values().any(|call| {
+                    call.window.is_some() && call.write == NativeWriteProgress::Complete
+                })
+            {
+                needs_session = true;
+            }
             native
                 .receipt
                 .as_ref()
                 .filter(|receipt| {
-                    receipt.session_id().is_some_and(|sid| {
-                        decision_request || reported_session.is_none_or(|reported| reported == sid)
-                    }) || (request.is_some()
-                        && receipt.session_id().is_none()
-                        && native.calls.values().any(|call| {
-                            call.write == NativeWriteProgress::Complete
-                                && matches!(&call.target, NativeReplyTarget::Handshake(_))
-                                && call
-                                    .receipt
-                                    .as_ref()
-                                    .is_some_and(|original| Arc::ptr_eq(original, receipt))
-                                && call.scope.origin(Some(receipt))
-                                    == crate::acp::state::NativeEventOrigin::owned_attempt(
-                                        &receipt.attempt,
-                                        Some(receipt.owner),
-                                    )
-                        }))
+                    (needs_session || resource_start)
+                        && (receipt.session_id().is_some_and(|sid| {
+                            decision_request
+                                || reported_session.is_none_or(|reported| reported == sid)
+                        }) || (request.is_some()
+                            && receipt.session_id().is_none()
+                            && native.calls.values().any(|call| {
+                                call.write == NativeWriteProgress::Complete
+                                    && matches!(&call.target, NativeReplyTarget::Handshake(_))
+                                    && call
+                                        .receipt
+                                        .as_ref()
+                                        .is_some_and(|original| Arc::ptr_eq(original, receipt))
+                                    && call.scope.origin(Some(receipt))
+                                        == crate::acp::state::NativeEventOrigin::owned_attempt(
+                                            &receipt.attempt,
+                                            Some(receipt.owner),
+                                        )
+                            })))
                 })
                 .zip(native.history_fence.as_ref())
                 .map(|(receipt, fence)| {
@@ -1224,8 +1243,8 @@ impl RunnerShared {
                         .ok()?;
                         Some((physical, registry, stamps))
                     };
-                    // Framing precedes queue admission. Only sparse state and compaction
-                    // lifecycle observations enter this blocking capability check.
+                    // Framing precedes queue admission. Written prompt content does
+                    // not enter this blocking check just to prove idle activity.
                     match tokio::runtime::Handle::try_current()
                         .map(|handle| handle.runtime_flavor())
                     {
@@ -4082,8 +4101,10 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn original_decision_wire_rechecks_source_after_stdin_wait() {
+    async fn decision_wire_rechecks_source_after_stdin_wait() {
         use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::event_sender::{EventSender, ProjectionState};
+        use crate::acp::event_store::{EventStore, ReplayCommit};
         use std::sync::mpsc;
 
         for (method, case) in ["session/request_permission", "elicitation/create"]
@@ -4092,7 +4113,10 @@ mod tests {
                 [
                     "live",
                     "registry-busy",
+                    "extra-pane-closed",
                     "owner-revoked",
+                    "applied-extra-pane-closed",
+                    "applied-owner-revoked",
                     "owner-revoked-refusal",
                     "foreign-refusal",
                 ]
@@ -4101,7 +4125,53 @@ mod tests {
         {
             let mut fixture = OwnedNativeFixture::load("original-wire-source");
             fixture.begin().await;
-            fixture.read_request().await;
+            let load = fixture.read_request().await;
+            let applied = case.starts_with("applied-");
+            if applied {
+                fixture
+                    .deliver(&serde_json::json!({"jsonrpc":"2.0","id":load["id"],"result":{}}))
+                    .await;
+                let ControlBody::SessionReady {
+                    receipt,
+                    delivery,
+                    original_delivery,
+                    ..
+                } = fixture
+                    .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
+                    .await
+                else {
+                    unreachable!()
+                };
+                let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
+                assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
+                projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
+                let (tx, _rx) = tokio::sync::mpsc::channel(1);
+                let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
+                let completed = sender.close_establishment(None).await.unwrap();
+                let db = tempfile::tempdir().unwrap();
+                let journal =
+                    EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default())
+                        .unwrap();
+                let replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+                journal.seal_establishment(&replay, &completed).unwrap();
+                let seal = journal.establishment_seal(&receipt).unwrap();
+                let _lifecycle = fixture
+                    .storage
+                    .acquire_instance_lifecycle_lock(&fixture.attempt.session_id)
+                    .unwrap();
+                fixture
+                    .storage
+                    .update(|rows, _| {
+                        rows[0].commit_acp_establishment(
+                            &fixture.storage,
+                            &receipt,
+                            &seal,
+                            receipt.attempt.context,
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
             let sid = if case == "foreign-refusal" {
                 "foreign-native"
             } else {
@@ -4119,6 +4189,13 @@ mod tests {
                 let pending = fixture.shared.pending_server_calls.lock().await;
                 let (&id, call) = pending.iter().next().expect("actual callback ticket");
                 assert_eq!(call.authority.is_some(), case != "foreign-refusal");
+                if let Some((_, context)) = call
+                    .authority
+                    .as_ref()
+                    .and_then(NativeWriteAuthority::callback)
+                {
+                    assert_eq!(context.has_current_callback(), applied);
+                }
                 (id, call.attachment_id)
             };
             let stdin = fixture.stdin.lock().await;
@@ -4198,7 +4275,37 @@ mod tests {
             } else {
                 None
             };
-            if matches!(case, "owner-revoked" | "owner-revoked-refusal") {
+            if matches!(
+                case,
+                "extra-pane-closed"
+                    | "owner-revoked"
+                    | "applied-extra-pane-closed"
+                    | "applied-owner-revoked"
+            ) {
+                // Use the same reserve/release transition as closing a host terminal.
+                let _lifecycle = fixture
+                    .storage
+                    .acquire_instance_lifecycle_lock(&fixture.attempt.session_id)
+                    .unwrap();
+                let mut row = fixture.storage.load().unwrap().remove(0);
+                let before = row.lifecycle_generation;
+                row.acquire_lifecycle_reservation(
+                    &fixture.storage,
+                    crate::session::LifecycleOperation::Stop,
+                    None,
+                )
+                .unwrap();
+                row.release_lifecycle_reservation(
+                    &fixture.storage,
+                    crate::session::LifecycleOperation::Stop,
+                )
+                .unwrap();
+                assert!(row.lifecycle_generation > before);
+            }
+            if matches!(
+                case,
+                "owner-revoked" | "applied-owner-revoked" | "owner-revoked-refusal"
+            ) {
                 let mut replacement = fixture.record.clone();
                 replacement.generation += 1;
                 worker_registry::save(&replacement).unwrap();
@@ -4220,7 +4327,7 @@ mod tests {
                     .await
             );
             let sent = fixture.read_request().await;
-            if case == "owner-revoked" {
+            if matches!(case, "owner-revoked" | "applied-owner-revoked") {
                 assert_eq!(sent, fence, "revoked source cannot write a decision");
             } else {
                 assert_eq!(sent["id"], 27);

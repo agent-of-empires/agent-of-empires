@@ -39,17 +39,27 @@ pub struct PromptDispatchResponse {
     pub seq: Option<u64>,
 }
 
+fn prompt_connection_unavailable(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+) -> Response {
+    connection_unavailable_response(
+        unavailability,
+        "The connection to the agent is unavailable. Your message was not sent. Send it again when the agent is ready.",
+    )
+}
+
 /// Transient resume failures are 503; typed admission refusals are not queue permission.
 fn resume_failed_response(err: &SupervisorError) -> Response {
-    if matches!(
-        err,
-        SupervisorError::Acp(AcpError::ConnectionUnavailable(_) | AcpError::Establishment(_))
-            | SupervisorError::Establishment(_)
-            | SupervisorError::SandboxRequired(_)
-    ) {
-        return supervisor_error_response("worker unavailable", err);
-    }
     match err {
+        SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
+            prompt_connection_unavailable(*unavailability)
+        }
+        SupervisorError::ControlStateUnavailable
+        | SupervisorError::Acp(AcpError::Establishment(_))
+        | SupervisorError::Establishment(_)
+        | SupervisorError::SandboxRequired(_) => {
+            supervisor_error_response("worker unavailable", err)
+        }
         SupervisorError::CapacityFull { current, limit } => (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("worker_capacity_full ({current}/{limit})"),
@@ -71,11 +81,16 @@ fn stop_fenced_refused() -> Response {
 }
 
 fn worker_not_ready() -> Response {
-    worker_not_ready_response("worker_not_ready")
+    worker_not_ready_response(
+        "worker_not_ready: The agent is not ready yet. Try again in a moment.",
+    )
 }
 
 pub(super) fn control_state_unavailable() -> Response {
-    (StatusCode::SERVICE_UNAVAILABLE, "control_state_unavailable").into_response()
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::AcpControlStateUnavailable,
+        "The session's current state could not be checked. Try again in a moment.",
+    )
 }
 
 /// `no_revive` refused: reviving (snoozed/idle-dormant wake, or a
@@ -259,11 +274,9 @@ pub async fn acp_prompt(
             SendTurnError::ControlStateUnavailable => control_state_unavailable(),
             SendTurnError::RevivalRefused => no_revive_refused(),
             SendTurnError::Unavailable(unavailability)
-            | SendTurnError::UnavailableAfterPublish(unavailability) => (
-                StatusCode::CONFLICT,
-                Json(PromptDispatch::Unavailable { unavailability }),
-            )
-                .into_response(),
+            | SendTurnError::UnavailableAfterPublish(unavailability) => {
+                prompt_connection_unavailable(unavailability)
+            }
             // Unreachable for a User caller.
             SendTurnError::NotOwner => {
                 (StatusCode::FORBIDDEN, "session not owned by caller").into_response()
@@ -274,6 +287,9 @@ pub async fn acp_prompt(
             SendTurnError::PromptReceipt { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
             }
+            SendTurnError::Send(SupervisorError::Acp(AcpError::ConnectionUnavailable(
+                unavailability,
+            ))) => prompt_connection_unavailable(unavailability),
             SendTurnError::Send(e) => supervisor_error_response("prompt failed", &e),
         },
     }
@@ -903,11 +919,7 @@ pub async fn acp_prompt_diff_comments(
         }
         PromptTouch::AdmissionRefused(response) => return response,
         PromptTouch::Unavailable(unavailability) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(PromptDispatch::Unavailable { unavailability }),
-            )
-                .into_response();
+            return prompt_connection_unavailable(unavailability);
         }
         PromptTouch::RevivalRefused => return no_revive_refused(),
         PromptTouch::WorkerNotReady => return worker_not_ready(),
@@ -926,8 +938,8 @@ pub async fn acp_prompt_diff_comments(
         Ok(dispatch) => dispatch,
         Err(_) => return control_state_unavailable(),
     };
-    if matches!(dispatch, PromptDispatch::Unavailable { .. }) {
-        return (StatusCode::CONFLICT, Json(dispatch)).into_response();
+    if let PromptDispatch::Unavailable { unavailability } = dispatch {
+        return prompt_connection_unavailable(unavailability);
     }
     // There is no queue row for a typed review, so refuse rather than publish
     // a card the agent would then reject as busy.
@@ -1023,6 +1035,9 @@ pub async fn acp_prompt_diff_comments(
             StatusCode::ACCEPTED.into_response()
         }
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
+        Err(SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability))) => {
+            prompt_connection_unavailable(unavailability)
+        }
         Err(e) => supervisor_error_response("prompt failed", &e),
     }
 }

@@ -478,7 +478,7 @@ pub(crate) async fn project_sessions(
     drop(instances);
     if !park_probes.is_empty() {
         let store = Arc::clone(&state.acp_event_store);
-        let overlays = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let overlays = tokio::task::spawn_blocking(move || {
             use std::collections::HashMap;
             let mut config_cache: HashMap<
                 String,
@@ -486,7 +486,7 @@ pub(crate) async fn project_sessions(
             > = HashMap::new();
             park_probes
                 .into_iter()
-                .map(|(i, id, profile, workerless)| -> anyhow::Result<_> {
+                .map(|(i, id, profile, workerless)| {
                     use crate::acp::event_store::ControlKnowledge::{Indeterminate, Known};
                     let (auto_resume, failover) =
                         config_cache.entry(profile.clone()).or_insert_with(|| {
@@ -496,38 +496,48 @@ pub(crate) async fn project_sessions(
                                 crate::server::acp_reconciler::FailoverSettings::of(&cfg),
                             )
                         });
-                    let (known, park) = match store.rate_limit_park(&id)? {
-                        Known(park) => (true, park),
-                        Indeterminate => (false, None),
-                    };
-                    let (failover_to, exhausted) = match (workerless.as_ref(), park.as_ref()) {
-                        (Some(row), Some(park)) => match store.rate_limit_redelivery_streak(&id)? {
-                            Known(streak) => {
-                                let target = crate::server::acp_reconciler::failover_target(
-                                    row, failover, park, streak, &store,
-                                );
-                                let exhausted = if target.is_none() {
-                                    crate::server::acp_reconciler::pool_exhausted(
-                                        row, failover, &store,
-                                    )
-                                } else {
-                                    None
-                                };
-                                (target, exhausted)
+                    let probe = || -> anyhow::Result<_> {
+                        let park = match store.rate_limit_park(&id)? {
+                            Known(park) => park,
+                            Indeterminate => return Ok((false, None, None, None)),
+                        };
+                        let (failover_to, exhausted) = match (workerless.as_ref(), park.as_ref()) {
+                            (Some(row), Some(park)) => {
+                                match store.rate_limit_redelivery_streak(&id)? {
+                                    Known(streak) => {
+                                        let target = crate::server::acp_reconciler::failover_target(
+                                            row, failover, park, streak, &store,
+                                        );
+                                        let exhausted = if target.is_none() {
+                                            crate::server::acp_reconciler::pool_exhausted(
+                                                row, failover, &store,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        (target, exhausted)
+                                    }
+                                    Indeterminate => (None, None),
+                                }
                             }
-                            Indeterminate => (None, None),
-                        },
-                        _ => (None, None),
+                            _ => (None, None),
+                        };
+                        let park = park.map(|park| {
+                            park.info
+                                .unwrap_or_else(crate::acp::state::RateLimitInfo::undated)
+                        });
+                        Ok((true, park, failover_to, exhausted))
                     };
-                    let park = park.map(|park| {
-                        park.info
-                            .unwrap_or_else(crate::acp::state::RateLimitInfo::undated)
+                    let (known, park, failover_to, exhausted) = probe().unwrap_or_else(|error| {
+                        tracing::warn!(target: "http.api.sessions", session = %id, %error,
+                            "could not read session quota state");
+                        (false, None, None, None)
                     });
-                    Ok((i, *auto_resume, known, park, failover_to, exhausted))
+                    (i, *auto_resume, known, park, failover_to, exhausted)
                 })
-                .collect::<anyhow::Result<Vec<_>>>()
+                .collect::<Vec<_>>()
         })
-        .await??;
+        .await?;
         for (i, auto_resume, known, park, failover_to, exhausted) in overlays {
             sessions[i].rate_limit_auto_resume = Some(auto_resume);
             sessions[i].rate_limit_known = Some(known);
@@ -1850,7 +1860,9 @@ mod workspace_ordering_tests {
                     )
                     .unwrap();
                 state.acp_event_store.control_cache().forget(&row.id);
-                assert!(project_sessions(&state, &workers, &controls).await.is_err());
+                let unreadable = project_sessions(&state, &workers, &controls).await.unwrap();
+                assert_eq!(unreadable[0].rate_limit_known, Some(false));
+                assert!(unreadable[0].rate_limit.is_none());
                 state
                     .acp_event_store
                     .test_conn()
@@ -1861,6 +1873,41 @@ mod workspace_ordering_tests {
             }
             state.shutdown.cancel();
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unreadable_quota_history_does_not_hide_other_sessions() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempdir().unwrap();
+        let mut broken = Instance::new("broken", project.path().to_str().unwrap());
+        let mut healthy = Instance::new("healthy", project.path().to_str().unwrap());
+        broken.view = crate::session::View::Structured;
+        healthy.view = crate::session::View::Structured;
+        let state = crate::server::test_support::build_test_app_state(vec![
+            broken.clone(),
+            healthy.clone(),
+        ]);
+        state
+            .acp_event_store
+            .test_conn()
+            .execute(
+                "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
+                 VALUES (?1, 1, '{', 0, 'RateLimit')",
+                [&broken.id],
+            )
+            .unwrap();
+
+        let sessions = project_sessions(&state, &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        let broken = sessions.iter().find(|row| row.id == broken.id).unwrap();
+        assert_eq!(broken.rate_limit_known, Some(false));
+        assert!(broken.rate_limit.is_none());
+        let healthy = sessions.iter().find(|row| row.id == healthy.id).unwrap();
+        assert_eq!(healthy.rate_limit_known, Some(true));
+        assert!(healthy.rate_limit.is_none());
+        state.shutdown.cancel();
     }
 
     #[tokio::test]

@@ -155,13 +155,14 @@ response alone does not prove closure; real transport closure remains fatal.
 | Ordinary local prompt rejection | Emits `PromptRuntimeError`, returns the rejected input in `PromptRejected`, then emits one `Stopped("prompt_rejected")`. SDK provenance and error code do not establish provider origin. The next explicit request can use the same connection and conversation. |
 | Ordinary adopted runner failure | Emits `PromptRuntimeError` and one `Stopped("prompt_failed")` before a new local turn. Aborted completion is not success. |
 | ACP transport or control closure | Remains a connection failure, including idle EOF and closure after a request error. It is not relabelled as a provider response or automatically retryable evidence. |
-| Rate limit / rejected stored session | A quota failure parks the session. A rejected load retains the selected conversation. Neither grants permission to start a fresh conversation. |
+| Rate limit / failed establishment | A quota failure parks the session. A definitive Load rejection retains the selection and may allow retry of that exact binding. An unconfirmed result does not prove which native context is usable. Neither grants permission to start a fresh conversation. |
 | State, Status and clients | Failed completion closes the turn and projects Error independently of the running worker. Transcript, usage and pending approvals/elicitations survive. No implicit prompt replay occurs. |
 
 An already-queued explicit follow-up may run after `prompt_failed`; it is not a
-redelivery of the failed request. A failed runtime or context reset still blocks
-that drain. The folded terminal phase owns this distinction, not optional error
-metadata. A late cancel cannot replace an already-published failed terminal.
+redelivery of the failed request. A failed runtime or an unresolved conversation
+establishment still blocks that drain. The folded terminal phase owns this
+distinction, not optional error metadata. A late cancel cannot replace an
+already-published failed terminal.
 Retained permission and elicitation callbacks run in the SDK connection's task
 scope. An ordinary prompt error does not cancel them; a real connection close
 does. Request, resolution and synthetic tool-card events alone do not reopen the
@@ -172,6 +173,17 @@ prompt error, or EOF dispatch. Identity begin and commit/replay take exclusive
 access; candidate requests wait for commit without holding shared access.
 A context reset refused while a callback is pending leaves the conversation and
 unanswered cards intact. Answer the card and submit `/clear` again.
+
+A daemon-driven clear issues `session/new`, not an ordinary prompt. A definite
+refusal (for example, busy before issue or an attested native rejection) does
+not commit a replacement or clear the transcript. A timeout, missing receipt
+or unconfirmed projection does not prove refusal: the agent may have started
+a conversation. Unconfirmed establishment fences prompt delivery. `SessionCleared`,
+`SessionContextReset` and the ready `AcpSessionAssigned` are published only after
+the original Fresh result, committed projection, replay boundary and connection
+admission agree. `SessionCleared` carries the confirmed display boundary; it is
+not deletion of retained history. A caller can still see an unknown outcome if
+confirmation arrives after its deadline.
 
 The existing terminal claim records the failed outcome of its owned main turn.
 Ambiguous later output, thinking or accounting cannot mint a second main-turn
@@ -476,7 +488,7 @@ With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once
 
 ## Crash-loop park
 
-A worker that exits within ~10s (broken command, missing adapter, failed handshake) logs a `warn` on the `acp.runner` target and counts against a respawn budget: more than 3 spawns in a rolling 60s parks the session, publishes one `AgentStartupError`, and stops auto-respawning. When the last start failed on a sandbox config folder the Daemon can't open (`cause` `{"kind": "sandbox_config_unreadable"}`) or a missing sign-in (`{"kind": "auth_required"}`), that error stays, since it names the fix. The supervisor reports the crash-loop park separately. Recovery is a dashboard retry, `aoe acp restart <session>`, or an `aoe serve` restart.
+The supervisor shares a rolling 60-second restart budget between respawns and same-runner control recovery. When the budget is exhausted, it parks the session and publishes a separate `SessionNotice` with key `restart-budget`, leaving the existing startup diagnostic intact. The notice reports why automatic restart paused; it does not prove a crash cause or that native conversation history was saved. Fix the underlying startup error before restarting. If conversation establishment is unresolved, use the dashboard's targeted recovery instead of an ordinary restart.
 
 A respawn reuses the stored launch, which can't rebuild a sandbox container. When a sandboxed worker's stream closes, the drain asks the runtime whether the container exists, and the reaper asks too for a worker whose record is gone. `docker rm -f` ends the agent before the container disappears, so both keep asking for up to 500ms, wait up to 3s in all for an answer Docker is holding, and count a container being removed as gone, whether or not the record still exists. A stop or restart asked for skips the question, or voids the answer when it lands during the wait. When the container is gone, the Daemon publishes `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. In the drain, a container that still exists, a runtime error or no answer leaves the ordinary respawn rules in effect, so a worker whose record is gone still counts as stopped; the reaper tears the worker down either way.
 
@@ -496,6 +508,17 @@ and leaves replacement admission to a retry. A separate `409 worker_not_stopped`
 response is used when the worker is still present after a successful shutdown
 wait. The restart request is runtime-owned,
 so disconnecting the HTTP client does not leave the session half-restarted.
+
+Targeted dashboard recovery sends `{ revision, action }` to the same endpoint.
+The revision compares the current selection, execution context and establishment
+authority; it is not itself authority to use a native session. A stale selection
+refuses recovery. **Retry same** (`same`) retries the exact eligible Load target
+and store, never falling back to New after a refused or unconfirmed Load.
+Retry of a prepared New that provably was not issued is a separate **Retry**
+case. **Start fresh** (`fresh`) explicitly authorizes New with no earlier
+context; it leaves the retained transcript available. Neither action implicitly
+resends the failed prompt. Plain restart, including from the CLI or TUI, does
+not select either action or bypass unresolved establishment.
 
 ## Agent switching
 

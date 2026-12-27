@@ -306,10 +306,13 @@ impl Fixture {
 
     async fn spawn_with(&self, watch: Arc<FileWatchService>, start: TailerStart) {
         drop(
-            resource_test_support::wait_for_tracking(async || {
-                self.tailer(Arc::clone(&watch), start).spawn(None).await
-            })
-            .await,
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                self.tailer(watch, start).spawn(None),
+            )
+            .await
+            .expect("task registration finishes")
+            .expect("task registers on the first launch"),
         );
     }
 
@@ -396,6 +399,59 @@ async fn a_change_after_the_initial_scan_wakes_the_tailer() {
             f.append(&notification_line("t-1", Some("completed")));
             assert_eq!(finished_id(&f.next().await), "t-1");
             f.released().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_single_task_launch_survives_registry_contention() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            use crate::process::worker_registry::{try_registry_lock, RegistryBusy};
+            use std::future::Future;
+            use std::task::{Context, Waker};
+
+            let mut f = fixture(scope, "").await;
+            let event = Event::BackgroundTaskStarted {
+                task_id: f.task_id.clone(),
+                tool_call_id: Some("toolu_1".into()),
+                description: None,
+                workflow: None,
+                started_at: None,
+            };
+            let mut launch = std::pin::pin!(f
+                .tailer(FileWatchService::noop(), TailerStart::Resumed)
+                .spawn(Some(event)));
+            {
+                let exclusion = resource_test_support::retry_registry_busy(async || {
+                    try_registry_lock(&f._managed.id)?.ok_or_else(|| RegistryBusy.into())
+                })
+                .await;
+                assert!(launch
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending());
+                assert!(f.active.is_empty());
+                assert!(f.rx.try_recv().is_err());
+                drop(exclusion);
+            }
+
+            let tailer = tokio::time::timeout(Duration::from_secs(10), launch)
+                .await
+                .expect("launch completes after the registry unlocks")
+                .expect("the original launch registers a tailer");
+            let start = f.next().await;
+            assert!(matches!(
+                start.event.as_ref(),
+                Event::BackgroundTaskStarted { .. }
+            ));
+            f.parked().await;
+            f.append(&notification_line("t-1", Some("completed")));
+            assert_eq!(finished_id(&f.next().await), "t-1");
+            resource_test_support::join(tailer).await;
+            assert!(f.rx.try_recv().is_err());
         })
     })
     .await;

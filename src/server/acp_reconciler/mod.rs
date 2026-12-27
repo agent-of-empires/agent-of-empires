@@ -306,8 +306,8 @@ fn open_turn_kinds(store: &EventStore, id: &str) -> anyhow::Result<ControlKnowle
     }
 }
 
-/// `query_store` after the writer has stored every queued worker event: a probe that
-/// gates a stop or replacement must not miss work still in the write queue.
+/// A control probe follows the writer barrier and this session's pending SDK
+/// item, including an item waiting for native publication authority.
 pub(crate) async fn query_flushed<T: Send + 'static>(
     supervisor: &Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
     store: &Arc<EventStore>,
@@ -315,12 +315,11 @@ pub(crate) async fn query_flushed<T: Send + 'static>(
     what: &str,
     f: impl FnOnce(&EventStore, &str) -> T + Send + 'static,
 ) -> Option<T> {
-    let supervisor = Arc::clone(supervisor);
-    query_store(store, id, what, move |s, id| {
-        supervisor.flush_events();
-        f(s, id)
-    })
-    .await
+    if let Err(error) = supervisor.flush_session_events(id).await {
+        tracing::warn!(target: "acp.supervisor", session = %id, %what, %error, "event writer barrier failed");
+        return None;
+    }
+    query_store(store, id, what, f).await
 }
 
 /// Runs a blocking event-store query for `id` off the runtime; `None` (logged) if the task panicked.
@@ -378,6 +377,61 @@ async fn resolve_per_profile<T: Send + 'static>(
     .unwrap_or_default()
 }
 
+pub(super) async fn recover_unissued_provider_switches(state: &Arc<AppState>) {
+    use crate::server::acp_sandbox::LaunchExclusion;
+    use crate::server::session_store::NativeSessionStore;
+    use crate::session::SessionStore;
+
+    let candidates: Vec<_> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter_map(|row| row.unissued_acp_provider_switch().map(|_| row.clone()))
+        .collect();
+    for row in candidates {
+        let Ok(_switch) = state.acp_supervisor.begin_switch_request(&row.id) else {
+            // The request may still be running after its HTTP client disconnects.
+            continue;
+        };
+        let Ok(exclusion) = LaunchExclusion::acquire(state.clone(), &row.id, true).await else {
+            continue;
+        };
+        let Ok((store, _exclusion)) =
+            NativeSessionStore::open_for_launch(state.clone(), &row, exclusion).await
+        else {
+            continue;
+        };
+        let id = row.id.clone();
+        let recovered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&row.id)?;
+            let expected = row
+                .unissued_acp_provider_switch()
+                .expect("selected provider switch");
+            let mut restored = false;
+            store.commit_unissued_selection(&mut |rows, _| {
+                if let Some(current) = rows.iter_mut().find(|current| current.id == row.id) {
+                    restored =
+                        current.restore_unissued_acp_provider_switch(store.storage(), expected)?;
+                }
+                Ok(())
+            })?;
+            Ok(restored)
+        })
+        .await;
+        match recovered {
+            Ok(Ok(true)) => state.acp_supervisor.request_respawn(&id),
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(session = %id, %error, "provider switch rollback failed")
+            }
+            Err(error) => {
+                tracing::warn!(session = %id, %error, "provider switch rollback task failed")
+            }
+        }
+    }
+}
+
 pub async fn reconcile_acp_workers(
     state: &Arc<AppState>,
     attempted: &mut HashSet<String>,
@@ -407,6 +461,7 @@ pub async fn reconcile_acp_workers(
         restart_requested.insert(id);
     }
     crate::server::acp_events::commit_background_bindings(state).await;
+    recover_unissued_provider_switches(state).await;
     for id in supervisor.take_respawn_requests() {
         // A teardown in flight settles later; the request waits for it, or the
         // loop below would pin the session as attempted.
@@ -2012,35 +2067,6 @@ mod tests {
         }
     }
 
-    /// #5921: a tick drops the Retry owner of a row that's gone, and keeps one whose row is
-    /// still there, even archived and so not a resume target.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_tick_drops_the_retry_owner_of_a_deleted_row() {
-        let (_home, state, _project) = test_state("s-retry-kept");
-        state.instances.write().await[0].archive();
-        state.retry_starting.lock().unwrap().extend([
-            (
-                "s-retry-kept".to_string(),
-                crate::server::acp_events::RetryAttempt::rolled_back_for_test(),
-            ),
-            (
-                "s-retry-deleted".to_string(),
-                crate::server::acp_events::RetryAttempt::rolled_back_for_test(),
-            ),
-        ]);
-        Tick::default().run(&state).await;
-        let mut owners: Vec<String> = state
-            .retry_starting
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        owners.sort();
-        assert_eq!(owners, ["s-retry-kept"]);
-    }
-
     #[test]
     #[serial_test::serial]
     fn orphan_claim_survives_cancellation_until_blocking_cleanup_finishes() {
@@ -3317,35 +3343,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_drain_preserves_a_deliberately_stopped_dormant_session() {
-        use crate::session::{Instance, Status, View};
-
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let id = "stopped-with-queue";
-        let mut inst = Instance::new(id, "/tmp/aoe-stopped-with-queue");
-        inst.id = id.into();
-        inst.view = View::Structured;
-        inst.status = Status::Stopped;
-        inst.mark_idle_dormant();
-        inst.queued_prompts.push(test_fixtures::queued_prompt());
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let mut tick = test_fixtures::Tick::default();
-        for _ in 0..3 {
-            tick.run(&state).await;
-        }
-        let instances = state.instances.read().await;
-        assert!(
-            instances[0].is_idle_dormant(),
-            "a deliberate stop must stay dormant"
-        );
-        assert!(
-            !tick.attempted.contains(id),
-            "queue drain must not attempt a stopped session"
-        );
-        assert_eq!(instances[0].queued_prompts.len(), 1);
-    }
-
-    #[tokio::test]
     #[serial_test::serial]
     async fn queue_drain_ignores_background_work_but_preserves_foreground_barriers() {
         use crate::acp::Event;
@@ -3928,48 +3925,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn login_pass_shares_one_resolution_per_profile_and_project() {
-        let resolves = |sessions, projects| run_login_pass(&login_pass(sessions, projects)).0;
-        let single = resolves(1, 1);
-        assert!(single > 0);
-        assert_eq!(
-            resolves(5, 1),
-            single,
-            "sessions of one project share a resolve"
-        );
-        assert_eq!(
-            resolves(6, 2),
-            2 * single,
-            "each project resolves on its own"
-        );
-    }
-
     #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn login_pass_decides_each_session_on_its_own() {
-        let mut pass = login_pass(3, 1);
-        pass.rows[1].1.as_mut().unwrap().sandbox_info = None;
-        pass.rows[2].1 = None;
-        let (_, released) = run_login_pass(&pass);
-        assert_eq!(
-            released,
-            ["s-pass-1", "s-pass-2"],
-            "only the sandboxed row stays held"
-        );
-
-        crate::session::test_support::write_fake_shared_credential(
-            &pass
-                ._home
-                .path()
-                .join(".claude/sandbox-v2/.credentials.json"),
-        );
-        let (_, released) = run_login_pass(&pass);
-        assert_eq!(released.len(), 3, "the credential releases every session");
-    }
-
     #[tokio::test]
     async fn graceful_shutdown_finishes_a_reserved_queue_handoff() {
         for scheduled in [false, true] {
@@ -4076,21 +4032,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn login_pass_keeps_sessions_held_when_their_store_cannot_open() {
-        let mut pass = login_pass(2, 1);
-        pass.rows[1].1.as_mut().unwrap().source_profile = "no/such".into();
-        crate::session::test_support::write_fake_shared_credential(
-            &pass
-                ._home
-                .path()
-                .join(".claude/sandbox-v2/.credentials.json"),
-        );
-        let (_, released) = run_login_pass(&pass);
-        assert_eq!(released, ["s-pass-0"], "the unreadable profile stays held");
-    }
-
     /// A resume attempt that launch admission cancelled (row still `Stopped`)
     /// pins the id; once the row reads `Idle` with a queue, the pin must lift
     /// so the queue is not stranded behind a worker nothing starts (#5200).

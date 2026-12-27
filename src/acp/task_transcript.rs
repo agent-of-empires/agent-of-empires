@@ -12,6 +12,7 @@
 //! vocabulary; decoding it moves to plugin-claude with #6387.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -452,37 +453,44 @@ impl TaskTailer {
             return None;
         }
         let publication = self.active.publication.lock().await;
-        let owner = self.authority.admit_tracking(|| {
-            let mut owners = self.active.lock();
-            if owners.get(&self.task_id).is_some_and(|current| {
-                current.tool_call_id == self.tool_call_id
-                    && current.authority.same_resource(&self.authority)
-                    && !current.cancellation.is_cancelled()
-            }) {
-                return Ok(None);
-            }
-            let allocation = self
-                .authority
-                .witness()
-                .map_or_else(uuid::Uuid::new_v4, |witness| witness.allocation);
-            let owner = Arc::new(TaskOwner {
-                tool_call_id: self.tool_call_id.clone(),
-                monitor: self.monitor.is_some(),
-                cancellation: CancellationToken::new(),
-                stop: CancellationToken::new(),
-                authority: self.authority.for_tracking_allocation(allocation)?,
-            });
-            if let Some(previous) = owners.insert(self.task_id.clone(), Arc::clone(&owner)) {
-                previous.cancellation.cancel();
-            }
-            // Under the owners lock, so a concurrent `stop` either finds this
-            // owner or leaves its marker here. A live launch supersedes a
-            // stale marker.
-            if self.active.take_early_stop(&self.task_id) && self.start == TailerStart::Resumed {
-                owner.stop.cancel();
-            }
-            Ok(Some(owner))
-        });
+        let admit = || {
+            self.authority.admit_tracking(|| {
+                let mut owners = self.active.lock();
+                if owners.get(&self.task_id).is_some_and(|current| {
+                    current.tool_call_id == self.tool_call_id
+                        && current.authority.same_resource(&self.authority)
+                        && !current.cancellation.is_cancelled()
+                }) {
+                    return Ok(None);
+                }
+                let allocation = self
+                    .authority
+                    .witness()
+                    .map_or_else(uuid::Uuid::new_v4, |witness| witness.allocation);
+                let owner = Arc::new(TaskOwner {
+                    tool_call_id: self.tool_call_id.clone(),
+                    monitor: self.monitor.is_some(),
+                    cancellation: CancellationToken::new(),
+                    stop: CancellationToken::new(),
+                    authority: self.authority.for_tracking_allocation(allocation)?,
+                });
+                if let Some(previous) = owners.insert(self.task_id.clone(), Arc::clone(&owner)) {
+                    previous.cancellation.cancel();
+                }
+                // A concurrent stop either finds this owner or leaves a marker.
+                // A live launch supersedes a stale marker.
+                if self.active.take_early_stop(&self.task_id) && self.start == TailerStart::Resumed
+                {
+                    owner.stop.cancel();
+                }
+                Ok(Some(owner))
+            })
+        };
+        // RegistryBusy is reported before insertion. Keep publication ordered
+        // while rechecking the same authority, but do not retry an existing owner.
+        let owner = self
+            .retry_registry_busy(|| std::future::ready(admit()))
+            .await;
         let owner = match owner {
             Ok(Some(owner)) => owner,
             _ => {
@@ -507,11 +515,12 @@ impl TaskTailer {
         };
         let discovered = match (&self.claude_home, self.tool_call_id.as_ref()) {
             (Some(home), Some(_)) => {
-                let home = home.clone();
-                let session = self.session_id.clone();
-                access
-                    .blocking(move || Ok(find_session_transcript(&home, &session)))
-                    .await
+                self.retry_registry_busy(|| {
+                    let home = home.clone();
+                    let session = self.session_id.clone();
+                    access.blocking(move || Ok(find_session_transcript(&home, &session)))
+                })
+                .await
             }
             _ => Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into()),
         };
@@ -661,14 +670,17 @@ enum Scan {
 }
 
 impl TaskTailer {
-    async fn retry_registry_read<T, F, Fut>(mut read: F) -> anyhow::Result<T>
+    async fn retry_registry_busy<T, F, Fut>(&self, mut attempt: F) -> anyhow::Result<T>
     where
         F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         loop {
-            match read().await {
-                Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+            match attempt().await {
+                Err(error)
+                    if error.is::<crate::process::worker_registry::RegistryBusy>()
+                        && self.event_tx.upgrade().is_some_and(|tx| !tx.is_closed()) =>
+                {
                     tokio::time::sleep(FALLBACK_POLL).await;
                 }
                 result => return result,
@@ -679,42 +691,45 @@ impl TaskTailer {
     /// Returns how the task ended, or `None` once tracking was given up.
     async fn follow(&self, path: PathBuf, owner: &TaskReadOwner) -> Option<TaskEnd> {
         self.tool_call_id.as_ref()?;
-        let path = Self::retry_registry_read(|| {
-            let path = path.clone();
-            owner.blocking(move || Ok(std::fs::canonicalize(&path).unwrap_or(path)))
-        })
-        .await
-        .ok()?;
+        let path = self
+            .retry_registry_busy(|| {
+                let path = path.clone();
+                owner.blocking(move || Ok(std::fs::canonicalize(&path).unwrap_or(path)))
+            })
+            .await
+            .ok()?;
         let path = Arc::new(path);
         let dir = path.parent()?;
-        let subscription = Self::retry_registry_read(|| async {
-            owner.effect(|| {
-                Ok(self.watch.subscribe_channel(
-                    WatchSpec {
-                        dir: dir.to_path_buf(),
-                        matcher: FileMatcher::Exact(path.as_ref().clone()),
-                        debounce: Some(WATCH_DEBOUNCE),
-                    },
-                    16,
-                ))
+        let subscription = self
+            .retry_registry_busy(|| async {
+                owner.effect(|| {
+                    Ok(self.watch.subscribe_channel(
+                        WatchSpec {
+                            dir: dir.to_path_buf(),
+                            matcher: FileMatcher::Exact(path.as_ref().clone()),
+                            debounce: Some(WATCH_DEBOUNCE),
+                        },
+                        16,
+                    ))
+                })
             })
-        })
-        .await
-        .ok()?;
+            .await
+            .ok()?;
         let (mut changes, _subscription) = match subscription {
             Ok((changes, subscription)) => (changes, Some(subscription)),
             Err(_) => (tokio::sync::mpsc::channel(1).1, None),
         };
-        let size = Self::retry_registry_read(|| {
-            let metadata_path = Arc::clone(&path);
-            owner.blocking(move || {
-                Ok(std::fs::metadata(metadata_path.as_ref())
-                    .map(|meta| meta.len())
-                    .unwrap_or(0))
+        let size = self
+            .retry_registry_busy(|| {
+                let metadata_path = Arc::clone(&path);
+                owner.blocking(move || {
+                    Ok(std::fs::metadata(metadata_path.as_ref())
+                        .map(|meta| meta.len())
+                        .unwrap_or(0))
+                })
             })
-        })
-        .await
-        .ok()?;
+            .await
+            .ok()?;
         let offset = match self.start {
             TailerStart::Live => size.saturating_sub(LIVE_LOOKBACK_BYTES),
             TailerStart::Resumed => 0,

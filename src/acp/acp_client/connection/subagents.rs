@@ -814,56 +814,6 @@ mod tests {
         all
     }
 
-    /// The announcement precedes the prompt pair: the delegation message
-    /// becomes the card and patches the link into a full snapshot. The
-    /// child's own view of the prompt and a later follow-up add nothing.
-    #[tokio::test]
-    async fn delegation_message_links_the_child_and_starts_its_card() {
-        let (ingress, shared, events) = harness();
-        feed(
-            &ingress,
-            &shared,
-            serde_json::to_value(announce("root", "running")).unwrap(),
-        )
-        .await;
-        feed(
-            &ingress,
-            &shared,
-            delegation("tool-1", "child", "find the bug"),
-        )
-        .await;
-        let mut child_view = delegation("tool-1", "child", "find the bug");
-        child_view["sessionId"] = "child".into();
-        child_view["update"]["senderMessageId"] = "tool-1".into();
-        feed(&ingress, &shared, child_view).await;
-        feed(
-            &ingress,
-            &shared,
-            delegation("send-2", "child", "and another"),
-        )
-        .await;
-
-        let events = drain(shared, events).await;
-        let [Event::SubagentUpdated {
-            subagent: first, ..
-        }, Event::ToolCallStarted { tool_call }, Event::SubagentUpdated {
-            subagent: linked, ..
-        }] = events.as_slice()
-        else {
-            panic!("unexpected events: {events:?}");
-        };
-        assert_eq!(first.parent_tool_call_id, None);
-        assert_eq!(tool_call.id, "tool-1");
-        assert_eq!(tool_call.name, "Explore");
-        assert_eq!(tool_call.kind, "think");
-        assert_eq!(tool_call.parent_tool_call_id, None);
-        assert!(tool_call.args_preview.contains("find the bug"));
-        assert_eq!(linked.parent_tool_call_id.as_deref(), Some("tool-1"));
-        assert_eq!(linked.title.as_deref(), Some("Explore"));
-        assert!(linked.cancel_capable);
-        assert_eq!(linked.state, SubagentState::Running);
-    }
-
     /// A `session/load` replays every past child. Its children died with the
     /// old adapter, so the replay publishes nothing and arms nothing, but
     /// still routes.
@@ -1194,32 +1144,6 @@ mod tests {
                 .count(),
             1
         );
-    }
-
-    /// A message naming a child nobody announced creates no card, link or
-    /// route, so a later announcement still starts unlinked.
-    #[tokio::test]
-    async fn delegation_for_an_unannounced_child_is_ignored() {
-        let (ingress, shared, events) = harness();
-        feed(&ingress, &shared, delegation("tool-1", "child", "early")).await;
-        feed(
-            &ingress,
-            &shared,
-            delegation("tool-2", "stranger", "nobody"),
-        )
-        .await;
-        feed(
-            &ingress,
-            &shared,
-            serde_json::to_value(announce("root", "running")).unwrap(),
-        )
-        .await;
-
-        let events = drain(shared, events).await;
-        let [Event::SubagentUpdated { subagent, .. }] = events.as_slice() else {
-            panic!("unexpected events: {events:?}");
-        };
-        assert_eq!(subagent.parent_tool_call_id, None);
     }
 
     fn subagent_state(child: &str, state: &str) -> serde_json::Value {

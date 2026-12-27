@@ -161,7 +161,25 @@ impl CarriedPrompts {
     /// the list's lock, then the prompts drop. Nothing pops or stops them
     /// meanwhile, so the turns end once.
     pub(crate) fn end_turns(&self, ended: impl FnOnce()) {
-        let mut state = self.0.lock().expect("carried prompts mutex");
+        Self::end_locked(&mut self.0.lock().expect("carried prompts mutex"), ended);
+    }
+
+    /// The shared writer cannot wait for a caller that may itself be publishing.
+    pub(crate) fn try_end_turns(&self, ended: impl FnOnce()) -> bool {
+        let mut state = match self.0.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(err)) => panic!("{err}"),
+        };
+        Self::end_locked(&mut state, ended);
+        true
+    }
+
+    pub(crate) fn wait_for_turns(&self) {
+        drop(self.0.lock().expect("carried prompts mutex"));
+    }
+
+    fn end_locked(state: &mut CarriedState, ended: impl FnOnce()) {
         if !state.prompts.is_empty() {
             ended();
             state.prompts.clear();

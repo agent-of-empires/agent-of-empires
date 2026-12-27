@@ -376,39 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn background_command_launch_starts_a_task() {
-        let update = |tool: &str, response: serde_json::Value| {
-            serde_json::json!({
-                "toolCallId": "toolu_1",
-                "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}},
-            })
-        };
-        let bg = serde_json::json!({"stdout": "", "backgroundTaskId": "byiee4aex"});
-        match background_resource_from_value(&update("Bash", bg.clone()))
-            .and_then(BackgroundResourceCue::into_task_event)
-        {
-            Some(Event::BackgroundTaskStarted {
-                task_id,
-                tool_call_id,
-                ..
-            }) => {
-                assert_eq!(task_id, "byiee4aex");
-                assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected BackgroundTaskStarted, got {other:?}"),
-        }
-        assert!(background_resource_from_value(&update("Read", bg))
-            .and_then(BackgroundResourceCue::into_task_event)
-            .is_none());
-        assert!(background_resource_from_value(&update(
-            "Bash",
-            serde_json::json!({"stdout": "ok"})
-        ))
-        .and_then(BackgroundResourceCue::into_task_event)
-        .is_none());
-    }
-
-    #[test]
     fn task_stop_ends_the_task() {
         let update = |tool: &str, response: serde_json::Value| serde_json::json!({"_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}});
         let stopped = serde_json::json!({

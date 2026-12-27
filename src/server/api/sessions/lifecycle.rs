@@ -7000,12 +7000,8 @@ mod restart_reason_tests {
                 .unwrap();
             let candidate = storage.load_instances_complete().unwrap().remove(0);
             assert_eq!(candidate.tool, "codex");
-            assert_eq!(
-                candidate.prior_tool_session_ids["claude"]
-                    .acp_session_id
-                    .as_deref(),
-                Some("claude-saved"),
-            );
+            let parked = serde_json::to_value(&candidate.prior_tool_session_ids["claude"]).unwrap();
+            assert_eq!(parked["acp_session_id"].as_str(), Some("claude-saved"));
             if saved {
                 assert!(candidate.acp_establishment.is_none());
                 assert_eq!(

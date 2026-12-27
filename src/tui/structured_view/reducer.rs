@@ -463,6 +463,7 @@ impl AcpTranscript {
         self.native_snapshot_seq = Some(seq);
         self.original_decision_nonces = state.original_decision_nonces;
         self.connection_unavailable = state.connection_unavailable;
+        // The socket handshake excludes old daemons that omit readiness.
         self.connection_ready = state.connection_ready && self.connection_unavailable.is_none();
         self.prompt_wake_eligible =
             state.prompt_wake_eligible == Some(true) && self.connection_unavailable.is_none();
@@ -739,6 +740,7 @@ mod tests {
                 },
             },
         ]);
+        s.connection_ready = true;
         s.pending_approvals = vec![approval("n-1")];
         s.pending_elicitations = vec![Elicitation {
             nonce: Nonce("n-2".into()),
@@ -758,6 +760,7 @@ mod tests {
         assert_eq!(t.last_seq, 9);
         assert_eq!(t.agent_name.as_deref(), Some("claude"));
         assert!(t.turn_active && t.steering && t.cancelling);
+        assert!(t.connection_ready);
         assert!(!t.compacting);
         assert_eq!(t.usage.as_ref().map(|u| u.used), Some(5_000));
         assert_eq!(t.current_mode.as_deref(), Some("plan"));

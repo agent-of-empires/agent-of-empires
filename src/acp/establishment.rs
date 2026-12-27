@@ -959,6 +959,8 @@ struct NativeCallbackContext {
 #[derive(Clone, Copy)]
 enum CallbackUse {
     Current,
+    CurrentAnswer,
+    OriginalAnswer,
     OriginalDecision,
     OriginalIo,
     OwnedResource,
@@ -973,23 +975,44 @@ impl NativeCallbackContext {
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'_>,
     )> {
-        let current = matches!(purpose, CallbackUse::Current);
+        let current = matches!(purpose, CallbackUse::Current | CallbackUse::CurrentAnswer);
+        let answer = matches!(
+            purpose,
+            CallbackUse::CurrentAnswer | CallbackUse::OriginalAnswer
+        );
         let new_io = matches!(purpose, CallbackUse::OriginalIo);
-        let original_decision = matches!(purpose, CallbackUse::OriginalDecision);
+        let original_decision = matches!(
+            purpose,
+            CallbackUse::OriginalDecision | CallbackUse::OriginalAnswer
+        );
         let project = |row: &Instance, storage: &Storage| {
             anyhow::ensure!(
                 self.original.matches_original(row, storage)?,
                 EstablishmentRefusal::Superseded
             );
+            // An answer owns an existing question, not a new effect at the
+            // current generation. Compare its context at the captured generation.
+            let matches_stamp = |context, generation, profile_identity| -> anyhow::Result<bool> {
+                Ok((generation == row.lifecycle_generation
+                    || (answer
+                        && generation < row.lifecycle_generation
+                        && !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())))
+                    && profile_identity == storage.bound_profile_identity()?
+                    && context
+                        == NativeEventContext::capture_identity(
+                            &row.id,
+                            row.created_at,
+                            generation,
+                            storage,
+                        )?)
+            };
             if original_decision {
                 let stamp = self
                     .original_stamp
                     .ok_or(EstablishmentRefusal::Unconfirmed)?;
                 anyhow::ensure!(
                     stamp.attempt_id == self.original.attempt.id
-                        && stamp.context == NativeEventContext::capture(row, storage)?
-                        && stamp.generation == row.lifecycle_generation
-                        && stamp.profile_identity == storage.bound_profile_identity()?
+                        && matches_stamp(stamp.context, stamp.generation, stamp.profile_identity)?
                         && !matches!(
                             row.status,
                             crate::session::Status::Stopped | crate::session::Status::Deleting
@@ -1052,9 +1075,7 @@ impl NativeCallbackContext {
                 );
                 let stamp = self.stamp.ok_or(EstablishmentRefusal::Unconfirmed)?;
                 anyhow::ensure!(
-                    stamp.generation == row.lifecycle_generation
-                        && stamp.context == NativeEventContext::capture(row, storage)?
-                        && stamp.profile_identity == storage.bound_profile_identity()?,
+                    matches_stamp(stamp.context, stamp.generation, stamp.profile_identity)?,
                     EstablishmentRefusal::Superseded
                 );
             }
@@ -1064,10 +1085,15 @@ impl NativeCallbackContext {
             CallbackUse::Current | CallbackUse::OriginalDecision => {
                 self.fence.lock_observation_project(project, nonblocking)?
             }
-            CallbackUse::OriginalIo if !nonblocking => {
+            CallbackUse::OriginalIo | CallbackUse::CurrentAnswer | CallbackUse::OriginalAnswer
+                if !nonblocking =>
+            {
                 self.fence.lock_original_history_project(project)?
             }
-            CallbackUse::OriginalIo | CallbackUse::OwnedResource => {
+            CallbackUse::OriginalIo
+            | CallbackUse::OwnedResource
+            | CallbackUse::CurrentAnswer
+            | CallbackUse::OriginalAnswer => {
                 self.fence.try_lock_original_history_project(project)?
             }
         }
@@ -1255,6 +1281,25 @@ impl NativeRequestContext {
     }
 
     pub fn decision_guard(
+        &self,
+        nonblocking: bool,
+    ) -> anyhow::Result<(
+        crate::session::StorageFlock,
+        crate::process::worker_registry::RegistryGuard<'_>,
+    )> {
+        let callback = self
+            .callback
+            .as_ref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let purpose = if callback.original_stamp.is_some() {
+            CallbackUse::OriginalAnswer
+        } else {
+            CallbackUse::CurrentAnswer
+        };
+        callback.guard(purpose, nonblocking)
+    }
+
+    pub(super) fn decision_publication_guard(
         &self,
         nonblocking: bool,
     ) -> anyhow::Result<(
@@ -2272,7 +2317,9 @@ pub enum EstablishmentRefusal {
         "We could not confirm which conversation can receive messages. Open this session in the web dashboard and choose Start fresh to continue in a new conversation."
     )]
     Unresolved,
-    #[error("This session has no saved conversation to continue.")]
+    #[error(
+        "We could not confirm a saved conversation. Your saved messages are unchanged. Open the dashboard and choose Start fresh to begin without the earlier context."
+    )]
     NoSelection,
     #[error("The conversation changed while this was running. Check the conversation before trying again.")]
     Superseded,
@@ -2302,6 +2349,13 @@ impl EstablishmentAttempt {
                 }
                 (left, right) => left == right,
             }
+    }
+
+    pub(super) fn is_provider_switch(&self) -> bool {
+        self.origin == EstablishmentOrigin::Selection
+            && self.switch_source.as_ref().is_some_and(|source| {
+                source.binding.agent_provider != self.destination.agent_provider
+            })
     }
 
     pub(super) fn can_retry_unissued(&self) -> bool {
@@ -2720,6 +2774,75 @@ impl Instance {
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
+    pub(crate) fn arm_acp_provider_switch(
+        &mut self,
+        storage: &Storage,
+        provider: &str,
+    ) -> anyhow::Result<EstablishmentAttempt> {
+        anyhow::ensure!(
+            self.agent_provider.as_deref() != Some(provider),
+            EstablishmentRefusal::Superseded
+        );
+        let source = Box::new(AgentSwitchSource {
+            binding: NativeBindingState::capture(self),
+            model: self.agent_model.clone(),
+            mode: self.acp_mode_id.clone(),
+            effort: self.acp_effort.clone(),
+            load_capable: self.acp_load_session_capable,
+            terminal_rebind_pending: self.terminal_rebind_pending,
+        });
+        self.agent_provider = Some(provider.to_owned());
+        self.agent_model = Some(Self::ACP_PROVIDER_DEFAULT_MODEL.to_owned());
+        let mut attempt = self.arm_acp_establishment(storage, None)?;
+        attempt.switch_source = Some(source);
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
+        Ok(attempt)
+    }
+
+    pub(crate) const ACP_PROVIDER_DEFAULT_MODEL: &str = "default";
+
+    pub(crate) fn unissued_acp_provider_switch(&self) -> Option<&EstablishmentAttempt> {
+        match &self.acp_establishment {
+            Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::Unissued),
+            }) if attempt.is_provider_switch() => Some(attempt),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn restore_unissued_acp_provider_switch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
+        if self.unissued_acp_provider_switch() != Some(expected)
+            || !expected.matches_pending(self, storage)?
+            || self.agent_model.as_deref() != Some(Self::ACP_PROVIDER_DEFAULT_MODEL)
+        {
+            return Ok(false);
+        }
+        let source = expected
+            .switch_source
+            .as_ref()
+            .expect("provider switch source");
+        let previous = &source.binding;
+        anyhow::ensure!(
+            previous
+                .authority
+                .is_none_or(|key| key.phase == AuthorityPhase::Applied),
+            EstablishmentRefusal::Superseded
+        );
+        self.agent_provider.clone_from(&previous.agent_provider);
+        self.agent_model.clone_from(&source.model);
+        self.acp_establishment = previous
+            .authority
+            .map(|key| AcpEstablishment::Applied { attempt_id: key.id });
+        anyhow::ensure!(previous.matches(self), EstablishmentRefusal::Superseded);
+        self.validate_acp_establishment(storage)?;
+        Ok(true)
+    }
+
     pub fn arm_acp_agent_switch(
         &mut self,
         storage: &Storage,
@@ -2787,6 +2910,11 @@ impl Instance {
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<()> {
+        if expected.is_provider_switch() {
+            return self
+                .restore_unissued_acp_provider_switch(storage, expected)
+                .map(|_| ());
+        }
         let unissued = match self.acp_establishment.as_ref() {
             Some(AcpEstablishment::Pending {
                 dispatch: Some(EstablishmentDispatch::MayHaveIssued),
@@ -2983,6 +3111,10 @@ impl Instance {
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<bool> {
+        // Provider switches require the durable Unissued marker, not a later rejection.
+        if expected.is_provider_switch() {
+            return self.restore_unissued_acp_provider_switch(storage, expected);
+        }
         let source = expected.switch_source.as_deref();
         let previous = if let Some(source) = source {
             &source.binding

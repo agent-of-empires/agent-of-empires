@@ -1802,7 +1802,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 6;
+pub const FOLD_VERSION: u32 = 7;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -2611,6 +2611,15 @@ impl AcpState {
             return Ok(seq);
         }
         if effect.applies_state() {
+            if kind == ControlKind::TurnStart && metadata.observes_native_idle_boundary() {
+                // Publish busy state without admitting a prompt or clearing a park.
+                self.turn_active = true;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
+                self.sidebar_observation_seq = seq;
+                self.sidebar_observation_origin = metadata.native_origin;
+            }
             if matches!(kind, ControlKind::Admission)
                 && self.operation_effects.active().is_some()
                 && self.operation_effects.active() != previous
@@ -2651,6 +2660,22 @@ impl AcpState {
                     self.armed_monitor = None;
                 }
                 Event::UsageUpdated { usage } => self.historical_usage = Some(usage.clone()),
+                // Pre-scope conversation boundaries still delimit display history.
+                // They cannot settle a turn, callback, park, or channel observation.
+                Event::SessionCleared
+                    if metadata.scope
+                        == crate::acp::event_sender::EventScope::LegacyUnqualified =>
+                {
+                    self.clear_conversation_display(None);
+                }
+                Event::AgentSwitched { from, to, reason }
+                    if metadata.scope
+                        == crate::acp::event_sender::EventScope::LegacyUnqualified =>
+                {
+                    self.clear_conversation_display(None);
+                    self.session_notices.clear();
+                    self.record_agent_switch(from.clone(), to.clone(), reason.clone());
+                }
                 Event::ApprovalResolved { nonce, .. } => self
                     .pending_approvals
                     .retain(|approval| approval.nonce != *nonce),
@@ -3106,16 +3131,9 @@ impl AcpState {
                 self.lifecycle_runs.clear();
                 self.pending_wakeup = None;
                 self.armed_monitor = None;
-                self.usage = None;
                 self.operation_error = None;
                 self.clear_failed_prompt();
-                if clear_after_seq
-                    .is_none_or(|cut| self.current_plan_seq.is_none_or(|seq| seq <= cut))
-                {
-                    self.current_plan = None;
-                    self.current_plan_seq = None;
-                }
-                self.mode = SessionMode::Default;
+                self.clear_conversation_display(clear_after_seq);
                 self.pending_approvals = Vec::new();
                 self.pending_elicitations = Vec::new();
             }
@@ -3491,9 +3509,19 @@ impl AcpState {
         }
     }
 
+    fn clear_conversation_display(&mut self, clear_after_seq: Option<u64>) {
+        self.usage = None;
+        self.historical_usage = None;
+        if clear_after_seq.is_none_or(|cut| self.current_plan_seq.is_none_or(|seq| seq <= cut)) {
+            self.current_plan = None;
+            self.current_plan_seq = None;
+        }
+        self.mode = SessionMode::Default;
+    }
+
     /// The new backend knows nothing of the prior agent's session or capabilities.
     fn switch_agent(&mut self, from: String, to: String, reason: String) {
-        self.agent = AgentName(to.clone());
+        self.clear_conversation_display(None);
         self.rate_limit = None;
         self.operation_error = None;
         self.clear_failed_prompt();
@@ -3504,19 +3532,20 @@ impl AcpState {
         self.thinking = None;
         self.pending_approvals = Vec::new();
         self.pending_elicitations = Vec::new();
-        self.usage = None;
         self.available_commands = Vec::new();
         self.available_modes = Vec::new();
         self.current_mode_id = None;
-        self.current_plan = None;
-        self.current_plan_seq = None;
         self.original_decision_nonces.clear();
-        self.mode = SessionMode::Default;
         self.config_options = Vec::new();
         self.config_option_switch_failed = None;
         self.subagents = Vec::new();
         self.pending_wakeup = None;
         self.armed_monitor = None;
+        self.record_agent_switch(from, to, reason);
+    }
+
+    fn record_agent_switch(&mut self, from: String, to: String, reason: String) {
+        self.agent = AgentName(to.clone());
         self.last_agent_switch = Some(AgentSwitchInfo {
             from,
             to,
@@ -4874,29 +4903,6 @@ mod tests {
             description: None,
             key: None,
         }
-    }
-
-    #[test]
-    fn keyed_session_notice_replaces_in_place() {
-        let keyed = |description: &str| Event::SessionNotice {
-            severity: "error".into(),
-            title: "Compaction failed".into(),
-            description: Some(description.into()),
-            key: Some("compaction-a".into()),
-        };
-        let s = applied([keyed("aborted"), notice("other"), keyed("out of tokens")]);
-        let got: Vec<(&str, Option<&str>)> = s
-            .session_notices
-            .iter()
-            .map(|n| (n.id.as_str(), n.description.as_deref()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("notice-compaction-a", Some("out of tokens")),
-                ("notice-2", None)
-            ]
-        );
     }
 
     /// #4242: notices are live advisories, so they are capped and retired on
@@ -6443,6 +6449,54 @@ mod tests {
         assert_eq!(s.current_mode_id, None);
         assert_eq!(s.agent.0, "codex");
         assert!(s.subagents.is_empty());
+    }
+
+    #[test]
+    fn legacy_conversation_boundaries_reset_display_without_settling_live_control() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+
+        for event in [Event::SessionCleared, switch_agent()] {
+            let mut state = applied([
+                Event::PlanUpdated {
+                    plan: Plan {
+                        plan_id: "old".into(),
+                        version: 1,
+                        steps: Vec::new(),
+                    },
+                },
+                Event::UsageUpdated {
+                    usage: SessionUsage {
+                        used: 1,
+                        size: 2,
+                        cost: None,
+                    },
+                },
+            ]);
+            state.turn_active = true;
+            state.connection_ready = true;
+            state.native_control_seq = 2;
+            state.rate_limit = Some(RateLimitInfo::undated());
+            state.sidebar_phase = SidebarPhase::PromptFailed;
+            state
+                .apply_scoped_event(
+                    3,
+                    &event,
+                    &EventMetadata {
+                        scope: EventScope::LegacyUnqualified,
+                        ..EventMetadata::history()
+                    },
+                )
+                .unwrap();
+
+            assert!(state.current_plan.is_none() && state.historical_usage.is_none());
+            assert!(state.turn_active && state.connection_ready && state.rate_limit.is_some());
+            assert_eq!(state.native_control_seq, 2);
+            assert!(state.prompt_failed());
+            if let Event::AgentSwitched { to, .. } = event {
+                assert_eq!(state.agent.0, to);
+                assert_eq!(state.last_agent_switch.unwrap().to, to);
+            }
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const MESSAGE =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
@@ -13,8 +13,7 @@ async function openFailedSession(page: Page) {
   const mock = await mockAcpSession(page, {
     agent: "claude",
     title: "story-startup-error",
-    initialEvents: [{ AgentStartupError: { message: MESSAGE } }],
-    nativeAvailable: false,
+    nativeAvailable: true,
   });
   const disables: string[] = [];
   await page.route("**/api/sessions/*/acp/disable", (r) => {
@@ -37,6 +36,9 @@ async function openFailedSession(page: Page) {
     }),
   );
   await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  mock.setNativeState({ ready: false });
+  mock.pushEvents([{ AgentStartupError: { message: MESSAGE } }]);
   const banner = page.getByTestId("startup-error-banner");
   await expect(banner.getByRole("heading", { name: "Claude couldn't start in Structured view" })).toBeVisible();
   await expect(banner.getByTestId("startup-error-banner-command")).toBeVisible();

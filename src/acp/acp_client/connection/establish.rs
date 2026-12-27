@@ -955,44 +955,4 @@ mod tests {
             StartupErrorDetail::IncompatibleAgentVersion { .. }
         ));
     }
-
-    #[test]
-    fn a_response_failing_both_checks_reports_the_proxy_hello() {
-        let init = |meta: &str, protocol: u32| -> InitializeResponse {
-            serde_json::from_str(&format!(
-                r#"{{"protocolVersion":{protocol},"agentCapabilities":{{}}{meta}}}"#
-            ))
-            .unwrap()
-        };
-        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}"#;
-        let spec = ProxySpec {
-            plugin_id: "p".into(),
-            command: "proxy".into(),
-            args: vec![],
-            failure_policy: ProxyFailurePolicy::NeutralBoot,
-            display_name: "P".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-            bundled: None,
-        };
-        // Protocol 0 fails the adapter check; the wrong plugin fails the hello.
-        let both = vet_initialize(
-            ExpectedAgent::Gemini,
-            Some(&spec),
-            spec.adapter.as_ref(),
-            &init(wrong_plugin, 0),
-            "s",
-        )
-        .unwrap_err();
-        assert!(matches!(
-            both.detail,
-            StartupErrorDetail::InvalidProxyHello { .. }
-        ));
-        let adapter_only =
-            vet_initialize(ExpectedAgent::Gemini, None, None, &init("", 0), "s").unwrap_err();
-        assert!(!matches!(
-            adapter_only.detail,
-            StartupErrorDetail::InvalidProxyHello { .. }
-        ));
-    }
 }

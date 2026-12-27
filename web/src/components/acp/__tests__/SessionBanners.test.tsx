@@ -873,8 +873,8 @@ describe("SessionBanners startup line", () => {
 });
 
 describe("accepted integration-loss snapshot diagnostics", () => {
-  const diagnostic = "The agent's connection to a plugin stopped working:";
-  const message = `${diagnostic} too many messages were held back`;
+  const diagnostic = "Agent plugin disconnected";
+  const message = "The plugin held back too many messages. Messages accepted by the Daemon stay queued.";
   const banners = (state: AcpState) => (
     <SessionBanners
       sessionId="snapshot-diagnostic"
@@ -902,14 +902,18 @@ describe("accepted integration-loss snapshot diagnostics", () => {
   beforeEach(() => setServerDown(false));
 
   it.each<[IntegrationLostReason, string]>([
-    [{ kind: "contract_violation", detail: "invalid primitive epoch" }, "invalid primitive epoch"],
-    [{ kind: "hold_overflow" }, "too many messages were held back"],
-    [{ kind: "lease_overflow" }, "too many requests were left open"],
-    [{ kind: "proxy_exited" }, "the connection closed"],
+    [
+      { kind: "contract_violation", detail: "invalid primitive epoch" },
+      "The plugin sent an unexpected response: invalid primitive epoch.",
+    ],
+    [{ kind: "hold_overflow" }, "The plugin held back too many messages."],
+    [{ kind: "lease_overflow" }, "The plugin left too many requests open."],
+    [{ kind: "proxy_exited" }, "The plugin connection closed."],
   ])("renders snapshot-only reason %j without a raw frame or native authority (%s)", (reason, detail) => {
     const state = snapshot(emptyAcpState(), reason, 20);
     render(banners(state));
-    expect(screen.getByText(`${diagnostic} ${detail}`)).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(detail);
+    expect(screen.queryByText("Agent connection problem")).toBeNull();
     expect(screen.queryByTestId("startup-error-banner")).toBeNull();
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
     expect(state).toMatchObject({
@@ -957,7 +961,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     const view = render(banners(state));
     const expectDiagnostic = () => {
       if (reason) expect(screen.getByText(message)).toBeTruthy();
-      else expect(screen.queryByText(diagnostic, { exact: false })).toBeNull();
+      else expect(screen.queryByRole("heading", { name: diagnostic })).toBeNull();
       expect(nativeInputAvailable(state)).toBe(false);
     };
     expectDiagnostic();
@@ -994,7 +998,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     }
     state = snapshot(state, null, 24);
     view.rerender(banners(state));
-    expect(screen.queryByText(diagnostic, { exact: false })).toBeNull();
+    expect(screen.queryByRole("heading", { name: diagnostic })).toBeNull();
     expect(state.integrationLost).toBeNull();
     expect(nativeInputAvailable(state)).toBe(false);
   });
@@ -1034,7 +1038,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     expect(screen.getByText(message)).toBeTruthy();
     const cleared = snapshot(lost, null, 21);
     view.rerender(banners(cleared));
-    expect(screen.queryByText(diagnostic, { exact: false })).toBeNull();
+    expect(screen.queryByRole("heading", { name: diagnostic })).toBeNull();
     expect(cleared.startupError).toBe("Unrelated startup diagnostic");
     expect(cleared.lastError).toBe("Retained operation diagnostic");
     expect(cleared.interactionError).toEqual(initial.interactionError);

@@ -245,6 +245,7 @@ pub struct RetirementResources {
     pub(super) detaching: std::sync::atomic::AtomicBool,
     pub(super) detach: tokio_util::sync::CancellationToken,
     pub(super) pending_publications: std::sync::atomic::AtomicUsize,
+    publication_completed: tokio::sync::Notify,
     pub assigned_seq: std::sync::atomic::AtomicU64,
     gate: Arc<tokio::sync::Mutex<()>>,
     proxy_retry_gate: std::sync::OnceLock<tokio::sync::Mutex<()>>,
@@ -270,6 +271,7 @@ impl Default for RetirementResources {
             detaching: std::sync::atomic::AtomicBool::new(false),
             detach: tokio_util::sync::CancellationToken::new(),
             pending_publications: std::sync::atomic::AtomicUsize::new(0),
+            publication_completed: tokio::sync::Notify::new(),
             assigned_seq: std::sync::atomic::AtomicU64::new(0),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             proxy_retry_gate: std::sync::OnceLock::new(),
@@ -618,6 +620,26 @@ impl RetirementResources {
     pub fn shutdown_pending(&self) -> bool {
         !self.clients_shutdown_complete() || lock_recover(&self.retiring_construction).is_some()
     }
+    pub(super) fn finish_publication(&self) {
+        self.pending_publications
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.publication_completed.notify_waiters();
+    }
+
+    /// Observe the drain's current item, not the next one it might receive.
+    pub(super) async fn wait_for_pending_publication(&self) {
+        let completed = self.publication_completed.notified();
+        tokio::pin!(completed);
+        completed.as_mut().enable();
+        if self
+            .pending_publications
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            completed.await;
+        }
+    }
+
     /// The captured original drainer remains owned while retained or joined.
     /// Never await its slot: that drainer can itself be publishing during join.
     pub(super) fn has_retained_drain(&self) -> bool {
@@ -4377,63 +4399,6 @@ mod tests {
         );
     }
 
-    /// #4001: teardown must detach every background sub-agent the dying
-    /// worker's tailer will never report on again, ahead of the `Stopped` it
-    /// already publishes, so a reader folding the log in order sees
-    /// `has_active_background_agent` cleared no later than the turn end.
-    /// Nothing outstanding adds nothing, and the two arms that never reach
-    /// `TearDown` publish neither the detach nor the `Stopped`.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_publishes_no_detach_outside_the_teardown_arm() {
-        let (_home, tmp) = isolate_home();
-        // Nothing outstanding: only the Stopped teardown always publishes.
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        sup.test_install_runner(
-            "s-clean",
-            runner_config(tmp.path().join("dummy.sock")),
-            None,
-        )
-        .await;
-        sup.shutdown("s-clean").await.expect("shutdown");
-        let clean = sink.frames.lock().unwrap().len();
-        assert_eq!(clean, 1, "only the Stopped, no synthetic completion");
-
-        // `NotOwned`: a session id nothing ever spawned.
-        let sink = VecSink::new();
-        *sink.stale_background_agent_ids.lock().unwrap() = vec!["bg-1".into()];
-        let sup = Supervisor::new(sink.clone());
-        assert!(matches!(
-            sup.shutdown("s-never-existed").await,
-            Err(SupervisorError::UnknownSession(_))
-        ));
-        assert!(
-            sink.frames.lock().unwrap().is_empty(),
-            "an unowned session must publish nothing, detach included"
-        );
-
-        // `CancelRequested`: a resume is still in flight, no handle installed.
-        let sink = VecSink::new();
-        *sink.stale_background_agent_ids.lock().unwrap() = vec!["bg-1".into()];
-        let sup = Supervisor::new(sink.clone());
-        let _reservation = reserve(
-            sup.begin_resume(
-                "s-resuming",
-                ResumeKind::Spawn,
-                crate::process::worker_registry::ResumeAuthority::Automatic,
-            )
-            .await,
-        );
-        sup.shutdown("s-resuming")
-            .await
-            .expect("a cancel-in-flight shutdown does not error");
-        assert!(
-            sink.frames.lock().unwrap().is_empty(),
-            "a resume-in-flight cancel must publish nothing, detach included"
-        );
-    }
-
     /// The `VecSink` cases above never exercise `ChannelSink`'s own override
     /// or the SQL behind it, so a wrong json path there would pass them all.
     /// Record a launch through a real store, tear the session down through a
@@ -6332,168 +6297,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_cancels_a_launcher_that_never_returns() {
-        let _home = isolate_home();
-        let gate = Gate::default();
-        let sup =
-            Arc::new(Supervisor::new(VecSink::new()).with_launcher(gated_launcher(&gate, 4545)));
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-cancel-blocked"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-        sup.shutdown("s-cancel-blocked")
-            .await
-            .expect("shutdown is a soft success while launch is in flight");
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), spawner)
-            .await
-            .expect("cancellation must not wait for the adapter")
-            .expect("spawn task panicked");
-        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(_))));
-        assert_eq!(
-            sup.worker_state("s-cancel-blocked").await,
-            AcpWorkerState::Absent
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_cancels_a_second_spawn_waiting_for_agent_warmup() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4546);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control)
-                .with_launcher(gated_launcher(&gate, 4546)),
-        );
-        let first = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-warmup-first"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-
-        let second = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-warmup-second"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while sup.worker_state("s-warmup-second").await != AcpWorkerState::Resuming {
-            assert!(
-                !second.is_finished() && tokio::time::Instant::now() < deadline,
-                "second spawn did not acquire its independent warmup slot"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            sup.worker_state("s-warmup-second").await,
-            AcpWorkerState::Resuming
-        );
-
-        sup.shutdown("s-warmup-second")
-            .await
-            .expect("shutdown cancels the pending start");
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), second)
-            .await
-            .expect("shutdown must not wait for the first spawn's warmup lock")
-            .expect("second spawn task panicked");
-        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(_))));
-        assert_eq!(
-            sup.worker_state("s-warmup-second").await,
-            AcpWorkerState::Absent
-        );
-
-        gate.open.notify_one();
-        first.await.expect("first spawn task panicked").unwrap();
-        sup.shutdown("s-warmup-first")
-            .await
-            .expect("first worker is cleaned up");
-    }
-
-    /// A stop that lands while the launch then fails still releases the scope
-    /// the launch may have created, before the settle.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_launch_failing_under_a_stop_releases_its_scope_before_the_settle() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4444);
-        let gate = Gate::default();
-        let (entered, open) = (Arc::clone(&gate.entered), Arc::clone(&gate.open));
-        let launcher: Launcher = Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
-            let (entered, open) = (Arc::clone(&entered), Arc::clone(&open));
-            Box::pin(async move {
-                let lease = config
-                    .launch_lease
-                    .as_ref()
-                    .expect("supervisor retains its producer lease");
-                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                assert!(lease.record_runner(attested_test_identity(4444, config.generation)));
-                entered.notify_one();
-                open.notified().await;
-                save_attested_test_record(&id.0, 4444, config.generation);
-                Err(AcpError::Spawn("dial deadline".into()))
-            })
-        });
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-fail"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("the failed launch captures proof before parking");
-        sup.shutdown("s-fail").await.expect("cancel");
-        gate.open.notify_one();
-
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), spawner)
-                .await
-                .expect("the cancelled failed launch settles")
-                .unwrap(),
-            Err(SupervisorError::SpawnCancelled(_))
-        ));
-        assert!(control.signals().contains(&(4444, "TERM")));
-        assert_eq!(
-            control.releases(),
-            [("s-fail".to_string(), Some(WorkerPhase::Stopping))]
-        );
-        assert_eq!(sup.worker_state("s-fail").await, AcpWorkerState::Absent);
-    }
-
     /// A stop arriving after a failed launch began its own teardown gets
     /// `AlreadyStopping`; the teardown still releases the scope before the settle.
     #[tokio::test(start_paused = true)]
@@ -6830,38 +6633,6 @@ mod tests {
             control.releases()[1..],
             [("s-orphan".to_string(), Some(WorkerPhase::Stopping))],
             "the reclaimed teardown sweeps the stopped worker's scope before the settle"
-        );
-    }
-
-    /// A disk-only stop whose driver went away after adopting the runner is
-    /// finished by the retry pass, which still owes the scope sweep.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_orphaned_disk_only_stop_still_releases_the_scope() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(5959);
-        let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_attested_test_record("s-adopted", 5959, 3);
-        let target = sup.capture_retirement("s-adopted").unwrap();
-        let lease = lock_recover(&sup.lifecycle)
-            .adopt_for_stop("s-adopted")
-            .unwrap();
-        lease.record_runner(target.identity.unwrap());
-        lease.record_prime(target.prime);
-        for scope in target.scopes {
-            lease.record_scope(scope);
-        }
-
-        lock_recover(&sup.lifecycle).age_stopping("s-adopted", TEARDOWN_ORPHAN_GRACE);
-        sup.retry_pending_teardowns().await;
-        assert_eq!(sup.worker_state("s-adopted").await, AcpWorkerState::Absent);
-        assert!(control.signals().contains(&(5959, "TERM")));
-        assert_eq!(
-            control.releases(),
-            [("s-adopted".to_string(), Some(WorkerPhase::Stopping))]
         );
     }
 

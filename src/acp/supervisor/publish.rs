@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use tracing::info;
 
+use super::drain::PublicationWait;
+use super::sink::write_worker;
 use super::{
     publish_next_persisted, with_publication_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
@@ -57,21 +59,26 @@ impl<S: BroadcastSink> Supervisor<S> {
         refusal: crate::process::worker_registry::ControlAdmissionRefusal,
         originating_epoch: Option<u64>,
     ) -> bool {
-        let workers = Arc::clone(&self.workers);
-        let lifecycle = Arc::clone(&self.lifecycle);
-        let next_seqs = Arc::clone(&self.next_seqs);
-        let sink = Arc::clone(&self.sink);
-        let session_id = session_id.to_owned();
-        let scope = scope.clone();
-        let (done, published) = tokio::sync::oneshot::channel();
-        let publication = super::WorkerPublication::new(async move {
-            let result = loop {
-                let published = async {
-                    let workers = workers.lock().await;
-                    if workers.contains_key(&session_id) {
-                        return Some(false);
+        let session_id: Arc<str> = session_id.into();
+        let scope = Arc::new(scope.clone());
+        loop {
+            let workers = Arc::clone(&self.workers);
+            let lifecycle = Arc::clone(&self.lifecycle);
+            let next_seqs = Arc::clone(&self.next_seqs);
+            let sink = Arc::clone(&self.sink);
+            let session_id = Arc::clone(&session_id);
+            let scope = Arc::clone(&scope);
+            let Ok(result) = write_worker(
+                self.sink.as_ref(),
+                move || {
+                    let workers = workers
+                        .try_lock()
+                        .map_err(|_| PublicationWait::Workers(Arc::clone(&workers)))?;
+                    if workers.contains_key(session_id.as_ref()) {
+                        return Ok(false);
                     }
-                    let lifecycle = super::lock_recover(&lifecycle);
+                    let lifecycle = super::try_lock_recover(&lifecycle)
+                        .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&lifecycle)))?;
                     let current = lifecycle.current_lease(&session_id);
                     let epoch = match lifecycle.phase(&session_id) {
                         crate::acp::runner_lifecycle::WorkerPhase::Absent => None,
@@ -85,22 +92,29 @@ impl<S: BroadcastSink> Supervisor<S> {
                                         .flatten()
                                         .is_some_and(|native| native.context == scope.context)
                             }) else {
-                                return Some(false);
+                                return Ok(false);
                             };
                             Some(lease.epoch())
                         }
-                        _ => return Some(false),
+                        _ => return Ok(false),
                     };
                     let _native = match scope.fence.try_lock_observation_matching(|_| true) {
                         Ok(Some(guard)) => guard,
-                        Ok(None) => return None,
-                        Err(_) => return Some(false),
+                        Ok(None) => {
+                            return Err(PublicationWait::Observation(Arc::clone(&scope.fence)))
+                        }
+                        Err(_) => return Ok(false),
                     };
-                    if !crate::process::worker_registry::refusal_still_applies(
-                        &session_id,
-                        &refusal,
-                    ) {
-                        return Some(false);
+                    let registry =
+                        match crate::process::worker_registry::try_registry_lock(&session_id) {
+                            Ok(Some(registry)) => registry,
+                            Ok(None) => {
+                                return Err(PublicationWait::Registry(session_id.to_string()))
+                            }
+                            Err(_) => return Ok(false),
+                        };
+                    if !registry.refusal_still_applies(&refusal) {
+                        return Ok(false);
                     }
                     let observed = refusal.observation();
                     let subject = crate::acp::state::NativeEventSubject {
@@ -134,26 +148,30 @@ impl<S: BroadcastSink> Supervisor<S> {
                         }
                         None => sink.publish_persisted(&session_id, seq, &data),
                     };
-                    Some(persisted)
-                }
-                .await;
-                if let Some(published) = published {
-                    break published;
-                }
-                let fence = Arc::clone(&scope.fence);
-                if !matches!(
-                    tokio::task::spawn_blocking(move || fence.lock_observation().map(drop)).await,
-                    Ok(Ok(()))
-                ) {
-                    break false;
-                }
+                    Ok(persisted)
+                },
+                #[cfg(any(test, debug_assertions))]
+                None,
+            )
+            .await
+            else {
+                return false;
             };
-            let _ = done.send(result);
-        });
-        if let Some(publication) = self.sink.publish_from_worker(publication) {
-            publication.complete().await;
+            match result {
+                Ok(persisted) => return persisted,
+                Err(wait) => {
+                    if !wait
+                        .settled(
+                            #[cfg(any(test, debug_assertions))]
+                            None,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
+                }
+            }
         }
-        published.await.unwrap_or(false)
     }
 
     pub(super) async fn publish_initial_stopped(
@@ -164,38 +182,41 @@ impl<S: BroadcastSink> Supervisor<S> {
         intent: uuid::Uuid,
         prompt_seq: u64,
     ) -> Result<(), super::SupervisorError> {
-        let workers = Arc::clone(&self.workers);
-        let lifecycle = Arc::clone(&self.lifecycle);
-        let next_seqs = Arc::clone(&self.next_seqs);
-        let sink = Arc::clone(&self.sink);
-        let session_id = session_id.to_owned();
-        let (done, completed) = tokio::sync::oneshot::channel();
-        let publication = super::WorkerPublication::new(async move {
-            let result = loop {
-                let mut wait = None;
-                let result = async {
-                    let workers = workers.lock().await;
-                    let Some(handle) = workers.get(&session_id) else {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+        let session_id: Arc<str> = session_id.into();
+        loop {
+            let workers = Arc::clone(&self.workers);
+            let lifecycle = Arc::clone(&self.lifecycle);
+            let next_seqs = Arc::clone(&self.next_seqs);
+            let sink = Arc::clone(&self.sink);
+            let id = Arc::clone(&session_id);
+            let original = original.clone();
+            let Ok(result) = write_worker(
+                self.sink.as_ref(),
+                move || {
+                    let workers = workers
+                        .try_lock()
+                        .map_err(|_| PublicationWait::Workers(Arc::clone(&workers)))?;
+                    let Some(handle) = workers.get(id.as_ref()) else {
+                        return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
                     };
                     let Some(client) = original
                         .upgrade()
                         .filter(|client| Arc::ptr_eq(client, &handle.client))
                     else {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+                        return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
                     };
-                    let lifecycle = super::lock_recover(&lifecycle);
-                    if lifecycle.phase(&session_id)
-                        != crate::acp::runner_lifecycle::WorkerPhase::Running
-                        || lifecycle.current_lease(&session_id).as_ref() != Some(&handle.lease)
+                    let lifecycle = super::try_lock_recover(&lifecycle)
+                        .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&lifecycle)))?;
+                    if lifecycle.phase(&id) != crate::acp::runner_lifecycle::WorkerPhase::Running
+                        || lifecycle.current_lease(&id).as_ref() != Some(&handle.lease)
                         || handle.lease.epoch() != epoch
                         || handle.lease.cancellation().is_cancelled()
                     {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+                        return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
                     }
                     let scope = match handle.lease.native_scope() {
                         Ok(Some(scope)) => scope,
-                        _ => return Some(Err(super::SupervisorError::NativeStoreUnavailable)),
+                        _ => return Ok(Err(super::SupervisorError::NativeStoreUnavailable)),
                     };
                     let _native = match scope.fence.try_lock_observation_matching(|row| {
                         row.status != crate::session::Status::Stopped
@@ -209,47 +230,52 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }) {
                         Ok(Some(guard)) => guard,
                         Ok(None) => {
-                            wait = Some(Arc::clone(&scope.fence));
-                            return None;
+                            return Err(PublicationWait::Observation(Arc::clone(&scope.fence)))
                         }
-                        Err(_) => return Some(Err(super::SupervisorError::NativeStoreUnavailable)),
+                        Err(_) => return Ok(Err(super::SupervisorError::NativeStoreUnavailable)),
                     };
-                    if !client.take_cancelled_initial_prompt(intent, prompt_seq) {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+                    match client.try_take_cancelled_initial_prompt(intent, prompt_seq) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
+                        }
+                        None => return Err(PublicationWait::InitialPrompt(client)),
                     }
                     let data = AcpEventData::from_host(Event::Stopped {
                         reason: "user_stopped".into(),
                         initiator: None,
                     });
-                    let seq = with_publication_seq(&next_seqs, &session_id, |seq| seq);
+                    let seq = with_publication_seq(&next_seqs, &id, |seq| seq);
                     drop(lifecycle);
                     drop(workers);
-                    Some(if sink.publish_persisted(&session_id, seq, &data) {
+                    Ok(if sink.publish_persisted(&id, seq, &data) {
                         Ok(())
                     } else {
                         Err(super::SupervisorError::NativeStoreUnavailable)
                     })
-                }
-                .await;
-                if let Some(result) = result {
-                    break result;
-                }
-                let fence = wait.expect("unavailable Native fence supplied a wait");
-                if !matches!(
-                    tokio::task::spawn_blocking(move || fence.lock_observation().map(drop)).await,
-                    Ok(Ok(()))
-                ) {
-                    break Err(super::SupervisorError::NativeStoreUnavailable);
-                }
-            };
-            let _ = done.send(result);
-        });
-        if let Some(publication) = self.sink.publish_from_worker(publication) {
-            publication.complete().await;
-        }
-        completed
+                },
+                #[cfg(any(test, debug_assertions))]
+                None,
+            )
             .await
-            .unwrap_or(Err(super::SupervisorError::ControlStateUnavailable))
+            else {
+                return Err(super::SupervisorError::ControlStateUnavailable);
+            };
+            match result {
+                Ok(result) => return result,
+                Err(wait) => {
+                    if !wait
+                        .settled(
+                            #[cfg(any(test, debug_assertions))]
+                            None,
+                        )
+                        .await
+                    {
+                        return Err(super::SupervisorError::NativeStoreUnavailable);
+                    }
+                }
+            }
+        }
     }
 
     /// As [`Self::publish_startup_error`], naming the cause for clients that act on it.
