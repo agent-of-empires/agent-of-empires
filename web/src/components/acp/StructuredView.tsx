@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -252,7 +252,7 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
       <div
         aria-hidden="true"
         data-pane-frame
-        className={`pointer-events-none absolute inset-0 z-10 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
+        className={`pointer-events-none absolute inset-0 z-20 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
       />
       {children}
     </div>
@@ -353,8 +353,17 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
-  const focusAfterLeaving = () =>
-    focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse);
+  const focusAfterLeaving = useCallback(
+    () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
+    [sessionId, viewportRef, isCoarse],
+  );
+  // Jump to latest goes away at the end, and its focus with it.
+  const keepFocus = useCallback(
+    (button: HTMLButtonElement) => () => {
+      if (document.activeElement === button) focusAfterLeaving();
+    },
+    [focusAfterLeaving],
+  );
 
   return (
     <StructuredViewRoot active={view.active}>
@@ -600,8 +609,9 @@ function AcpChrome({
               )}
             </div>
           </ThreadPrimitive.Viewport>
-          {isCoarse && !atBottom && (
+          {!atBottom && (
             <button
+              ref={keepFocus}
               type="button"
               onClick={scrollToBottom}
               data-testid="acp-jump-to-bottom"
