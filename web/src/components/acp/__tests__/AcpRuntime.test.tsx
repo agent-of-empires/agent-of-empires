@@ -589,6 +589,8 @@ describe("withOptimisticRows", () => {
       withoutDismissedLabels(rows, dismissed).map((r) => !!(r.notSent || r.outcomeUnknown));
     expect(labels([])).toEqual([true, true, true]);
     expect(labels(["a@1", "b@2"])).toEqual([false, false, true]);
+    // The agent still never got `a`.
+    expect(withoutDismissedLabels(rows, ["a@1", "b@2"]).map((r) => !!r.neverSent)).toEqual([true, false, false]);
     // `c` failed again after its dismissed attempt.
     expect(labels(["c@1"])).toEqual([true, true, true]);
     expect(withoutPutBack(rows, ["a@1", "a@1:put-back"]).map((r) => r.id)).toEqual(["b", "c"]);
