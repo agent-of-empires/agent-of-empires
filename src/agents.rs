@@ -421,6 +421,17 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
+/// How a built-in definition reads pane status, independent of the callback it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneDetection {
+    /// `detect_status` parses the pane through a compiled manifest.
+    Manifest,
+    /// `detect_status` reads no pane; hooks alone report status.
+    HookOnly,
+    /// `detect_status` reads no pane; a plugin report alone owns status.
+    NativeOnly,
+}
+
 /// The native argv a managed conversation may carry. Backend rules in
 /// `validate_managed_arguments` still constrain what these lists admit.
 #[derive(Clone, Copy, Debug)]
@@ -528,6 +539,7 @@ pub struct AgentDef<'a> {
     pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
+    pub pane_detection: PaneDetection,
     pub container_env: &'a [(&'a str, &'a str)],
     /// Declared `launch.env` templates, rendered per launch.
     pub launch_env: &'a [(&'a str, &'a str)],
@@ -739,6 +751,7 @@ pub(crate) const fn agent(
         argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
+        pane_detection: PaneDetection::HookOnly,
         container_env: &[],
         launch_env: &[],
         hook_config: None,
@@ -773,6 +786,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         }),
         set_default_command: true,
         detect_status: status_detection::detect_opencode_status,
+        pane_detection: PaneDetection::Manifest,
         session_support: session_support(
             ResumeStrategy::Flag("--session"),
             SessionCaptureBackend::OpenCode,
@@ -821,6 +835,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
         yolo: Some(YoloMode::CliFlag("--agent auto-approve")),
         detect_status: status_detection::detect_vibe_status,
+        pane_detection: PaneDetection::Manifest,
         session_support: resume_only(ResumeStrategy::Flag("--resume")),
         display_name: "Mistral Vibe",
         ..agent("vibe", "vibe", "pip install mistral-vibe")
@@ -833,6 +848,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         instruction_flag: Some("--config developer_instructions={}"),
         set_default_command: true,
         detect_status: status_detection::detect_codex_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".codex/hooks.json",
             CODEX_HOOK_EVENTS,
@@ -900,6 +916,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         oneshot_flag: Some("-p"),
         yolo: Some(YoloMode::CliFlag("--approval-mode yolo")),
         detect_status: status_detection::detect_gemini_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".gemini/settings.json",
             GEMINI_HOOK_EVENTS,
@@ -923,6 +940,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["agent"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_cursor_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("CURSOR_CONFIG_DIR", "/root/.cursor")],
         sidecar_hooks: Some(SidecarHooks {
             host_config_subpath: ".cursor/hooks.json",
@@ -952,6 +970,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["github-copilot"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_copilot_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("COPILOT_CONFIG_DIR", "/root/.copilot")],
         session_support: resume_only(ResumeStrategy::Flag("--session-id")),
         display_name: "Copilot CLI",
@@ -964,6 +983,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         yolo: Some(YoloMode::AlwaysYolo),
         detect_status: status_detection::detect_pi_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("PI_CODING_AGENT_DIR", "/root/.pi/agent")],
         // `--session-id` pins a new id; `--session` only resumes an existing one.
         session_support: session_support(
@@ -1006,12 +1026,14 @@ static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["factory-droid"],
         yolo: Some(YoloMode::CliFlag("--skip-permissions-unsafe")),
         detect_status: status_detection::detect_droid_status,
+        pane_detection: PaneDetection::Manifest,
         display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
     },
     AgentDef {
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_hermes_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("HERMES_ACCEPT_HOOKS", "1")],
         sidecar_hooks: Some(SidecarHooks {
             host_config_subpath: ".hermes/config.yaml",
@@ -1072,6 +1094,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         yolo: Some(YoloMode::CliFlag("--yolo")),
         instruction_flag: Some("--append-system-prompt {}"),
         detect_status: status_detection::detect_qwen_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".qwen/settings.json",
             QWEN_HOOK_EVENTS,
@@ -1113,6 +1136,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("-p"),
         detect_status: status_detection::detect_native_only_status,
+        pane_detection: PaneDetection::NativeOnly,
         yolo: Some(YoloMode::AlwaysYolo),
         instruction_flag: Some("--append-system-prompt {}"),
         container_env: &[(

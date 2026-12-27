@@ -29,8 +29,9 @@
 //        CLEAN="env -i PATH=$PATH HOME=$SB/home XDG_CONFIG_HOME=$SB/home/.config \
 //          AOE_TMUX_SOCKET=$SB/tmux.sock TERM=xterm-256color LANG=C.UTF-8"
 //        $CLEAN "$AOE" profile create demo
-//   3. For the mobile recording and the desktop diff step, create the
-//      background agents and send their tasks as in record-tui-demo.mjs step 4.
+//   3. For the mobile recording and the desktop diff step, approve the agent
+//      hooks as in record-tui-demo.mjs step 3, then create the background
+//      agents and send their tasks as in its step 4.
 //   4. Register the project so the wizard lists it, then start the server:
 //        $CLEAN "$AOE" project add "$SB/home/demo-projects/my-app" -p demo
 //        $CLEAN "$AOE" serve --foreground --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p demo

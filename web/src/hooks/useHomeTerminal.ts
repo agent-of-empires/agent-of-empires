@@ -8,6 +8,7 @@ import { freeHomeIndex } from "../lib/pairedShells";
 import { usePagePanel } from "../lib/paneLayout";
 import { HOME_OWNER, homeTabId, parseTerminalTabId } from "../lib/panes";
 import { dispatchFocusTerminal, setPendingTerminalFocus } from "../lib/terminalFocus";
+import { useLatestReader } from "./useLatestRef";
 
 /** Marks the panel's box, so its shortcut can tell whether focus is inside. */
 export const PAGE_PANEL_ATTR = "data-page-terminal-panel";
@@ -24,6 +25,7 @@ interface Args {
 export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
   const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
+  const latestAvailable = useLatestReader(tabAvailable);
   const mounted = useRef(true);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const refresh = useCallback(async () => {
@@ -101,9 +103,11 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
     close: async (tabId: string) => {
       const { sessionId, index } = parseTerminalTabId(tabId)!;
       if (index >= 1 && !(await killTerminal(sessionId, index))) return;
-      const at = currentTabs().filter(tabAvailable).indexOf(tabId);
+      // Read after the answer: a Session may have been trashed or restored meanwhile.
+      const available = latestAvailable();
+      const at = currentTabs().filter(available).indexOf(tabId);
       const focused = document.activeElement;
-      flushSync(() => closeTab(tabId));
+      flushSync(() => closeTab(tabId, available));
       if (focused?.isConnected) return;
       const left = [...document.querySelectorAll<HTMLElement>(`[${PAGE_PANEL_ATTR}] [role=tab]`)];
       (left.at(Math.min(at, left.length - 1)) ?? toggleRef.current)?.focus();

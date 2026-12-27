@@ -75,6 +75,25 @@ test.describe("Desktop live terminal input", () => {
     await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
   });
 
+  test("a paired terminal that is still starting leaves the focus where the user moved it", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const release = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/pinch-test/terminal?*", async (route) => {
+      await release.promise;
+      await route.fulfill({ body: "" });
+    });
+    await page.goto("/session/pinch-test");
+    await handle.waitForLiveReady();
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(page.getByText("Starting session...")).toBeVisible();
+    const elsewhere = page.getByTestId("pane-menu-toggle");
+    await elsewhere.focus();
+    release.resolve();
+    // The first output comes after the terminal had its chance to take the focus.
+    await expect(page.locator('[data-term="paired"]')).toContainText("ready");
+    await expect(elsewhere).toBeFocused();
+  });
+
   test("a click focuses the input and marks the pane; keys reach the PTY at the desktop font size", async ({
     page,
   }) => {

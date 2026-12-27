@@ -3,6 +3,7 @@
 
 use super::ordering::{Arrival, ArrivalOrder};
 use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
+use agent_client_protocol::v1::schema::Meta;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
@@ -110,7 +111,13 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             continue;
         }
 
-        if frame.get("method").and_then(|m| m.as_str()) != Some("session/update") {
+        let method = frame.get("method").and_then(|m| m.as_str());
+        if method != Some("session/update") {
+            for meta in request_metas(&frame) {
+                if let Err(e) = Envelope::from_meta(meta) {
+                    add(n, code_of(&e), e.to_string());
+                }
+            }
             continue;
         }
         if session.is_none() && early_session.is_none() {
@@ -140,22 +147,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             _ if foreign => None,
             Ok(envelope) => envelope,
             Err(e) => {
-                let code = match e {
-                    EnvelopeError::UnsupportedVersion(_) => "unsupported_version",
-                    EnvelopeError::EmptyKey => "empty_key",
-                    EnvelopeError::BadLeaseTtl(_) => "bad_lease_ttl",
-                    EnvelopeError::BlankId(_) => "blank_id",
-                    EnvelopeError::BadLifecycleTtl(..) => "bad_lifecycle_ttl",
-                    EnvelopeError::OutcomeOnStart(_) => "outcome_on_start",
-                    EnvelopeError::BadProgress => "bad_progress",
-                    EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
-                    EnvelopeError::BadResetsAt(_) => "bad_resets_at",
-                    EnvelopeError::WindowTooLong => "window_too_long",
-                    EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
-                    EnvelopeError::ToolPresentationTooLong(_) => "tool_presentation_too_long",
-                    EnvelopeError::Malformed(_) => "bad_envelope",
-                };
-                add(n, code, e.to_string());
+                add(n, code_of(&e), e.to_string());
                 // An invalid tailer frame still takes no adapter frame number.
                 if super::is_anchored(update) {
                     continue;
@@ -294,6 +286,48 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     findings
 }
 
+fn code_of(error: &EnvelopeError) -> &'static str {
+    match error {
+        EnvelopeError::UnsupportedVersion(_) => "unsupported_version",
+        EnvelopeError::EmptyKey => "empty_key",
+        EnvelopeError::BadLeaseTtl(_) => "bad_lease_ttl",
+        EnvelopeError::BlankId(_) => "blank_id",
+        EnvelopeError::BadLifecycleTtl(..) => "bad_lifecycle_ttl",
+        EnvelopeError::OutcomeOnStart(_) => "outcome_on_start",
+        EnvelopeError::BadProgress => "bad_progress",
+        EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
+        EnvelopeError::BadResetsAt(_) => "bad_resets_at",
+        EnvelopeError::WindowTooLong => "window_too_long",
+        EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
+        EnvelopeError::ToolPresentationTooLong(_) => "tool_presentation_too_long",
+        EnvelopeError::Malformed(_) => "bad_envelope",
+    }
+}
+
+/// The `_meta` objects the runtime reads on a client-bound request.
+fn request_metas(frame: &serde_json::Value) -> Vec<&Meta> {
+    fn items(list: Option<&serde_json::Value>) -> impl Iterator<Item = &serde_json::Value> {
+        list.and_then(|l| l.as_array()).into_iter().flatten()
+    }
+    let params = &frame["params"];
+    let mut holders = vec![params];
+    match frame["method"].as_str() {
+        Some("session/request_permission") => holders.extend(items(params.get("options"))),
+        Some("elicitation/create") => {
+            let properties = params.pointer("/requestedSchema/properties");
+            for (_, property) in properties.and_then(|p| p.as_object()).into_iter().flatten() {
+                holders.extend(items(property.get("oneOf")));
+                holders.extend(items(property.pointer("/items/anyOf")));
+            }
+        }
+        _ => return Vec::new(),
+    }
+    holders
+        .into_iter()
+        .filter_map(|h| h.get("_meta")?.as_object())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +360,36 @@ mod tests {
             .map(|f| (f.line, f.code))
             .collect();
         assert_eq!(found, [(3, "lifecycle_unknown"), (5, "lifecycle_unknown")]);
+    }
+
+    #[test]
+    fn a_bad_envelope_is_found_where_a_request_is_read() {
+        let bad = json!({"aoe": 1});
+        let good = json!({"aoe": {"v": 4, "key": "k",
+            "option_preview": {"option_id": "no", "markdown": "why"}}});
+        let permission = |params: serde_json::Value| {
+            json!({"method": "session/request_permission", "params": params}).to_string()
+        };
+        let elicitation = |params: serde_json::Value| {
+            json!({"method": "elicitation/create", "params": params}).to_string()
+        };
+        let field = |property: serde_json::Value| {
+            elicitation(json!({"requestedSchema": {"properties": {"q": property}}}))
+        };
+        let stream = [
+            permission(json!({"_meta": bad})),
+            permission(json!({"options": [{"_meta": bad}]})),
+            elicitation(json!({"_meta": bad})),
+            field(json!({"oneOf": [{"_meta": bad}]})),
+            field(json!({"items": {"anyOf": [{"_meta": bad}]}})),
+            permission(json!({"_meta": good, "options": [{"_meta": good}]})),
+            permission(json!({"toolCall": {"_meta": bad, "rawInput": {"_meta": bad}}})),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [1, 2, 3, 4, 5].map(|line| (line, "bad_envelope")));
     }
 }
