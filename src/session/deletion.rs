@@ -5993,6 +5993,33 @@ mod tests {
             (tmp, main_repo, worktree_path, instance)
         }
 
+        #[test]
+        fn an_edited_attachment_is_uncommitted_work() {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let (_tmp, _main_repo, worktree, mut instance) =
+                build_sandboxed_worktree("feature/attached");
+            instance.sandbox_info = None;
+            instance.attachment_roots = vec![AttachmentRoot::new(&worktree).unwrap()];
+            save_in(&worktree, &instance.id, Some("notes.txt"));
+            let edited = save_in(&worktree, &instance.id, Some("q3.xlsx"));
+            std::fs::write(&edited, "filled in").unwrap();
+
+            let mut request = test_request(instance);
+            request.delete_worktree = true;
+            let result = perform_deletion(&request);
+            let errors = result.errors.join("; ");
+            assert!(errors.contains("q3.xlsx"), "{errors}");
+            assert!(!errors.contains("notes.txt"), "only what changed: {errors}");
+            assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
+
+            std::fs::remove_file(&edited).unwrap();
+            let result = perform_deletion(&request);
+            assert!(result.success, "{:?}", result.errors);
+            assert!(!worktree.exists());
+        }
+
         /// Regression for the silent-data-destruction bug introduced by
         /// the preclean stage (#1023): if the user has uncommitted
         /// changes in a sandboxed worktree and asks for a normal (non-

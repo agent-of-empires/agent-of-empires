@@ -26,6 +26,7 @@ pub const NOT_SAVED: &str =
      the cause.";
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
+const MARKER_START: &str = "# Attached in session ";
 
 /// The files of one prompt, deleted again unless they are kept.
 pub struct SavedFiles {
@@ -182,7 +183,14 @@ fn marker_text(session_id: &str, name: &str, data: &[u8]) -> String {
 }
 
 fn marker_head(session_id: &str) -> String {
-    format!("# Attached in session {session_id}: ")
+    format!("{MARKER_START}{session_id}: ")
+}
+
+/// The Session that a marker names.
+fn marked_session(marker: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(marker).ok()?;
+    let (session_id, _) = text.strip_prefix(MARKER_START)?.split_once(": ")?;
+    Some(session_id)
 }
 
 /// The file that this Session's marker names.
@@ -264,12 +272,8 @@ fn remove_from(folder: &Path, session_id: &str) -> Result<bool> {
         let Some(name) = marked_file(&marker, session_id) else {
             continue;
         };
-        let file = dir.join(&name);
-        // One that can't be read was replaced, too.
-        let data = worktree.read_regular(&file, MAX_BYTES).ok().flatten();
-        let text = data.map(|data| marker_text(session_id, &name, &data));
-        if text.is_some_and(|text| text.as_bytes() == marker) {
-            discard(&worktree, &file)?;
+        if is_unchanged(&worktree, &dir, session_id, &name, &marker) {
+            discard(&worktree, &dir.join(name))?;
         } else {
             // Without its marker, git shows the changed file.
             discard(&worktree, &dir.join(MARKER))?;
@@ -277,6 +281,40 @@ fn remove_from(folder: &Path, session_id: &str) -> Result<bool> {
         found = Ok(true);
     }
     found
+}
+
+/// Whether the file is still the one that was saved. One that can't be read was replaced.
+fn is_unchanged(
+    worktree: &AnchoredDir,
+    dir: &Path,
+    session_id: &str,
+    name: &str,
+    marker: &[u8],
+) -> bool {
+    let data = worktree.read_regular(&dir.join(name), MAX_BYTES);
+    let text = data.map(|data| data.map(|data| marker_text(session_id, name, &data)));
+    matches!(text, Ok(Some(text)) if text.as_bytes() == marker)
+}
+
+/// Takes the marker from every file in `folder` that was changed, whichever Session saved it, so
+/// that git shows it as work that isn't committed.
+pub(crate) fn show_changed(folder: &Path) -> Result<()> {
+    let Some(worktree) = AnchoredDir::find(folder)? else {
+        return Ok(());
+    };
+    for dir in numbered(&worktree)? {
+        let marker = worktree.read_regular(&dir.join(MARKER), 1024);
+        let marker = marker?.unwrap_or_default();
+        let Some(session_id) = marked_session(&marker) else {
+            continue;
+        };
+        let changed = marked_file(&marker, session_id)
+            .is_some_and(|name| !is_unchanged(&worktree, &dir, session_id, &name, &marker));
+        if changed {
+            discard(&worktree, &dir.join(MARKER))?;
+        }
+    }
+    Ok(())
 }
 
 /// The directories in `worktree` that can hold a saved file, also another Session's or one that

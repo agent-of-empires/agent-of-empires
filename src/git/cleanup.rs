@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::containers::DockerContainer;
+use crate::session::attached_files;
 use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
 use crate::session::Instance;
 
@@ -209,6 +210,8 @@ pub fn may_have_uncommitted_changes(worktree_path: &Path) -> bool {
 
 fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
     let repo = open_repo_at(worktree_path)?;
+    // Else git would hide an attached file that the agent has edited.
+    let shown = attached_files::show_changed(worktree_path);
 
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
@@ -224,6 +227,10 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
         let path = entry.path().unwrap_or("<unreadable path>").to_string();
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
+    }
+    if let Err(error) = shown {
+        tracing::warn!(target: "git.worktree", "attached files not checked: {error:#}");
+        out.push(format!("unreadable {}", attached_files::DIR));
     }
     Ok(out)
 }
