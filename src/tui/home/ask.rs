@@ -23,7 +23,8 @@ pub(super) struct AskText {
 }
 
 fn count_sessions(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "Session" } else { "Sessions" })
+    let noun = if count == 1 { "Session" } else { "Sessions" };
+    format!("{count} {noun}")
 }
 
 impl HomeAsk {
