@@ -86,34 +86,51 @@ pub fn pane_field(target: &str, format: &str) -> String {
 /// then wait forever to open that pane's terminal, so the pane runs a command that never opens it.
 pub fn create_grouped_session(name: &str, target: &str) {
     let tmux = |args: &[&str]| {
-        let output = crate::tmux::tmux_command()
+        crate::tmux::tmux_command()
             .args(args)
             .output()
-            .expect("run tmux");
+            .expect("run tmux")
+    };
+    let stdout = |output: std::process::Output| {
         assert!(
             output.status.success(),
-            "tmux {args:?} failed: {}",
+            "tmux cannot group {name} with {target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("utf8")
     };
-    let shell = tmux(&["show-options", "-gv", "default-shell"]);
-    let command = tmux(&["show-options", "-gv", "default-command"]);
+    let option = |key: &str| {
+        let mut value = stdout(tmux(&["show-options", "-gv", key]));
+        if value.ends_with('\n') {
+            value.pop();
+        }
+        value
+    };
+    let shell = option("default-shell");
+    let command = option("default-command");
     let set = ["set-option", "-g"];
-    tmux(
+    let restore = [
+        &set[..],
+        &["default-shell", shell.as_str(), ";"],
+        &set,
+        &["default-command", command.as_str()],
+    ]
+    .concat();
+    let grouped = tmux(
         &[
             &set[..],
             &["default-shell", "/bin/sh", ";"],
             &set,
             &["default-command", "exec true", ";"],
             &["new-session", "-d", "-s", name, "-t", target, ";"],
-            &set,
-            &["default-shell", shell.trim_end(), ";"],
-            &set,
-            &["default-command", command.trim_end()],
+            &restore[..],
         ]
         .concat(),
     );
+    // After an error tmux skips the rest of the list, so restore again before any panic.
+    let restored = tmux(&restore);
+    stdout(grouped);
+    stdout(restored);
 }
 
 pub fn only_pane_id(session_name: &str) -> String {

@@ -623,11 +623,12 @@ jobs:
           TZ: UTC
         run: |
           start=$(stat -f %m "$RUNNER_TEMP/job-start") || exit 0
-          # This account's login shells without a parent, started after this job.
+          # This account's login shells that lead a session, have no parent and started
+          # after this job. A background job of an open shell leads no session.
           left() {
-            ps -U "$(id -u)" -o pid=,ppid=,lstart=,comm= |
-              while read -r pid ppid _ month day time year name; do
-                case "$ppid $name" in '1 -zsh' | '1 -bash' | '1 -sh') ;; *) continue ;; esac
+            ps -U "$(id -u)" -o pid=,ppid=,stat=,lstart=,comm= |
+              while read -r pid ppid stat _ month day time year name; do
+                case "$ppid $stat $name" in '1 '*s*' -zsh' | '1 '*s*' -bash' | '1 '*s*' -sh') ;; *) continue ;; esac
                 began=$(date -j -f '%b %d %T %Y' "$month $day $time $year" +%s)
                 if [ "$began" -gt "$start" ]; then echo "$pid"; fi
               done
