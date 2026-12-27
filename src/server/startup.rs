@@ -643,7 +643,10 @@ async fn prepare_sessions(
     next()?;
     // Mark recovery before status polling can observe missing recovering panes.
     let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
-    next()?;
+    // Marked candidates count as attempted until the next boot, so their recovery must run.
+    if recovery_inputs.is_none() {
+        next()?;
+    }
     Some((pending_tool_retirements, recovery_inputs))
 }
 

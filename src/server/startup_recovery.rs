@@ -273,7 +273,8 @@ pub(super) async fn daemon_startup_recovery_mark(
         });
     }
 
-    if candidates.is_empty() {
+    // A start that a signal ends must leave the candidates to the next Daemon.
+    if candidates.is_empty() || state.shutdown.is_cancelled() {
         return None;
     }
 
