@@ -901,20 +901,12 @@ impl Shared {
             .unowned_windows
             .lock()
             .expect("unowned windows mutex poisoned");
-        // A repeat between turns must not take a window back from its turn.
-        let owned = !unowned.contains_key(&window)
-            && self
-                .rate_limit_rejections
-                .lock()
-                .expect("rate-limit capture mutex poisoned")
-                .get(&window)
-                == Some(&None);
         let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
         if retained {
             let open = self.between_prompt.is_active()
                 || (self.prompt_in_flight.load(Ordering::Acquire)
                     && !self.terminal_claim.claimed());
-            if report.resets_at.is_none() && !owned && !open {
+            if report.resets_at.is_none() && !open {
                 unowned.insert(window, now_ms + UNOWNED_WINDOW_MS);
             } else {
                 unowned.remove(&window);
