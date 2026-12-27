@@ -254,16 +254,33 @@ mod tests {
     #[tokio::test]
     async fn an_omitted_profile_is_the_connected_daemons_default() {
         use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
 
-        // Serve the mock daemon on a dedicated OS thread instead of a tokio task.
+        // Capture the daemon client's transport error if this test flakes again.
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+
+        // Serve the mock daemon on a dedicated OS thread. On macOS an accepted
+        // socket inherits the listener's nonblocking mode, so restore blocking
+        // mode after accept; otherwise a read before the request arrives returns
+        // WouldBlock and the mock answers without reading the request.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            while shutdown_rx.try_recv().is_err() {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline
+                && shutdown_rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty)
+            {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let mut buffer = [0u8; 4096];
                         let mut request = Vec::new();
                         loop {
@@ -298,7 +315,7 @@ mod tests {
                         let _ = stream.flush();
                     }
                     Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -315,10 +332,15 @@ mod tests {
             );
         }
         let replaced = group_location(&client, "checked earlier", "", "team").await;
-        assert!(
-            replaced.is_err(),
-            "another Daemon's default is not used, got: {replaced:?}"
-        );
+        let err = replaced.expect_err("another Daemon's default is not used");
+        let is_expected = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<DaemonClientError>()
+                .map_or(false, |error| {
+                    matches!(error, DaemonClientError::InvalidMutationReceipt)
+                })
+        });
+        assert!(is_expected, "expected InvalidMutationReceipt, got: {err:?}");
 
         let _ = shutdown_tx.send(());
         let _ = handle.join();
