@@ -6,7 +6,9 @@ use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState}
 use crate::acp::acp_client::session_identity::{
     register_child, stamp_delivered, ChildRoute, Tombstones,
 };
-use agent_client_protocol::v1::schema::{Meta, SessionId, SessionNotification, SessionUpdate};
+use agent_client_protocol::v1::schema::{
+    Meta, SessionId, SessionNotification, SessionUpdate, SubagentUpdate,
+};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
@@ -58,8 +60,8 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     let mut children: HashMap<SessionId, ChildRoute> = HashMap::new();
     let mut evicted = Tombstones::default();
     let mut idle_clock = 0;
-    // Announcements since the last session result, with their `ephemeral` flag.
-    let mut announced: Vec<(SessionNotification, bool)> = Vec::new();
+    // Announcements delivered before the session opened, stamped when it does.
+    let mut deferred: Vec<(SessionId, SubagentUpdate)> = Vec::new();
     let mut order: ArrivalOrder<Seen> = ArrivalOrder::default();
     // The runtime buffers what precedes the response that opens the session, then
     // admits only that session and the children announced before each frame. So
@@ -125,28 +127,16 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 started.clear();
                 order.session_reset();
             }
-            let switched = session.as_deref() != Some(id);
-            if switched {
+            // A later session's children count only once announced after its
+            // result: the stream does not show what the runtime buffered for it.
+            if session.as_deref() != Some(id) {
                 children.clear();
                 evicted = Tombstones::default();
-                let root = SessionId::new(id.to_string());
-                for (earlier, _) in &announced {
-                    register_child(&mut children, &mut evicted, Some(&root), earlier, false);
-                }
             }
-            // The runtime delivers buffered announcements after registering all of
-            // them, which stamps the idle ones.
-            if switched || !established {
-                for (earlier, ephemeral) in &announced {
-                    if let (SessionUpdate::SubagentUpdate(update), false) =
-                        (&earlier.update, ephemeral)
-                    {
-                        let parent = &earlier.session_id;
-                        stamp_delivered(&mut children, &mut idle_clock, parent, update);
-                    }
-                }
+            // The runtime stamps the idle ones after it registers all of them.
+            for (parent, update) in deferred.drain(..) {
+                stamp_delivered(&mut children, &mut idle_clock, &parent, &update);
             }
-            announced.clear();
             established = true;
             session = Some(id.to_string());
         }
@@ -212,20 +202,15 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             .then(|| serde_json::from_value::<SessionNotification>(frame["params"].clone()).ok())
             .flatten();
         // An admitted session's announcement admits the child frames after it.
-        if let Some(announcement) = &subagent {
-            let ephemeral = super::from_update_value(update)
-                .is_ok_and(|e| e.is_some_and(|e| e.ephemeral == Some(true)));
-            announced.push((announcement.clone(), ephemeral));
-            if let (false, Some(root)) = (foreign, &session) {
-                let root = SessionId::new(root.clone());
-                register_child(
-                    &mut children,
-                    &mut evicted,
-                    Some(&root),
-                    announcement,
-                    established,
-                );
-            }
+        if let (Some(announcement), false, Some(root)) = (&subagent, foreign, &session) {
+            let root = SessionId::new(root.clone());
+            register_child(
+                &mut children,
+                &mut evicted,
+                Some(&root),
+                announcement,
+                established,
+            );
         }
         if foreign && super::is_anchored(update) {
             continue;
@@ -310,10 +295,14 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     );
                 }
             }
-            if let (Some(announcement), false, true) = (&seen.subagent, ephemeral, established) {
+            if let (Some(announcement), false) = (&seen.subagent, ephemeral) {
                 if let SessionUpdate::SubagentUpdate(update) = &announcement.update {
                     let parent = &announcement.session_id;
-                    stamp_delivered(&mut children, &mut idle_clock, parent, update);
+                    if established {
+                        stamp_delivered(&mut children, &mut idle_clock, parent, update);
+                    } else {
+                        deferred.push((parent.clone(), update.clone()));
+                    }
                 }
             }
             let Some(env) = seen.envelope else { continue };
@@ -517,7 +506,8 @@ mod tests {
             update("t", "a", None),
             // A new session drops the old one's children.
             update("child", "a", None),
-            // Announced before its own session's result, as the runtime buffers it.
+            // Announced before its own session's result: not told apart from a
+            // frame the runtime discarded, so it admits nothing.
             announce("u", "early"),
             new_session("u"),
             update("early", "z", None),
@@ -528,10 +518,7 @@ mod tests {
             .into_iter()
             .map(|f| (f.line, f.code))
             .collect();
-        assert_eq!(
-            found,
-            [3, 11, 13, 22].map(|line| (line, "tool_call_replayed"))
-        );
+        assert_eq!(found, [3, 11, 13].map(|line| (line, "tool_call_replayed")));
 
         // Before the first result: ids are per session, and only the selected one counts.
         let stream = [
