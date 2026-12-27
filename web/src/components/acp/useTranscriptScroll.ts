@@ -44,6 +44,8 @@ export function useTranscriptScroll({
   // Last time we sampled at the bottom. iOS fires an interim scroll during a
   // keyboard resize that clears `wasAtBottomRef` but cannot clear this.
   const lastAtBottomAtRef = useRef(0);
+  // Where `scrollToMessage` went. Its scroll event is not the reader coming back to the end, however near that is.
+  const wentToRef = useRef<number | null>(null);
   const toolAnchorsRef = useRef<readonly ToolAnchor[]>([]);
   // A fold can remove a card before React remounts its replacement.
   const pendingFoldAnchorMissRef = useRef(false);
@@ -82,8 +84,7 @@ export function useTranscriptScroll({
     setAtBottom(false);
     // Not scrollIntoView, which moves the page around the viewport as well.
     vp.scrollTop += message.getBoundingClientRect().top - vp.getBoundingClientRect().top - 8;
-    // Or its scroll event would pass for the reader coming back to the end.
-    lastScrollTopRef.current = vp.scrollTop;
+    wentToRef.current = vp.scrollTop;
   }, []);
 
   // A new prompt re-engages stick-to-bottom, as the CLI does: on a fine pointer
@@ -212,6 +213,8 @@ export function useTranscriptScroll({
       const viewportResized = vp.clientHeight !== lastClientHeightRef.current;
       const layoutChanged = vp.scrollHeight !== lastScrollHeightRef.current || viewportResized;
       const scrollChanged = vp.scrollTop !== lastScrollTopRef.current;
+      const went = vp.scrollTop === wentToRef.current;
+      wentToRef.current = null;
       let readerMoved = false;
       if (scrollChanged) {
         const maxScrollTop = vp.scrollHeight - vp.clientHeight;
@@ -233,7 +236,7 @@ export function useTranscriptScroll({
       // A coarse viewport resize can move the scroll position without reader input; folds still preserve reader deltas.
       sample(
         readerMoved && (!isCoarse || gestureActive || !viewportResized),
-        !layoutChanged || readerMoved || gestureActive,
+        !went && (!layoutChanged || readerMoved || gestureActive),
       );
       if (!folding) {
         toolAnchorsRef.current = resampleToolAnchors(vp, previous);

@@ -203,6 +203,8 @@ it("keeps a phone's reader at a message they went to that is close to the end", 
   const viewport = view.getByTestId("viewport") as HTMLDivElement;
   const scrolled = () => act(() => viewport.dispatchEvent(new Event("scroll")));
   scrolled();
+  // Their last swipe still counts.
+  act(() => viewport.dispatchEvent(new Event("touchmove")));
   act(() => view.getByRole("button", { name: "Go" }).click());
   scrolled();
   expect(viewport.scrollTop).toBe(1090);
