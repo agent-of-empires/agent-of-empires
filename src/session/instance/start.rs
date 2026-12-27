@@ -2844,6 +2844,10 @@ mod tests {
 
         let hooked = hooked_by_launch(&mut row, [&named, &default], |_| {}, || {});
         assert_eq!(hooked, [false, true], "first launch");
+        assert!(
+            !row.identity_publisher_launched,
+            "no publisher in the store it opens"
+        );
 
         // Once the id is recorded as known there, the check compares that store.
         crate::session::Storage::new_unwatched(&row.source_profile)
@@ -2856,6 +2860,7 @@ mod tests {
             .unwrap();
         let hooked = hooked_by_launch(&mut row, [&named, &default], |_| {}, || {});
         assert_eq!(hooked, [true, false], "recorded launch");
+        assert!(row.identity_publisher_launched);
     }
 
     /// Swap a reserved session, launched in `recorded`, to a tool configured with `account`.
@@ -2909,7 +2914,24 @@ mod tests {
             _ => {}
         }
 
-        let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other") else {
+        // A profile-changing restart whose incoming environment names its own store.
+        let _incoming = crate::tmux::status_rules::ProfileRegistryGuard::take("incoming");
+        let profile = if state == "new profile" {
+            let path = crate::session::config::profile_config::get_profile_config_path("incoming")
+                .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let store = directory.path().join("incoming-account");
+            let environment = format!(
+                "environment = [\"CLAUDE_CONFIG_DIR={}\"]\n",
+                store.display()
+            );
+            std::fs::write(path, environment).unwrap();
+            crate::session::config::profile_config::resolve_config_or_warn("incoming");
+            "incoming".to_owned()
+        } else {
+            row.source_profile.clone()
+        };
+        let ToolSwap::KeepConversation(carry) = classify(&row, &profile, "other") else {
             panic!("{state}: the swap parks");
         };
         // What the outgoing pane does between the plan and its retirement.
@@ -2922,6 +2944,7 @@ mod tests {
             }
             _ => {}
         }
+        row.source_profile = profile;
         row.swap_account_from("other", false);
         let moved = carry.map(|mut carry| {
             if state == "required" {
@@ -3027,7 +3050,9 @@ mod tests {
             (away, other, "stale source", Some(true), true, "other-account"),
             (away, other, "required", Some(true), true, "other-account"),
             (away, None, "written", Some(true), true, ".claude"),
-            (None, None, "written", None, true, ".claude"),
+            (None, None, "written", Some(false), true, ".claude"),
+            (None, None, "new profile", Some(true), true, "incoming-account"),
+            (away, None, "new profile", Some(true), true, "incoming-account"),
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
             (away, other, "unreadable", Some(true), false, "other-account"),
