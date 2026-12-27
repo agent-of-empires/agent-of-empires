@@ -74,6 +74,10 @@ type Failure = (PathBuf, anyhow::Error);
 impl AttachmentRoot {
     /// Fails where a file could not be deleted again.
     pub fn new(folder: &Path, session_id: &str) -> Result<Self> {
+        Ok(Self::with_admin(folder, session_id)?.0)
+    }
+
+    fn with_admin(folder: &Path, session_id: &str) -> Result<(Self, Option<AnchoredDir>)> {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
         let linked = folder.ancestors().find_map(|dir| {
@@ -84,22 +88,12 @@ impl AttachmentRoot {
         let (checkout, admin) = linked.transpose()?.unzip();
         let checkout = checkout.unwrap_or(&folder).to_path_buf();
         let path = folder.strip_prefix(&checkout)?.to_path_buf();
-        Ok(Self {
+        let root = Self {
             checkout,
             path,
-            admin,
-        })
-    }
-
-    /// Marks the linked worktree, so that `remove` knows it again.
-    fn mark(&self, session_id: &str) -> Result<()> {
-        if let Some(admin) = &self.admin {
-            let dir = AnchoredDir::open_traversal(admin)?;
-            dir.create_new_regular(&mark_name(session_id))?;
-            let mark = dir.open_regular(&mark_name(session_id), 0)?;
-            anyhow::ensure!(mark.is_some(), "something else has the mark's name");
-        }
-        Ok(())
+            admin: admin.as_ref().map(|admin| admin.path().to_path_buf()),
+        };
+        Ok((root, admin))
     }
 
     /// Removes the files that the Session saved here, and nothing else that was put there.
@@ -159,6 +153,14 @@ fn mark_name(session_id: &str) -> PathBuf {
     format!("aoe-attached-{session_id}").into()
 }
 
+/// Marks a linked worktree in its directory in the repository, so that `remove` knows it again.
+fn mark(admin: &AnchoredDir, session_id: &str) -> Result<()> {
+    admin.create_new_regular(&mark_name(session_id))?;
+    let mark = admin.open_regular(&mark_name(session_id), 0)?;
+    anyhow::ensure!(mark.is_some(), "something else has the mark's name");
+    Ok(())
+}
+
 /// The directory `admin`, if the Session's mark is in it.
 fn marked(admin: &Path, session_id: &str) -> Result<Option<AnchoredDir>, Failure> {
     let failure = |error| (admin.to_path_buf(), error);
@@ -174,7 +176,7 @@ fn marked_checkout(admin: Option<AnchoredDir>) -> Result<Option<PathBuf>, Failur
     let Some(admin) = admin else {
         return Ok(None);
     };
-    let git_file = GitWorktree::worktree_git_file(admin.path());
+    let git_file = GitWorktree::worktree_git_file(&admin);
     let git_file = git_file.map_err(|error| (admin.path().to_path_buf(), error))?;
     let Some(checkout) = git_file.as_deref().and_then(Path::parent) else {
         return Ok(None);
@@ -194,8 +196,10 @@ pub fn save(
     session_id: &str,
     files: &[AttachmentBlob],
 ) -> Result<SavedFiles> {
-    let root = AttachmentRoot::new(worktree.path(), session_id)?;
-    root.mark(session_id).context("marking the worktree")?;
+    let (_, admin) = AttachmentRoot::with_admin(worktree.path(), session_id)?;
+    if let Some(admin) = admin {
+        mark(&admin, session_id).context("marking the worktree")?;
+    }
     let mut saved = SavedFiles {
         worktree,
         agent_root,
@@ -419,6 +423,25 @@ pub(crate) mod tests {
             assert_eq!(left.as_deref(), expected, "{path}");
         }
         assert!(!files.join("4").exists());
+    }
+
+    #[test]
+    fn the_mark_goes_into_the_directory_that_was_checked() {
+        let (repo, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // An agent can make such a directory in its worktree, and swap what is above it.
+        let folder = repo.path().join("above");
+        std::fs::create_dir_all(folder.join("admin")).unwrap();
+        std::fs::write(repo.path().join(".git"), "gitdir: above/admin").unwrap();
+        std::fs::write(folder.join("admin/gitdir"), "../../.git").unwrap();
+        let (_, admin) = AttachmentRoot::with_admin(repo.path(), "session").unwrap();
+
+        std::fs::rename(&folder, repo.path().join("moved")).unwrap();
+        std::fs::create_dir(outside.path().join("admin")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+        mark(&admin.unwrap(), "session").unwrap();
+        let marked = |folder: &Path| folder.join("admin").join(mark_name("session")).exists();
+        assert!(!marked(outside.path()));
+        assert!(marked(&repo.path().join("moved")));
     }
 
     #[test]

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
+use crate::session::AnchoredDir;
+
 use super::error::{GitError, Result};
 use super::open_repo_at;
 use super::template::{resolve_template, TemplateVars};
@@ -186,52 +188,58 @@ impl GitWorktree {
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
     pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
-        let Ok(Some(back)) = Self::worktree_git_file(admin) else {
-            return false;
+        let admin = AnchoredDir::find(admin).ok().flatten();
+        admin.is_some_and(|admin| Self::points_back_to(&admin, workdir).unwrap_or(false))
+    }
+
+    fn points_back_to(admin: &AnchoredDir, workdir: &Path) -> anyhow::Result<bool> {
+        let Some(back) = Self::worktree_git_file(admin)? else {
+            return Ok(false);
         };
         let git_file = workdir.join(".git");
-        matches!(
+        Ok(matches!(
             (Self::without_final_link(&back), Self::without_final_link(&git_file)),
             (Some(a), Some(b)) if a == b
-        )
+        ))
     }
 
     /// The `<workdir>/.git` that the admin dir's `gitdir` file names, if there is one.
-    pub(crate) fn worktree_git_file(admin: &Path) -> anyhow::Result<Option<PathBuf>> {
+    pub(crate) fn worktree_git_file(admin: &AnchoredDir) -> anyhow::Result<Option<PathBuf>> {
         let Some(path) = Self::read_pointer(admin, "gitdir")? else {
             return Ok(None);
         };
         let path = relocate::path_from_git_bytes(path.trim_ascii(), "gitdir")?;
-        Ok(Some(admin.join(path)))
+        Ok(Some(admin.path().join(path)))
     }
 
     /// The admin dir that `<workdir>/.git` names, whether or not it is there.
     pub(crate) fn admin_dir(workdir: &Path) -> anyhow::Result<Option<PathBuf>> {
-        let pointer = Self::read_pointer(workdir, ".git")?;
+        let Some(dir) = AnchoredDir::find(workdir)? else {
+            return Ok(None);
+        };
+        let pointer = Self::read_pointer(&dir, ".git")?;
         Ok(pointer.and_then(|pointer| relocate::pointer_target(&pointer, workdir)))
     }
 
-    /// The canonical admin dir of a linked worktree, if they point at each other. Fails if one of
-    /// them can't be read.
-    pub(crate) fn linked_admin(workdir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    /// The admin dir of a linked worktree, if they point at each other. Fails if one of them can't
+    /// be read. It stays open, because an agent could swap the folders above one it made itself.
+    pub(crate) fn linked_admin(workdir: &Path) -> anyhow::Result<Option<AnchoredDir>> {
         let Some(admin) = Self::admin_dir(workdir)? else {
             return Ok(None);
         };
-        let Some(admin) = crate::session::AnchoredDir::find(&admin)? else {
+        let Some(admin) = AnchoredDir::find(&admin)? else {
             return Ok(None);
         };
-        Self::worktree_git_file(admin.path())?;
-        let linked = Self::admin_points_back_to(admin.path(), workdir);
-        Ok(linked.then(|| admin.path().to_path_buf()))
+        Ok(Self::points_back_to(&admin, workdir)?.then_some(admin))
     }
 
     /// What a `.git` or `gitdir` file says, if there is one. Bounded and without waiting, because
     /// an agent can put anything there.
-    fn read_pointer(dir: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    fn read_pointer(dir: &AnchoredDir, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let name = Path::new(name);
-        match crate::session::AnchoredDir::find(dir)? {
+        match dir.regular_lookup(name)? {
+            Some(true) => dir.read_regular(name, 8192),
             // A repository's own `.git` folder is none, also when it can't be read.
-            Some(dir) if dir.regular_lookup(name)? == Some(true) => dir.read_regular(name, 8192),
             _ => Ok(None),
         }
     }
