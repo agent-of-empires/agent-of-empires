@@ -1778,7 +1778,10 @@ async fn switch_acp_agent_inner(
                     error = %format_args!("{error:#}"),
                     "failed to restore the previous agent");
                 let recovery = if had_conversation {
-                    format!(" Switching back to {from_agent} recovers it.")
+                    format!(
+                        " Switch back to {from_agent} before you send a message, or that \
+                         conversation is lost."
+                    )
                 } else {
                     String::new()
                 };
