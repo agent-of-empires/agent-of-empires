@@ -251,6 +251,16 @@ impl SupervisorError {
     }
 }
 
+impl SupervisorError {
+    /// See [`AcpError::startup_cause`].
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+        match self {
+            Self::Acp(error) => error.startup_cause(),
+            _ => None,
+        }
+    }
+}
+
 /// What the caller does with prompt text after it was published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDisposition {

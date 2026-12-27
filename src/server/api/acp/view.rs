@@ -487,8 +487,9 @@ fn spawn_enabled_worker(
         if let Err(e) = supervisor.spawn_inner(request, reservation).await {
             let message = structured_spawn_error_message(&e, &agent_name);
             tracing::warn!(target: "acp.switch", session = %session_id, "spawn after enable: {message}");
-            publish_startup_error_if_current(&state, &session_id, &expected.source_profile,
-                expected.lifecycle_generation, message).await;
+            publish_startup_error_with_cause_if_current(&state, &session_id,
+                &expected.source_profile, expected.lifecycle_generation, message,
+                e.startup_cause(), false).await;
         }
     });
 }

@@ -76,6 +76,7 @@ function Harness({
         promptCapabilities={null}
         pendingAttachments={[]}
         setPendingAttachments={() => {}}
+        clearSentAttachments={() => {}}
         queuedPrompts={[]}
         editQueuedPrompt={() => Promise.resolve(true)}
         {...overrides}
@@ -161,6 +162,7 @@ describe("toolbar and send", () => {
       enqueuePrompt,
       pendingAttachments: [file],
       setPendingAttachments: vi.fn(),
+      clearSentAttachments: vi.fn(),
       queueClearState: "pending" as const,
     };
     const { textarea, rerender } = mount(props);
@@ -190,6 +192,7 @@ describe("toolbar and send", () => {
     expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
     expect(enqueuePrompt).not.toHaveBeenCalled();
     expect(props.setPendingAttachments).not.toHaveBeenCalled();
+    expect(props.clearSentAttachments).not.toHaveBeenCalled();
   });
 
   it("sends a waiting draft once a dictation started during Clear ends having written nothing", async () => {
@@ -260,6 +263,7 @@ describe("toolbar and send", () => {
     const props = {
       enqueuePrompt: vi.fn(),
       setPendingAttachments: vi.fn(),
+      clearSentAttachments: vi.fn(),
       promptCapabilities: { image: true, audio: false, embeddedContext: false },
     };
     const { textarea, container, rerender } = mount({ ...props, queueClearState: "pending" });
@@ -274,6 +278,7 @@ describe("toolbar and send", () => {
     finishReading();
     await waitFor(() => expect(props.setPendingAttachments).toHaveBeenCalledWith(expect.any(Function)));
     expect(props.enqueuePrompt).not.toHaveBeenCalled();
+    expect(props.clearSentAttachments).not.toHaveBeenCalled();
     expect(textarea().value).toBe("waiting draft");
   });
 

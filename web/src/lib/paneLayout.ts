@@ -540,15 +540,18 @@ function readStore(): LayoutStore {
   return cachedStore;
 }
 
-function updateStore(fn: (s: LayoutStore) => LayoutStore): void {
+/** Returns whether `fn` changed the store. */
+function updateStore(fn: (s: LayoutStore) => LayoutStore): boolean {
   const current = readStore();
   const next = fn(current);
-  if (next === current) return;
-  // A failed write keeps the change in memory rather than re-reading the stale copy.
-  safeSetItem(LAYOUT_KEY, JSON.stringify(next));
+  if (next === current) return false;
+  const raw = JSON.stringify(next);
+  // The text written, not read back: another browser tab may have written since. A failed write keeps the change in
+  // memory rather than re-reading the stale copy.
+  cachedSource = safeSetItem(LAYOUT_KEY, raw) ? `4:${raw}` : storedSource();
   cachedStore = next;
-  cachedSource = storedSource();
   for (const l of listeners) l();
+  return true;
 }
 
 function subscribe(listener: () => void): () => void {
@@ -631,6 +634,8 @@ function withoutClosed(
   return { ...s, page: { ...page, open } };
 }
 
+const withPageHidden = (s: LayoutStore): LayoutStore => ({ ...s, page: { ...shownPage(s), open: false } });
+
 export interface PagePanelApi {
   panel: PagePanel;
   /** The panel's tabs now, also after an `await`. */
@@ -638,6 +643,9 @@ export interface PagePanelApi {
   /** Shows the panel on `tabId`, adding the tab if it is new. A Session's tab opens in the Sessions' docks too. */
   show: (tabId: TabId) => void;
   hide: () => void;
+  /** Hides the panel only while the stored layout is still the one `panel` came from: another browser tab may have
+   *  changed it since. Returns whether it did. */
+  hideIfUnchanged: () => boolean;
   /** Closes a tab here and in the Sessions' docks. The next active one is among those `available` shows, and without
    *  any the panel closes. */
   closeTab: (tabId: TabId, available: (id: TabId) => boolean) => void;
@@ -664,7 +672,8 @@ export function usePagePanel(): PagePanelApi {
       };
     });
   }, []);
-  const hide = useCallback(() => updateStore((s) => ({ ...s, page: { ...shownPage(s), open: false } })), []);
+  const hide = useCallback(() => void updateStore(withPageHidden), []);
+  const hideIfUnchanged = useCallback(() => updateStore((s) => (s === store ? withPageHidden(s) : s)), [store]);
   const closeTab = useCallback((tabId: TabId, available: (id: TabId) => boolean) => {
     updateStore((s) => {
       const page = withoutPageTab(shownPage(s), tabId, available);
@@ -675,7 +684,7 @@ export function usePagePanel(): PagePanelApi {
       };
     });
   }, []);
-  return { panel, currentTabs, show, hide, closeTab };
+  return { panel, currentTabs, show, hide, hideIfUnchanged, closeTab };
 }
 
 export interface PaneLayoutApi {

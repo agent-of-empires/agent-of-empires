@@ -2013,6 +2013,7 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
+                // Keep the terminal startup diagnosis (such as missing sign-in) intact.
                 let mut error = AcpEventData::from_history(Event::SessionNotice {
                     key: Some("restart-budget".into()),
                     severity: "error".into(),
@@ -2848,9 +2849,12 @@ impl<S: BroadcastSink> Drain<S> {
                         .insert(session_id.clone(), config.spec.command.clone());
                 }
                 if !publish_rejection(&e, |event| self.publish(event)) {
-                    self.publish(Event::startup_error(format!(
-                        "ACP agent respawn failed: {e}"
-                    )));
+                    self.publish(Event::AgentStartupError {
+                        message: format!("ACP agent respawn failed: {e}"),
+                        cause: e.startup_cause(),
+                        scheduled_wake: false,
+                        native_subject: None,
+                    });
                 }
             }
         }
@@ -2913,7 +2917,7 @@ pub(super) fn container_gone_error() -> Event {
                 .into(),
         cause: Some(StartupCause::ContainerMissing),
         scheduled_wake: false,
-    native_subject: None,
+        native_subject: None,
     }
 }
 
@@ -3684,18 +3688,28 @@ mod tests {
     async fn drain_drops_the_handle_without_respawn_on_terminal_signals() {
         let (_home, _tmp) = isolate_home();
         let cases = [
-            ("s-rl", true, false),
-            ("s-startup", false, false),
-            ("s-crash", false, true),
+            ("s-rl", true, false, None),
+            ("s-startup", false, false, None),
+            ("s-crash", false, true, None),
+            ("s-auth", false, true, Some(StartupCause::AuthRequired)),
         ];
-        for (id, rate_limited, established) in cases {
+        for (id, rate_limited, established, cause) in cases {
             let terminal = if rate_limited {
                 Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
                 }
             } else {
-                Event::startup_error("Agent connection failed: native binary failed to launch")
+                Event::AgentStartupError {
+                    message: if cause.is_some() {
+                        "Agent connection failed: Authentication required".into()
+                    } else {
+                        "Agent connection failed: native binary failed to launch".into()
+                    },
+                    cause,
+                    scheduled_wake: false,
+                    native_subject: None,
+                }
             };
             let (owner, data) = current_constructor_event(id, terminal.clone());
             let sink = VecSink::new();
@@ -3746,11 +3760,13 @@ mod tests {
                             reason == actual
                         }
                         (
-                            Event::AgentStartupError { message, .. },
+                            Event::AgentStartupError { message, cause, .. },
                             Event::AgentStartupError {
-                                message: actual, ..
+                                message: actual,
+                                cause: actual_cause,
+                                ..
                             },
-                        ) => message == actual,
+                        ) => message == actual && cause == actual_cause,
                         _ => false,
                     }),
                 "{id}: terminal signal must reach the sink"

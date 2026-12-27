@@ -1955,6 +1955,19 @@ impl Shared {
         }
     }
 
+    /// Whether a connection that failed with `message` lacks a login: a sent `turn_error`
+    /// decides, else the text.
+    pub(super) fn connection_needs_auth(&self, message: &str) -> bool {
+        self.turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+            .map_or_else(
+                || crate::acp::acp_client::is_authentication_failure(message),
+                |turn_error| turn_error.kind == TurnErrorKind::AuthRequired,
+            )
+    }
+
     /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
     pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
         let auth_required = self.prompt_needs_auth(error);
@@ -2256,7 +2269,30 @@ mod tests {
         assert!(matches!(
             event_rx.try_recv().unwrap(),
             crate::acp::event_sender::SdkEvent::Data(data)
-                if matches!(data.event.as_ref(), Event::AgentStartupError { .. })
+                if matches!(
+                    data.event.as_ref(),
+                    Event::AgentStartupError {
+                        cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                        ..
+                    }
+                )
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_auth_details_override_a_limit() {
+        let (shared, _event_rx) = echo_shared(false);
+        let mut error = agent_client_protocol::Error::internal_error();
+        error.data = Some(serde_json::json!({
+            "details": "Authentication required",
+            "errorKind": "rate_limit",
+        }));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let ready_tx = tokio::sync::Mutex::new(Some(ready_tx));
+        super::super::report_connection_error(&error, &shared, &ready_tx).await;
+        assert!(matches!(
+            ready_rx.await,
+            Ok(Err(crate::acp::acp_client::AcpError::AuthRequired(_)))
         ));
     }
 

@@ -752,7 +752,8 @@ export type StartupCause =
   | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
-  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string }
+  | { kind: "auth_required" };
 
 /** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
 export type AdapterUnavailableReason =
@@ -771,6 +772,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
+  "auth_required",
 ];
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
@@ -1967,9 +1969,10 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.preparedRetry = false;
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
-    // An unreadable config can be published before the Retry's HTTP error.
+    // Missing sign-in still compares Retry errors. Unreadable config can precede the Retry's HTTP error.
+    const comparable = !diagnosed || diagnosed.kind === "auth_required";
     const retried =
-      diagnosed?.kind === "sandbox_config_unreadable" || (state.restartInFlight && !diagnosed)
+      diagnosed?.kind === "sandbox_config_unreadable" || (state.restartInFlight && comparable)
         ? state.retriedError
         : null;
     endRestart(next);

@@ -35,7 +35,8 @@ use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::event_sender::EventSender;
 use crate::acp::state::{
-    AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, AcpConnectionUnavailability, Event,
+    AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, AcpConnectionUnavailability,
+    Event, StartupCause,
 };
 use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
@@ -1590,10 +1591,13 @@ async fn report_connection_error(
         "ACP connection task ended with error: {:?}", e
     );
     let established = shared.connection_state.phase.load(Ordering::Acquire) >= 2;
-    let needs_auth = if established && shared.control.is_none() {
+    let public_message = super::errors::public_error_message(e);
+    let needs_auth = if shared.control.is_some() {
+        super::errors::is_authentication_failure(&e.message)
+    } else if established {
         shared.prompt_needs_auth(e)
     } else {
-        super::errors::is_authentication_failure(&e.message)
+        shared.connection_needs_auth(&public_message)
     };
     let rate_limit = if needs_auth {
         None
@@ -1642,10 +1646,10 @@ async fn report_connection_error(
                 );
                 AcpError::RateLimited(Box::new(info))
             }
-            None => AcpError::Spawn(format!(
-                "Agent connection failed: {}",
-                super::errors::public_error_message(e)
-            )),
+            None if needs_auth => {
+                AcpError::AuthRequired(format!("Agent connection failed: {public_message}"))
+            }
+            None => AcpError::Spawn(format!("Agent connection failed: {public_message}")),
         };
         let _ = tx.send(Err(err));
     } else if let Some(info) = rate_limit {
@@ -1663,10 +1667,11 @@ async fn report_connection_error(
             .await;
     } else {
         let _ = event_tx
-            .send(Event::startup_error(format!(
-                "Agent connection failed: {}",
-                super::errors::public_error_message(e)
-            )))
+            .send(Event::AgentStartupError {
+                message: format!("Agent connection failed: {public_message}"),
+                cause: needs_auth.then_some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+            })
             .await;
     }
 }
