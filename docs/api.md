@@ -1968,8 +1968,6 @@ End the link between two sessions, from either side. It only narrows reach, so i
 
 Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
 
-When the session's stopped sandbox container keeps the folder from moving, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to remove the container, with what it holds outside its mounts, and go on.
-
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
 between attempts. If the Session stays busy, it returns `409` with
