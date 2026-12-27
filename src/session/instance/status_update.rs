@@ -2479,13 +2479,24 @@ contains = "plugin-says-busy"
         inst.view = crate::session::View::Terminal;
         inst.status = Status::Running;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
-        let _pane = spawn_pane(
-            &name,
-            "printf '%s\n' 'showing detailed transcript · ctrl+o to toggle'; cat; PS1='aoe-test$ ' exec bash --noprofile --norc -i",
-        );
-        assert!(wait_for_pane(&name, "showing detailed transcript"));
+        let frame = home.path().join("viewer.txt");
+        std::fs::write(&frame, "showing detailed transcript · ctrl+o to toggle\n").unwrap();
+        let _pane = spawn_pane(&name, "PS1='aoe-test$ ' exec bash --noprofile --norc -i");
+        assert!(wait_for_pane(&name, "aoe-test$"));
         let pane = tmux::first_pane_id(&name).unwrap();
+        let launch = format!("cat {}; cat", shell_quote(&frame));
+        let typed = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "-l", &launch])
+            .output()
+            .unwrap();
+        assert!(typed.status.success());
+        let entered = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "Enter"])
+            .output()
+            .unwrap();
+        assert!(entered.status.success());
         tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        assert!(wait_for_pane(&name, "showing detailed transcript"));
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
         let now = Timestamp::now().as_unix_secs();
