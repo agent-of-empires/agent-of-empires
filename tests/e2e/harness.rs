@@ -202,7 +202,8 @@ pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
     let uid = nix::unistd::geteuid();
 
     for port in MIN_PORT..=u16::MAX {
-        // In /tmp because CI jobs on one Mac each have their own TMPDIR. Never follow or truncate what another user put there.
+        // In /tmp because CI jobs on one Mac each have their own TMPDIR. Never follow or truncate
+        // what another user put there.
         let claim = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
