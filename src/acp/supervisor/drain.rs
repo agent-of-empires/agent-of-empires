@@ -2409,6 +2409,134 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn assert_budget_burned_runner_park(attested: bool) {
+        use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
+        let (_home, _tmp) = isolate_home();
+        let id = "s-budget-burned";
+        // A genuine live registry route, with process signals intercepted by the test control.
+        // The child's guard reaps it even on a failed assertion.
+        let child = save_child_record(id);
+        let pid = child.0.id();
+        let mut record = worker_registry::load(id).unwrap().unwrap();
+        if attested {
+            record.runner_identity = Some(
+                crate::process::process_birth_identity(pid)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        record.scope = worker_registry::ScopeOwnership::Unscoped;
+        worker_registry::save(&record).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(
+            crate::process::worker::control_socket_sibling(&record.socket_path),
+        )
+        .unwrap();
+        assert!(worker_registry::is_record_live(&record));
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(pid);
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone())
+            .with_process_control(control.clone())
+            .with_launcher(Arc::new(|_, _| {
+                Box::pin(async { panic!("a budget-exhausted worker must not respawn") })
+            }));
+        let lease = sup
+            .test_install_runner(
+                id,
+                runner_config(record.socket_path.clone()),
+                Some(RunnerIdentity::from_record(&record)),
+            )
+            .await;
+        lease.record_scope(record.scope.clone());
+        for _ in 0..MAX_RESPAWNS_IN_WINDOW {
+            assert!(matches!(
+                restart_decision(&sup.workers, &sup.lifecycle, id, &lease).await,
+                RestartDecision::Respawn(_)
+            ));
+        }
+
+        let (tx, rx) = mpsc::channel(4);
+        let drain = sup.start_drain_task(id.into(), lease, rx, None);
+        tx.send(Event::AcpSessionAssigned {
+            acp_session_id: "native-context".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(Event::AgentStartupError {
+            message: "login required".into(),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain finishes its budget decision")
+            .unwrap();
+        assert!(sink.frames.lock().unwrap().iter().any(|(_, _, event)| {
+            matches!(
+                event,
+                Event::AgentStartupError {
+                    message,
+                    cause: Some(StartupCause::AuthRequired),
+                    ..
+                } if message.contains("crashed more than")
+            )
+        }));
+        assert!(stopped_reasons(&sink, id).is_empty());
+        assert!(!worker_registry::stop_requested(id));
+        if attested {
+            assert!(
+                worker_registry::load(id).unwrap().is_none(),
+                "a live unowned route lets the reconciler immediately readopt the parked runner"
+            );
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent);
+            assert!(control.signals().contains(&(pid, "TERM")));
+            assert!(
+                sup.reserve_spawn(
+                    id,
+                    super::super::ResumeKind::Spawn,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .is_ok(),
+                "an explicit retry can reserve a new worker"
+            );
+        } else {
+            assert!(sup.is_owned(id).await, "unproven retirement keeps custody");
+            assert!(worker_registry::load(id).unwrap().is_some());
+            assert!(
+                control.signals().is_empty(),
+                "a legacy PID alone authorizes no signal"
+            );
+            assert!(matches!(
+                sup.reserve_spawn(
+                    id,
+                    super::super::ResumeKind::Spawn,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await,
+                Err(SupervisorError::TeardownPending(_))
+            ));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn burned_restart_budget_retires_the_live_runner_before_releasing_custody() {
+        assert_budget_burned_runner_park(true).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn burned_restart_budget_retains_custody_when_runner_birth_is_unproven() {
+        assert_budget_burned_runner_park(false).await;
+    }
+
     /// An `Attached` worker (reattached to a runner a previous daemon owned)
     /// has no spawn config to respawn from. A crash after the session was
     /// established must hand the session to the reconciler rather than park it
