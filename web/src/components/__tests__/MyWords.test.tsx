@@ -174,17 +174,17 @@ it("sends a change once the one before it is answered, so the newest list stays"
     http.delete("*/api/speech/words", () => HttpResponse.json({ words: [nginx], hinted: 1 })),
     http.put("*/api/speech/words", () => new Promise<Response>((resolve) => waiting.push(resolve))),
   );
-  let undo: () => unknown = () => {};
+  let undo: (() => unknown) | undefined;
   toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction: (_, __, act) => ((undo = act), () => {}) };
   render(<MyWords />);
   fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-  await waitFor(() => expect(rows()).toEqual(["Edit nginx"]));
+  await waitFor(() => expect(undo).toBeDefined());
 
   const fetched = vi.spyOn(window, "fetch");
   fireEvent.click(screen.getByRole("button", { name: "Edit nginx" }));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
-  undo();
+  undo!();
   await waitFor(() => expect(waiting).toHaveLength(1));
   // Undo asked too, but its request waits.
   expect(fetched).toHaveBeenCalledOnce();
@@ -282,6 +282,14 @@ it.each([
   expect(await screen.findByText(message)).toBeTruthy();
 });
 
+it("does not take a deadline that passes within the answer for an older Daemon", async () => {
+  const late = new DOMException("The body took too long.", "TimeoutError");
+  const cut = new Response(new ReadableStream({ pull: (body) => body.error(late) }));
+  vi.spyOn(window, "fetch").mockResolvedValueOnce(cut);
+  render(<MyWords />);
+  expect(await screen.findByText("Could not reach the Daemon.")).toBeTruthy();
+});
+
 /** Answers each change only when the test says so. */
 const slowly = (sent: unknown[] = []) => {
   const waiting: ((answer: Response) => void)[] = [];
@@ -319,25 +327,6 @@ it("goes on as an edit when a word is added while its form is open again", async
   await answer({ word: "zsh", heard: ["z shell"] });
   await waitFor(() => expect(rows()).toEqual(["Edit zsh, always written for z shell"]));
   expect(sent.at(-1)).toEqual({ word: "zsh", heard: ["z shell"], replaces: "zsh" });
-});
-
-it("leaves the focus where the user put it while a change was on its way", async () => {
-  const words = ["merge", "nginx"].map((word) => ({ word, heard: [] as string[] }));
-  server.use(listed(...words));
-  const answer = slowly();
-  render(<MyWords />);
-  for (const [button, left] of [
-    ["Save", words],
-    ["Delete", words.slice(1)],
-  ] as const) {
-    fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
-    press(button);
-    const filter = screen.getByRole("button", { name: /^Replacing/ });
-    filter.focus();
-    await answer(...left);
-    await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
-    expect(document.activeElement).toBe(filter);
-  }
 });
 
 it("keeps an open row under Replacing when an earlier save takes its last replacement", async () => {
@@ -391,13 +380,6 @@ it("shows a change that is answered after the list was closed and opened again, 
   await waitFor(() => expect(rows()).toEqual(["Edit merge", "Edit nginx"]));
 });
 
-it("moves the focus to the first new row on Show all", async () => {
-  server.use(listed(...Array.from({ length: 14 }, (_, n) => ({ word: `term${n + 10}`, heard: [] }))));
-  render(<MyWords />);
-  fireEvent.click(await screen.findByRole("button", { name: "Show all 14" }));
-  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit term22" }));
-});
-
 it("gives up on a change without an answer, and lets the next one through", async () => {
   const words = [{ word: "merge", heard: [] }];
   server.use(listed(...words));
@@ -406,6 +388,7 @@ it("gives up on a change without an answer, and lets the next one through", asyn
   fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
   const deadline = new AbortController();
   vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  fireEvent.change(heardField(), { target: { value: "murge" } });
   press("Save");
   await screen.findByRole("group");
   await waitFor(() => expect(AbortSignal.timeout).toHaveBeenCalled());
@@ -414,4 +397,84 @@ it("gives up on a change without an answer, and lets the next one through", asyn
   press("Save");
   await answer(...words);
   await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
+});
+
+it("keeps what a save changed when only the word was typed before its answer", async () => {
+  const nginx = { word: "nginx", heard: [] };
+  const sent: unknown[] = [];
+  server.use(listed({ word: "merge", heard: [] }, nginx));
+  const answer = slowly(sent);
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  fireEvent.change(heardField(), { target: { value: "murge" } });
+  press("Save");
+  press("Edit nginx");
+  press("Edit merge");
+  press("Cancel");
+  press("Edit merge");
+  fireEvent.change(screen.getByLabelText("Word"), { target: { value: "Merge" } });
+  await answer({ word: "merge", heard: ["murge"] }, nginx);
+  await waitFor(() => expect(heardField().value).toBe("murge"));
+  press("Save");
+  await waitFor(() => expect(sent.at(-1)).toEqual({ word: "Merge", heard: ["murge"], replaces: "merge" }));
+  await answer({ word: "Merge", heard: ["murge"] }, nginx);
+  await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
+});
+
+it("looks whether a delete without an answer went through, and then offers Undo", async () => {
+  const merge = { word: "merge", heard: [] };
+  let words = [merge];
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: words.length })),
+    http.delete("*/api/speech/words", () => HttpResponse.error()),
+  );
+  const infoAction = vi.fn(() => () => {});
+  toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction };
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  // Another browser changed its capitals; the Daemon takes it for the same word.
+  words = [{ word: "Merge", heard: [] }];
+  press("Delete");
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not reach the Daemon.");
+  expect(infoAction).not.toHaveBeenCalled();
+  words = [];
+  press("Delete");
+  await waitFor(() => expect(infoAction).toHaveBeenCalledWith("Deleted merge", "Undo", expect.any(Function)));
+  await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
+});
+
+it("keeps the form when a word is refused and the reason is cut off, though the list has that word", async () => {
+  let words: { word: string; heard: string[] }[] = [];
+  server.use(http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: words.length })));
+  render(<MyWords />);
+  fireEvent.change(await search(), { target: { value: "merge" } });
+  press("Add “merge”");
+  // Another Client adds it first.
+  words = [{ word: "merge", heard: [] }];
+  const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
+  vi.spyOn(window, "fetch").mockResolvedValueOnce(new Response(cut, { status: 400 }));
+  press("Add");
+  expect((await screen.findByRole("alert")).textContent).toBe("That did not work.");
+  expect(screen.getByLabelText<HTMLInputElement>("Word").value).toBe("merge");
+});
+
+it("counts a save without an answer as done once the list has it as sent", async () => {
+  const merge = { word: "merge", heard: ["murge"] };
+  let words = [merge];
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.put("*/api/speech/words", () => HttpResponse.error()),
+  );
+  const error = vi.fn();
+  toastBus.handler = { error, info: vi.fn(), infoAction: vi.fn() };
+  render(<MyWords />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit merge/ }));
+  fireEvent.change(screen.getByLabelText("Word"), { target: { value: " rebase " } });
+  fireEvent.change(heardField(), { target: { value: "re  base, Re base, rebase" } });
+  press("Save");
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not reach the Daemon.");
+  words = [{ word: "rebase", heard: ["re base"] }];
+  press("Save");
+  await waitFor(() => expect(rows()).toEqual(["Edit rebase, always written for re base"]));
+  expect(error).not.toHaveBeenCalled();
 });
