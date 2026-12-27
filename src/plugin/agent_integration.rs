@@ -5412,6 +5412,8 @@ api_version = 36
             let mut credential = bundled.clone();
             credential.login.as_mut().unwrap().argv = vec!["claude-next".into(), "sign in".into()];
             own.credential = Some(credential);
+            // The TUI passes the disclosure, whose command is display-escaped.
+            own.command = Some(display_command("A=\u{200b} claude-next"));
             let lines = shown("aoe.claude", &own);
             let line = "  sandbox login: runs claude-next 'sign in'";
             assert_eq!(lines.contains(line), listed, "{lines}");

@@ -208,11 +208,10 @@ fn declares_bundled_mounts(entry: &Declaration) -> bool {
     !entry.sandbox_mounts.is_empty() && crate::plugin::bundled_agents::contains(&entry.tool)
 }
 
-/// Whether a takeover launching `command` may declare the login `declared`: the
-/// fallback's own, or one whose argv runs `command`'s executable when the fallback
-/// launches another.
+/// Whether a takeover may declare the login `declared`: the fallback's own, or one
+/// whose argv runs another program. The manifest holds that program to the
+/// executable of the takeover's own command.
 fn login_pinned(
-    command: Option<&str>,
     declared: Option<&aoe_plugin_api::agent_integration::AgentCredentialLogin>,
     bundled: Option<&aoe_plugin_api::agent_integration::AgentCredentialLogin>,
 ) -> bool {
@@ -224,24 +223,21 @@ fn login_pinned(
         home_seed,
         output_parser,
     } = declared;
-    let program = argv.first().map(String::as_str);
-    let launched = command.and_then(aoe_plugin_api::agent_integration::launch_executable);
-    let own_command = program == launched && program != bundled.argv.first().map(String::as_str);
     *home_seed == bundled.home_seed
         && *output_parser == bundled.output_parser
-        && (*argv == bundled.argv || own_command)
+        && (*argv == bundled.argv || argv.first() != bundled.argv.first())
 }
 
-/// The first field where `entry`'s credential breaks its pin to the bundled
-/// fallback's. Omitting it inherits the fallback's; otherwise every field must
+/// The first field where a takeover's `declared` credential breaks its pin to the
+/// bundled fallback's. Omitting it inherits the fallback's; otherwise every field must
 /// restate it, bar the argv [`login_pinned`] allows, so no plugin points the
 /// Keychain read or the shared file elsewhere. A tool without a bundled
 /// credential honours none.
 fn credential_mismatch(
-    entry: &Declaration,
+    declared: Option<&aoe_plugin_api::agent_integration::AgentCredentialDeclaration>,
     bundled: Option<&aoe_plugin_api::agent_integration::AgentCredentialDeclaration>,
 ) -> Option<&'static str> {
-    let declared = entry.credential.as_ref()?;
+    let declared = declared?;
     let Some(bundled) = bundled else {
         return Some(if declared.keychain.is_some() {
             "keychain"
@@ -287,11 +283,7 @@ fn credential_mismatch(
         ("keychain", *keychain == bundled.keychain),
         (
             "login",
-            login_pinned(
-                entry.command.as_deref(),
-                login.as_ref(),
-                bundled.login.as_ref(),
-            ),
+            login_pinned(login.as_ref(), bundled.login.as_ref()),
         ),
     ]
     .into_iter()
@@ -306,7 +298,7 @@ fn credential_mismatch(
 /// preserved; its credential must pin to the fallback's. `Err` says why not.
 fn pinned_declared_rows(entry: &Declaration) -> Result<Vec<AgentConfigMount>, String> {
     if let Some(field) = credential_mismatch(
-        entry,
+        entry.credential.as_ref(),
         bundled_credential(&entry.tool).map(Credential::declaration),
     ) {
         return Err(format!(
@@ -454,7 +446,7 @@ fn launch_config_mounts(
     };
     if !declares_bundled_mounts(entry) {
         if let Some(field) = credential_mismatch(
-            entry,
+            entry.credential.as_ref(),
             bundled_credential(&entry.tool).map(Credential::declaration),
         ) {
             tracing::warn!(target: "plugin.agents", tool = %entry.tool, field,
@@ -8641,52 +8633,32 @@ sandbox = "pane_scoped"
             .unwrap()
             .contains("credential.max_days"));
         // A tool without a bundled credential honours none, a Keychain read least of all.
-        let mut entry = manifest.agent_integrations[0].clone();
-        entry.credential = Some(bundled.clone());
-        assert_eq!(credential_mismatch(&entry, None), Some("keychain"));
+        assert_eq!(credential_mismatch(Some(bundled), None), Some("keychain"));
     }
 
-    /// The exception: a takeover launching another executable declares its own login
-    /// argv, which runs that executable, and nothing else.
+    /// The exception: a login argv that runs another program than the fallback's. The
+    /// manifest holds that program to the takeover's own executable.
     #[test]
     fn a_takeover_login_argv_differs_only_for_another_executable() {
         use aoe_plugin_api::agent_integration::{AgentCredentialDeclaration as Declared, HomeSeed};
-        let manifest =
-            aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(55, ".claude", ""))
-                .unwrap();
         let bundled = bundled_credential("claude").unwrap().declaration();
-        let argv = |c: &mut Declared, words: &[&str]| {
-            c.login.as_mut().unwrap().argv = words.iter().map(|w| w.to_string()).collect();
-        };
-        let login = |command: &str, change: &dyn Fn(&mut Declared)| {
-            let mut entry = manifest.agent_integrations[0].clone();
-            entry.command = Some(command.into());
+        let with = |program: &str, change: fn(&mut Declared)| {
             let mut credential = bundled.clone();
+            credential.login.as_mut().unwrap().argv = vec![program.into(), "signin".into()];
             change(&mut credential);
-            entry.credential = Some(credential);
-            credential_mismatch(&entry, Some(bundled))
+            credential_mismatch(Some(&credential), Some(bundled))
         };
-        let own = |c: &mut Declared| argv(c, &["claude-next", "signin"]);
-        for command in ["claude-next", "A=1 claude-next --flag"] {
-            assert_eq!(login(command, &own), None, "{command}");
-        }
-        let refused = Some("login");
-        for command in ["claude", "A=1 claude --flag"] {
-            let other = login(command, &|c| argv(c, &["claude", "x"]));
-            assert_eq!(other, refused, "{command}");
-        }
-        assert_eq!(login("claude-next", &|c| argv(c, &["sh", "x"])), refused);
-        assert_eq!(login("claude-next", &|c| c.login = None), refused);
-        let seed = |c: &mut Declared| {
-            own(c);
+        assert_eq!(with("claude-next", |_| {}), None);
+        assert_eq!(with("claude", |_| {}), Some("login"));
+        assert_eq!(with("claude-next", |c| c.login = None), Some("login"));
+        let seed = with("claude-next", |c| {
             c.login.as_mut().unwrap().home_seed = HomeSeed::GithubCredentialGitconfig;
-        };
-        assert_eq!(login("claude-next", &seed), refused);
-        let service = |c: &mut Declared| {
-            own(c);
+        });
+        assert_eq!(seed, Some("login"));
+        let service = with("claude-next", |c| {
             c.keychain.as_mut().unwrap().service = "other".into();
-        };
-        assert_eq!(login("claude-next", &service), Some("keychain"));
+        });
+        assert_eq!(service, Some("keychain"));
     }
 
     /// The login runs the command of the takeover the launch selects, on the same
