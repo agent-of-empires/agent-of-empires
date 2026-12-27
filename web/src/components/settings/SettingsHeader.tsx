@@ -93,6 +93,7 @@ export function SettingsHeader({
       <button
         // Only the Back that closes Settings has a twin in the wide header.
         ref={onBackToList ? undefined : pageBackRef}
+        data-page-back=""
         type="button"
         onClick={goBack}
         aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}

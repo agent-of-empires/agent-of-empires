@@ -249,6 +249,7 @@ export function PluginPageView({
   // Each keyed by its frame, so the next one starts hidden and unexpired.
   const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
   const [stalledNonce, setStalledNonce] = useState<string | null>(null);
+  const viewRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -581,7 +582,12 @@ export function PluginPageView({
     }
   };
 
-  const reopen = () => {
+  const reopen = ({ currentTarget }: { currentTarget: HTMLButtonElement }) => {
+    // The button goes away, so the view keeps the keyboard's place. A lasting tabindex would take the focus on any click.
+    if (document.activeElement === currentTarget && viewRef.current) {
+      viewRef.current.tabIndex = -1;
+      viewRef.current.focus({ preventScroll: true });
+    }
     setLost(false);
     setAttempt((a) => a + 1);
   };
@@ -663,7 +669,16 @@ export function PluginPageView({
   }
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-surface-900" data-testid="plugin-page-view">
+    <div
+      ref={viewRef}
+      onBlur={({ target, currentTarget }) => {
+        // The window losing the focus blurs it too, but it stays the active element.
+        if (target === currentTarget && document.activeElement !== currentTarget)
+          currentTarget.removeAttribute("tabindex");
+      }}
+      className="flex-1 flex flex-col overflow-hidden bg-surface-900 outline-none"
+      data-testid="plugin-page-view"
+    >
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
@@ -724,6 +739,7 @@ function PageHeader({
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
         ref={pageBackRef}
+        data-page-back=""
         type="button"
         onClick={onBack}
         aria-label="Back"

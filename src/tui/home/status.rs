@@ -15,10 +15,44 @@ impl HomeView {
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
         let changed = self.plugin_ui.apply_pending();
+        let mut invoke_changed = false;
+        if let Some(result) = self.plugin_ui.poll_invoke() {
+            invoke_changed = true;
+            match result {
+                Ok(()) => {}
+                Err(crate::acp::client::HttpError::Transport) => {
+                    self.flash_status("Plugin command outcome unknown");
+                }
+                Err(crate::acp::client::HttpError::Daemon(error)) => {
+                    // A dropped Unix socket / TCP connection propagates as a
+                    // DaemonClientError, not HttpError::Transport, so the reply
+                    // outcome is unknown rather than a definite failure.
+                    if matches!(
+                        error,
+                        crate::daemon::DaemonClientError::UnixTransport
+                            | crate::daemon::DaemonClientError::Transport
+                            | crate::daemon::DaemonClientError::Timeout
+                    ) {
+                        self.flash_status("Plugin command outcome unknown");
+                    } else {
+                        self.flash_status(format!("command failed: {error}"));
+                    }
+                }
+                Err(crate::acp::client::HttpError::NotSent) => {
+                    self.flash_status("Plugin command not sent");
+                }
+                Err(crate::acp::client::HttpError::PluginJobActive) => {
+                    self.flash_status("A plugin command is still running");
+                }
+                Err(error) => {
+                    self.flash_status(format!("command failed: {error}"));
+                }
+            }
+        }
         if changed {
             self.refresh_projection_presentation();
         }
-        changed
+        changed || invoke_changed
     }
 
     /// Request a system-health sample in the background while either health
