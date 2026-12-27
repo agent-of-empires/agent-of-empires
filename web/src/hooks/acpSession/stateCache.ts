@@ -545,13 +545,12 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   // On a quota failure evict one entry, never this Session's own, and retry once; the cache is best effort.
   const write = (key: string) =>
     safeSetItem(key, body) || (evictOldestPersistedAcpState(evictable) && safeSetItem(key, body));
-  if (holdsOnlyCopy(sessionId, entry)) {
-    // The old state may hold an only copy too, so it makes room only by being replaced.
-    if (write(kept)) safeRemoveItem(evictable);
-    else safeSetItem(evictable, body);
-  } else {
-    safeRemoveItem(kept);
-    write(evictable);
+  const [key, other] = holdsOnlyCopy(sessionId, entry) ? [kept, evictable] : [evictable, kept];
+  if (write(key)) safeRemoveItem(other);
+  // Without room for both, the new state replaces the old one and then moves. A refusal leaves the old one.
+  else if (safeSetItem(other, body)) {
+    safeRemoveItem(other);
+    if (!safeSetItem(key, body)) safeSetItem(other, body);
   }
 }
 

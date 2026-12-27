@@ -44,6 +44,18 @@ function writeEntry(id: string, state: Record<string, unknown> = { ...emptyAcpSt
 
 const quotaError = () => new DOMException("The quota has been exceeded.", "QuotaExceededError");
 
+/** From now on, storage refuses what doesn't fit into `chars` more characters. */
+function leaveRoom(chars: number) {
+  const used = () => Object.entries(localStorage).reduce((sum, [k, v]) => sum + k.length + v.length, 0);
+  const limit = used() + chars;
+  const { setItem } = Storage.prototype;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
+    const old = this.getItem(k);
+    if (used() - (old === null ? 0 : k.length + old.length) + k.length + value.length > limit) throw quotaError();
+    setItem.call(this, k, value);
+  });
+}
+
 beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
@@ -433,17 +445,13 @@ describe("pending queued rows", () => {
     const kept = KEPT_STATE_KEY_PREFIX + "pr-kept";
     localStorage.setItem(kept, localStorage.getItem(key("pr-malformed"))!);
     while (evictOldestPersistedAcpState(""));
-    const left = Object.keys(localStorage).filter((k) => k.startsWith("aoe:acp-state"));
+    const left = Object.keys(localStorage).filter((k) => /^aoe:acp-(state|kept)/.test(k));
     expect(left.sort()).toEqual([kept, ...["pr-label", "pr-outlives", "pr-rejected", "pr-row"].map(key)]);
-    // Nor is one lost when storage has no room for it under the kept key.
-    const { setItem } = Storage.prototype;
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
-      if (k.startsWith(KEPT_STATE_KEY_PREFIX)) throw quotaError();
-      setItem.call(this, k, value);
-    });
-    rejected.rejectedPrompts[0]!.text = "newer";
+    // Nor is one lost by a save that storage has no room for.
     persistState("pr-rejected", rejected as AcpState);
-    expect(localStorage.getItem(key("pr-rejected"))).toContain("newer");
+    leaveRoom(10);
+    persistState("pr-rejected", withRows(row("b", { pending: false, text: "x".repeat(99) })));
+    expect(loadPersistedState("pr-rejected")?.rejectedPrompts).toHaveLength(1);
   });
 
   it("keeps the only copy that another tab saves while its transcript is evicted", async () => {
@@ -454,11 +462,9 @@ describe("pending queued rows", () => {
       otherTab.flushPersist();
     };
     save(withRows());
-    const { removeItem, setItem } = Storage.prototype;
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
-      if (k.startsWith(PENDING_KEY_PREFIX)) throw new DOMException("no room for one more", "QuotaExceededError");
-      setItem.call(this, k, value);
-    });
+    const { removeItem } = Storage.prototype;
+    // For the row in the transcript, but neither for the row alone nor for a second transcript.
+    leaveRoom(JSON.stringify(row("a")).length + 5);
     // The transcript is read for the last time, and not yet removed.
     vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
       save(withRows(row("a")));
