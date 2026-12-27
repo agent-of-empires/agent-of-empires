@@ -41,7 +41,7 @@ Disable `session.tie_workdir_to_name` in settings or configuration to relabel ru
 
 ## Editing the Workdir Name After Creation
 
-With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or set a stopped sandbox container aside. A sandbox container can [block the move](sandbox.md#when-aoe-replaces-a-container). The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
+With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or set a stopped sandbox container aside, or removed it with your consent. If the session has a sandbox container, AoE [asks before the move](sandbox.md#when-aoe-replaces-a-container). The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
 
 | Surface | How |
 |---------|-----|

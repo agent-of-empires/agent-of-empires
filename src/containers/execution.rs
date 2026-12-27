@@ -116,9 +116,9 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
-    /// Checks that the recorded container is stopped and can be set aside, and with `release`
-    /// does so: its folder has moved, so it must not run again. With `remove`, it is deleted
-    /// instead, which every runtime can do. `true` when there was one to release.
+    /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
+    /// has moved, so it must not run again. Without `remove`, which only the user's own consent
+    /// sets, it is refused instead. `true` when there was one to delete.
     pub fn release_stopped_slot(
         &self,
         name: &str,
@@ -145,45 +145,27 @@ impl RuntimeExecutionSnapshot {
         }
         let running = || runtime.is_container_running_with_command(id, &mut self.command(&[]));
         anyhow::ensure!(!running()?, "sandbox container is running");
-        if !remove && !runtime.supports_rename() {
-            return Err(super::aside::cannot_keep(&runtime).into());
-        }
-        let retired = super::aside::Aside::Retired.name(name);
-        let rename = |from: &str, to: &str| {
-            runtime
-                .base
-                .rename_with_command(from, to, &mut self.command(&[]))
-        };
-        let asides = super::aside::list(&runtime, &mut self.command(&[]), name)?;
-        if !remove && present && !asides.is_empty() {
-            return Err(super::aside::cannot_keep_several().into());
+        let mut asides = super::aside::list(&runtime, &mut self.command(&[]), name)?;
+        if !remove {
+            // A retired one is lost already.
+            let retired = super::aside::Aside::Retired.name(name);
+            asides.retain(|aside| *aside != retired);
+            if present || !asides.is_empty() {
+                return Err(super::aside::needs_new_container().into());
+            }
         }
         if !release {
             return Ok(false);
         }
-        if remove {
-            // By id: another container can have taken the name since the check.
-            let current = present.then_some(id);
-            for name in current.into_iter().chain(asides.iter().map(String::as_str)) {
-                match runtime
-                    .base
-                    .remove_with_command(name, false, &mut self.command(&[]))
-                {
-                    Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            return Ok(present || !asides.is_empty());
-        }
-        for aside in asides.iter().filter(|aside| **aside != retired) {
-            rename(aside, &retired)?;
-        }
-        if present {
-            rename(id, &retired)?;
-            // A rename does not refuse a container that came up since it was seen stopped.
-            if !matches!(running(), Ok(false)) {
-                rename(&retired, name)?;
-                anyhow::bail!("sandbox container is running");
+        // By id: another container can have taken the name since the check.
+        let current = present.then_some(id);
+        for name in current.into_iter().chain(asides.iter().map(String::as_str)) {
+            match runtime
+                .base
+                .remove_with_command(name, false, &mut self.command(&[]))
+            {
+                Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(present || !asides.is_empty())
@@ -749,8 +731,8 @@ mod tests {
         use ContainerRuntimeName::{AppleContainer, Docker};
         // (runtime, the containers before, whether the user agreed, after; the same on a refusal).
         let rows: [(_, &[&str], _, &[&str]); 7] = [
-            (Docker, &["slot"], false, &["moved-slot"]),
-            (Docker, &["old-slot"], false, &["moved-slot"]),
+            (Docker, &["slot"], false, &["slot"]),
+            (Docker, &["old-slot"], false, &["old-slot"]),
             (Docker, &["old-slot", "slot"], false, &["old-slot", "slot"]),
             (AppleContainer, &["slot"], false, &["slot"]),
             (Docker, &["old-slot", "slot"], true, &[]),

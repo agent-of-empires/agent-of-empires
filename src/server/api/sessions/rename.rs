@@ -345,9 +345,6 @@ struct RecoveredSandboxUnverified;
 const SANDBOX_REMOVED_NOTICE: &str =
     " The session's sandbox container had already been removed; the next start creates a new one.";
 
-const SANDBOX_ASIDE_NOTICE: &str =
-    " The stopped sandbox container was set aside before the edit failed, because its folder has moved; the next start creates a new one.";
-
 fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
 
@@ -913,12 +910,21 @@ async fn edit_session(
                 check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
             }
         }
-        if recovered.is_some() && moves_workspace && (before.is_structured() || cli_rename) {
-            release_recovered_sandbox(&before, false, remove_container)?;
-        } else if moves_directory && before.is_structured() && !remove_container {
-            // Before its worker is stopped.
-            worktree_edit::ensure_container_can_leave(&before.id, before.is_sandboxed())?;
-        }
+        // Before its worker is stopped.
+        let removes_container = if recovered.is_some() {
+            if moves_workspace && (before.is_structured() || cli_rename) {
+                release_recovered_sandbox(&before, false, remove_container)?;
+            }
+            remove_container
+        } else {
+            moves_directory
+                && worktree_edit::agree_to_container_loss(
+                    &before.id,
+                    before.is_sandboxed(),
+                    before.is_structured(),
+                    remove_container,
+                )?
+        };
         Ok((
             native,
             target,
@@ -930,6 +936,7 @@ async fn edit_session(
             explicit_branch,
             moves_workspace,
             moves_directory,
+            removes_container,
             recovered,
             identity,
             title_lock,
@@ -948,6 +955,7 @@ async fn edit_session(
         explicit_branch,
         moves_workspace,
         moves_directory,
+        removes_container,
         recovered,
         identity,
         title_lock,
@@ -999,12 +1007,12 @@ async fn edit_session(
         let (before, after) = (&changes[0].0, &changes[0].1);
         let current_path = edit_checkout(before, recovered.as_deref());
         if stops_container {
-            // The worker's container outlives it, and the user agreed to stop and remove it.
+            // The worker's container outlives it, and the user agreed to lose it.
             if let Err(error) =
                 worktree_edit::stop_sandbox_container(&before.id, before.is_sandboxed())
             {
                 tracing::warn!(target: "containers.runtime", session = %before.id, %error,
-                    "could not stop the sandbox container before its removal");
+                    "could not stop the sandbox container before the worktree move");
             }
         }
         let effect = |candidate: &Instance| -> anyhow::Result<()> {
@@ -1098,12 +1106,9 @@ async fn edit_session(
                         renames_branch: false,
                     },
                     current_path,
-                    remove_container,
+                    removes_container,
                 )?;
-                removed_flag.store(
-                    remove_container && moves_directory && before.is_sandboxed(),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                removed_flag.store(removes_container, std::sync::atomic::Ordering::SeqCst);
                 apply_worktree_edit(request, released)
             };
             match result {
@@ -1227,11 +1232,7 @@ async fn edit_session(
                 typed_worktree_errors,
                 sandbox_removed
                     .load(std::sync::atomic::Ordering::SeqCst)
-                    .then_some(if remove_container {
-                        SANDBOX_REMOVED_NOTICE
-                    } else {
-                        SANDBOX_ASIDE_NOTICE
-                    }),
+                    .then_some(SANDBOX_REMOVED_NOTICE),
             ));
         }
         Err(error) => {

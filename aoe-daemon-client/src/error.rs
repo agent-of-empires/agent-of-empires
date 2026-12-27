@@ -123,8 +123,8 @@ pub enum ApiErrorCode {
     WorktreeNotManaged,
     WorktreeNameUnchanged,
     WorktreeEditConflict,
-    /// The session's folder moves only once its sandbox container is removed. A request that
-    /// sets `remove_container` does so.
+    /// The change costs the session its sandbox container. A request that sets
+    /// `remove_container` agrees to that.
     ContainerRemovalRequired,
     RenameBranchExists,
     RenameBranchShared,

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::time::Timestamp;
 
+use crate::containers::DockerContainer;
 use crate::git::GitWorktree;
 use crate::session::worktree_edit::{release_sandbox_container, ReleasedContainer};
 use crate::session::Instance;
@@ -683,6 +684,15 @@ fn plan_trashed_reconcile_cached(
         if !inst.has_pending_trash() && has_live_owned_pane(inst) {
             return ReconcilePlan::Nothing;
         }
+        // The user was asked about the container and kept it, or has yet to be asked.
+        if !inst.has_pending_trash()
+            && is_sandboxed(inst)
+            && DockerContainer::from_session_id(&inst.id)
+                .may_need_removal()
+                .unwrap_or(true)
+        {
+            return ReconcilePlan::Nothing;
+        }
         return ReconcilePlan::Relocate;
     }
 
@@ -773,7 +783,7 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
 /// Returns the rows whose durable record changed. Rows that need nothing are
 /// decided from the recorded paths and the filesystem, so a profile whose
 /// trash is already consistent takes no lock, spawns no git, and writes
-/// nothing; the one libgit2 open the default-branch check needs is shared
+/// nothing (a sandboxed worktree still in place costs a container probe); the one libgit2 open the default-branch check needs is shared
 /// across every row in a repo. The rows that do need work are
 /// reserved in one [`crate::session::Storage::update`] per batch, do their
 /// blocking filesystem work outside the storage lock, and commit in a second,
@@ -1479,6 +1489,43 @@ mod tests {
                 "{}",
                 pane.name()
             );
+        }
+    }
+
+    /// "Keep container" leaves the worktree in place, and the next Daemon start does not ask.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_kept_container_keeps_its_worktree_out_of_the_reconcile() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            crate::test_require::skip_or_fail("git not available");
+            return;
+        }
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let _tmux = no_tmux_server();
+        let (tmp, mut inst) = real_worktree_instance();
+        let (_path, containers) =
+            crate::session::test_support::container_files_runtime(tmp.path(), ":");
+        let name = DockerContainer::generate_name(&inst.id);
+        inst.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "fixture", "container_name": name,
+            }))
+            .unwrap(),
+        );
+        inst.trash();
+        std::fs::write(containers.join(&name), "false").unwrap();
+        // An engine in a VM can hold the folder; another one keeps the container anyway.
+        for (vm, plan) in [
+            (true, ReconcilePlan::Nothing),
+            (false, ReconcilePlan::Relocate),
+        ] {
+            let _engine = crate::session::test_support::docker_engine(vm);
+            assert_eq!(plan_trashed_reconcile(&inst), plan, "{vm}");
         }
     }
 

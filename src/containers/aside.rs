@@ -123,7 +123,7 @@ const REMOVAL_LOSS: &str = "That deletes the files the session wrote outside its
                             folders, including anything installed in the container.";
 
 /// The refusal of a runtime that cannot keep the container while its mounts change.
-pub(super) fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
+fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
     DockerError::ContainerRemovalRequired(format!(
         "{} cannot keep this session's sandbox container while the session's folders change, so \
          AoE left the folders as they are. To go on, AoE has to stop and remove the container. \
@@ -133,11 +133,20 @@ pub(super) fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
 }
 
 /// [`two_containers`] for a change to the session's folders.
-pub(super) fn cannot_keep_several() -> DockerError {
+fn cannot_keep_several() -> DockerError {
     DockerError::ContainerRemovalRequired(format!(
         "An earlier start left this session with more than one sandbox container, so AoE left \
          the session's folders as they are. To go on, AoE has to stop and remove these \
          containers. {REMOVAL_LOSS}"
+    ))
+}
+
+/// The question before a change to the session's folders, whatever the runtime can keep.
+pub(super) fn needs_new_container() -> DockerError {
+    DockerError::ContainerRemovalRequired(format!(
+        "A sandbox container cannot follow a change to its session's folders, so AoE left the \
+         folders as they are. To go on, AoE has to stop the container and replace it with a new \
+         one when the session next starts. {REMOVAL_LOSS}"
     ))
 }
 
@@ -197,8 +206,36 @@ impl DockerContainer {
         Ok(())
     }
 
+    /// Asks before a change to the session's folders, which costs the session its container.
+    /// `Ok` says whether that one has to be deleted at once, because it cannot be set aside
+    /// until a new one runs.
+    pub fn agree_to_new_mounts(&self, agreed: bool) -> Result<bool> {
+        let present = self.exists()?;
+        let asides = self.asides()?;
+        let retired = Aside::Retired.name(&self.name);
+        // A retired one is lost already.
+        if !agreed && (present || asides.iter().any(|aside| *aside != retired)) {
+            return Err(needs_new_container());
+        }
+        Ok(agreed && self.blocks_new_mounts(usize::from(present) + asides.len()))
+    }
+
+    /// Whether a change to the session's folders may first need a container deleted, which only
+    /// the user can agree to.
+    pub fn may_need_removal(&self) -> Result<bool> {
+        let containers = usize::from(self.exists()?) + self.asides()?.len();
+        Ok(self.blocks_new_mounts(containers))
+    }
+
+    fn blocks_new_mounts(&self, containers: usize) -> bool {
+        containers > 0
+            && (containers > 1
+                || !self.runtime.supports_rename()
+                || self.runtime.shares_folders_with_a_vm())
+    }
+
     /// Refuses a change to the session's folders when the container cannot be kept.
-    pub fn ensure_mounts_can_change(&self) -> Result<()> {
+    fn ensure_mounts_can_change(&self) -> Result<()> {
         if !self.exists()? {
             return Ok(());
         }

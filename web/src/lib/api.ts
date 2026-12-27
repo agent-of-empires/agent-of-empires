@@ -3481,8 +3481,8 @@ export async function logout(): Promise<void> {
 
 const CONTAINER_KEPT = "Container kept, so nothing changed.";
 
-/** Sends an edit that may move the Session's folder. When its container is in the way, asks, and with the person's
- *  consent sends the edit again. */
+/** Sends an edit that may move the Session's folder. When that costs the Session its container, asks, and with
+ *  the person's consent sends the edit again. */
 async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Response>): Promise<Response> {
   const response = await send({});
   if (response.ok || response.headers.get("AoE-Error-Code") !== "container_removal_required") return response;

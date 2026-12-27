@@ -271,9 +271,9 @@ pub struct RenameArgs {
     #[arg(long, conflicts_with = "rename_branch")]
     branch: Option<String>,
 
-    /// Remove the session's stopped sandbox container when it keeps the worktree
-    /// from moving. The files the session wrote outside its mounted folders are lost.
-    /// With this flag AoE does not try to keep the container, so add it only after a refusal.
+    /// Agree to lose the session's sandbox container when this moves the worktree: the next
+    /// start creates a new one. The files the session wrote outside its mounted
+    /// folders are lost. Without this flag, AoE refuses the move and says so.
     #[arg(long)]
     remove_container: bool,
 }
@@ -291,9 +291,9 @@ pub struct SetWorktreeNameArgs {
     #[arg(long)]
     rename_branch: bool,
 
-    /// Remove the session's stopped sandbox container when it keeps the worktree
-    /// from moving. The files the session wrote outside its mounted folders are lost.
-    /// With this flag AoE does not try to keep the container, so add it only after a refusal.
+    /// Agree to lose the session's sandbox container when this moves the worktree: the next
+    /// start creates a new one. The files the session wrote outside its mounted
+    /// folders are lost. Without this flag, AoE refuses the move and says so.
     #[arg(long)]
     remove_container: bool,
 }
@@ -382,9 +382,9 @@ pub struct AddProjectArgs {
     /// deleted.
     #[arg(long)]
     pub attach_existing_branch: bool,
-    /// Stop and remove the session's sandbox container when it keeps the session's folder
-    /// from moving. The files the session wrote outside its mounted folders are lost.
-    /// With this flag AoE does not try to keep the container, so add it only after a refusal.
+    /// Agree to lose the session's sandbox container when the attached project changes its
+    /// folders: the next start creates a new one. The files the session wrote
+    /// outside its mounted folders are lost. Without this flag, AoE refuses and says so.
     #[arg(long)]
     pub remove_container: bool,
 }

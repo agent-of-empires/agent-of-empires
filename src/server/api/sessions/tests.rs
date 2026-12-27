@@ -8634,7 +8634,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
     std::fs::write(&runtime_state, "true")?;
     std::fs::write(
         &pin.runtime.program,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rename ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rm ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
     )?;
     row.sandbox_pin = Some(pin);
     let (dev, ino) = crate::process::metadata_identity(&original_mount);
@@ -8662,7 +8662,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
                 name: "moved".into(),
                 rename_branch,
                 expected_profile: Some("default".into()),
-                remove_container: false,
+                remove_container: true,
             })),
         )
     };
@@ -8762,7 +8762,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
         assert!(body["message"]
             .as_str()
             .unwrap()
-            .contains("The stopped sandbox container was set aside"));
+            .contains("sandbox container had already been removed"));
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
         if code == "superseded" {
             std::fs::remove_dir(&moved)?;
@@ -8795,12 +8795,11 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
         "worker still holds the old cwd"
     );
     let log = std::fs::read_to_string(calls)?;
-    let name = crate::containers::DockerContainer::generate_name(&id);
     assert_eq!(
         log.lines()
             .filter(|line| line.starts_with("rm ") || line.starts_with("rename "))
             .collect::<Vec<_>>(),
-        [format!("rename pinned-id moved-{name}").as_str(); 3]
+        ["rm -v pinned-id"; 3]
     );
     Ok(())
 }
@@ -9327,26 +9326,53 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
         .any(|line| line.starts_with("rm ")));
 
     std::fs::write(&running, "false")?;
-    let edited = explicit_branch_edit(&state, &id, "default", "new").await;
+    let asked = explicit_branch_edit(&state, &id, "default", "new").await;
+    assert_eq!(
+        asked.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::ContainerRemovalRequired.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let removed = || -> std::io::Result<bool> {
+        Ok(std::fs::read_to_string(&calls)?
+            .lines()
+            .any(|line| line == "rm -v pinned-id"))
+    };
+    assert!(!removed()?);
+    let edited = rename_session(
+        State(state.clone()),
+        Path(id),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: None,
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: "default".into(),
+                branch: Some("new".into()),
+            }),
+            remove_container: true,
+        })),
+    )
+    .await
+    .into_response();
     assert_response_status(edited, StatusCode::OK, "stopped sandbox").await;
-    assert!(std::fs::read_to_string(&calls)?
-        .lines()
-        .any(|line| line.starts_with("rename ") && line.contains(" moved-")));
+    assert!(removed()?);
     assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
     assert_eq!(checkout.head()?.shorthand()?, "new");
     Ok(())
 }
 
-/// Apple Container cannot keep a container while its session's folder moves, and a folder that
-/// does not move may be held by one. Every such change keeps both and says so with one code,
-/// and goes on once the request agrees to remove the container.
+/// A rename or an attach costs the session its container on every runtime. Moving to the trash
+/// does so on Apple Container, or when the container holds the folder. Every such change keeps
+/// both and says so with one code, and goes on once the request agrees to lose the container.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Result<()> {
     use crate::session::test_support::{container_file_names, container_files_runtime};
     use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
     use std::os::unix::fs::PermissionsExt;
-    // (runtime, change, whether the container is what keeps the folder from moving).
+    // (runtime, change, whether losing the container is what the change waits for).
     for (runtime, change, offers) in [
         (AppleContainer, "rename", true),
         (AppleContainer, "worktree", true),
@@ -9357,6 +9383,9 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         // The target folder is taken, which no consent settles.
         (AppleContainer, "taken", false),
         (Docker, "worktree", true),
+        // An engine that shares no folders keeps the container until a new one runs.
+        (Docker, "structured", true),
+        (Docker, "attach", true),
         (Docker, "trash", true),
         // The move still fails after the container is gone.
         (Docker, "stuck", true),
@@ -9366,7 +9395,8 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
     ] {
         let case = format!("{runtime:?} {change} {offers}");
         let _home = crate::session::test_support::isolate_app_dir();
-        let _engine = crate::session::test_support::docker_engine(true);
+        let set_aside = runtime == Docker && matches!(change, "structured" | "attach");
+        let _engine = crate::session::test_support::docker_engine(!set_aside && change != "branch");
         let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(change == "rename");
         crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime)?;
         let root = tempfile::tempdir()?;
@@ -9402,7 +9432,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         };
         let writable =
             |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
-        if runtime == Docker {
+        if runtime == Docker && !set_aside {
             if offers {
                 std::fs::create_dir_all(root.path().join(".aoe-trash"))?;
             }
@@ -9413,6 +9443,9 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             }
         }
         for remove_container in [false, true] {
+            if change == "branch" && !remove_container {
+                continue; // Asks, before it gets to the branch.
+            }
             let (state, id) = (State(state.clone()), Path(id.clone()));
             let response = match change {
                 "rename" => {
@@ -9491,7 +9524,8 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                     assert!(!reason.contains("ermission denied"), "{case}");
                 }
                 assert_eq!(old.exists(), change == "stuck", "{case}");
-                assert!(container_file_names(&containers).is_empty(), "{case}");
+                let left = Vec::from_iter(set_aside.then(|| format!("moved-{name}")));
+                assert_eq!(container_file_names(&containers), left, "{case}");
                 continue;
             }
             if matches!(change, "trash" | "stuck") {

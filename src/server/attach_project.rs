@@ -32,7 +32,7 @@ pub(crate) enum AttachError {
     TurnInFlight,
     /// `sandbox.required` refuses the restart, or the global config could not be read.
     SandboxPolicy(anyhow::Error),
-    /// The session's folder moves only once its container is removed; says why.
+    /// The attach costs the session its container, which it did not agree to; says why.
     ContainerRemovalRequired(String),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
@@ -56,8 +56,8 @@ impl std::fmt::Display for AttachError {
 }
 
 /// Attach `repo_path` to session `id`, stopping and starting it around the
-/// conversion when the conversion moves it. `remove_container` deletes the
-/// session's sandbox container then, instead of keeping it until a new one runs.
+/// conversion when the conversion moves it. A session that has a sandbox container
+/// loses it then, which `remove_container` agrees to.
 pub(crate) async fn attach_project(
     state: &Arc<AppState>,
     id: &str,
@@ -106,7 +106,7 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (instance, plan, restarts, original_identity) =
+    let (instance, plan, restarts, original_identity, remove_container) =
         run_blocking(state, &profile, id, move |storage| {
             let instance = storage
                 .load()?
@@ -122,11 +122,11 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-            if restarts && instance.is_sandboxed() && !remove_container {
-                // Before anything is stopped.
-                crate::containers::DockerContainer::from_session_id(&plan_id)
-                    .ensure_mounts_can_change()?;
-            }
+            // Before anything is stopped.
+            let remove_container = restarts
+                && instance.is_sandboxed()
+                && crate::containers::DockerContainer::from_session_id(&plan_id)
+                    .agree_to_new_mounts(remove_container)?;
             let original_identity = if restarts {
                 Some(
                     crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
@@ -135,7 +135,13 @@ pub(crate) async fn attach_project(
             } else {
                 None
             };
-            Ok((instance, plan, restarts, original_identity))
+            Ok((
+                instance,
+                plan,
+                restarts,
+                original_identity,
+                remove_container,
+            ))
         })
         .await
         .map_err(|error| {

@@ -411,8 +411,8 @@ pub struct RenameSessionBody {
     pub rename_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<CliRenameOptions>,
-    /// Delete the session's stopped sandbox container when it is in the way of moving the
-    /// session's folder. Without it, such an edit is refused with
+    /// Agree to lose the session's sandbox container when the edit moves the session's folder.
+    /// Without it, such an edit is refused with
     /// [`crate::ApiErrorCode::ContainerRemovalRequired`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_container: bool,

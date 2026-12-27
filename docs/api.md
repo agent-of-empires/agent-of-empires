@@ -1910,8 +1910,9 @@ Move a session to Trash. Optional JSON fields:
 When the container keeps the worktree in place, the session is still trashed and
 the `failed` relocation outcome carries `container_removal_required: true`. Repeat
 the request with `remove_container: true` to move the worktree. The rename,
-worktree name and attach requests take the same field; there the refusal is
-`409 container_removal_required` and the folder has not moved. The `reason` of a
+worktree name and attach requests take the same field as consent: when they change
+the folders of a session that has a container, they answer
+`409 container_removal_required` without it, on every runtime, and change nothing. The `reason` of a
 `failed` or `teardown_failed` outcome is text to show: it says where the worktree
 is and, after a request with `remove_container` or when the terminals could not be
 stopped, whether the container is still there.
@@ -1971,7 +1972,7 @@ End the link between two sessions, from either side. It only narrows reach, so i
 
 Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
 
-When the session's stopped sandbox container keeps the folder from moving, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to remove the container, with what it holds outside its mounts, and go on.
+When the edit moves the folder of a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
 
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace

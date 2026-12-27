@@ -178,34 +178,40 @@ pub fn release_sandbox_container(
     };
     match set_aside {
         Ok(set_aside) => released.set_aside = set_aside,
-        Err(DockerError::ContainerRemovalRequired(reason)) => {
-            return Err(RenameRefusal::ContainerRemovalRequired(reason))
-        }
-        Err(error) => {
-            tracing::warn!(target: "containers.runtime", session = %session_id, %error,
-                "could not release the sandbox container before the worktree move; reporting the worktree as held");
-            return Err(RenameRefusal::ContainerHoldsWorktree);
-        }
+        Err(error) => return Err(release_refusal(session_id, error)),
     }
     released.container = Some(container);
     Ok(released)
 }
 
-/// The refusals of [`release_sandbox_container`] that no stop of the session settles, for a
-/// caller to ask before it stops anything.
-pub fn ensure_container_can_leave(
+fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
+    if let DockerError::ContainerRemovalRequired(reason) = error {
+        return RenameRefusal::ContainerRemovalRequired(reason);
+    }
+    tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+        "could not release the sandbox container before the worktree move; reporting the worktree as held");
+    RenameRefusal::ContainerHoldsWorktree
+}
+
+/// Asks, before anything is stopped, whether an edit may move the worktree of a session that has
+/// a container. `Ok` is the `remove` for [`release_sandbox_container`]. A running container is
+/// refused first unless the caller `stops` it, so that nobody agrees in vain.
+pub fn agree_to_container_loss(
     session_id: &str,
     is_sandboxed: bool,
-) -> Result<(), RenameRefusal> {
+    stops: bool,
+    agreed: bool,
+) -> Result<bool, RenameRefusal> {
     if !is_sandboxed {
-        return Ok(());
+        return Ok(false);
     }
-    match DockerContainer::from_session_id(session_id).ensure_mounts_can_change() {
-        Err(DockerError::ContainerRemovalRequired(reason)) => {
-            Err(RenameRefusal::ContainerRemovalRequired(reason))
-        }
-        _ => Ok(()),
+    let container = DockerContainer::from_session_id(session_id);
+    if !stops && matches!(container.probe_running(), Probe::Running) {
+        return Err(RenameRefusal::ContainerHoldsWorktree);
     }
+    container
+        .agree_to_new_mounts(agreed)
+        .map_err(|error| release_refusal(session_id, error))
 }
 
 /// Stop, but retain, the container. Run outside UI threads and publication locks.

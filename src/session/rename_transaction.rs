@@ -18,7 +18,7 @@ pub enum RenameRefusal {
         "The sandbox container still holds the worktree; stop it before renaming its directory"
     )]
     ContainerHoldsWorktree,
-    /// The move needs the container removed, which it did not ask for.
+    /// The move costs the session its container, which it did not agree to.
     #[error("{0}")]
     ContainerRemovalRequired(String),
     #[error("Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead")]
