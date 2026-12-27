@@ -170,39 +170,35 @@ it("a new token opens the dashboard without the errors from before it", async ()
   expect(screen.queryByTestId(/^error-(line|count)$/)).toBeNull();
 });
 
-it("a late Allow in a tab that went back leaves the sign-in that another tab finished", async () => {
+it("a late Allow in a tab that went back leaves the login that another tab started with", async () => {
   vi.useFakeTimers();
   const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
-  const paths: string[] = [];
-  let answerFirstTab!: (res: Response) => void;
-  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+  const sent: unknown[] = [];
+  let signedIn = false;
+  let answer!: (res: Response) => void;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).split("?")[0]!;
-    const asked = paths.includes(path);
-    paths.push(path);
-    if (path === "/api/login/status") return Promise.resolve(ok({ required: true, authenticated: false }));
+    if (path === "/api/login/status") return Promise.resolve(ok({ required: true, authenticated: signedIn }));
     if (path === "/api/login/device/claim") return Promise.resolve(ok({ number: 47 }));
-    if (path !== "/api/login/device/collect") return Promise.resolve(bootResponse(path));
-    return asked ? Promise.resolve(ok({})) : new Promise<Response>((resolve) => (answerFirstTab = resolve));
+    if (!/device\/collect|logout/.test(path)) return Promise.resolve(bootResponse(path));
+    sent.push([path, JSON.parse(String(init?.body ?? "{}")).finish]);
+    return new Promise<Response>((resolve) => (answer = resolve));
   });
-  const openTabAndUseCode = async () => {
-    const tab = within(renderApp().container);
-    await tick();
-    fireEvent.click(tab.getByRole("button", { name: /code/i }));
-    fireEvent.change(tab.getByRole("textbox"), { target: { value: "BCDF-GHJK" } });
-    fireEvent.click(tab.getByRole("button", { name: "Continue" }));
-    await tick();
-    tab.getByText("47");
-    await tick(1500);
-    return tab;
-  };
-
-  const first = await openTabAndUseCode();
-  fireEvent.click(first.getByRole("button", { name: "Back" }));
-  const second = await openTabAndUseCode();
-  expect(second.getAllByRole("button", { name: /^New session/i })).not.toHaveLength(0);
-
-  answerFirstTab(ok({}));
+  const first = within(renderApp().container);
   await tick();
+  fireEvent.click(first.getByRole("button", { name: /code/i }));
+  fireEvent.change(first.getByRole("textbox"), { target: { value: "BCDF-GHJK" } });
+  fireEvent.click(first.getByRole("button", { name: "Continue" }));
+  await tick();
+  await tick(1500);
+  fireEvent.click(first.getByRole("button", { name: "Back" }));
+
+  signedIn = true;
+  const second = within(renderApp().container);
+  await tick();
+  expect(second.getAllByRole("button", { name: /^New session/i })).not.toHaveLength(0);
+  answer(ok({}));
+  await tick(5000);
   first.getByRole("textbox");
-  expect(paths).not.toContain("/api/logout");
+  expect(sent).toEqual([["/api/login/device/collect", false]]);
 });

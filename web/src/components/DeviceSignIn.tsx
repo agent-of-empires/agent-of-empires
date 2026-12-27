@@ -1,9 +1,9 @@
 // The new device's side of a one-time code: use it, show the number, and wait for Allow on the other device.
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { claimDeviceCode, collectDeviceSignIn, logout } from "../lib/api";
+import { flushSync } from "react-dom";
+import { claimDeviceCode, collectDeviceSignIn } from "../lib/api";
 import { DEVICE_CODE_HINT, parseDeviceCode } from "../lib/deviceCode";
-import { finishedSignIn } from "../lib/finishedSignIn";
 import { BUTTON_SECONDARY } from "../lib/surfaces";
 import { Spinner } from "./Dialog";
 import { LOCK_INPUT, LockScreen } from "./LockScreen";
@@ -80,11 +80,11 @@ function WaitForAllow({
   onCancel: () => void;
 }) {
   const [number, setNumber] = useState<number | null>(null);
+  const [finishing, setFinishing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => (error ? backRef : cardRef).current?.focus(), [error]);
-  const wentBack = useRef(false);
+  useEffect(() => (error ? backRef : cardRef).current?.focus(), [error, finishing]);
   const done = useRef(onSuccess);
   useEffect(() => {
     done.current = onSuccess;
@@ -93,24 +93,22 @@ function WaitForAllow({
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
-    const finishedBefore = finishedSignIn();
-    const ask = async () => {
-      const answer = await collectDeviceSignIn(code);
-      if (wentBack.current && answer.ok) {
-        // Asked before Back and allowed since: end the login, unless a tab finished signing in meanwhile and uses it.
-        const finished = finishedSignIn();
-        if (finished === null || finished === finishedBefore) void logout();
-      }
+    const ask = async (finish: boolean) => {
+      const answer = await collectDeviceSignIn(code, finish);
       if (!live) return;
-      if (answer.ok) done.current();
-      else if (answer.waiting) timer = setTimeout(() => void ask(), POLL_MS);
+      if (answer.ok && finish) done.current();
+      else if (answer.ok) {
+        // Back has to be gone first: the login this brings is for every tab, so it can't be taken back.
+        flushSync(() => setFinishing(true));
+        void ask(true);
+      } else if (answer.waiting) timer = setTimeout(() => void ask(finish), POLL_MS);
       else setError(answer.error ?? "The sign-in ended");
     };
     void claimDeviceCode(code).then((claimed) => {
       if (!live) return;
       if (!claimed.ok) return setError(claimed.error);
       setNumber(claimed.number);
-      timer = setTimeout(() => void ask(), POLL_MS);
+      timer = setTimeout(() => void ask(false), POLL_MS);
     });
     return () => {
       live = false;
@@ -119,14 +117,7 @@ function WaitForAllow({
   }, [code]);
 
   const back = (
-    <button
-      type="button"
-      onClick={() => {
-        wentBack.current = true;
-        onBack();
-      }}
-      className={`${BUTTON_SECONDARY} mt-6 w-full phone-landscape:mt-3`}
-    >
+    <button type="button" onClick={onBack} className={`${BUTTON_SECONDARY} mt-6 w-full phone-landscape:mt-3`}>
       Back
     </button>
   );
@@ -147,6 +138,10 @@ function WaitForAllow({
               Back
             </button>
           </>
+        ) : finishing ? (
+          <p className="flex items-center justify-center gap-2">
+            <Spinner /> Signing in…
+          </p>
         ) : number === null ? (
           <>
             <p className="flex items-center justify-center gap-2">
