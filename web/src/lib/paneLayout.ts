@@ -545,10 +545,11 @@ function updateStore(fn: (s: LayoutStore) => LayoutStore): boolean {
   const current = readStore();
   const next = fn(current);
   if (next === current) return false;
-  // A failed write keeps the change in memory rather than re-reading the stale copy.
-  safeSetItem(LAYOUT_KEY, JSON.stringify(next));
+  const raw = JSON.stringify(next);
+  // The text written, not read back: another browser tab may have written since. A failed write keeps the change in
+  // memory rather than re-reading the stale copy.
+  cachedSource = safeSetItem(LAYOUT_KEY, raw) ? `4:${raw}` : storedSource();
   cachedStore = next;
-  cachedSource = storedSource();
   for (const l of listeners) l();
   return true;
 }

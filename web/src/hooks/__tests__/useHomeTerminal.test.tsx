@@ -118,7 +118,7 @@ it("stays open on a just created Session that a list read already under way leav
   expect(panel.shown()).toBe(true);
 });
 
-it("keeps the panel another browser tab opened on This computer while this one was closing it", () => {
+it.each(["before", "after"])("keeps the panel another browser tab opened just %s this one closed it", (when) => {
   const panel = mount({ s1: {} });
   panel.open("s1");
   const stored = { ...localStorage };
@@ -127,10 +127,19 @@ it("keeps the panel another browser tab opened on This computer while this one w
   Object.assign(localStorage, stored);
   panel.list({ s1: {} });
 
-  panel.interleave(() => Object.assign(localStorage, elsewhere));
+  const write = () => void Object.assign(localStorage, elsewhere);
+  if (when === "before") panel.interleave(write);
+  else {
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, ...args) {
+      setItem.apply(this, args);
+      write();
+    });
+  }
   panel.list({});
   panel.list({});
   expect(panel.shown()).toBe(true);
+  expect({ ...localStorage }).toEqual(elsewhere);
 });
 
 it("closes on the next read when another browser tab changed only a Session's layout meanwhile", () => {
