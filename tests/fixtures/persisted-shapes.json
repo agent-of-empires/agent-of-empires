@@ -505,12 +505,9 @@
       "archived_at": "string",
       "attachment_roots": [
         {
+          "admin": "string",
           "checkout": "string",
-          "path": "string",
-          "worktree": {
-            "admin": "string",
-            "inode": "number"
-          }
+          "path": "string"
         }
       ],
       "base_branch_override": "string",

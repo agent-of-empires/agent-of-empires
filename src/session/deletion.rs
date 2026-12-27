@@ -4343,19 +4343,22 @@ mod tests {
         let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
         let attach = || save_in(&folder, &owner.id, None).keep()["id"].clone();
         let to = tmp.path().join("moved");
+        let (from, moved) = (worktree.to_str().unwrap(), to.to_str().unwrap());
 
         let file = attach();
         std::fs::rename(&main_repo, &to).unwrap();
+        test_git_in(&to, &["worktree", "repair", from]);
         root.remove(&owner.id).unwrap();
         assert!(!file.exists());
         std::fs::rename(&to, &main_repo).unwrap();
+        test_git_in(&main_repo, &["worktree", "repair", from]);
 
         let file = to.join(attach().strip_prefix(&worktree).unwrap());
-        let (from, moved) = (worktree.to_str().unwrap(), to.to_str().unwrap());
         test_git_in(&main_repo, &["worktree", "move", from, moved]);
         assert!(file.exists());
         // A backup takes the old place.
         std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(to.join(".git"), worktree.join(".git")).unwrap();
         let backup = attach();
         root.remove(&owner.id).unwrap();
         assert!(!file.exists());

@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -64,17 +63,9 @@ pub struct AttachmentRoot {
     checkout: PathBuf,
     /// The folder's path in `checkout`.
     path: PathBuf,
+    /// The linked worktree's directory in the repository, where `gitdir` says where it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    worktree: Option<LinkedWorktree>,
-}
-
-/// Finds a linked worktree again after a move.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct LinkedWorktree {
-    /// Its directory in the repository, where `gitdir` says where it is.
-    admin: PathBuf,
-    /// Tells it from whatever takes its place.
-    inode: u64,
+    admin: Option<PathBuf>,
 }
 
 impl AttachmentRoot {
@@ -82,43 +73,42 @@ impl AttachmentRoot {
     pub fn new(folder: &Path, session_id: &str) -> Result<Self> {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
-        let linked = folder.ancestors().find_map(|dir| {
-            let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
-            let admin = GitWorktree::gitfile_target(dir, &String::from_utf8_lossy(&git_file))?;
-            let inode = dir.metadata().ok()?.ino();
-            let linked = admin.join("gitdir").is_file();
-            linked.then_some((dir, LinkedWorktree { admin, inode }))
-        });
-        let (checkout, worktree) = linked.unzip();
+        let linked = folder
+            .ancestors()
+            .find_map(|dir| Some((dir, linked_worktree(dir)?)));
+        let (checkout, admin) = linked.unzip();
         let checkout = checkout.unwrap_or(folder.as_path());
         Ok(Self {
             checkout: checkout.into(),
             path: folder.strip_prefix(checkout)?.into(),
-            worktree,
+            admin,
         })
     }
 
     /// Removes the files that the Session saved here, and nothing else that was put there. An
     /// error comes with the folder it is about.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-        let mut checkout = self.checkout.clone();
-        if let Some(LinkedWorktree { admin, inode }) = &self.worktree {
+        let mut checkouts = vec![self.checkout.clone()];
+        if let Some(admin) = &self.admin {
+            // Only what Git knows as a worktree: a backup can be at the old place.
+            checkouts.retain(|checkout| linked_worktree(checkout).is_some());
             let git_file = GitWorktree::worktree_git_file(admin);
             let git_file = git_file.map_err(|error| (admin.clone(), error))?;
-            // `None` if nothing is there.
-            let is_ours = |place: &Path| place.metadata().ok().map(|now| now.ino() == *inode);
-            match (git_file.as_deref().and_then(Path::parent), is_ours(&checkout)) {
-                // Git has given the directory to another worktree.
-                (Some(other), Some(true)) if is_ours(other) != Some(true) => {}
-                (Some(worktree), _) => checkout = worktree.into(),
-                // The worktree is gone, and something else is in its place.
-                (None, Some(false)) => return Ok(()),
-                (None, _) => {}
-            }
+            checkouts.extend(git_file.as_deref().and_then(Path::parent).map(Into::into));
         }
-        let folder = checkout.join(&self.path);
-        each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
+        for checkout in checkouts {
+            let folder = checkout.join(&self.path);
+            each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))?;
+        }
+        Ok(())
     }
+}
+
+/// The directory in the repository of the linked worktree at `dir`, if Git has one there.
+fn linked_worktree(dir: &Path) -> Option<PathBuf> {
+    let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
+    let admin = GitWorktree::gitfile_target(dir, &String::from_utf8_lossy(&git_file))?;
+    admin.join("gitdir").is_file().then_some(admin)
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
