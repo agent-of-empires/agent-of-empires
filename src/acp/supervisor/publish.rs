@@ -232,7 +232,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::SessionNotice {
                 severity: "error".into(),
-                title: format!("A message was sent without `{names}`."),
+                title: format!("A message was sent without `{names}`"),
                 description: Some(NOT_SAVED.into()),
                 key: None,
             },
