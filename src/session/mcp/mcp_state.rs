@@ -255,11 +255,12 @@ pub fn forget_native(agent: &str, store: &str, name: &str) -> Result<()> {
 /// it (the native config changed again, or another surface re-baselined the
 /// snapshot), so nothing changes and [`ResolveStatus::Stale`] is returned. Under
 /// the store lock this is re-checked against the on-disk snapshot to close the
-/// window between the caller's reconcile and this write. Otherwise the snapshot
-/// is re-baselined to the native definition (so the conflict does not
-/// re-surface), and for [`ConflictWinner::Aoe`] the AoE-side definition is
-/// additionally promoted into the global `mcp.json`. AoE never writes the native
-/// config either way.
+/// window between the caller's reconcile and this write. For
+/// [`ConflictWinner::Aoe`] the AoE-side definition is then promoted into the
+/// global `mcp.json`; only once that succeeds is the snapshot re-baselined to the
+/// native definition. AoE never writes the native config either way.
+///
+/// Lock order: the drift store, then the global `mcp.json`.
 pub fn resolve_conflict(
     conflict: &McpConflict,
     winner: ConflictWinner,
@@ -275,50 +276,26 @@ pub fn resolve_conflict(
         return Ok(ResolveStatus::Stale);
     }
 
-    // Refuse before the snapshot moves; the rollback below only covers races.
-    if winner == ConflictWinner::Aoe {
-        super::mcp_overrides::check_global_promotion(&conflict.previous)?;
-    }
-
-    // Recheck and rebaseline under the sidecar lock. None is stale; Some(None)
-    // means a native win, while Some(Some(def)) promotes the previous AoE value.
-    let decision = with_locked_state(|state| {
-        let snapshot = state.snapshot_mut(&conflict.agent, &conflict.store)?;
-        let previous = snapshot
-            .get(&name)
-            .filter(|previous| *previous == &conflict.previous)?;
-        let promote = (winner == ConflictWinner::Aoe).then(|| previous.clone());
-        snapshot.insert(name.clone(), conflict.current.clone());
-        Some(promote)
-    })?;
-
-    match decision {
-        None => Ok(ResolveStatus::Stale),
-        Some(promote) => {
-            // Publish globally only after the locked snapshot write commits.
-            if let Some(def) = promote {
-                if let Err(e) = super::mcp_overrides::promote_global_server(&def) {
-                    // Keep the conflict open when the global write is refused.
-                    rollback_provisional(conflict)?;
-                    return Err(e.into());
-                }
-            }
-            Ok(ResolveStatus::Applied)
-        }
-    }
-}
-
-/// Restore `previous` only while this attempt's `current` still owns the entry;
-/// a newer baseline from a competing resolver is left alone.
-fn rollback_provisional(conflict: &McpConflict) -> Result<()> {
-    with_locked_state(|state| {
-        if let Some(entry) = state
+    // An error leaves the snapshot alone, so the conflict stays open.
+    let applied = with_locked_state(|state| {
+        let Some(entry) = state
             .snapshot_mut(&conflict.agent, &conflict.store)
-            .and_then(|snapshot| snapshot.get_mut(&conflict.current.name))
-            .filter(|entry| **entry == conflict.current)
-        {
-            *entry = conflict.previous.clone();
+            .and_then(|snapshot| snapshot.get_mut(&name))
+            .filter(|entry| **entry == conflict.previous)
+        else {
+            return Ok(false);
+        };
+        if winner == ConflictWinner::Aoe {
+            super::mcp_overrides::promote_global_server(&conflict.previous)?;
         }
+        *entry = conflict.current.clone();
+        Ok::<_, super::mcp_overrides::McpWriteError>(true)
+    })??;
+
+    Ok(if applied {
+        ResolveStatus::Applied
+    } else {
+        ResolveStatus::Stale
     })
 }
 
@@ -406,6 +383,21 @@ mod tests {
             .to_string();
         std::fs::write(&path, &managed).unwrap();
         (path, managed)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_stale_aoe_resolve_writes_no_global_config() {
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        forget_native("claude", "store", "fs").unwrap();
+
+        let fp = conflict.fingerprint();
+        let status = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap();
+
+        assert_eq!(status, ResolveStatus::Stale);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        assert!(!app_dir.join("mcp.json").exists());
     }
 
     #[test]

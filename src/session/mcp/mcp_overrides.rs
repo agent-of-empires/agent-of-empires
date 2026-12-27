@@ -94,29 +94,13 @@ fn read_root(content: &str) -> Result<Map<String, Value>> {
 /// one name with different credentials.
 pub fn promote_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
     with_user_server(&server.name, |servers| {
-        refuse_different(servers, server)?;
-        servers
-            .entry(server.name.clone())
-            .or_insert_with(|| server_to_entry(server));
+        if !servers.contains_key(&server.name) {
+            servers.insert(server.name.clone(), server_to_entry(server));
+        } else if stored_server(servers, &server.name).as_ref() != Some(server) {
+            return Err(McpWriteError::Exists(server.name.clone()));
+        }
         Ok(())
     })
-}
-
-/// The refusal [`promote_global_server`] would give, without adding the server.
-pub fn check_global_promotion(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
-    with_user_server(&server.name, |servers| refuse_different(servers, server))
-}
-
-fn refuse_different(
-    servers: &Map<String, Value>,
-    server: &ProjectMcpServer,
-) -> std::result::Result<(), McpWriteError> {
-    if servers.contains_key(&server.name)
-        && stored_server(servers, &server.name).as_ref() != Some(server)
-    {
-        return Err(McpWriteError::Exists(server.name.clone()));
-    }
-    Ok(())
 }
 
 /// Mutate the global server map under its anchored file lock.
