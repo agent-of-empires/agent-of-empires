@@ -104,7 +104,7 @@ pub(super) fn origins_disagree(parent_id: &str, parents: &[crate::session::Insta
         .iter()
         .filter_map(|row| row.acp_origin_of(parent_id));
     let first = origins.next();
-    origins.any(|other| Some(other) != first)
+    origins.any(|other| !first.is_some_and(|first| first.agrees_with(other)))
 }
 
 pub(super) fn fork_parent<'a>(

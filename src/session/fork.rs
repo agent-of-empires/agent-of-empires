@@ -45,6 +45,16 @@ pub struct AcpOrigin {
 }
 
 impl AcpOrigin {
+    /// Whether either record would admit the same launches, so a fork need not choose.
+    pub fn agrees_with(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.adapter == other.adapter
+            && match (&self.store, &other.store) {
+                (Some(a), Some(b)) => same_store(a, b),
+                (a, b) => a == b,
+            }
+    }
+
     /// Why a worker on `adapter` and `store` cannot fork this conversation, for the user. What
     /// was not recorded is not compared; what this worker cannot show counts as different.
     pub fn refusal(&self, adapter: Option<&str>, store: Option<&Path>) -> Option<String> {
@@ -79,22 +89,25 @@ impl AcpOrigin {
     }
 }
 
-/// Whether a launch on `store` can reach a conversation recorded in `recorded`: the same folder
-/// however spelled, or two that share their `projects` directory. A recorded folder that is gone
-/// was moved, so the adapter decides.
+/// Whether a launch on `store` can reach a conversation recorded in `recorded`. A recorded folder
+/// that is gone was moved, so the adapter decides.
 fn may_hold_conversation(recorded: &Path, store: Option<&Path>) -> bool {
-    if Some(recorded) == store {
+    store.is_some_and(|store| same_store(recorded, store))
+        || recorded
+            .canonicalize()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The same folder however spelled, or two that share their `projects` directory.
+fn same_store(a: &Path, b: &Path) -> bool {
+    if a == b {
         return true;
     }
-    let resolved = match recorded.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
-    };
-    let Some(store) = store.and_then(|store| store.canonicalize().ok()) else {
+    let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize()) else {
         return false;
     };
     let projects = |folder: &Path| folder.join("projects").canonicalize().ok();
-    resolved == store || projects(&resolved).is_some_and(|a| Some(a) == projects(&store))
+    a == b || projects(&a).is_some_and(|a| Some(a) == projects(&b))
 }
 
 // Each sandbox has its own agent store, so ACP `session/fork` cannot cross one.
@@ -576,6 +589,13 @@ mod tests {
                 .unwrap_or_default()
                 .contains(refusal.unwrap_or_default()));
         }
+        let record = |folder: &str| AcpOrigin {
+            session_id: "parent".into(),
+            adapter: None,
+            store: Some(dir(folder)),
+        };
+        assert!(record("store").agrees_with(&record("shares")));
+        assert!(!record("store").agrees_with(&record("other")));
     }
 
     fn bound(provenance: ConversationProvenance) -> ConversationBinding {
