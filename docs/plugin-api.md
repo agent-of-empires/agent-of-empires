@@ -1190,7 +1190,6 @@ the served profile, as the HTTP routes do: a mismatch is refused with
 | `suggestions.preset.reset` | `suggestions.write` | `{ provider_id, criterion }` | `{}` |
 | `suggestions.mapping.set` | `suggestions.write` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |
 | `suggestions.mapping.delete` | `suggestions.write` | `{ provider_id, mapping_key }` | `{ ok, deleted }` |
-| `suggestions.auto_start.set` | `suggestions.write` (+ `session.prompt` when enabling) | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; switching on wakes the sweep |
 | `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start, + `session.prompt` when the start sends a non-empty initial prompt, preset or draft) | `{ provider_id, id, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
 
 Values, defaults and validation match the [Suggestions API](#suggestions-api)
