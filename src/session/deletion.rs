@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::containers::DockerContainer;
 use crate::git::cleanup::{remove_managed_worktree, WorktreeCleanupOptions};
 use crate::git::GitWorktree;
+use crate::session::attached_files::AttachmentRoot;
 use crate::session::config::repo_config;
 use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
 use crate::session::storage::StorageFlock;
@@ -1740,19 +1741,24 @@ fn perform_deletion_core(
 
 /// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
 fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
-    for root in &request.instance.attachment_roots {
-        let Err((folder, error)) = root.remove(&request.instance.id) else {
-            continue;
-        };
-        let path = folder.display();
-        tracing::warn!(target: "session.delete",
-            session_id = %request.session_id,
-            %path,
-            "perform_deletion: attached files not deleted: {error:#}"
-        );
-        errors.push(format!(
-            "The attached files could not be deleted. Check the permissions of {path}."
-        ));
+    for step in [AttachmentRoot::remove, AttachmentRoot::unmark] {
+        for root in &request.instance.attachment_roots {
+            let Err((path, error)) = step(root, &request.instance.id) else {
+                continue;
+            };
+            let path = path.display();
+            tracing::warn!(target: "session.delete",
+                session_id = %request.session_id,
+                %path,
+                "perform_deletion: attached files not deleted: {error:#}"
+            );
+            errors.push(format!(
+                "The attached files could not be deleted. Check the permissions of {path}."
+            ));
+        }
+        if !errors.is_empty() {
+            return;
+        }
     }
 }
 
@@ -2793,7 +2799,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::attached_files::{tests::save_in, AttachmentRoot};
+    use crate::session::attached_files::{tests::save_in, DIR};
 
     /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
     #[test]
@@ -4337,35 +4343,44 @@ mod tests {
     /// A worktree moves when another Session in it gets a project.
     #[test]
     fn attached_files_are_found_after_a_move() {
-        let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
-        let folder = worktree.join("packages/app");
-        let attach = || {
-            std::fs::create_dir_all(&folder).unwrap();
-            save_in(&folder, &owner.id, None).keep()["id"].clone()
+        let (tmp, main_repo, worktree, mut owner) = test_worktree_fixture("feature/moves");
+        let id = owner.id.clone();
+        let folders = [worktree.join("packages/app"), worktree.clone()];
+        std::fs::create_dir_all(&folders[0]).unwrap();
+        let attach = |row: &mut Instance| {
+            let root = |folder: &PathBuf| AttachmentRoot::new(folder, &id).unwrap();
+            row.attachment_roots = folders.each_ref().map(root).into();
+            let save = |folder: &PathBuf| save_in(folder, &id, None).keep()["id"].clone();
+            folders.each_ref().map(save)
         };
-        let file = attach();
-        let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
+        let purge = |row: &Instance| {
+            let mut errors = Vec::new();
+            remove_attached_files(&test_request(row.clone()), &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+        };
+        let files = attach(&mut owner);
         let repo = tmp.path().join("moved-repo");
         std::fs::rename(main_repo, &repo).unwrap();
         let (to, from) = (tmp.path().join("moved"), worktree.to_str().unwrap());
         test_git_in(&repo, &["worktree", "repair", from]);
-        root.remove(&owner.id).unwrap();
-        assert!(!file.exists());
+        purge(&owner);
+        assert!(files.iter().all(|file| !file.exists()));
 
-        let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
-        let file = to.join(attach().strip_prefix(&worktree).unwrap());
+        let files = attach(&mut owner).map(|file| to.join(file.strip_prefix(from).unwrap()));
         let to = to.to_str().unwrap();
         test_git_in(&repo, &["worktree", "move", from, to]);
-        assert!(file.exists());
-        root.remove(&owner.id).unwrap();
-        assert!(!file.exists());
+        assert!(files.iter().all(|file| file.exists()));
+        purge(&owner);
+        assert!(files.iter().all(|file| !file.exists()));
 
         // The next worktree of that name, with a backup in it.
         test_git_in(&repo, &["worktree", "remove", to]);
         test_git_in(&repo, &["worktree", "add", "--detach", from]);
-        let backup = attach();
-        root.remove(&owner.id).unwrap();
-        assert!(backup.exists());
+        let backup = tempfile::tempdir().unwrap();
+        save_in(backup.path(), &id, None).keep();
+        std::fs::rename(backup.path().join(DIR), worktree.join(DIR)).unwrap();
+        purge(&owner);
+        assert!(worktree.join(DIR).join("1/file").exists());
     }
 
     #[test]

@@ -68,20 +68,19 @@ pub struct AttachmentRoot {
     admin: Option<PathBuf>,
 }
 
+/// What failed, with the path that it is about.
+type Failure = (PathBuf, anyhow::Error);
+
 impl AttachmentRoot {
-    /// Marks a linked worktree for `remove`. Fails where a file could not be deleted again.
+    /// Fails where a file could not be deleted again.
     pub fn new(folder: &Path, session_id: &str) -> Result<Self> {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
         let linked = folder.ancestors().find_map(|dir| {
-            let admin = GitWorktree::admin_dir(dir)?;
-            GitWorktree::admin_points_back_to(&admin, dir).then_some((dir, admin))
+            let admin = GitWorktree::linked_admin(dir).ok()??;
+            Some((dir, admin))
         });
         let (checkout, admin) = linked.unzip();
-        if let Some(admin) = &admin {
-            let mark = AnchoredDir::open(admin)?.create_new_regular(&admin_mark(session_id));
-            mark.with_context(|| format!("marking {}", admin.display()))?;
-        }
         let checkout = checkout.unwrap_or(&folder).to_path_buf();
         let path = folder.strip_prefix(&checkout)?.to_path_buf();
         Ok(Self {
@@ -91,42 +90,90 @@ impl AttachmentRoot {
         })
     }
 
-    /// Removes the files that the Session saved here, and nothing else that was put there. An
-    /// error comes with the folder it is about.
-    pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-        let clean = |folder: PathBuf| {
+    /// Marks the linked worktree, so that `remove` knows it again.
+    fn mark(&self, session_id: &str) -> Result<()> {
+        if let Some(admin) = &self.admin {
+            let dir = AnchoredDir::open_traversal(admin)?;
+            dir.create_new_regular(&mark_name(session_id))?;
+            let marked = marked(admin, session_id)?;
+            anyhow::ensure!(marked.is_some(), "something else has the mark's name");
+        }
+        Ok(())
+    }
+
+    /// Removes the files that the Session saved here, and nothing else that was put there.
+    pub(crate) fn remove(&self, session_id: &str) -> Result<(), Failure> {
+        let clean = |checkout: &Path| {
+            let folder = checkout.join(&self.path);
             each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
         };
-        let Some(admin) = &self.admin else {
-            return clean(self.checkout.join(&self.path));
-        };
-        // `git worktree repair` writes a moved repository's new place into the worktree.
-        let repaired = GitWorktree::admin_dir(&self.checkout);
-        for admin in repaired.iter().chain([admin]) {
-            let git_file = marked_git_file(admin, session_id);
-            if let Some(git_file) = git_file.map_err(|error| (admin.clone(), error))? {
-                clean(git_file.with_file_name(&self.path))?;
-                let _ = std::fs::remove_file(admin.join(admin_mark(session_id)));
+        if self.admin.is_none() {
+            return clean(&self.checkout);
+        }
+        let mut result = Ok(());
+        for admin in self.admins() {
+            match marked_checkout(&admin, session_id) {
+                Ok(Some(checkout)) => return clean(&checkout),
+                // The worktree is gone. What is at its old place now can be a backup.
+                Ok(None) => {}
+                Err(failure) => result = Err(failure),
+            }
+        }
+        result
+    }
+
+    /// Takes the mark away, once every folder is clean: several can be in one worktree.
+    pub(crate) fn unmark(&self, session_id: &str) -> Result<(), Failure> {
+        for admin in self.admins() {
+            if let Ok(Some(dir)) = marked(&admin, session_id) {
+                let removed = dir.remove_file(&mark_name(session_id));
+                removed.map_err(|error| (admin, error))?;
             }
         }
         Ok(())
+    }
+
+    /// The linked worktree's directory in the repository, as recorded and as the worktree names it
+    /// now. `git worktree repair` changes that after the repository was moved.
+    fn admins(&self) -> Vec<PathBuf> {
+        let Some(recorded) = self.admin.clone() else {
+            return Vec::new();
+        };
+        // What can't be read there can be somebody else's.
+        let named = GitWorktree::admin_dir(&self.checkout).ok().flatten();
+        std::iter::once(recorded).chain(named).collect()
     }
 }
 
 /// An empty file in a linked worktree's directory in the repository. A copy of the worktree, or
 /// the next one that Git gives this directory to, does not have it.
-fn admin_mark(session_id: &str) -> PathBuf {
+fn mark_name(session_id: &str) -> PathBuf {
     format!("aoe-attached-{session_id}").into()
 }
 
-/// The `.git` file of the linked worktree at `admin`, if the Session saved files there.
-fn marked_git_file(admin: &Path, session_id: &str) -> Result<Option<PathBuf>> {
-    match AnchoredDir::find(admin)? {
-        Some(dir) if dir.entry_stat(&admin_mark(session_id))?.is_some() => {
-            GitWorktree::worktree_git_file(admin)
-        }
-        _ => Ok(None),
-    }
+/// The directory `admin`, if the Session's mark is in it.
+fn marked(admin: &Path, session_id: &str) -> Result<Option<AnchoredDir>> {
+    let Some(dir) = AnchoredDir::find(admin)? else {
+        return Ok(None);
+    };
+    let mark = dir.open_regular(&mark_name(session_id), 0)?;
+    Ok(mark.map(|_| dir))
+}
+
+/// The linked worktree that the marked directory `admin` belongs to.
+fn marked_checkout(admin: &Path, session_id: &str) -> Result<Option<PathBuf>, Failure> {
+    let failure = |error| (admin.to_path_buf(), error);
+    let Some(dir) = marked(admin, session_id).map_err(failure)? else {
+        return Ok(None);
+    };
+    let git_file = GitWorktree::worktree_git_file(dir.path()).map_err(failure)?;
+    let Some(checkout) = git_file.as_deref().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    // Another repository's worktree can be there now.
+    let linked = GitWorktree::linked_admin(checkout);
+    let linked = linked.map_err(|error| (checkout.to_path_buf(), error))?;
+    Ok((linked.as_deref() == Some(dir.path())).then(|| checkout.to_path_buf()))
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
@@ -137,6 +184,8 @@ pub fn save(
     session_id: &str,
     files: &[AttachmentBlob],
 ) -> Result<SavedFiles> {
+    let root = AttachmentRoot::new(worktree.path(), session_id)?;
+    root.mark(session_id).context("marking the worktree")?;
     let mut saved = SavedFiles {
         worktree,
         agent_root,

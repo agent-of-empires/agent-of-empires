@@ -185,7 +185,7 @@ impl GitWorktree {
     /// Whether the admin dir's `gitdir` file names `<workdir>/.git`. A worktree is
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
-    pub(crate) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
+    pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
         let Ok(Some(back)) = Self::worktree_git_file(admin) else {
             return false;
         };
@@ -205,9 +205,16 @@ impl GitWorktree {
         Ok(Some(admin.join(path)))
     }
 
-    /// The admin dir that `<workdir>/.git` names, whether or not it points back.
-    pub(crate) fn admin_dir(workdir: &Path) -> Option<PathBuf> {
-        relocate::pointer_target(&Self::read_pointer(workdir, ".git").ok()??, workdir)
+    /// The admin dir that `<workdir>/.git` names, whether or not it is there.
+    pub(crate) fn admin_dir(workdir: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let pointer = Self::read_pointer(workdir, ".git")?;
+        Ok(pointer.and_then(|pointer| relocate::pointer_target(&pointer, workdir)))
+    }
+
+    /// The canonical admin dir of a linked worktree, if they point at each other.
+    pub(crate) fn linked_admin(workdir: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let admin = Self::admin_dir(workdir)?.and_then(|admin| admin.canonicalize().ok());
+        Ok(admin.filter(|admin| Self::admin_points_back_to(admin, workdir)))
     }
 
     /// What a `.git` or `gitdir` file says, if there is one. Bounded and without waiting, because
