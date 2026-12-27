@@ -3873,36 +3873,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_session_restart_refusal_names_the_agent_switch() {
-        let _tmp = crate::session::test_support::isolate_app_dir();
-        let (_project, state, id) =
-            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
-        let _switch = state
-            .acp_supervisor
-            .begin_agent_switch_request(&id)
-            .unwrap();
-        let resp = crate::server::api::restart_session(
-            State(state),
-            Path(id),
-            Default::default(),
-            Ok(None),
-        )
-        .await
-        .into_response();
-
-        // The TUI reads no body over the Unix socket: the code alone must name the cause.
-        let status = resp.status();
-        let error = crate::daemon::DaemonClientError::Status {
-            status,
-            code: crate::daemon::ApiErrorCode::from_headers(status, resp.headers(), false),
-            body: String::new(),
-            truncated: false,
-        };
-        assert!(error.to_string().contains("agent switch"), "{error}");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn a_view_switch_is_refused_while_an_agent_switch_is_in_progress() {
         let _tmp = crate::session::test_support::isolate_app_dir();
         let (_project, state, id) =
@@ -3947,7 +3917,11 @@ mod tests {
         .await
         .into_response();
 
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        // The TUI reads no body over the Unix socket: the code alone must name the cause.
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(resp.status(), resp.headers(), false),
+            Some(crate::daemon::ApiErrorCode::SwitchInProgress)
+        );
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
         let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
         assert_eq!(rows[0].tool, "claude");
