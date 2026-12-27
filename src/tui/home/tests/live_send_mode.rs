@@ -1456,6 +1456,47 @@ fn multiple_deferred_refusals_retain_reasons_and_separate_drafts() {
     }
 }
 
+#[test]
+#[serial]
+fn deferred_refusal_waits_for_an_already_visible_confirmation() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::home::send::NATIVE_UNAVAILABLE;
+    let (mut env, native, ids) = a_pending_send(1, "hello");
+    let id = &ids[0];
+    env.view.confirm_dialog = Some(crate::tui::dialogs::ConfirmDialog::new(
+        "Already visible",
+        "Archive this group?",
+        "archive_group",
+    ));
+    drop(native);
+    env.view.apply_session_feed_before_input();
+    assert!(env.view.info_dialog.is_none());
+    env.view.apply_session_feed();
+    assert!(
+        env.view.info_dialog.is_none(),
+        "refusal must not cover an existing confirmation"
+    );
+    assert_eq!(
+        env.view.confirm_dialog.as_ref().unwrap().action(),
+        "archive_group"
+    );
+    assert_eq!(
+        env.view
+            .send_drafts
+            .get(&(id.clone(), LiveSendTarget::Agent))
+            .map(String::as_str),
+        Some("hello")
+    );
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
+    let refusal = env.view.info_dialog.as_ref().unwrap();
+    assert_eq!(refusal.title(), "Send Failed");
+    assert!(refusal.message().starts_with(NATIVE_UNAVAILABLE));
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(!env.view.session_feed.can_submit(id));
+}
+
 /// A send the person's own action supersedes keeps its text without a dialog: the next send
 /// dialog for that session opens with it, and one already open for it receives it too.
 #[test]

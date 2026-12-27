@@ -141,7 +141,10 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
-        if self.defer_runtime_dialogs || self.deferred_refusal_dialog.is_some() {
+        if self.defer_runtime_dialogs
+            || self.deferred_refusal_dialog.is_some()
+            || self.confirm_dialog.is_some()
+        {
             // Refusal diagnostics survive even if a later snapshot removes the draft's row.
             let reason = self
                 .deferred_refusal_dialog
@@ -267,7 +270,8 @@ impl HomeView {
     }
 
     pub(super) fn promote_deferred_refusal(&mut self) -> bool {
-        if self.info_dialog.is_some() {
+        // Do not cover another visible modal: its mouse or keyboard handler may own input.
+        if self.has_non_live_send_overlay() {
             return false;
         }
         if let Some(refusal) = self.deferred_refusal_dialog.take() {
