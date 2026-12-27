@@ -1304,6 +1304,21 @@ pub fn launch_env_line(
     })
 }
 
+/// The declared sandbox login command. A disclosure keeps only a credential the
+/// launch applies; a raw manifest entry must be checked first.
+pub fn sandbox_login_line(integration: &AgentIntegrationContribution) -> Option<String> {
+    let login = integration.credential.as_ref()?.login.as_ref()?;
+    Some(format!(
+        "  sandbox login: runs {}",
+        login
+            .argv
+            .iter()
+            .map(|arg| display_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ))
+}
+
 /// The managed argv tables. Selector flags and hook-disabling options get their own
 /// lines: they change which conversation resumes and whether AoE's hooks run.
 ///
@@ -1726,21 +1741,8 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&mount.container_dir),
         ));
     }
-    if let Some(login) = integration
-        .credential
-        .as_ref()
-        .filter(|_| applies_sandbox_mounts(plugin_id, integration))
-        .and_then(|credential| credential.login.as_ref())
-    {
-        lines.push(format!(
-            "  sandbox login: runs {}",
-            login
-                .argv
-                .iter()
-                .map(|arg| display_arg(arg))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
+    if applies_sandbox_mounts(plugin_id, integration) {
+        lines.extend(sandbox_login_line(integration));
     }
     if let Some(acp) = &integration.acp {
         let inherited = takes_over

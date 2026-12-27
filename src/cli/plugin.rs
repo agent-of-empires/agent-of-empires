@@ -329,6 +329,9 @@ fn disclose(
         {
             println!("{line}");
         }
+        if let Some(line) = crate::plugin::agent_integration::sandbox_login_line(integration) {
+            println!("{line}");
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
