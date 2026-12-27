@@ -162,6 +162,6 @@ A todo update among real actions, or a sub-agent card, stays its own card and sp
 
 In the dashboard, **Jump to latest** immediately moves to the newest output and keeps following through folds and streaming updates. Scroll away to read earlier content without being pulled back by streaming text; reopening the page keeps that reading position. Folding preserves an opened tool card's position; focus the transcript to scroll with the keyboard.
 
-The prompt you scrolled past stays as one line at the top edge while you read its answer. In the TUI, `u` in the transcript goes back to it. In the dashboard, click the line to read the whole prompt, or its arrow to go back to it. On a phone the line hides while the keyboard is open.
+The prompt you scrolled past stays as one line at the top edge while you read its answer. In the TUI, `u` in the transcript goes back to it, and the line needs more than ten lines of conversation. In the dashboard, click the line to read the whole prompt, or its arrow to go back to it. On a phone the line hides while the keyboard is open.
 
 The **Compact tools** toggle at the top of the transcript collapses every tool card to its header for scanning, and new cards arrive collapsed while it is on. The agent's narration stays visible, errored cards stay open, and you can still expand a single card. It is a per-browser preference.

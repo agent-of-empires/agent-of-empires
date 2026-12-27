@@ -1227,7 +1227,10 @@ fn prompt_above(
             prompts.insert(&row.id, row);
         } else if covered == Some(row.id.as_str()) {
             // The rest of it would seem to belong to the prompt in the row.
-            return None;
+            let (start, end) = group_bounds(groups, &row.id)?;
+            if last_content_row(lines, start, end) >= first as usize {
+                return None;
+            }
         }
     }
     // The prompt's row covers the line at `first`, so the next one says which Turn that is.
@@ -1247,7 +1250,7 @@ fn prompt_above(
 }
 
 /// A prompt, but not an answer to the agent's own question.
-fn is_prompt(row: &TranscriptRow) -> bool {
+pub(super) fn is_prompt(row: &TranscriptRow) -> bool {
     matches!(
         row.kind,
         TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
@@ -3566,7 +3569,7 @@ mod tests {
             (2, "› Fix the build"),
             // Else "Not sent" would stand below that.
             (23, ""),
-            (26, "› Fix the build"),
+            (25, "› Fix the build"),
             (45, ""),
             (47, "› Write it down"),
         ];
@@ -3578,6 +3581,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.scroll_offset.get(), 46);
+
+        // A page of a lower pane would skip the line under the row.
+        state.scroll_offset.set(10);
+        render_geometry(&state, 60, 20);
+        assert_eq!(state.prompt_above.get(), None);
     }
 
     #[test]
