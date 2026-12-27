@@ -1637,7 +1637,7 @@ mod dirty_tracking_tests {
             .save()
             .unwrap_err()
             .to_string()
-            .contains("another plugin operation"));
+            .contains("checking or changing plugins"));
         assert!(!view.global_config.plugins["acme.staged"].enabled);
         assert!(view.has_changes);
         drop(lease);

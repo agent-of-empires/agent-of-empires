@@ -293,7 +293,8 @@ the terminal app, the dashboard and after `aoe list` and `aoe status`, unless
 `updates.update_check_mode` is `off`. A read-only
 Daemon runs no scheduled check. Dismissing hides a version; nothing installs.
 While a check is talking to GitHub, another plugin operation can be refused with
-"another plugin operation is running"; try again a moment later.
+"AoE is checking or changing plugins right now"; try again in a few minutes. Each
+Git step of a check is stopped after two minutes, and a later check retries.
 
 `aoe plugin outdated` and the dashboard's update check only report a release this
 build can install. A newer upstream release is not an update when the featured

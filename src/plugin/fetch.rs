@@ -261,7 +261,16 @@ pub(super) async fn fetch(
     source: &PluginSource,
     operation: Option<Arc<crate::session::StorageFlock>>,
 ) -> Result<FetchedPlugin> {
-    let fetched = fetch_source(source, operation.clone()).await?;
+    fetch_within(source, operation, super::execution::Budget::new()).await
+}
+
+/// [`fetch`] under the caller's time limit for Git.
+pub(super) async fn fetch_within(
+    source: &PluginSource,
+    operation: Option<Arc<crate::session::StorageFlock>>,
+    budget: super::execution::Budget,
+) -> Result<FetchedPlugin> {
+    let fetched = fetch_source(source, operation.clone(), budget).await?;
     if matches!(&fetched.source, PluginSource::Github { .. })
         && matches!(
             &fetched.manifest.runtime,
@@ -280,13 +289,23 @@ pub(super) async fn fetch(
 pub(super) async fn fetch_source(
     source: &PluginSource,
     operation: Option<Arc<crate::session::StorageFlock>>,
+    budget: super::execution::Budget,
 ) -> Result<FetchedPlugin> {
     let plugins_root = super::plugins_dir()?;
     let clone_url = source.github_clone_url();
     let source = source.clone();
     let stage_operation = operation.clone();
     let fetched = tokio::task::spawn_blocking(move || {
-        let result = super::execution::catch_panic(|| stage(source, plugins_root, clone_url));
+        let result = super::execution::catch_panic(|| {
+            stage_with_limits(
+                source,
+                plugins_root,
+                clone_url,
+                STAGING_LIMIT,
+                STAGING_ENTRY_LIMIT,
+                budget,
+            )
+        });
         if super::execution::needs_recovery(&result) {
             super::install::log_recovery(&result);
             std::mem::forget(stage_operation);
@@ -319,6 +338,7 @@ async fn await_asset_download(
 #[error("{0}")]
 pub(super) struct Rejected(String);
 
+#[cfg(any(test, debug_assertions))]
 fn stage(
     source: PluginSource,
     plugins_root: PathBuf,
@@ -336,13 +356,22 @@ pub(super) fn stage_remote_fixture(source: PluginSource, repo: &Path) -> Result<
     )
 }
 
+#[cfg(any(test, debug_assertions))]
 fn stage_with_limit(
     source: PluginSource,
     plugins_root: PathBuf,
     clone_url: Option<String>,
     limit: u64,
 ) -> Result<FetchedPlugin> {
-    stage_with_limits(source, plugins_root, clone_url, limit, STAGING_ENTRY_LIMIT)
+    let budget = super::execution::Budget::new();
+    stage_with_limits(
+        source,
+        plugins_root,
+        clone_url,
+        limit,
+        STAGING_ENTRY_LIMIT,
+        budget,
+    )
 }
 
 fn stage_with_limits(
@@ -351,11 +380,11 @@ fn stage_with_limits(
     clone_url: Option<String>,
     limit: u64,
     entry_limit: usize,
+    budget: super::execution::Budget,
 ) -> Result<FetchedPlugin> {
     let sandbox = crate::session::Config::load()?
         .session
         .plugin_staging_sandbox;
-    let budget = super::execution::Budget::new();
     let mut staging = match &source {
         PluginSource::Github { .. } if sandbox => Staging::create(&plugins_root, limit)?,
         PluginSource::Github { .. } | PluginSource::Local(_) => {
@@ -679,7 +708,7 @@ pub(super) fn ls_remote_with_operation(
             &staging.mount,
             &staging,
         );
-        let output = super::execution::Budget::new().run(&mut command)?;
+        let output = super::execution::Budget::lasting(super::CHECK_BUDGET).run(&mut command)?;
         if !output.status.success() {
             return Err(git_failure(&["ls-remote"], &output));
         }
@@ -1703,6 +1732,7 @@ mod tests {
                 Some(url.clone()),
                 bytes,
                 entries,
+                super::super::execution::Budget::new(),
             )
             .err()
             .expect("remote snapshot limit");
@@ -2475,6 +2505,7 @@ mod tests {
             None,
             1,
             1,
+            super::super::execution::Budget::new(),
         )
         .unwrap();
         fetched.operation = Some(operation);

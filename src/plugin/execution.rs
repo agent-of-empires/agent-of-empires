@@ -17,7 +17,7 @@ pub(super) struct Budget {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("plugin Git/build execution exhausted its two-hour operation budget")]
+#[error("plugin Git/build execution ran out of time")]
 pub(super) struct Exhausted;
 
 #[derive(Debug, thiserror::Error)]
@@ -40,8 +40,12 @@ pub(super) fn catch_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
 
 impl Budget {
     pub(super) fn new() -> Self {
+        Self::lasting(super::EXECUTION_BUDGET)
+    }
+
+    pub(super) fn lasting(limit: Duration) -> Self {
         Self {
-            deadline: Instant::now() + super::EXECUTION_BUDGET,
+            deadline: Instant::now() + limit,
             #[cfg(test)]
             expired: None,
         }

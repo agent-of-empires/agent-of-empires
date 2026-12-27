@@ -657,7 +657,7 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
         if std::fs::symlink_metadata(root.join(RECOVERY_MARKER)).is_ok() {
             return Err(RecoveryPending("plugin recovery is required".into()).into());
         }
-        bail!("another plugin operation is running; inspect its outcome before retrying");
+        bail!("AoE is checking or changing plugins right now. Nothing was changed. Try again in a few minutes.");
     };
     let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
     publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
@@ -5789,7 +5789,7 @@ primitive_schema_version = 3
         for error in [install, update] {
             assert!(error
                 .to_string()
-                .contains("another plugin operation is running"));
+                .contains("checking or changing plugins right now"));
         }
         // The holder can be another process whose operation ended in recovery.
         let marker = crate::session::get_app_dir().unwrap().join(RECOVERY_MARKER);

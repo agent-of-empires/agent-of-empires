@@ -12,6 +12,9 @@ pub mod discover;
 mod execution;
 pub(crate) const EXECUTION_BUDGET: std::time::Duration =
     std::time::Duration::from_secs(2 * 60 * 60);
+/// Each Git step of an update check. It may run with nobody asking and holds the
+/// plugin operation lock, so a stalled transfer must give it back soon.
+pub(crate) const CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 pub mod featured;
 pub mod fetch;
 pub mod install;

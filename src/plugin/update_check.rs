@@ -436,10 +436,11 @@ async fn github_available(
     let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
     // The periodic check leaves the release binary to the update itself, so it
     // holds the operation lock briefly and can be abandoned at any point.
+    let budget = super::execution::Budget::lasting(super::CHECK_BUDGET);
     let fetched = if with_binary {
-        super::fetch::fetch(&candidate, Some(operation)).await
+        super::fetch::fetch_within(&candidate, Some(operation), budget).await
     } else {
-        super::fetch::fetch_source(&candidate, Some(operation)).await
+        super::fetch::fetch_source(&candidate, Some(operation), budget).await
     };
     let fetched = fetched.map_err(|e| {
         // A refused candidate is judged; only an unreached one is retried.
