@@ -119,6 +119,41 @@ fn a_refused_invoke_shows_a_transient_status() {
 
 #[test]
 #[serial]
+fn a_lost_unix_socket_reply_shows_unknown_outcome_not_a_failure() {
+    let mut env = create_test_env_with_sessions(1);
+    let selected = env.view.selected_session.clone().expect("session selected");
+    env.view
+        .plugin_ui
+        .commands
+        .push(command("plugin.acme.desks.open", "Open desks", None));
+    // A dropped Unix socket or TCP connection propagates as a
+    // DaemonClientError wrapped in HttpError::Daemon, never as
+    // HttpError::Transport; the reply outcome is unknown.
+    let worker = Worker::seeded_for_test(
+        "aoe-plugin-command-invoke",
+        Err(HttpError::Daemon(
+            crate::daemon::DaemonClientError::UnixTransport,
+        )),
+    );
+    env.view.plugin_ui.pending_invoke = Some(worker);
+
+    assert!(matches!(
+        env.view
+            .plugin_ui
+            .invoke_command("plugin.acme.desks.open", &selected),
+        Err(HttpError::PluginJobActive)
+    ));
+
+    env.view.apply_plugin_ui_updates();
+
+    assert_eq!(
+        env.view.status_flash_text(),
+        Some("Plugin command outcome unknown")
+    );
+}
+
+#[test]
+#[serial]
 fn a_plugin_command_refuses_when_the_selection_changes_while_the_palette_is_open() {
     let mut env = create_test_env_with_sessions(2);
     env.view

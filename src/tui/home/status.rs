@@ -23,6 +23,21 @@ impl HomeView {
                 Err(crate::acp::client::HttpError::Transport) => {
                     self.flash_status("Plugin command outcome unknown");
                 }
+                Err(crate::acp::client::HttpError::Daemon(error)) => {
+                    // A dropped Unix socket / TCP connection propagates as a
+                    // DaemonClientError, not HttpError::Transport, so the reply
+                    // outcome is unknown rather than a definite failure.
+                    if matches!(
+                        error,
+                        crate::daemon::DaemonClientError::UnixTransport
+                            | crate::daemon::DaemonClientError::Transport
+                            | crate::daemon::DaemonClientError::Timeout
+                    ) {
+                        self.flash_status("Plugin command outcome unknown");
+                    } else {
+                        self.flash_status(format!("command failed: {error}"));
+                    }
+                }
                 Err(crate::acp::client::HttpError::NotSent) => {
                     self.flash_status("Plugin command not sent");
                 }

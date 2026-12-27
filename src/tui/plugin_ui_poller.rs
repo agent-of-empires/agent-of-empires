@@ -325,6 +325,9 @@ impl PluginUiState {
     /// result is collected by `poll_invoke` during normal polling. In tests the
     /// seam answers synchronously.
     pub(crate) fn invoke_command(&mut self, fqid: &str, session_id: &str) -> Result<(), HttpError> {
+        if self.pending_invoke.is_some() {
+            return Err(HttpError::PluginJobActive);
+        }
         #[cfg(test)]
         if let Some(seam) = &self.invoke_seam {
             seam.calls
@@ -332,9 +335,6 @@ impl PluginUiState {
                 .unwrap()
                 .push((fqid.to_string(), session_id.to_string()));
             return seam.result.lock().unwrap().take().unwrap_or(Ok(()));
-        }
-        if self.pending_invoke.is_some() {
-            return Err(HttpError::PluginJobActive);
         }
         let fqid = fqid.to_string();
         let session_id = session_id.to_string();
@@ -416,7 +416,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    use super::{combine_ui_fetch, HttpError, PluginUiPoller, PluginUiState, PluginUiUpdate};
+    use super::{
+        combine_ui_fetch, HttpError, InvokeSeam, PluginUiPoller, PluginUiState, PluginUiUpdate,
+    };
     use crate::plugin::ui_state::{UiEntry, UiSnapshot};
     use crate::tui::worker::Worker;
     use aoe_plugin_api::UiSlot;
@@ -505,6 +507,9 @@ mod tests {
         assert!(state.pending_invoke.is_none());
 
         // Collecting it cleared the pending slot, so a new invoke is accepted.
+        // The seam keeps this hermetic: without one the real path spawns a
+        // worker that locates the developer's daemon.
+        state.invoke_seam = Some(std::sync::Arc::new(InvokeSeam::new(true)));
         assert!(state
             .invoke_command("plugin.acme.desks.open", "session-1")
             .is_ok());
