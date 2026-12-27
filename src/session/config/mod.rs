@@ -2840,6 +2840,20 @@ pub struct WebConfig {
     )]
     pub mobile_key_bar: MobileKeyBar,
 
+    /// What the dashboard's server switcher calls this Daemon, at every address it is opened at.
+    /// Empty shows the host name.
+    #[serde(default)]
+    #[setting(
+        label = "This server's name",
+        widget = "text",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:names this server in the dashboard's server switcher",
+        summary = "Shown in the switcher at the bottom of the session list. Empty shows the host name."
+    )]
+    pub server_name: String,
+
     /// Other Daemons, as `Name=https://host`. The dashboard's server switcher opens each one's own
     /// dashboard. An address holds no token, and nothing is sent there.
     #[serde(default)]
@@ -2881,6 +2895,7 @@ impl Default for WebConfig {
             auto_open_plugin_panes: false,
             show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
+            server_name: String::new(),
             servers: Vec::new(),
         }
     }

@@ -7771,7 +7771,11 @@
       "id": "servers.switcher",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/ServersWidget.test.tsx", "tests/server-switcher.spec.ts"],
+      "specs": [
+        "src/components/settings/__tests__/ServersWidget.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx",
+        "tests/server-switcher.spec.ts"
+      ],
       "components": [
         "web/src/components/ServerSwitcher.tsx",
         "web/src/components/AddServerDialog.tsx",

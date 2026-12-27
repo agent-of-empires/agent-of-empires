@@ -79,6 +79,7 @@ pub(crate) fn config() -> Value {
         "systemd": {"memory_max": "1G"},
         "web": {
             "notify_muted_plugins": ["acme.desks"],
+            "server_name": "Studio",
             "servers": ["Mac mini=https://mini.example.com"],
         },
         "hooks": {"on_create": ["make"], "on_launch": ["make"], "on_destroy": ["make"]},

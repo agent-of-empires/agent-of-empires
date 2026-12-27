@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { ChevronsUpDown, Plus, Settings2 } from "lucide-react";
 
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { hostOf, saveServer, type SavedServer } from "../lib/servers";
+import { addressLabel, addServer, hostOf, type ServerList } from "../lib/servers";
 import { AddServerDialog } from "./AddServerDialog";
 import { ContextMenu, DropdownMenu, MenuHeading, MenuItem, MenuSeparator } from "./ContextMenu";
 import { moveMenuFocus } from "./menuFocus";
@@ -26,7 +26,7 @@ export function ServerSwitcher({
   servers,
   onManage,
 }: {
-  servers: SavedServer[];
+  servers: ServerList;
   /** Opens the list in Settings; omitted where it can't be changed. */
   onManage?: () => void;
 }) {
@@ -35,8 +35,8 @@ export function ServerSwitcher({
   const [adding, setAdding] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const here = window.location.origin;
-  const own = servers.find((s) => s.address === here) ?? { name: hostOf(here), address: here };
-  const shown = servers.includes(own) ? servers : [own, ...servers];
+  const own = { name: servers.ownName || hostOf(here), address: here };
+  const shown = [own, ...servers.others.filter((s) => s.address !== here)];
   // Nothing to switch to, and nothing to add.
   if (shown.length === 1 && !onManage) return null;
 
@@ -48,7 +48,7 @@ export function ServerSwitcher({
           role="menuitemradio"
           checked={s === own}
           icon={<Initial name={s.name} className="!size-7 text-[13px]" />}
-          detail={s.name === hostOf(s.address) ? "This server" : hostOf(s.address)}
+          detail={s === own && !servers.ownName ? "This server" : addressLabel(s.address)}
           href={s === own ? undefined : s.address}
           onClick={() => {
             closeMenu();
@@ -71,7 +71,7 @@ export function ServerSwitcher({
           >
             Add server
           </MenuItem>
-          {servers.length > 0 && (
+          {(servers.ownName || servers.others.length > 0) && (
             <MenuItem
               role="menuitem"
               icon={<Settings2 strokeWidth={1.6} />}
@@ -140,8 +140,7 @@ export function ServerSwitcher({
       )}
       {adding && (
         <AddServerDialog
-          servers={servers}
-          onAdd={saveServer}
+          onSave={(server) => addServer(server)}
           onClose={() => setAdding(false)}
           returnFocusTo={triggerRef}
         />

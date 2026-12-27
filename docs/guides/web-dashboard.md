@@ -322,11 +322,11 @@ Both flags are repeatable and replayed across `aoe serve --restart`.
 
 ## Switching between servers
 
-Each computer that runs `aoe serve` has its own dashboard. The switcher beside **Settings**, at the bottom of the session list, shows the server you are on. It lists the servers you saved and opens the one you choose, with its own sign-in. **Add server** asks for a name and an address; Settings > Security > **Other servers** removes one, and names the server you are on.
+Each computer that runs `aoe serve` has its own dashboard. The switcher beside **Settings**, at the bottom of the session list, shows the server you are on. It lists the servers you saved and opens the one you choose, with its own sign-in. **Add server** asks for a name and an address; without `https://` or `http://`, an IP address or `localhost` gets `http://` and any other name `https://`. Settings > Security > **Other servers** removes one. **Name this server** there names the one you are on, at every address you open it at.
 
-The list holds names and addresses only: no sign-in is stored and nothing is sent to the other servers. Each server keeps its own list, so add this one there too to switch back. A change asks for the passphrase if you have one.
+Only names and addresses are stored: no sign-in is, and nothing is sent to the other servers. Each server keeps its own list, so add this one there too to switch back. A change asks for the passphrase if you have one.
 
-Give each server its own host name, such as its Tailscale name. Browsers share cookies between the ports of one host name, so two dashboards at `localhost:8080` and `localhost:8081` can sign each other out; the list refuses such an address.
+Give each server its own host name, such as its Tailscale name. Browsers share cookies between the ports of one host name, so two dashboards at `localhost:8080` and `localhost:8081` can sign each other out; **Add server** refuses such an address.
 
 ## Installing as a PWA
 

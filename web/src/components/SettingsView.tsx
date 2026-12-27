@@ -1021,6 +1021,8 @@ export function SettingsView({
               section="web"
               values={web}
               onlyFields={fieldsOnTab(schema, "web", "security")}
+              // Drawn by the servers row.
+              hideFields={["server_name"]}
               loaded={!!settings}
               guard={schemaGuard()}
             />

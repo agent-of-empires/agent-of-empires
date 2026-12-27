@@ -125,7 +125,22 @@ pub fn validate_value(kind: &ValidationKind, value: &Value) -> Result<(), Valida
             validate_string_list(value, crate::session::validate_port_mapping_format)
         }
         ValidationKind::ServerList => {
-            validate_string_list(value, crate::session::validate_server_format)
+            validate_string_list(value, crate::session::validate_server_format)?;
+            // Cookies ignore ports, so two servers on one host name replace each other's sign-in.
+            let mut hosts = std::collections::HashSet::new();
+            let addresses = value.as_array().into_iter().flatten();
+            for url in addresses
+                .filter_map(|entry| entry.as_str()?.rsplit_once('='))
+                .filter_map(|(_, address)| reqwest::Url::parse(address).ok())
+            {
+                let host = url.host_str().unwrap_or_default();
+                if !hosts.insert(host.to_owned()) {
+                    return Err(ValidationError::new(format!(
+                        "two servers share the host name {host}"
+                    )));
+                }
+            }
+            Ok(())
         }
         ValidationKind::VolumeIgnoreList => {
             validate_string_list(value, crate::session::validate_volume_ignore_format)
@@ -479,6 +494,11 @@ mod tests {
                 true,
             ),
             (&K::ServerList, json!(["=https://m.example.com"]), false),
+            (
+                &K::ServerList,
+                json!(["a=https://m.example.com", "b=https://m.example.com:8443"]),
+                false,
+            ),
             (&K::ServerList, json!(["m=javascript:alert(1)"]), false),
             (
                 &K::ServerList,
