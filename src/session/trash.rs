@@ -321,20 +321,64 @@ pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
         .any(|entry| entry.path == path && entry.branch.as_deref() == Some(info.branch.as_str()))
 }
 
-/// Whether `original` holds this session's checkout, now that the holding area does not: its `.git`
-/// file must name a record in the session's repository, for the holding area if the user moved the
-/// checkout back by hand. A new worktree or another repository has a record of its own.
+/// Whether the user moved this session's checkout back to `original` by hand: its `.git` file names
+/// the record that git still has for the holding area. A new worktree or another repository has a
+/// record of its own.
+fn is_moved_back_by_hand(inst: &Instance, original: &Path) -> bool {
+    checkout_record(inst, original)
+        .and_then(|admin| recorded_path(&admin))
+        .is_some_and(|path| is_holding_path(&path, &inst.id))
+}
+
+/// Whether a restore may take `original` as the checkout. It also accepts a worktree that git records
+/// there, as an interrupted restore leaves it. The user can have made that one, so nothing that leads
+/// to a purge may accept it.
 fn is_own_checkout(inst: &Instance, original: &Path) -> bool {
-    let recorded_in_holding = checkout_record(inst, original)
-        .and_then(|admin| std::fs::read_to_string(admin.join("gitdir")).ok())
-        .map(|recorded| {
-            Path::new(recorded.trim())
-                .parent()
-                .is_some_and(|path| is_holding_path(path, &inst.id))
-        });
-    recorded_in_holding.is_some_and(|in_holding| {
-        in_holding || trashed_worktree_location_is_verified(&at_path(inst, original))
-    })
+    is_moved_back_by_hand(inst, original)
+        || (checkout_record(inst, original).is_some()
+            && trashed_worktree_location_is_verified(&at_path(inst, original)))
+}
+
+/// The checkout path that the admin directory `admin` records.
+fn recorded_path(admin: &Path) -> Option<PathBuf> {
+    let recorded = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+    Some(Path::new(recorded.trim()).parent()?.to_path_buf())
+}
+
+/// The admin directory in the session's repository whose recorded path satisfies `wanted`.
+fn find_record(inst: &Instance, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let info = inst.worktree_info.as_ref()?;
+    let repo = git2::Repository::open(&info.main_repo_path).ok()?;
+    let records = repo.commondir().join("worktrees").canonicalize().ok()?;
+    std::fs::read_dir(records)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|admin| recorded_path(admin).is_some_and(|path| wanted(&path)))
+}
+
+/// Whether Trash moved the checkout but a crash lost its new path, so that whatever is at
+/// `project_path` now is not the checkout.
+pub(crate) fn has_unsaved_move(inst: &Instance) -> bool {
+    let original = Path::new(&inst.project_path);
+    inst.pre_trash_project_path.is_none()
+        && is_managed_single_worktree(inst)
+        && !is_holding_path(original, &inst.id)
+        && find_record(inst, |path| is_holding_path(path, &inst.id))
+            .is_some_and(|record| checkout_record(inst, original) != Some(record))
+}
+
+/// Whether the checkout is gone from `project_path` while git still records it there: something
+/// other than git moved or deleted it.
+pub(crate) fn checkout_left_without_git(inst: &Instance) -> bool {
+    let current = Path::new(&inst.project_path);
+    is_managed_single_worktree(inst)
+        && matches!(current.try_exists(), Ok(false))
+        && find_record(inst, |path| {
+            path == current
+                || (is_holding_path(current, &inst.id) && is_holding_path(path, &inst.id))
+        })
+        .is_some()
 }
 
 /// The admin directory that the `.git` file at `original` names, if it is in the session's repository.
@@ -485,8 +529,8 @@ pub fn undo_raced_relocation(live: &Instance, relocation: &TrashRelocation) -> R
 }
 
 /// Trash moved the checkout, but a crash lost the new path. A restore can come before the
-/// background reconcile repairs that. Fails when the checkout is only in the holding area and
-/// cannot be confirmed as this session's.
+/// background reconcile repairs that. Fails when the checkout is in the holding area and cannot be
+/// confirmed as this session's.
 fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     if inst.pre_trash_project_path.is_some() || !is_managed_single_worktree(inst) {
         return Ok(());
@@ -498,6 +542,13 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     if holding_matches_registered_worktree(inst, &holding, &original) {
         inst.pre_trash_project_path = Some(inst.project_path.clone());
         inst.project_path = holding.to_string_lossy().into_owned();
+    } else if has_unsaved_move(inst) && original.exists() {
+        return Err(format!(
+            "the checkout was moved to {}, and the files at {} are not it; move those files \
+             somewhere else and restore again",
+            holding.display(),
+            original.display()
+        ));
     } else if holding.exists() && !original.exists() {
         return Err(format!(
             "the checkout is in {0}, but git could not confirm that it belongs to this session; \
@@ -752,7 +803,7 @@ fn plan_trashed_reconcile_cached(
     }
     // Only the checkout itself: a purge deletes what the row names, and the user may have put other
     // files there.
-    if original != current && is_own_checkout(inst, &original) {
+    if original != current && is_moved_back_by_hand(inst, &original) {
         return ReconcilePlan::PointAtOriginal(original);
     }
     ReconcilePlan::Nothing

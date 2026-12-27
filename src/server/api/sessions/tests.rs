@@ -12514,12 +12514,19 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
     let app = crate::session::get_app_dir()?;
     crate::session::purge_owners::initialize(&app)?;
     crate::tmux::tool_retirement::initialize(&app)?;
-    for case in ["returned", "repair fails", "stale consent", "path reused"] {
+    for case in [
+        "returned",
+        "repair fails",
+        "stale consent",
+        "path reused",
+        "checked out again",
+        "unsaved move",
+        "moved out after a failed purge",
+    ] {
         // Only a default branch goes back to its original path.
-        let branch = if case == "path reused" {
-            "feature"
-        } else {
-            "main"
+        let branch = match case {
+            "returned" | "repair fails" | "stale consent" => "main",
+            _ => "feature",
         };
         let root = tempfile::tempdir()?;
         let bare = root.path().join(".bare");
@@ -12549,13 +12556,43 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         git.move_worktree(&original, &holding)?;
         row.pre_trash_project_path = Some(row.project_path.clone());
         row.project_path = holding.to_string_lossy().into_owned();
-        if case == "path reused" {
-            std::fs::remove_dir_all(&holding)?;
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            let output = command.args(args).current_dir(dir).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        let moved_out = root.path().join("moved-out");
+        match case {
+            "path reused" => std::fs::remove_dir_all(&holding)?,
+            "checked out again" => {
+                std::fs::remove_dir_all(&holding)?;
+                let original = original.to_str().unwrap();
+                run_git(&bare, &["worktree", "add", "-f", original, branch]);
+            }
+            "unsaved move" => {
+                row.project_path = row.pre_trash_project_path.take().unwrap();
+                run_git(&holding, &["checkout", "-b", "other"]);
+            }
+            "moved out after a failed purge" => {
+                row.record_failed_purge(false);
+                std::fs::rename(&holding, &moved_out)?;
+            }
+            _ => {}
         }
         let unrelated = original.join("unrelated");
-        if matches!(case, "repair fails" | "path reused") {
-            std::fs::create_dir(&original)?;
+        if !matches!(case, "returned" | "stale consent") {
+            std::fs::create_dir_all(&original)?;
             std::fs::write(&unrelated, b"keep me")?;
+        }
+        if case == "unsaved move" {
+            let refused = crate::session::trash::restore_worktree_location(&mut row.clone());
+            assert!(
+                matches!(
+                    refused,
+                    crate::session::trash::RestoreOutcome::Failed { .. }
+                ),
+                "{refused:?}"
+            );
         }
         crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -12564,6 +12601,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
 
         let body = DeleteSessionBody {
             delete_worktree: true,
+            delete_branch: branch != "main",
             force_delete: true,
             expected_trash: true,
             expected_trashed_at: row.trashed_at,
@@ -12586,8 +12624,16 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         }
         assert!(storage.load()?.is_empty(), "{case}");
         assert!(original.exists(), "{case}");
-        assert_eq!(holding.exists(), case == "repair fails", "{case}");
+        let kept_in_trash = matches!(case, "repair fails" | "unsaved move");
+        assert_eq!(holding.exists(), kept_in_trash, "{case}");
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
+        assert_eq!(git.branch_exists(branch)?, case != "path reused", "{case}");
+        if case == "moved out after a failed purge" {
+            // What the kept record is for: git can take the checkout back.
+            let moved_out = moved_out.to_str().unwrap();
+            run_git(&bare, &["worktree", "repair", moved_out]);
+            run_git(moved_out.as_ref(), &["status"]);
+        }
     }
     Ok(())
 }

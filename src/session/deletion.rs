@@ -352,6 +352,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             .as_mut()
             .expect("active purge owns its request");
         row.source_profile = std::mem::take(&mut request.instance.source_profile);
+        row.failed_purge = request.instance.failed_purge.take();
         request.instance = row;
     }
 
@@ -405,7 +406,11 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         let mut rejected = None;
         let mut busy_holder = None;
         store.update(|instances, _groups| {
+            let mut failed_purge = None;
             if let Some(stored) = instances.iter().find(|instance| instance.id == id) {
+                if stored.failed_purge_forced().is_some() {
+                    failed_purge = stored.failed_purge.clone();
+                }
                 if let Some(consent) = &consent {
                     if !consent.matches(stored) {
                         rejected = Some((
@@ -415,7 +420,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                         ));
                         return Ok(());
                     }
-                    if consent.force_failed && stored.failed_purge_forced().is_some() {
+                    if consent.force_failed && failed_purge.is_some() {
                         request.force_delete = true;
                     }
                 }
@@ -519,6 +524,8 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             stored.failed_purge = None;
             stored.status = crate::session::Status::Deleting;
             let mut snapshot = stored.clone();
+            // The claim cleared this, and the teardown needs to know that it is a retry.
+            snapshot.failed_purge = failed_purge;
             snapshot.source_profile = store.storage().profile().to_string();
             reserved = Some((generation, snapshot));
             Ok(())
@@ -2155,6 +2162,37 @@ fn stage_collect_preserved_worktrees(
                     repo.name, repo.worktree_path, repo.branch
                 ));
                 preserved_worktree_paths.insert(PathBuf::from(&repo.worktree_path));
+            }
+        }
+    }
+
+    if request.delete_worktree {
+        let instance = &request.instance;
+        let path = PathBuf::from(&instance.project_path);
+        let kept = if crate::session::trash::has_unsaved_move(instance) {
+            Some(format!(
+                "Worktree kept in {}; the files at {} are not this session's checkout",
+                crate::session::trash::trash_holding_path(&path, &instance.id)
+                    .unwrap_or_default()
+                    .display(),
+                path.display()
+            ))
+        } else if instance.failed_purge.is_some()
+            && crate::session::trash::checkout_left_without_git(instance)
+        {
+            // Pruning would drop the index, and the branch any commit that is only there.
+            Some(format!(
+                "Git's record of the worktree kept; the checkout is no longer at {0}. If you moved \
+                 it, run `git worktree repair <new path>` in its repository. If you deleted it, run \
+                 `git worktree remove --force --force {0}`",
+                path.display()
+            ))
+        } else {
+            None
+        };
+        if let Some(kept) = kept {
+            if preserved_worktree_paths.insert(path) {
+                messages.push(kept);
             }
         }
     }
