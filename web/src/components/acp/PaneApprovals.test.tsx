@@ -64,7 +64,8 @@ describe("PaneApprovals", () => {
     fireEvent.click(allow);
 
     const retry = await screen.findByRole("button", { name: /Retry Allow/ });
-    expect(document.activeElement).toBe(retry);
+    // Retry shows one step before the effect that focuses it.
+    await waitFor(() => expect(document.activeElement).toBe(retry));
   });
 
   it("keeps focus elsewhere when the accepted card turns into Retry", async () => {
@@ -122,7 +123,9 @@ describe("PaneApprovals", () => {
     expect(document.activeElement).toBe(deny);
 
     release();
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
+    await waitFor(() =>
+      expect(screen.getByTestId("pane-approval-error").textContent).toBe("that approval is no longer pending"),
+    );
     expect(deny.getAttribute("aria-disabled")).toBeNull();
     expect(document.activeElement).toBe(deny);
   });
@@ -147,7 +150,7 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Session not found");
+    await waitFor(() => expect(screen.getByTestId("pane-approval-error").textContent).toBe("Session not found"));
     expect(screen.getByTestId("pane-approval")).toBeTruthy();
   });
 
@@ -157,7 +160,9 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Server is in read-only mode");
+    await waitFor(() =>
+      expect(screen.getByTestId("pane-approval-error").textContent).toBe("Server is in read-only mode"),
+    );
   });
 
   it("turns a wake failure into a retry for that choice and preserves it across refresh", async () => {
@@ -172,7 +177,7 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toContain("not woken");
+    await waitFor(() => expect(screen.getByTestId("pane-approval-error").textContent).toContain("not woken"));
     expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Allow$/ })).toBeNull();
@@ -207,8 +212,8 @@ describe("PaneApprovals", () => {
     allow.focus();
     fireEvent.click(allow);
 
-    const status = await screen.findByTestId("pane-approval-error");
-    expect(status.textContent).toContain("not confirmed");
+    const status = screen.getByTestId("pane-approval-error");
+    await waitFor(() => expect(status.textContent).toContain("not confirmed"));
     expect(status.getAttribute("role")).toBe("status");
     expect(status.getAttribute("aria-live")).toBe("polite");
     expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
