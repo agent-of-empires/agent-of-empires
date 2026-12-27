@@ -59,9 +59,7 @@ impl Drop for SavedFiles {
 /// A folder where a Session's files were saved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentRoot {
-    /// The linked worktree around the folder, or the folder itself.
-    checkout: PathBuf,
-    /// The folder's path in `checkout`.
+    /// Its path, in a linked worktree from the worktree's root.
     path: PathBuf,
     /// The linked worktree's directory in the repository, where `gitdir` says where it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,42 +71,31 @@ impl AttachmentRoot {
     pub fn new(folder: &Path, session_id: &str) -> Result<Self> {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
-        let linked = folder
-            .ancestors()
-            .find_map(|dir| Some((dir, linked_worktree(dir)?)));
-        let (checkout, admin) = linked.unzip();
-        let checkout = checkout.unwrap_or(folder.as_path());
-        Ok(Self {
-            checkout: checkout.into(),
-            path: folder.strip_prefix(checkout)?.into(),
-            admin,
-        })
+        let linked = folder.ancestors().find_map(|dir| {
+            let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
+            let admin = GitWorktree::gitfile_target(dir, &String::from_utf8_lossy(&git_file))?;
+            let path = folder.strip_prefix(dir).ok()?.to_path_buf();
+            admin.join("gitdir").is_file().then_some((path, admin))
+        });
+        let (path, admin) = linked.unzip();
+        let path = path.unwrap_or(folder);
+        Ok(Self { path, admin })
     }
 
     /// Removes the files that the Session saved here, and nothing else that was put there. An
     /// error comes with the folder it is about.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-        let mut checkouts = vec![self.checkout.clone()];
-        if let Some(admin) = &self.admin {
-            // Only what Git knows as a worktree: a backup can be at the old place.
-            checkouts.retain(|checkout| linked_worktree(checkout).is_some());
-            let git_file = GitWorktree::worktree_git_file(admin);
-            let git_file = git_file.map_err(|error| (admin.clone(), error))?;
-            checkouts.extend(git_file.as_deref().and_then(Path::parent).map(Into::into));
-        }
-        for checkout in checkouts {
-            let folder = checkout.join(&self.path);
-            each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))?;
-        }
-        Ok(())
+        let folder = match &self.admin {
+            None => self.path.clone(),
+            Some(admin) => match GitWorktree::worktree_git_file(admin) {
+                Ok(Some(git_file)) => git_file.with_file_name(&self.path),
+                // The worktree is gone. What is at its old place now may be a backup.
+                Ok(None) => return Ok(()),
+                Err(error) => return Err((admin.clone(), error)),
+            },
+        };
+        each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
     }
-}
-
-/// The directory in the repository of the linked worktree at `dir`, if Git has one there.
-fn linked_worktree(dir: &Path) -> Option<PathBuf> {
-    let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
-    let admin = GitWorktree::gitfile_target(dir, &String::from_utf8_lossy(&git_file))?;
-    admin.join("gitdir").is_file().then_some(admin)
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
