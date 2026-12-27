@@ -8,7 +8,7 @@ import { emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
 
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 
-import { isNewSessionStarting, useNewSessionStarting } from "../startupWait";
+import { isNewSessionStarting } from "../startupWait";
 
 import type { AcpState, Approval, Elicitation, ReducedState } from "../../../lib/acpTypes";
 
@@ -365,7 +365,7 @@ describe("StartupWaitLine", () => {
         retryCount: 0,
         maxRetries: 7,
       } as const;
-      const startingAgent = useNewSessionStarting("s1", state, connection, worker, false) ? "Claude Code" : null;
+      const startingAgent = isNewSessionStarting(state, connection, worker, false) ? "Claude Code" : null;
       const { card } = sessionState({
         agent: "Claude Code",
         incompatible: null,
@@ -431,6 +431,7 @@ describe("StartupWaitLine", () => {
     const owner = renderOwner();
     act(() => vi.advanceTimersByTime(15_000));
     owner.poll("absent");
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     act(() => vi.advanceTimersByTime(15_000));
     owner.poll("running");
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
@@ -439,18 +440,21 @@ describe("StartupWaitLine", () => {
     await owner.respond(200, "");
     owner.poll("running");
     act(() => vi.advanceTimersByTime(20_000));
-    const clock = screen.getByTestId("startup-wait-elapsed");
-    expect(clock.textContent).toBe("0:20");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:20");
     owner.poll("stopping");
-    expect(screen.getByTestId("startup-wait-elapsed")).toBe(clock);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     act(() => vi.advanceTimersByTime(5_000));
     owner.poll("absent");
-    expect(screen.getByTestId("startup-wait-elapsed")).toBe(clock);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     act(() => vi.advanceTimersByTime(5_000));
     owner.poll("running");
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
     expect(screen.getByRole("button", { name: "Restart Claude Code" })).not.toBeNull();
-    owner.dispatch(frame(3, { AcpSessionAssigned: { acp_session_id: "acp-2" } }));
+    owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
+    owner.poll("absent");
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    owner.dispatch(frame(4, { AcpSessionAssigned: { acp_session_id: "acp-2" } }));
+    owner.poll("running");
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
   });
 
