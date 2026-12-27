@@ -1862,7 +1862,8 @@ pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {
     use crate::plugin::agent_integration::{fallback_plugin_offers, profile_launches_own_command};
-    // The last field: a terminal session with a stored command, which an alias may own.
+    // The last field: a stored command that the launch runs, which an alias may own. A
+    // structured `claude` session runs its adapter instead.
     let used: std::collections::BTreeSet<(String, String, bool)> = state
         .instances
         .read()
@@ -1873,7 +1874,8 @@ pub async fn get_agent_plugin_notices(
             (
                 instance.effective_profile(),
                 instance.tool.clone(),
-                !instance.is_structured() && instance.has_command_override(),
+                instance.has_command_override()
+                    && !(instance.is_structured() && instance.tool == "claude"),
             )
         })
         .collect();
