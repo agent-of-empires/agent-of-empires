@@ -18,7 +18,8 @@ export default defineConfig({
     trace: process.env.AOE_DEBUG_RERUN ? "on" : "on-first-retry",
   },
   webServer: {
-    command: `npx vite preview --port ${previewPort}`,
+    // The release check serves the page with the packaged binary instead.
+    command: process.env.PLAYWRIGHT_SERVER ?? `npx vite preview --port ${previewPort}`,
     port: previewPort,
     reuseExistingServer: !process.env.CI,
   },
