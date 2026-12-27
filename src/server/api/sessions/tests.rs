@@ -12521,6 +12521,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "path reused",
         "checked out again",
         "unsaved move",
+        "unsaved move, then moved out",
         "moved out",
     ] {
         // Only a default branch goes back to its original path.
@@ -12569,9 +12570,12 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 run_git(&bare, &["worktree", "remove", "-f", "-f", holding]);
                 run_git(&bare, &["worktree", "add", original, branch]);
             }
-            "unsaved move" => {
+            "unsaved move" | "unsaved move, then moved out" => {
                 row.project_path = row.pre_trash_project_path.take().unwrap();
                 run_git(&holding, &["checkout", "-b", "other"]);
+                if case != "unsaved move" {
+                    std::fs::rename(&holding, &moved_out)?;
+                }
             }
             "moved out" => std::fs::rename(&holding, &moved_out)?,
             _ => {}
@@ -12581,7 +12585,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             std::fs::create_dir_all(&original)?;
             std::fs::write(&unrelated, b"keep me")?;
         }
-        if case == "unsaved move" {
+        if case.starts_with("unsaved move") {
             let refused = crate::session::trash::restore_worktree_location(&mut row.clone());
             assert!(
                 matches!(
@@ -12625,7 +12629,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         assert_eq!(holding.exists(), kept_in_trash, "{case}");
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
         assert!(git.branch_exists(branch)?, "{case}");
-        if case == "moved out" {
+        if case.ends_with("moved out") {
             // What the kept record is for: git can take the checkout back.
             let moved_out = moved_out.to_str().unwrap();
             run_git(&bare, &["worktree", "repair", moved_out]);

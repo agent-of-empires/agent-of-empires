@@ -357,8 +357,9 @@ fn holding_record(inst: &Instance) -> Option<PathBuf> {
         .find(|admin| recorded_path(admin).is_some_and(|path| is_holding_path(&path, &inst.id)))
 }
 
-/// The checkout in the holding area when Trash moved it but a crash lost its new path. Whatever is
-/// at `project_path` then is not the checkout.
+/// Where Trash moved the checkout when a crash lost that path. Whatever is at `project_path` then is
+/// not the checkout. Once the moved copy is gone too, a worktree of the same repository at
+/// `project_path` counts as the checkout, since a restore may have accepted it.
 pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     let original = Path::new(&inst.project_path);
     if inst.pre_trash_project_path.is_some()
@@ -367,8 +368,13 @@ pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     {
         return None;
     }
-    let holding = trash_holding_path(original, &inst.id).filter(|path| path.exists())?;
-    (checkout_record(inst, original) != Some(holding_record(inst)?)).then_some(holding)
+    let holding = trash_holding_path(original, &inst.id)?;
+    let moved = holding_record(inst)?;
+    match checkout_record(inst, original) {
+        Some(record) => record != moved && holding.exists(),
+        None => true,
+    }
+    .then_some(holding)
 }
 
 /// Whether the checkout is gone from the holding area while git still records it there: something

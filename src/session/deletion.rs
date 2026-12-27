@@ -2164,9 +2164,9 @@ fn stage_collect_preserved_worktrees(
         let path = PathBuf::from(&instance.project_path);
         let kept = if let Some(holding) = crate::session::trash::unsaved_move(instance) {
             Some(format!(
-                "Worktree kept in {}; the files at {} are not this session's checkout",
-                holding.display(),
-                path.display()
+                "Files at {} kept; this session's checkout was moved to {}",
+                path.display(),
+                holding.display()
             ))
         } else if crate::session::trash::left_holding_without_git(instance) {
             // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
