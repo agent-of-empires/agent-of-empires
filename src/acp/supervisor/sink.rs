@@ -1514,6 +1514,62 @@ mod tests {
         release
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn detach_persists_the_dequeued_event_when_the_writer_is_full() {
+        use crate::acp::event_sender::SdkEvent;
+        use std::time::Duration;
+
+        let (_home, _temp) = super::super::test_support::isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let supervisor = super::super::Supervisor::new(Arc::clone(&sink));
+        let id = "detach-full-writer";
+        let lease = supervisor.test_install_stdio(id).await;
+
+        let release = stall_writer(&sink);
+        let jobs = sink.jobs.as_ref().unwrap();
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            assert!(jobs.try_send(Job::Test(Box::new(|| {}))).is_ok());
+        }
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        let drain = supervisor.start_drain_task(id.into(), lease.clone(), receive, None);
+        supervisor
+            .workers
+            .lock()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .drain_task = drain;
+        for text in ["received", "not received"] {
+            let item = SdkEvent::Data(AcpEventData::from_history(Event::AgentMessageChunk {
+                text: text.into(),
+                message_id: None,
+            }));
+            tokio::time::timeout(Duration::from_secs(5), send.send(item))
+                .await
+                .expect("drain takes the first event")
+                .unwrap();
+        }
+
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        tokio::select! {
+            _ = &mut detach => panic!("detach returned before draining the admitted event"),
+            closed = tokio::time::timeout(Duration::from_secs(5), lease.retirement().detach.cancelled()) => {
+                closed.expect("the closed client cuts off new receives before the writer unblocks");
+            }
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .expect("detach drains the admitted event");
+        assert!(matches!(
+            store.replay_from(id, 0).unwrap().as_slice(),
+            [stored] if stored.seq == 1
+                && matches!(stored.event.as_ref(), Event::AgentMessageChunk { text, .. } if text == "received")
+        ));
+    }
+
     /// A synchronous receipt waiter never owns the seq lock while the writer is blocked.
     #[test]
     fn a_stalled_sync_publish_leaves_the_seq_lock_to_the_drain() {

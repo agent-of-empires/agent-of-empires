@@ -108,8 +108,16 @@ test("restoring a missing project lets Start retry the same conversation choice"
     title: "Retry after missing project",
     fakeAcpScript: script(endTurn(chunk("project restored"))),
   });
+  const establishmentCalls = () =>
+    Array.from(
+      readFileSync(join(serve.home, "fake-acp.log"), "utf8").matchAll(
+        /\bhandleRequest method=(session\/(?:new|load))\b/g,
+      ),
+      (match) => match[1],
+    );
   const stopped = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
   expect(stopped.status, await stopped.text()).toBe(204);
+  expect(establishmentCalls()).toEqual(["session/new"]);
   const project = join(serve.home, "project");
   const parked = `${project}-parked`;
   renameSync(project, parked);
@@ -118,6 +126,7 @@ test("restoring a missing project lets Start retry the same conversation choice"
     const reason = await failed.text();
     expect(failed.status, reason).toBe(500);
     expect(reason).toContain(project);
+    expect(establishmentCalls()).toEqual(["session/new"]);
   } finally {
     renameSync(parked, project);
   }
@@ -130,6 +139,7 @@ test("restoring a missing project lets Start retry the same conversation choice"
     202,
   );
   await waitForReplayContains(serve.baseUrl, sessionId, "project restored");
+  expect(establishmentCalls()).toEqual(["session/new", "session/load"]);
   expect(agentPrompts(serve)).toEqual(["start after restoring the project"]);
 });
 
