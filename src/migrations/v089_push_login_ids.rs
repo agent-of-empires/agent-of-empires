@@ -14,6 +14,13 @@ pub fn run() -> Result<()> {
 
 fn run_in(app_dir: &std::path::Path) -> Result<()> {
     let path = app_dir.join("push.subscriptions.json");
+    // A save cut short leaves its whole list here.
+    match std::fs::remove_file(path.with_extension("json.tmp")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("cannot remove the unfinished save")
+        }
+        _ => {}
+    }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -43,8 +50,10 @@ mod tests {
     fn login_ids_are_erased_and_a_damaged_file_is_left_for_a_later_run() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("push.subscriptions.json");
+        let unfinished = dir.path().join("push.subscriptions.json.tmp");
+        std::fs::write(&unfinished, r#"[{"login_session": "example-id"}]"#).unwrap();
         run_in(dir.path()).unwrap();
-        assert!(!path.exists());
+        assert!(!path.exists() && !unfinished.exists());
 
         std::fs::write(&path, r#"[{"login_session": "example-id""#).unwrap();
         let damaged = std::fs::read(&path).unwrap();
