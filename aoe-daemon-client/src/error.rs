@@ -686,6 +686,7 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
+            b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -810,6 +811,8 @@ pub enum ManagedResumeCause {
     OmpTranscriptBindingRequired,
     #[error("Codex conversation cannot be verified in this context")]
     CodexConversationUnverified,
+    #[error("the parent of a fork with no conversation of its own is missing")]
+    ForkParentMissing,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
 }
@@ -824,6 +827,7 @@ impl ManagedResumeCause {
             Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
+            Self::ForkParentMissing => "fork_parent_missing",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
     }
@@ -858,6 +862,11 @@ impl ManagedResumeCause {
                 "continue inside Codex (AoE drops this association):\n",
                 "aoe session set-session-id <session> \"\"\n",
                 "Restart, then run /resume <native-id> once Codex is idle."
+            ),
+            Self::ForkParentMissing => concat!(
+                "Managed resume refused: this fork has no conversation of its own and\n",
+                "its parent conversation is gone. Restore the parent, then retry.\n",
+                fresh_recovery_footer!()
             ),
             Self::ExecutionContextUnattested => recovery_message!(
                 "Managed resume refused: execution context cannot be attested.\n\
@@ -966,6 +975,7 @@ mod tests {
             ),
             ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
+            ("fork_parent_missing", ForkParentMissing),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
             (

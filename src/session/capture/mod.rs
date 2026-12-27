@@ -25,8 +25,8 @@ pub mod store;
 pub use claude::encode_claude_project_path;
 pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
-    claude_host_transcript_lookup, claude_transcript_confirmed_absent_in,
-    claude_transcript_lookup_in, is_default_claude_store, ClaudeStorePin,
+    claude_host_transcript_lookup, claude_transcript_lookup_in, claude_transcript_lookup_in_store,
+    is_default_claude_store, ClaudeStorePin,
 };
 #[cfg(test)]
 pub(crate) use codex::with_codex_admission_scan_limit;

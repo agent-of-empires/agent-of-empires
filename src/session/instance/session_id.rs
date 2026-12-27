@@ -244,18 +244,13 @@ impl Instance {
             });
             let preassigns = declared_preassigns == Some(true);
             let reported_unwritten = preassigns
-                && self.unwritten_pin.as_ref().is_some_and(|pin| {
-                    pin.session_id == stored
-                        && self.active_execution.as_ref().is_some_and(|reported| {
-                            reported.launch_id == pin.launch_id
-                                && execution.is_some_and(|execution| {
-                                    Self::execution_identity_matches(
-                                        &reported.binding,
-                                        &execution.binding,
-                                    )
-                                })
+                && self
+                    .launch_reported_unwritten(&stored)
+                    .is_some_and(|reported| {
+                        execution.is_some_and(|execution| {
+                            Self::execution_identity_matches(&reported.binding, &execution.binding)
                         })
-                });
+                    });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory. The built-in reader also
             // answers a plugin launch while no plugin is on record as the last one to launch the tool.
@@ -288,29 +283,24 @@ impl Instance {
                         })
                 })
                 && match execution {
-                    Some(execution) => execution.binding.stores.first().is_some_and(|root| {
-                        if execution.inputs.container.is_some() {
-                            execution.inputs.cwd.to_str().is_some_and(|cwd| {
-                                crate::session::capture::claude_transcript_confirmed_absent_in(
-                                    root, cwd, &stored,
-                                )
-                            })
-                        } else {
-                            crate::session::capture::claude_host_transcript_confirmed_absent(
-                                execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
-                                &stored,
-                                &[],
-                                Some(root),
-                            )
-                        }
-                    }),
-                    None => crate::session::capture::claude_host_transcript_confirmed_absent(
-                        &self.project_path,
-                        &stored,
-                        &self.resolved_host_environment(),
+                    Some(execution) => execution.binding.stores.first().cloned(),
+                    None => crate::session::capture::claude_home_for_host_environment(
                         self.declared_agent_config_dir_for(&self.tool).as_deref(),
-                    ),
-                };
+                        &self.resolved_host_environment(),
+                    )
+                    .ok(),
+                }
+                .is_some_and(|store| {
+                    let cwd = match execution {
+                        Some(execution) => execution.inputs.cwd.clone(),
+                        None => crate::session::capture::canonicalize_or_raw(&self.project_path),
+                    };
+                    crate::session::capture::claude_transcript_lookup_in_store(
+                        &store,
+                        &cwd.to_string_lossy(),
+                        &stored,
+                    ) == Some(false)
+                });
             if absent || reported_unwritten {
                 tracing::info!(
                     target: "session.store",
