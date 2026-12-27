@@ -133,20 +133,12 @@ export async function moveWorktreesHeldByContainers<T extends SessionResponse | 
   if (!(await confirmContainerRemoval({ reason, sessions: held.length }))) return latest;
   for (const { session, index } of held) {
     const moved = await trashRemovingContainer(session);
-    if (moved === "refused") {
-      reportError(
-        `${session.title} changed in the meantime or is busy, so its worktree was not moved. Check the Session, then try again.`,
-      );
-    } else if (moved === "unknown") {
-      reportError(
-        `AoE could not confirm whether the container of ${session.title} was removed and its worktree moved. Check the Session before you try again.`,
-      );
-    } else {
+    if (moved) {
       applySession(moved);
       latest[index] = moved;
-      const left = worktreeLeftInPlace(moved);
-      if (left) reportError(`${session.title} is in the trash. ${left.reason}`);
     }
+    if (!moved || worktreeLeftInPlace(moved))
+      reportError(`Couldn't move the worktree of ${session.title} to the trash`);
   }
   return latest;
 }

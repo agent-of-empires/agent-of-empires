@@ -3891,13 +3891,18 @@ export async function setSessionArchive(
  *  and hides it from the normal list while keeping every durable artifact so
  *  it can be restored. NOT a permanent delete; use `deleteWorkspace` for that. */
 export async function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
-  return withMoveWarning(
-    await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })),
-    relocationWarning,
-  );
+  return postTrash(id, { kill_pane: killPane });
 }
 
-const relocationWarning = (outcome: Payload) => stringField(outcome.relocation as Payload | undefined, "warning");
+async function postTrash(id: string, body: Payload): Promise<SessionResponse | null> {
+  try {
+    return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", body)), (o) =>
+      stringField(o.relocation as Payload | undefined, "warning"),
+    );
+  } catch {
+    return null;
+  }
+}
 
 /** Why the reply to a trash says the Session's worktree stayed in place, null when it does not. */
 export function worktreeLeftInPlace(session: SessionResponse): { reason: string; heldByContainer: boolean } | null {
@@ -3905,34 +3910,20 @@ export function worktreeLeftInPlace(session: SessionResponse): { reason: string;
   const relocation = outcome?.relocation as Payload | undefined;
   if (relocation?.status !== "failed" && relocation?.status !== "teardown_failed") return null;
   return {
-    reason:
-      relocation.status === "failed"
-        ? (stringField(relocation, "reason") ?? "")
-        : "AoE could not stop its terminals, so it left the worktree and the container as they are.",
+    reason: stringField(relocation, "reason") ?? "",
     heldByContainer: relocation.container_removal_required === true,
   };
 }
 
 /** Moves the worktree that `trashed`, the reply to an earlier trash, left in place, removing the container that held
- *  it. "refused": the worktree did not move, such as when the Session was restored since. "unknown": no usable answer came. */
-export async function trashRemovingContainer(
-  trashed: SessionResponse,
-): Promise<SessionResponse | "refused" | "unknown"> {
-  try {
-    const res = await fetch(
-      `/api/sessions/${encodeURIComponent(trashed.id)}/trash`,
-      jsonInit("POST", {
-        kill_pane: true,
-        expected_profile: trashed.profile,
-        expected_generation: trashed.lifecycle_generation,
-        remove_container: true,
-      }),
-    );
-    if (!res.ok) return res.status < 500 ? "refused" : "unknown";
-    return withMoveWarning((await res.json()) as SessionResponse, relocationWarning) ?? "unknown";
-  } catch {
-    return "unknown";
-  }
+ *  it. The Daemon refuses once the Session has changed since, such as by a restore. */
+export async function trashRemovingContainer(trashed: SessionResponse): Promise<SessionResponse | null> {
+  return postTrash(trashed.id, {
+    kill_pane: true,
+    expected_profile: trashed.profile,
+    expected_generation: trashed.lifecycle_generation,
+    remove_container: true,
+  });
 }
 
 export interface TrashRetryConsent {

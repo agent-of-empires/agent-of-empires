@@ -203,11 +203,6 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     relocate_to_trash(inst, false)
 }
 
-/// What a client shows, whole, for a trashed session whose worktree did not move.
-fn not_moved(why: &str) -> String {
-    format!("Its worktree could not be moved and is still where it was. {why}")
-}
-
 fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOutcome {
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return RelocateOutcome::Skipped;
@@ -241,15 +236,12 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
     }
     let Some(target) = trash_holding_path(&current, &inst.id) else {
         return RelocateOutcome::Failed {
-            reason: not_moved("The folder it is in cannot hold a trash folder."),
+            reason: format!("worktree path {} has no parent dir", current.display()),
         };
     };
     if target.exists() {
         return RelocateOutcome::Failed {
-            reason: not_moved(
-                "Its place in the .aoe-trash folder next to it is taken. Remove what is there, \
-                 restore the session and move it to the trash again.",
-            ),
+            reason: format!("trash holding path {} already exists", target.display()),
         };
     }
     let main_repo = inst
@@ -260,22 +252,15 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
     let git = match GitWorktree::new(PathBuf::from(&main_repo)) {
         Ok(g) => g,
         Err(e) => {
-            tracing::warn!(target: "session.trash", session = %inst.id, %main_repo, error = %e,
-                "could not open the main repository of a trashed worktree");
             return RelocateOutcome::Failed {
-                reason: not_moved("AoE could not open its main repository."),
-            };
+                reason: format!("open main repo {main_repo}: {e}"),
+            }
         }
     };
     if let Some(parent) = target.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!(target: "session.trash", session = %inst.id, parent = %parent.display(),
-                error = %e, "could not create the trash folder");
             return RelocateOutcome::Failed {
-                reason: not_moved(
-                    "AoE could not create the .aoe-trash folder next to it. Check that you can \
-                     write there.",
-                ),
+                reason: format!("create {}: {e}", parent.display()),
             };
         }
     }
@@ -283,23 +268,22 @@ fn relocate_to_trash(inst: &mut Instance, remove_container: bool) -> RelocateOut
     let released = match release_container(inst, &current, remove_container) {
         Ok(released) => released,
         Err((reason, true)) => return RelocateOutcome::ContainerRemovalRequired { reason },
-        Err((_, false)) => {
-            return RelocateOutcome::Failed {
-                reason: not_moved("The session's sandbox container still holds it."),
-            }
-        }
+        Err((reason, false)) => return RelocateOutcome::Failed { reason },
     };
     let warning = match git.move_worktree(&current, &target) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
-            tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
-                "git could not move a trashed worktree");
-            if let Some(reason) = released.still_holds(&e.to_string()) {
+            let mut reason = format!("git worktree move: {e}");
+            if let Some(reason) = released.still_holds(&reason) {
                 return RelocateOutcome::ContainerRemovalRequired { reason };
             }
-            return RelocateOutcome::Failed {
-                reason: not_moved("Git could not move it, and the AoE log has the cause."),
-            };
+            if remove_container && is_sandboxed(inst) {
+                reason.push_str(
+                    ". The session's sandbox container had already been removed; the next start \
+                     creates a new one",
+                );
+            }
+            return RelocateOutcome::Failed { reason };
         }
     };
 
@@ -437,18 +421,7 @@ pub fn prepare_trashed_worktree(inst: &mut Instance, remove_container: bool) -> 
             "stopping sandbox container before trash relocation failed: {error}"
         );
     }
-    let mut outcome = relocate_to_trash(inst, remove_container);
-    if let RelocateOutcome::Failed { reason } = &mut outcome {
-        if remove_container && is_sandboxed(inst) {
-            let container = crate::containers::DockerContainer::from_session_id(&inst.id);
-            reason.push_str(match container.exists_under_any_name() {
-                Ok(true) => " Its sandbox container is kept.",
-                Ok(false) => " Its sandbox container is gone. The next start creates a new one.",
-                Err(_) => " AoE could not check whether its sandbox container is still there.",
-            });
-        }
-    }
-    outcome
+    relocate_to_trash(inst, remove_container)
 }
 
 #[cfg(test)]
@@ -521,25 +494,17 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
     let git = match GitWorktree::new(PathBuf::from(&main_repo)) {
         Ok(g) => g,
         Err(e) => {
-            tracing::warn!(target: "session.trash", session = %inst.id, %main_repo, error = %e,
-                "could not open the main repository of a trashed worktree");
             return RestoreOutcome::Failed {
-                reason: "AoE could not open its main repository, so the session stays in the trash"
-                    .into(),
-            };
+                reason: format!("open main repo {main_repo}: {e}"),
+            }
         }
     };
     let warning = match git.move_worktree(&current, &original) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
-            tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
-                "git could not move a trashed worktree back");
+            let reason = format!("git worktree move: {e}");
             return RestoreOutcome::Failed {
-                reason: released.still_holds(&e.to_string()).unwrap_or_else(|| {
-                    "Git could not move it, so the session stays in the trash. The AoE log has \
-                     the cause"
-                        .into()
-                }),
+                reason: released.still_holds(&reason).unwrap_or(reason),
             };
         }
     };

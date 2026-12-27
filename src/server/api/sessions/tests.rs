@@ -9349,14 +9349,8 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         (AppleContainer, "worktree", true),
         (AppleContainer, "attach", true),
         (AppleContainer, "trash", true),
-        // Its worker leaves the container running, which the consent also covers.
-        (AppleContainer, "structured", true),
-        // The target folder is taken, which no consent settles.
-        (AppleContainer, "taken", false),
         (Docker, "worktree", true),
         (Docker, "trash", true),
-        // The move still fails after the container is gone.
-        (Docker, "stuck", true),
         // These fail before the move: at the branch, and at the holding folder.
         (Docker, "branch", false),
         (Docker, "trash", false),
@@ -9376,14 +9370,8 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
         let tree = repo.find_tree(repo.index()?.write_tree()?)?;
         repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
         let name = crate::containers::DockerContainer::generate_name(&row.id);
-        std::fs::write(containers.join(&name), (change == "structured").to_string())?;
+        std::fs::write(containers.join(&name), "false")?;
         row.status = Status::Stopped;
-        if change == "structured" {
-            row.view = crate::session::View::Structured;
-        }
-        if change == "taken" {
-            std::fs::create_dir(root.path().join("next"))?;
-        }
         row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
             "enabled": true, "image": "fixture", "container_name": name,
         }))?);
@@ -9424,7 +9412,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                     let response = rename_session(state, id, Default::default(), Ok(Json(body)));
                     response.await.into_response()
                 }
-                "worktree" | "structured" | "taken" | "branch" => {
+                "worktree" | "branch" => {
                     let body = SetWorktreeNameBody {
                         name: "next".into(),
                         rename_branch: change == "branch",
@@ -9463,14 +9451,9 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             let case = format!("{case} {remove_container}: {status} {body}");
             if !offers {
                 assert!(!body.to_string().contains("container_removal"), "{case}");
-                if change == "trash" {
-                    let reason = body["outcome"]["relocation"]["reason"].as_str().unwrap();
-                    assert!(reason.contains("is still where it was"), "{case}");
-                    assert_eq!(reason.contains("is kept"), remove_container, "{case}");
-                    assert!(!reason.contains("ermission denied"), "{case}");
-                } else {
-                    assert!(!status.is_success(), "{case}");
-                }
+                let failed = status == StatusCode::INTERNAL_SERVER_ERROR
+                    || body.to_string().contains("ermission denied");
+                assert!(failed, "{case}");
                 assert!(old.exists(), "{case}");
                 let kept = container_file_names(&containers);
                 assert_eq!(kept, std::slice::from_ref(&name), "{case}");
@@ -9481,17 +9464,11 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             }
             if remove_container {
                 assert_eq!(status, StatusCode::OK, "{case}");
-                if change == "stuck" {
-                    let reason = body["outcome"]["relocation"]["reason"].as_str().unwrap();
-                    assert!(reason.contains("is still where it was"), "{case}");
-                    assert!(reason.contains("container is gone"), "{case}");
-                    assert!(!reason.contains("ermission denied"), "{case}");
-                }
-                assert_eq!(old.exists(), change == "stuck", "{case}");
+                assert!(!old.exists(), "{case}");
                 assert!(container_file_names(&containers).is_empty(), "{case}");
                 continue;
             }
-            if matches!(change, "trash" | "stuck") {
+            if change == "trash" {
                 let relocation = &body["outcome"]["relocation"];
                 assert_eq!(relocation["container_removal_required"], true, "{case}");
                 assert!(storage.load()?[0].is_trashed(), "{case}");
@@ -9502,9 +9479,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             assert!(old.exists(), "{case}");
             let kept = container_file_names(&containers);
             assert_eq!(kept, std::slice::from_ref(&name), "{case}");
-            if change != "stuck" {
-                writable(0o755)?;
-            }
+            writable(0o755)?;
         }
         writable(0o755)?;
     }

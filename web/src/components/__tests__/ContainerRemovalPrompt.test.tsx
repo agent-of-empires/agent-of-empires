@@ -5,7 +5,6 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 
 import { attachSessionProject, renameSession, setWorktreeName } from "../../lib/api";
 import { trashSessions } from "../../lib/trashActions";
-import { toastBus } from "../../lib/toastBus";
 import { ContainerRemovalPrompt } from "../ContainerRemovalPrompt";
 import { ANSWER_DELAY_MS } from "../dialogHooks";
 import { makeSession } from "./fixtures";
@@ -86,35 +85,4 @@ it("asks once for all the Sessions of a bulk trash and moves only the worktrees 
     expected_generation: 4,
     remove_container: true,
   });
-});
-
-it.each([
-  [
-    "a move that still fails",
-    () =>
-      reply({
-        ...makeSession({ id: "a", title: "a" }),
-        outcome: { relocation: { status: "failed", reason: "The Daemon's text." } },
-      }),
-    "a is in the trash. The Daemon's text.",
-  ],
-  ["a refusal", () => reply({ message: "raw" }, 409), "so its worktree was not moved"],
-  [
-    "a lost answer",
-    () => Promise.reject(new TypeError("raw")),
-    "could not confirm whether the container of a was removed",
-  ],
-])("says after the consent what became of the container: %s", async (_name, second, text) => {
-  const error = vi.fn();
-  toastBus.handler = { error, info: vi.fn() } as unknown as typeof toastBus.handler;
-  const relocation = { status: "failed", reason: REASON, container_removal_required: true };
-  fetchSpy
-    .mockResolvedValueOnce(reply({ ...makeSession({ id: "a", title: "a" }), outcome: { relocation } }))
-    .mockImplementationOnce(async () => second());
-  const done = trashSessions(["a"], { applySession: vi.fn(), onError: vi.fn(), notify: null });
-  await answer("Remove container");
-  await done;
-  toastBus.handler = null;
-  expect(error).toHaveBeenCalledTimes(1);
-  expect(error.mock.calls[0]![0]).toContain(text);
 });

@@ -1474,12 +1474,7 @@ impl HomeView {
                             });
                         }
                         crate::daemon::TrashRelocationOutcome::Failed { reason, .. } => {
-                            let title = self
-                                .get_instance(&id)
-                                .map_or(id.as_str(), |row| row.title.as_str());
-                            self.record_runtime_message(format!(
-                                "{title} is in the trash. {reason}"
-                            ));
+                            self.record_runtime_message(format!("{id}: Session is in Trash, but its worktree relocation is incomplete: {reason}"));
                         }
                         crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
                             self.record_runtime_message(format!("{id}: Session is in Trash, but its tmux sessions could not be stopped: {reason}"));
