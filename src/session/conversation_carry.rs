@@ -42,8 +42,8 @@ pub struct ConversationCarry {
     session_ids: Vec<String>,
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
-    /// Planned with one shared root and no known binding: nothing to attest or copy but a
-    /// reserved id, so it never refuses, even once the outgoing pane's report makes it known.
+    /// Planned with one shared root and no known binding: at most a reserved id to move, so it
+    /// never refuses, even once the outgoing pane's report makes it known.
     reserved_only: bool,
 }
 
@@ -170,17 +170,12 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
     ];
     let known = bindings.iter().flatten().any(|binding| binding.is_known());
     let reserved_only = source_root == target_root && !known;
-    // The outgoing pane may still write a reserved id, so presence is not asked here.
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let reserved_elsewhere = bindings.into_iter().flatten().any(|binding| {
-        binding.provenance == ConversationProvenance::Preallocated
-            && binding
-                .execution
-                .as_ref()
-                .and_then(|execution| execution.stores.first())
-                .is_some_and(|store| real(store) != real(&target_root))
+    // Only `run_for` knows the incoming store, and the outgoing pane may still write a
+    // reserved id, so neither is asked here.
+    let reserved = bindings.into_iter().flatten().any(|binding| {
+        binding.provenance == ConversationProvenance::Preallocated && binding.execution.is_some()
     });
-    if reserved_only && !reserved_elsewhere {
+    if reserved_only && !reserved {
         return ToolSwap::KeepConversation(None);
     }
     ToolSwap::KeepConversation(Some(ConversationCarry {
@@ -603,14 +598,17 @@ impl ConversationCarry {
     }
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
-        let destination = (!self.reserved_only)
-            .then(|| instance.attested_carry_destination())
-            .transpose()?;
+        // With one shared root the destination only places a reserved id, so never refuses.
+        let destination = match instance.attested_carry_destination() {
+            Err(error) if !self.reserved_only => return Err(error),
+            attested => attested.ok(),
+        };
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
         // Before the planned copy, which would leave a newer file in the recorded one's place.
-        let moved = self.move_reserved(instance);
-        let Some(destination) = destination else {
+        let incoming = destination.as_ref().and_then(|d| d.stores.first());
+        let moved = self.move_reserved(instance, incoming.unwrap_or(&self.target_root));
+        let Some(destination) = destination.filter(|_| !self.reserved_only) else {
             return Ok(moved);
         };
         let mut bindings = [
@@ -659,7 +657,7 @@ impl ConversationCarry {
     /// Points a reserved id that its recorded store would keep at the incoming account's, after
     /// a best-effort copy from there. A pending fork's child stays, so its launch still checks
     /// that store.
-    fn move_reserved(&self, instance: &mut Instance) -> bool {
+    fn move_reserved(&self, instance: &mut Instance, target: &Path) -> bool {
         let decides = instance
             .agent_session_binding
             .as_ref()
@@ -669,15 +667,17 @@ impl ConversationCarry {
                         || binding.provenance == ConversationProvenance::Preallocated)
                     && instance.recorded_store_decides(binding)
             });
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let binding = instance.agent_session_binding.as_mut();
         match binding.and_then(|b| Some((&b.session_id, b.execution.as_mut()?))) {
-            Some((sid, execution)) if decides && execution.stores[0] != self.target_root => {
+            Some((sid, execution)) if decides && real(&execution.stores[0]) != real(target) => {
                 let mut recorded = self.clone();
+                recorded.target_root = target.to_path_buf();
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
                 recorded.required = false;
                 recorded.run();
-                execution.stores = vec![self.target_root.clone()];
+                execution.stores = vec![target.to_path_buf()];
                 execution.exported_default_store = None;
                 true
             }

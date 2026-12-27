@@ -796,7 +796,8 @@ impl Instance {
                 && self.hook_session_publisher_allowed_by_argv();
     }
 
-    /// Install this agent's hooks into its host config file; `true` when they landed.
+    /// Install this agent's hooks into its host config file; `true` when they landed where the
+    /// launch reads them.
     ///
     /// The target is the one the pre-launch guard approved, selected the same
     /// way: a store the launch routes to this session's agent included, so the
@@ -825,18 +826,18 @@ impl Instance {
         // An empty event set installs nothing, so it keeps the profile's own
         // target; a real install follows the store the prepared launch opens, if the approval
         // check compared it.
-        let routed_root = launch
+        let opened = launch
             .filter(|launch| {
                 !events.is_empty()
                     && agent.name == "claude"
                     && launch.agent == agent.name
                     && launch.filesystem == "host"
             })
-            .and_then(|launch| launch.stores.first())
-            .filter(|store| {
-                let checked = self.checked_hook_root.as_deref();
-                checked.is_some_and(|checked| same_hook_target(checked, store))
-            });
+            .and_then(|launch| launch.stores.first());
+        let routed_root = opened.filter(|store| {
+            let checked = self.checked_hook_root.as_deref();
+            checked.is_some_and(|checked| same_hook_target(checked, store))
+        });
         let Some(path) = host_hook_config_path(
             &self.tool,
             agent,
@@ -859,7 +860,7 @@ impl Instance {
                 return false;
             }
         }
-        match hook_cfg.format {
+        let installed = match hook_cfg.format {
             crate::agents::HookFormat::CodexJson => {
                 match crate::hooks::install_codex_json_hooks(
                     &path,
@@ -893,7 +894,13 @@ impl Instance {
                 }
                 self.install_json_host_hooks(hook_cfg, &path, events)
             }
-        }
+        };
+        // The fallback write stays, but the command reads no publisher from another store.
+        installed
+            && opened.is_none_or(|store| {
+                routed_settings_path(Some(store.as_path()), hook_cfg)
+                    .is_some_and(|read| same_hook_target(&read, &path))
+            })
     }
 
     /// Pre-trust this session's worktree in the agent's host config so it does
