@@ -415,9 +415,7 @@ mod tests {
         async fn allow(&self, id: &str) -> Result<(), Failure> {
             self.log(format!("allow {id}"));
             let mut status = self.status.lock().unwrap();
-            if let Err(failure) = *status {
-                return Err(failure);
-            }
+            status.clone()?;
             *status = Ok(DeviceCodeStatus::Allowed);
             Err(Failure::Other)
         }
