@@ -115,7 +115,7 @@ describe("McpServers conflict resolution", () => {
   });
 
   it.each([
-    ["stale", /already resolved by another surface/],
+    ["stale", /"fs" changed since this list was loaded\. Nothing was applied\./],
     ["error", /Could not resolve "fs"/],
     [{ refused: "A global server named fs already exists." }, /already exists/],
   ] as [McpResolveResult, RegExp][])("a %s result shows its notice", async (result, notice) => {

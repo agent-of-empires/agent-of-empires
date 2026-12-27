@@ -325,7 +325,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     setBusy(false);
     setActive(null);
     if (result === "stale") {
-      setNotice(`"${active.name}" was already resolved by another surface; refreshed.`);
+      setNotice(`"${active.name}" changed since this list was loaded. Nothing was applied. Check the refreshed list.`);
     } else if (result === "error") {
       setNotice(`Could not resolve "${active.name}".`);
     } else if (typeof result === "object") {
