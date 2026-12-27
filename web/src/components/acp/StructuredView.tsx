@@ -732,6 +732,7 @@ function ComposerDock({
     <>
       <UsageLimitSection
         sessionId={sessionId}
+        sessionTitle={view.sessionTitle?.(sessionId)}
         currentTool={view.tool ?? ""}
         authStatus={state.authStatus}
         agent={state.agent ?? acpAgent}
@@ -741,7 +742,7 @@ function ComposerDock({
         poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => requestComposerPrefill(sessionId, text)}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
       />
 
       <QueuedPromptsStrip

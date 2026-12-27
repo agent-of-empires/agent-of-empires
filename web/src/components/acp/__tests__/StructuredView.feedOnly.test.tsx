@@ -188,6 +188,7 @@ it("prefills the replacement composer after a rate-limit handoff without sending
   const composer = () => view.container.querySelector<HTMLTextAreaElement>('textarea[name="input"]')!;
   const old = composer();
   expect(old).toBeTruthy();
+  fireEvent.change(old, { target: { value: "My draft" } });
   fireEvent.click(await screen.findByRole("button", { name: "Switch Agent", exact: true }));
   fireEvent.click(await screen.findByRole("button", { name: "Continue in codex" }));
   expect(await primerRequested.promise).toBe("41");
@@ -208,7 +209,7 @@ it("prefills the replacement composer after a rate-limit handoff without sending
   expect(screen.queryByTestId("switch-agent-modal")).toBeNull();
   await act(async () => primer.resolve());
   await waitFor(() =>
-    expect(composer().value).toMatch(/CONTEXT HANDOFF[\s\S]*Prior conversation[\s\S]*Finish the task/),
+    expect(composer().value).toMatch(/CONTEXT HANDOFF[\s\S]*Prior conversation[\s\S]*Finish the task\n\nMy draft$/),
   );
   expect(switchBodies).toEqual([{ target: "codex", reason: "rate_limited" }]);
   expect(sendPrompt).not.toHaveBeenCalled();

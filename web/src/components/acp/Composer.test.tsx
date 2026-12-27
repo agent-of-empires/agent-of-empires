@@ -479,13 +479,13 @@ describe("queue recall", () => {
     fireEvent.change(textarea(), { target: { value: "ordinary draft" } });
     await enter();
     fireEvent.change(textarea(), { target: { value: "edited queued message" } });
-    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF"));
+    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF", "before"));
     await flush();
     expect(textarea().value).toBe("edited queued message");
     expect(banner()).not.toBeNull();
 
     fireEvent.keyDown(textarea(), { key: leave });
-    const expected = leave === "Escape" ? "ordinary draft\n\nCONTEXT HANDOFF" : "CONTEXT HANDOFF";
+    const expected = leave === "Escape" ? "CONTEXT HANDOFF\n\nordinary draft" : "CONTEXT HANDOFF";
     await waitFor(() => expect(textarea().value).toBe(expected));
     if (leave === "Enter") expect(editQueuedPrompt).toHaveBeenCalledExactlyOnceWith("q-b", "edited queued message");
     else expect(editQueuedPrompt).not.toHaveBeenCalled();
@@ -498,7 +498,7 @@ describe("queue recall", () => {
     const first = mountRecall();
     fireEvent.change(first.textarea(), { target: { value: "ordinary draft" } });
     await first.enter();
-    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF"));
+    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF", "before"));
     await flush();
     expect(first.textarea().value).toBe("second queued");
     first.unmount();
@@ -507,10 +507,10 @@ describe("queue recall", () => {
     expect(other.textarea().value).toBe("");
     other.unmount();
     const next = mount();
-    await waitFor(() => expect(next.textarea().value).toBe("ordinary draft\n\nCONTEXT HANDOFF"));
+    await waitFor(() => expect(next.textarea().value).toBe("CONTEXT HANDOFF\n\nordinary draft"));
     next.unmount();
     const reopened = mount();
-    await waitFor(() => expect(reopened.textarea().value).toBe("ordinary draft\n\nCONTEXT HANDOFF"));
+    await waitFor(() => expect(reopened.textarea().value).toBe("CONTEXT HANDOFF\n\nordinary draft"));
   });
 
   it("ends dictation on the first Escape and leaves the recalled message on the next, with the agent's Stop kept", async () => {
@@ -971,7 +971,12 @@ it.each([false, true])(
   async (other) => {
     const primer = Promise.withResolvers<Response>();
     const primerStarted = Promise.withResolvers<void>();
-    onTestFinished(clearPendingSwitchAgent);
+    onTestFinished(async () => {
+      await act(async () =>
+        primer.resolve(Response.json({ primer: "Prior conversation", unprocessed_prompt: "Finish the task" })),
+      );
+      clearPendingSwitchAgent();
+    });
     const originalFetch = globalThis.fetch;
     vi.stubGlobal(
       "fetch",
@@ -1001,6 +1006,7 @@ it.each([false, true])(
     act(() => requestSwitchAgent("sess"));
     fireEvent.click(await screen.findByRole("button", { name: "Switch to codex" }));
     await primerStarted.promise;
+    expect(screen.queryByTestId("switch-agent-modal")).toBeNull();
     original.unmount();
     const replacement = mount({ currentAgent: "codex", enqueuePrompt });
     if (other) act(() => requestSwitchAgent("other"));
@@ -1010,7 +1016,7 @@ it.each([false, true])(
     );
     await waitFor(() => expect(replacement.textarea().value).toContain("Prior conversation"));
     expect(replacement.textarea().value).toContain("Finish the task");
-    expect(replacement.textarea().value).toContain("My draft");
+    expect(replacement.textarea().value).toMatch(/\[MY NEXT REQUEST\]\nFinish the task\n\nMy draft$/);
     expect(getPendingSwitchAgent()).toBe(other ? "other" : null);
     expect(enqueuePrompt).not.toHaveBeenCalled();
     replacement.unmount();
@@ -1023,20 +1029,52 @@ describe("file-edit notification", () => {
     const enqueuePrompt = vi.fn();
     const { textarea } = mount({ enqueuePrompt });
     fireEvent.change(textarea(), { target: { value: "existing draft" } });
-    act(() => requestComposerPrefill("sess", "I edited notes.txt."));
+    act(() => requestComposerPrefill("sess", "I edited notes.txt.", "after"));
     await waitFor(() => expect(textarea().value).toBe("existing draft\n\nI edited notes.txt."));
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
   it("keeps a saved draft when a notification waits for the composer to mount", async () => {
     localStorage.setItem("acp:draft:sess", "saved draft");
-    requestComposerPrefill("other", "other session");
-    requestComposerPrefill("sess", "I edited notes.txt.");
+    requestComposerPrefill("other", "other session", "after");
+    requestComposerPrefill("sess", "I edited notes.txt.", "after");
+    requestComposerPrefill("sess", "CONTEXT HANDOFF", "before");
+    requestComposerPrefill("sess", "I edited readme.txt.", "after");
+    requestComposerPrefill("sess", "Second recap", "before");
     const { textarea } = mount();
-    await waitFor(() => expect(textarea().value).toBe("saved draft\n\nI edited notes.txt."));
+    await waitFor(() =>
+      expect(textarea().value).toBe(
+        "CONTEXT HANDOFF\n\nSecond recap\n\nsaved draft\n\nI edited notes.txt.\n\nI edited readme.txt.",
+      ),
+    );
   });
 });
 
 describe("dictation", () => {
+  it.each(["Escape", "Stop"] as const)("keeps a recap out of an active dictation until %s", async (end) => {
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => () => final.promise, cancel: () => {} };
+    });
+    const enqueuePrompt = vi.fn();
+    const { textarea } = mount({ enqueuePrompt });
+    fireEvent.change(textarea(), { target: { value: "Please" } });
+    textarea().setSelectionRange(6, 6);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const stop = await screen.findByRole("button", { name: "Stop dictating" });
+    expect(textarea().value).toBe("Please fix the work tree");
+    act(() => requestComposerPrefill("sess", "CONTEXT HANDOFF", "before"));
+    expect(textarea().value).toBe("Please fix the work tree");
+    if (end === "Escape") fireEvent.keyDown(textarea(), { key: "Escape" });
+    else {
+      fireEvent.click(stop);
+      await act(async () => final.resolve({ ok: true, text: "fix the worktree" }));
+    }
+    const draft = end === "Escape" ? "Please" : "Please fix the worktree";
+    await waitFor(() => expect(textarea().value).toBe(`CONTEXT HANDOFF\n\n${draft}`));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
   it("neither Enter nor Send sends until the final text is in the field, and a sent message takes its error along", async () => {
     const finals = [
       { ok: true as const, text: "fix the worktree" },
@@ -1260,7 +1298,7 @@ describe("dictation", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
     fireEvent.keyDown(textarea(), { key: "Enter" });
     await waitFor(() => expect(textarea().value).toBe(""));
-    act(() => requestComposerPrefill("sess", "I edited notes.txt."));
+    act(() => requestComposerPrefill("sess", "I edited notes.txt.", "after"));
     unmount();
     expect(window.localStorage.getItem("acp:draft:sess")).toBe("I edited notes.txt.");
   });
