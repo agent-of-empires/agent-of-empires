@@ -582,28 +582,29 @@ impl Instance {
         // A come-up resolves its `before_start` environment, and gates on it again if it has
         // to mint, before any destructive step below (store move, container removal, image
         // pull): a refusal then leaves everything as it was. A running container comes up
-        // nothing and leaves the session's resolution alone.
+        // nothing and leaves the session's resolution alone. A launch without an admission, such
+        // as a paired terminal's, resolves it here only if a store move may reap its container.
         self.before_start_minted_for_launch = false;
-        if self.launch_admission.is_some()
-            && !launch_config.profile.host_hooks.before_start.is_empty()
+        let admitted = self.launch_admission.is_some();
+        if !launch_config.profile.host_hooks.before_start.is_empty()
+            && (admitted || self.sandbox_store_move_pending() && container.exists()?)
             && !container.is_running()?
         {
+            if let (false, Some(generation)) = (admitted, launch_generation) {
+                self.set_launch_owner(store, generation, None)?;
+            }
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
-            // The move may reap a stopped container, so refuse a conflicting mount first. It
-            // always reaps one of an older store generation.
-            let legacy =
-                self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION;
-            if (acp_workspace_guard || legacy) && container.exists()? && !container.is_running()? {
+            // The move reaps a stopped container, of the current store generation too, so
+            // refuse a conflicting mount and get the new image first.
+            if container.exists()? && !container.is_running()? {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                if legacy {
-                    replacement_image()?;
-                }
+                replacement_image()?;
             }
             if self.move_sandbox_store_in(store, &container)? {
                 self.reconcile_from_store(store)?;

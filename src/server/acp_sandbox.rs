@@ -1223,18 +1223,20 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn a_failed_pull_or_hook_keeps_the_container_it_would_replace() {
         let _env = crate::session::test_support::EnvGuard::unset(&[]).and_set("SHELL", "/bin/sh");
-        // (what the container differs in, whether it runs)
+        // (what the container differs in, whether it runs); `move` differs in nothing, but its
+        // agent's store is pending a move, which reaps a stopped container.
         let containers = [
             ("providers", true),
             ("providers", false),
             ("agent", true),
             ("agent", false),
             ("generation", false),
+            ("move", false),
         ];
         let rows = containers.map(|row| [("pull", row), ("hook", row)]);
         for (fails, (differs, running)) in rows.into_iter().flatten() {
             let case = format!("{fails} {differs} running={running}");
-            let _app = crate::session::test_support::isolate_app_dir();
+            let app = crate::session::test_support::isolate_app_dir();
             let hook = |lines: Vec<String>| {
                 crate::session::config::update_config(|config| {
                     config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -1253,18 +1255,38 @@ mod tests {
             }
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
-            let instance = construction_instance(&project);
+            let mut instance = construction_instance(&project);
             let _hooks = ConstructionHookCleanup(instance.id.clone());
             let name = &instance.sandbox_info.as_ref().unwrap().container_name;
             seed_running_resource(runtime.path(), "old", name);
             let old = runtime.path().join("resources/old");
-            let value = match differs {
-                "providers" => r#"["AOE_TEST_OLD"]"#,
-                "agent" => "another-tool",
-                _ => "1",
+            let (field, value) = match differs {
+                "providers" => (differs, r#"["AOE_TEST_OLD"]"#),
+                "agent" => (differs, "another-tool"),
+                "generation" => (differs, "1"),
+                _ => ("shared", "/root/.claude/.credentials.json"),
             };
-            std::fs::write(old.join(differs), value).unwrap();
-            std::fs::write(old.join("env"), "AOE_TEST_OLD=1\n").unwrap();
+            std::fs::write(old.join(field), value).unwrap();
+            if differs == "providers" {
+                std::fs::write(old.join("env"), "AOE_TEST_OLD=1\n").unwrap();
+            }
+            if differs == "move" {
+                instance.tool = "claude".into();
+                let claude = app.path().join(".claude");
+                std::fs::create_dir_all(&claude).unwrap();
+                let credential =
+                    crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2);
+                std::fs::write(claude.join(".credentials.json"), credential).unwrap();
+                // Without it the store move does nothing.
+                std::fs::write(
+                    crate::session::get_app_dir()
+                        .unwrap()
+                        .join(".schema_version"),
+                    crate::migrations::current_schema_version().to_string(),
+                )
+                .unwrap();
+                assert!(instance.sandbox_store_move_pending());
+            }
             std::fs::write(old.join("running"), running.to_string()).unwrap();
             let (_state, store) = native(&instance).await;
             let launch = || {
@@ -1288,10 +1310,14 @@ mod tests {
                 "{case}"
             );
 
-            hook(Vec::new());
+            let runs = runtime.path().join("hook-runs");
+            let counter = crate::session::environment::shell_escape(&runs.to_string_lossy());
+            hook(vec![format!("echo x >> {counter}")]);
             let _ = std::fs::remove_file(&no_image);
             assert!(launch().await.unwrap().expect(&case), "{case}");
             assert!(!old.exists(), "{case}");
+            let runs = std::fs::read_to_string(&runs).unwrap();
+            assert_eq!(runs.lines().count(), 1, "{case}: one hook run");
         }
     }
 

@@ -79,7 +79,7 @@ When the session's agent declares [model providers](../plugin-api.md#provider-ro
 - on Podman, a volume the image declares over a provider's credential path inside another mount, because `image_volume_mode` in `containers.conf` decides whether a new container gets it: state the mode in `extra_run_args`: `--image-volume=ignore` leaves your mount visible, `--image-volume=bind` (or `anonymous`) puts an empty volume over it, and any other value is refused;
 - a provider variable or mount that the container's own image may have brought, when that image can no longer be read: recreate the container.
 
-AoE gets the new image and runs the `before_start` hooks before it removes a container, so when either fails the old container stays.
+AoE gets the new image and runs the `before_start` hooks before it removes the session's container, so when either fails the old container stays.
 
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
