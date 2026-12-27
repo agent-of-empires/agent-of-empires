@@ -450,7 +450,7 @@ describe("pending queued rows", () => {
     // Nor is one lost by a save that storage has no room for.
     persistState("pr-rejected", rejected as AcpState);
     leaveRoom(10);
-    persistState("pr-rejected", withRows(row("b", { pending: false, text: "x".repeat(99) })));
+    persistState("pr-rejected", withRows(row("b", { pending: false, text: "x".repeat(9999) })));
     expect(loadPersistedState("pr-rejected")?.rejectedPrompts).toHaveLength(1);
   });
 
@@ -472,41 +472,54 @@ describe("pending queued rows", () => {
     });
     expect(evictOldestPersistedAcpState("")).toBe(true);
     expect(loadedIds("pr-race")).toEqual(["a"]);
-    // Without the row nothing in it is unique, so it can be evicted again.
-    save(withRows(row("a", { pending: false })));
-    expect(evictOldestPersistedAcpState("")).toBe(true);
-    expect(loadPersistedState("pr-race")).toBeUndefined();
   });
 
-  it("keeps a transcript when another tab saves in the middle of a save, whichever has an only copy", async () => {
+  it("keeps the only copy when another tab saves the same Session in the middle of a save", async () => {
     vi.resetModules();
     const otherTab = await import("./stateCache");
-    const { setItem, removeItem } = Storage.prototype;
     const [plain, unique] = [withRows(), withRows(row("a"))];
-    for (const [mine, theirs] of [
-      [plain, unique],
-      [unique, plain],
-    ]) {
+    for (const [mine, theirs, before] of [
+      [plain, unique, plain],
+      [unique, plain, plain],
+      // The Session had another only copy before.
+      [plain, unique, withRows(row("b"))],
+    ] as const) {
       localStorage.clear();
-      vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, k, value) {
-        setItem.call(this, k, value);
-        otherTab.persistState("pr-both", theirs!);
+      persistState("pr-both", before);
+      persistState("pr-both", plain);
+      // Not for a second transcript.
+      leaveRoom(JSON.stringify(row("a")).length + 5);
+      const limited = vi.mocked(Storage.prototype.setItem);
+      const write = limited.getMockImplementation()!;
+      limited.mockImplementationOnce(function (this: Storage, k, value) {
+        write.call(this, k, value);
+        otherTab.persistState("pr-both", theirs);
       });
-      persistState("pr-both", mine!);
-      expect(loadedIds("pr-both")).toEqual(theirs === unique ? ["a"] : []);
+      persistState("pr-both", mine);
+      expect(loadedIds("pr-both")).toEqual(["a"]);
       vi.restoreAllMocks();
     }
 
-    // Storage is full, and another tab takes the room that the old state leaves.
+    // Another tab takes the room that the old state leaves.
     localStorage.clear();
     persistState("pr-full", plain);
     leaveRoom(JSON.stringify(row("a")).length + 5);
+    const { removeItem } = Storage.prototype;
     vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
       removeItem.call(this, k);
       otherTab.persistState("pr-other", plain);
     });
     persistState("pr-full", unique);
     expect(loadedIds("pr-full")).toEqual(["a"]);
+  });
+
+  it("frees the room of what an older dashboard saved, once it is saved again", () => {
+    const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again", reason: "", rejectedAt: "" }] };
+    writeEntry("pr-old", rejected);
+    expect(evictOldestPersistedAcpState("")).toBe(false);
+    persistState("pr-old", rejected);
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(loadPersistedState("pr-old")?.rejectedPrompts).toHaveLength(1);
   });
 
   it("removes a transcript that is never evicted with its Session, and once it expired", async () => {

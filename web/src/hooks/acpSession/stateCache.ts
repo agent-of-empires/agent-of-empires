@@ -63,10 +63,10 @@ const STATE_KEY_PREFIXES = [STORAGE_KEY_PREFIX, KEPT_STATE_KEY_PREFIX];
 const stateKeys = (sessionId: string) => STATE_KEY_PREFIXES.map((prefix) => prefix + sessionId);
 const persistedKeys = () => STATE_KEY_PREFIXES.flatMap(keysWithPrefix);
 
-/** The transcript as it was saved last. */
+/** The saved transcript. Once a Session has a kept one, every save goes there. */
 function storedEntry(sessionId: string): PersistedEntry | null {
   const [evictable, kept] = stateKeys(sessionId).map((key) => parseEntry(window.localStorage.getItem(key)));
-  return kept && !(evictable && evictable.savedAt > kept.savedAt) ? kept : (evictable ?? null);
+  return kept ?? evictable ?? null;
 }
 
 /** Whether a transcript has the only copy of a pending row or a rejected prompt, or outlives a dismissal's marker. */
@@ -98,9 +98,10 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
       const raw = window.localStorage.getItem(k);
       if (raw === null) continue;
       const parsed = parseEntry(raw);
+      const sessionId = k.slice(STORAGE_KEY_PREFIX.length);
       if (!parsed) firstCorruptKey ??= k;
       // An older bundle saved the only copy of something here, too.
-      else if (parsed.savedAt < oldestTime && !holdsOnlyCopy(k.slice(STORAGE_KEY_PREFIX.length), parsed)) {
+      else if (parsed.savedAt < oldestTime && (hasKeptState(sessionId) || !holdsOnlyCopy(sessionId, parsed))) {
         oldestTime = parsed.savedAt;
         oldestKey = k;
       }
@@ -223,6 +224,8 @@ function hasStored(key: string): boolean {
     return false;
   }
 }
+
+const hasKeptState = (sessionId: string) => hasStored(KEPT_STATE_KEY_PREFIX + sessionId);
 
 const isDurable = (sessionId: string, id: string) =>
   hasStored(pendingPrefix(sessionId) + id) || hasStored(donePrefix(sessionId) + id);
@@ -545,26 +548,16 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   // On a quota failure evict one entry, never this Session's own, and retry once; the cache is best effort.
   const write = (key: string) =>
     safeSetItem(key, body) || (evictOldestPersistedAcpState(evictable) && safeSetItem(key, body));
-  // Another tab may save this Session meanwhile. Each branch leaves alone what that tab may have just written, so that
-  // at least one state stays, and never removes an only copy before a newer state has replaced it.
-  if (holdsOnlyCopy(sessionId, entry)) {
-    // An older state under the other key does no harm: the one saved last counts.
-    if (write(kept)) return;
-    const old = parseEntry(safeGetItem(evictable));
-    if (old && holdsOnlyCopy(sessionId, old)) return void safeSetItem(evictable, body);
-    // The Daemon can replay the old state, so it makes room.
-    safeRemoveItem(evictable);
-    write(kept);
-  } else {
-    const replaces = safeGetItem(kept) !== null;
-    if (write(evictable)) {
-      if (replaces) safeRemoveItem(kept);
-    } else if (replaces && safeSetItem(kept, body)) {
-      // Nothing in it is unique any more, so it can move to where it can be evicted.
-      safeRemoveItem(kept);
-      write(evictable);
-    }
-  }
+  // A Session never goes back from its kept state: that would remove a key where another tab may just have saved an
+  // only copy.
+  if (!hasKeptState(sessionId) && !holdsOnlyCopy(sessionId, entry)) return void write(evictable);
+  if (write(kept)) return;
+  const old = parseEntry(safeGetItem(evictable));
+  // What an older bundle saved here is replaced in place, so that one copy always stays.
+  if (old && !hasKeptState(sessionId) && holdsOnlyCopy(sessionId, old)) return void safeSetItem(evictable, body);
+  // The Daemon can replay the evictable state, so it makes room.
+  safeRemoveItem(evictable);
+  write(kept);
 }
 
 // Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay
