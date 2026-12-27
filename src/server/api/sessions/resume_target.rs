@@ -305,7 +305,7 @@ fn set_resume_target_in(
     let _lifecycle = storage
         .try_acquire_instance_lifecycle_lock(id)?
         .ok_or(super::restart_all::TargetBusy)?;
-    let inst = store
+    let mut inst = store
         .load()?
         .into_iter()
         .find(|row| row.id == id)
@@ -314,10 +314,44 @@ fn set_resume_target_in(
     let pending_recovery =
         verify_pending(&inst, storage).map_err(|error| error.context(ResumeRefused))?;
     let expected_handoff = serde_json::to_value(&inst.terminal_handoff)?;
+    if inst.is_structured()
+        && pending_recovery.is_none()
+        && !(body.store.is_some()
+            && matches!((&new_intent, inst.acp_session_id.as_deref()), (crate::session::ResumeIntent::Use(sid), Some(acp_sid)) if sid == acp_sid))
+    {
+        return Err(anyhow::anyhow!(
+            "ACP manages its own conversation; a native handoff assertion requires its current ID and an explicit --store"
+        ).context(ResumeRefused));
+    }
+    inst.source_profile = storage.profile().to_owned();
+    let (binding_snapshot, binding) = match &new_intent {
+        crate::session::ResumeIntent::Use(sid) => {
+            let inputs = serde_json::to_value(&inst)?;
+            let binding = inst
+                .asserted_resume_binding(sid, body.store.as_deref())
+                .map_err(|error| error.context(ResumeRefused))?;
+            (Some(inputs), Some(binding))
+        }
+        _ => (None, None),
+    };
+    if pending_recovery.is_none()
+        && inst.is_structured()
+        && !binding
+            .as_ref()
+            .and_then(|binding| binding.execution.as_ref())
+            .is_some_and(|execution| execution.agent == "claude")
+    {
+        return Err(anyhow::anyhow!(
+            "ACP terminal handoff is supported only for an explicitly bound Claude conversation"
+        )
+        .context(ResumeRefused));
+    }
     let snapshot = inst;
     store.commit_metadata(&mut |instances, _groups| {
         let result = (|| {
-            let inst = instances.iter_mut().find(|row| row.id == id)
+            let inst = instances
+                .iter_mut()
+                .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
             check_selection(inst, &body)?;
             anyhow::ensure!(
@@ -329,38 +363,43 @@ fn set_resume_target_in(
                 crate::session::LifecycleReservationError::Superseded
             );
             inst.source_profile = storage.profile().to_string();
-            if inst.is_structured() && pending_recovery.is_none() {
-                anyhow::ensure!(body.store.is_some() && matches!((&new_intent, inst.acp_session_id.as_deref()), (crate::session::ResumeIntent::Use(sid), Some(acp_sid)) if sid == acp_sid),
-                    "ACP manages its own conversation; a native handoff assertion requires its current ID and an explicit --store");
+            if let Some(inputs) = &binding_snapshot {
+                anyhow::ensure!(
+                    serde_json::to_value(&*inst)? == *inputs,
+                    crate::session::LifecycleReservationError::Superseded
+                );
             }
-            let binding = match &new_intent {
-                crate::session::ResumeIntent::Use(sid) => Some(inst.asserted_resume_binding(sid, body.store.as_deref())?),
-                _ => None,
-            };
-            anyhow::ensure!(pending_recovery.is_some() || !inst.is_structured() || binding.as_ref().and_then(|binding| binding.execution.as_ref()).is_some_and(|execution| execution.agent == "claude"),
-                "ACP terminal handoff is supported only for an explicitly bound Claude conversation");
-            inst.resume_binding = binding;
+            inst.resume_binding = binding.clone();
             inst.resume_intent = new_intent.clone();
             inst.resume_probe_failed_sid = None;
             if let Some((intent_id, stage)) = pending_recovery {
                 let context = match &new_intent {
                     crate::session::ResumeIntent::Use(_) => {
-                        let native_store = inst.resume_binding.as_ref().and_then(|binding| binding.execution.clone())
+                        let native_store = inst
+                            .resume_binding
+                            .as_ref()
+                            .and_then(|binding| binding.execution.clone())
                             .context("pending handoff recovery requires a proven native store")?;
                         crate::session::TerminalHandoffContext::Keep { native_store }
                     }
-                    crate::session::ResumeIntent::Cleared => crate::session::TerminalHandoffContext::Discard,
+                    crate::session::ResumeIntent::Cleared => {
+                        crate::session::TerminalHandoffContext::Discard
+                    }
                     _ => unreachable!(),
                 };
-                let generation = inst.lifecycle_generation.checked_add(1)
+                let generation = inst
+                    .lifecycle_generation
+                    .checked_add(1)
                     .ok_or(crate::session::LifecycleReservationError::GenerationOverflow)?;
                 let target = inst.conversation_state();
                 let source_acp_session_id = inst.acp_session_id.clone();
                 inst.lifecycle_generation = generation;
                 inst.lifecycle_reservation = None;
                 let pending = inst.terminal_handoff.as_mut().expect("validated handoff");
-                anyhow::ensure!(pending.id == intent_id,
-                    crate::session::LifecycleReservationError::Superseded);
+                anyhow::ensure!(
+                    pending.id == intent_id,
+                    crate::session::LifecycleReservationError::Superseded
+                );
                 pending.generation = generation;
                 pending.target_generation = generation;
                 pending.context = context;
