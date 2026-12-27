@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { FileDiff, Virtualizer } from "@pierre/diffs/react";
 import { processFile } from "@pierre/diffs";
 import type { DiffLineAnnotation, FileContents, FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
@@ -23,7 +23,7 @@ import { changedLines } from "./find/changedLines";
 import type { FindMatch } from "./find/findMatches";
 import { targetScrollFraction } from "./scrollFraction";
 import { useDiffScrollHold } from "./useDiffScrollHold";
-import { Centered, TooLarge } from "./viewerChrome";
+import { BackButton, Centered, TooLarge } from "./viewerChrome";
 
 interface Props {
   sessionId: string;
@@ -56,6 +56,20 @@ const lineRange = (line: number, side: "deletions" | "additions"): SelectedLineR
   side,
   endSide: side,
 });
+
+/** The header needs the file's contents. Without them, only the way back shows in its place. */
+function WithoutHeader({ onClose, ...note }: Pick<Props, "onClose"> & ComponentProps<typeof Centered>) {
+  return (
+    <>
+      {onClose && (
+        <div className="px-3 py-2 border-b border-surface-700/50 bg-surface-900 shrink-0">
+          <BackButton label="Terminal" onClick={onClose} />
+        </div>
+      )}
+      <Centered {...note} />
+    </>
+  );
+}
 
 export function DiffFileViewer({
   sessionId,
@@ -267,16 +281,16 @@ export function DiffFileViewer({
 
   if (loading && !contents) {
     return (
-      <Centered className="bg-surface-900 text-text-secondary">
+      <WithoutHeader onClose={onClose} className="bg-surface-900 text-text-secondary">
         <span ref={loadingStatusRef} role="status" tabIndex={-1} className="outline-none">
           Loading diff...
         </span>
-      </Centered>
+      </WithoutHeader>
     );
   }
   if (error) {
     return (
-      <Centered className="bg-surface-900 text-status-error">
+      <WithoutHeader onClose={onClose} className="bg-surface-900 text-status-error">
         <div role="alert" className="flex flex-col items-center gap-3">
           <span>{error}</span>
           <button
@@ -291,7 +305,7 @@ export function DiffFileViewer({
             Retry
           </button>
         </div>
-      </Centered>
+      </WithoutHeader>
     );
   }
   if (!contents) {
