@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::acp::adapter_lock::{self, AdapterLockError};
@@ -121,6 +122,8 @@ pub enum AdapterError {
     NpmFailed(String),
     #[error("npm ci did not finish within {}s", .0.as_secs())]
     NpmTimedOut(std::time::Duration),
+    #[error("connector installation was cancelled")]
+    Cancelled,
     #[error("connector `{0}` is missing after its install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
@@ -554,6 +557,16 @@ pub fn install(
     binary: &str,
     timeout: Option<std::time::Duration>,
 ) -> Result<(), AdapterError> {
+    install_with_cancel(app_dir, node, binary, timeout, &CancellationToken::new())
+}
+
+fn install_with_cancel(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    binary: &str,
+    timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+) -> Result<(), AdapterError> {
     let adapter = lookup(binary).ok_or_else(|| AdapterError::UnknownAdapter(binary.to_string()))?;
     if installation_is_current(app_dir, binary) {
         info!(target: "acp.adapters", adapter = binary, "already current; nothing to install");
@@ -588,6 +601,7 @@ pub fn install(
         &build,
         node,
         timeout,
+        cancel,
         || installation_is_current(app_dir, binary),
         |staged| {
             if let Some(entry) = adapter.entry {
@@ -625,6 +639,26 @@ pub fn install_plugin(
     timeout: Option<std::time::Duration>,
     approved_now: impl Fn() -> Option<String>,
 ) -> Result<(), AdapterError> {
+    install_plugin_with_cancel(
+        app_dir,
+        node,
+        adapter,
+        expected_digest,
+        timeout,
+        approved_now,
+        &CancellationToken::new(),
+    )
+}
+
+fn install_plugin_with_cancel(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    adapter: &PluginAdapter,
+    expected_digest: &str,
+    timeout: Option<std::time::Duration>,
+    approved_now: impl Fn() -> Option<String>,
+    cancel: &CancellationToken,
+) -> Result<(), AdapterError> {
     sweep_orphaned_plugin_adapters(app_dir);
     let inputs = adapter_lock::read_inputs(&adapter.plugin_dir, &adapter.package_dir)?;
     adapter_lock::validate(
@@ -661,6 +695,7 @@ pub fn install_plugin(
         &build,
         node,
         timeout,
+        cancel,
         || adapter.package_bin(&final_dir).is_ok(),
         |staged| {
             adapter.package_bin(staged)?;
@@ -752,15 +787,22 @@ fn build_version(
     build: &VersionBuild<'_>,
     node: &ResolvedNode,
     timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
     installed: impl Fn() -> bool,
     verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
 ) -> Result<bool, AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
+    if cancel.is_cancelled() {
+        return Err(AdapterError::Cancelled);
+    }
     let (binary, parent) = (build.binary, &build.parent);
     let final_dir = parent.join(&build.digest[..build.digest.len().min(16)]);
     // `aoe acp doctor --fix` and the Daemon can install at once.
     let _install_lock = lock_install(parent)?;
+    if cancel.is_cancelled() {
+        return Err(AdapterError::Cancelled);
+    }
     let current = std::fs::read_to_string(final_dir.join(DIGEST_FILE))
         .is_ok_and(|marker| marker.trim() == build.digest);
     if current && installed() {
@@ -796,16 +838,18 @@ fn build_version(
     prepend_dir_to_path(&mut cmd, node.path.parent());
     let status = match timeout {
         // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
-        Some(limit) => crate::process::run_until_cancelled_process_group(
-            &mut cmd,
-            limit,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .map(|output| {
-            let output = output.ok_or(AdapterError::NpmTimedOut(limit))?;
-            log_npm_output(binary, &output);
-            Ok(output.status)
-        }),
+        Some(limit) => crate::process::run_until_cancelled_process_group(&mut cmd, limit, cancel)
+            .map(|output| {
+                let output = output.ok_or_else(|| {
+                    if cancel.is_cancelled() {
+                        AdapterError::Cancelled
+                    } else {
+                        AdapterError::NpmTimedOut(limit)
+                    }
+                })?;
+                log_npm_output(binary, &output);
+                Ok(output.status)
+            }),
         None => cmd.status().map(Ok),
     }
     .map_err(AdapterError::from)
@@ -881,14 +925,24 @@ pub async fn ensure(
         Err(e) => return Err(e.into()),
     };
     let (dir, adapter) = (app_dir.to_path_buf(), adapter.clone());
+    // Each bounded install owns its cancellation signal. Dropping a queued waiter
+    // cannot affect another install, and dropping the owner also stops its npm.
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = timeout.map(|_| cancel.clone().drop_guard());
     tokio::task::spawn_blocking(move || match &adapter {
-        AdapterRef::Core(binary) => install(&dir, &node, binary, timeout),
+        AdapterRef::Core(binary) => install_with_cancel(&dir, &node, binary, timeout, &cancel),
         // Checked above; an empty digest matches no inputs.
         AdapterRef::Plugin(plugin) => {
             let granted = plugin.granted_digest.as_deref().unwrap_or_default();
-            install_plugin(&dir, &node, plugin, granted, timeout, || {
-                approved_digest(&plugin.plugin_id, &plugin.agent_id)
-            })
+            install_plugin_with_cancel(
+                &dir,
+                &node,
+                plugin,
+                granted,
+                timeout,
+                || approved_digest(&plugin.plugin_id, &plugin.agent_id),
+                &cancel,
+            )
         }
     })
     .await
@@ -1801,7 +1855,7 @@ chmod +x node_modules/.bin/codex-acp
             });
             (task, entered)
         };
-        let (owner, entered) = launch();
+        let (mut owner, entered) = launch();
         entered.await.unwrap();
         let child = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1822,6 +1876,15 @@ chmod +x node_modules/.bin/codex-acp
         entered.await.unwrap();
         unwanted.abort();
         assert!(matches!(unwanted.await, Err(error) if error.is_cancelled()));
+        // The process runner polls its cancellation on a blocking thread. Retain
+        // an observation window well beyond its 25 ms poll interval before aborting
+        // the owner, so a shared cancellation signal cannot hide behind that abort.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut owner)
+                .await
+                .is_err(),
+            "cancelling a waiter must not complete the owning install"
+        );
         assert!(
             child_running(child),
             "cancelling a waiter must not stop another install"

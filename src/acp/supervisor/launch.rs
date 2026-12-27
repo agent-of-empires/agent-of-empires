@@ -1674,8 +1674,8 @@ pub(super) async fn set_up_adapter(
         key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
     };
     publish(&notice("info", format!("Installing {connector}…")));
-    // Dropping the install on Stop is safe: the blocking npm run finishes on its own
-    // timeout, and the install lock serializes whatever starts next.
+    // Dropping the bounded install on Stop signals its npm process group. The
+    // install lock serializes the next installation until this one has cleaned up.
     let setup = match await_resume(cancellation, installer(adapter)).await {
         Ok(Ok(())) => {
             publish(&notice("info", format!("Installed {connector}.")));
