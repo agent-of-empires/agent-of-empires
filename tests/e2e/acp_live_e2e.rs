@@ -304,6 +304,35 @@ fn acp_explicit_retry_after_daemon_exit_reuses_only_the_unissued_attempt() {
             "{}",
             response.text().await.unwrap()
         );
+        // Restart admits the worker; only its committed Native projection admits input.
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
+            ))
+            .await
+            .expect("connect to the replacement worker's projection");
+            loop {
+                let message = ws.next().await.expect("ACP stream closed").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state"
+                        && frame["state"]["connection_ready"] == true
+                        && frame["state"]
+                            .get("connection_unavailable")
+                            .is_some_and(serde_json::Value::is_null)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "replacement did not publish Native readiness: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
         let sent = client
             .post(format!("{base}/prompt"))
             .json(&serde_json::json!({"text": "after explicit retry"}))
