@@ -205,6 +205,14 @@ fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
 }
 
 #[test]
+fn unconfirmed_outcome_does_not_claim_a_commit() {
+    let code = ApiErrorCode::OutcomeUnconfirmed;
+    let message = daemon_status_message(code.status(), Some(code), "");
+    assert!(message.contains("unconfirmed"));
+    assert!(!message.contains("committed"));
+}
+
+#[test]
 fn committed_outcome_accepts_missing_revision_but_rejects_stale_epoch() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));

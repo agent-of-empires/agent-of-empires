@@ -215,7 +215,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::RenameNotApplied) =>
             "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
-            "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
+            "The outcome is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
