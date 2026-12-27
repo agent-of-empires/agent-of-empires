@@ -10,10 +10,11 @@ use serde_json::{json, Map, Value};
 use tracing::{info, warn};
 
 use crate::session::mcp::mcp_model::native_config_path;
+use crate::session::mcp::project_mcp::ProjectMcpServer;
 use crate::session::LockedDataFile;
 
 /// Agent or store to server name to definition.
-type ByName = BTreeMap<String, BTreeMap<String, Value>>;
+type ByName = BTreeMap<String, BTreeMap<String, ProjectMcpServer>>;
 /// Agent to native config file to server name to definition.
 type ByStore = BTreeMap<String, ByName>;
 
@@ -45,7 +46,7 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
         return Ok(());
     };
     let stores = state.remove("store_snapshots").unwrap_or_else(|| json!({}));
-    // All or nothing: one unexpected level leaves the whole file as it is.
+    // All or nothing: one unexpected level or definition leaves the whole file as it is.
     let parsed = serde_json::from_value::<ByName>(old)
         .and_then(|old| Ok((old, serde_json::from_value::<ByStore>(stores)?)));
     let (old, mut stores) = match parsed {
@@ -77,16 +78,26 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A definition as the drift store writes it.
+    fn stdio(name: &str) -> Value {
+        json!({"name": name, "transport": {"Stdio": {"command": "c", "args": [], "env": {}}}})
+    }
+
     #[test]
     fn an_unexpected_nested_shape_is_left_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp_state.json");
-        let state = r#"{"native_snapshots":{"claude":{"fs":{}}},"store_snapshots":{"claude":1}}"#;
-        std::fs::write(&path, state).unwrap();
+        for state in [
+            json!({"native_snapshots": {"claude": {"fs": stdio("fs")}}, "store_snapshots": {"claude": 1}}),
+            json!({"native_snapshots": {"claude": {"fs": {}}}}),
+        ] {
+            let state = state.to_string();
+            std::fs::write(&path, &state).unwrap();
 
-        run_in(dir.path(), Path::new("/aoe-v089-test/u")).unwrap();
+            run_in(dir.path(), Path::new("/aoe-v089-test/u")).unwrap();
 
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
+        }
     }
 
     #[test]
@@ -95,11 +106,11 @@ mod tests {
         // Must not exist: the store key resolves symlinks, and macOS links /home.
         let home = Path::new("/aoe-v089-test/u");
         let path = dir.path().join("mcp_state.json");
-        std::fs::write(
-            &path,
-            r#"{"native_snapshots":{"claude":{"fs":{"command":"c"}},"codex":{"db":{"command":"d"}}}}"#,
-        )
-        .unwrap();
+        let old = json!({"native_snapshots": {
+            "claude": {"fs": stdio("fs")},
+            "codex": {"db": stdio("db")},
+        }});
+        std::fs::write(&path, old.to_string()).unwrap();
 
         run_in(dir.path(), home).unwrap();
         let first = std::fs::read_to_string(&path).unwrap();
@@ -109,8 +120,8 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first).unwrap(),
             json!({"store_snapshots": {
-                "claude": {"/aoe-v089-test/u/.claude.json": {"fs": {"command": "c"}}},
-                "codex": {"/aoe-v089-test/u/.codex/config.toml": {"db": {"command": "d"}}},
+                "claude": {"/aoe-v089-test/u/.claude.json": {"fs": stdio("fs")}},
+                "codex": {"/aoe-v089-test/u/.codex/config.toml": {"db": stdio("db")}},
             }})
         );
     }
