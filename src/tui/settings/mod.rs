@@ -938,11 +938,7 @@ impl SettingsView {
         self.recompute_dirty();
         self.success_message = None;
         self.success_message_expires_at = None;
-        // Unused Sessions, sent in the same save, may have failed too, and one row shows both.
-        self.error_message = Some(match self.error_message {
-            Some(_) => "Saving Unused Sessions and telemetry failed. Try again.".to_string(),
-            None => message,
-        });
+        self.error_message = Some(message);
     }
 
     /// Adopt the live configs as the new baseline and mark the view clean.
