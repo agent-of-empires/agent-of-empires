@@ -12,7 +12,7 @@ import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
-import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
+import { consumeComposerPrefill, requestComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import {
   clearScheduleAttempt,
   clearSentDraft,
@@ -872,7 +872,7 @@ export function Composer(props: Props) {
         sessionId={sessionId}
         currentAgent={props.currentAgent}
         onClose={() => clearPendingSwitchAgent()}
-        onPrefill={loadEdit}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text)}
         trigger="manual"
       />
       {phoneLayout && addSheetOpen && (

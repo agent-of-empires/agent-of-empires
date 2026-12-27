@@ -10,6 +10,7 @@ import {
 
 import { clearScheduleAttempt, getScheduleAttempt, saveScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
+import { clearPendingSwitchAgent, requestSwitchAgent } from "../../lib/switchAgentTrigger";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
@@ -922,6 +923,53 @@ describe("draft persistence", () => {
     unmount();
     expect((await mountSession(sessionId)).textarea().value).toBe("original draft");
   });
+});
+
+it("keeps the switch-agent recap when the composer remounts before the primer replies", async () => {
+  const primer = Promise.withResolvers<Response>();
+  const primerStarted = Promise.withResolvers<void>();
+  onTestFinished(clearPendingSwitchAgent);
+  const originalFetch = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/acp/agents")
+        return Response.json([
+          { name: "claude", description: "Claude", command: "claude-agent-acp" },
+          { name: "codex", description: "Codex", command: "codex-acp" },
+        ]);
+      if (url.endsWith("/acp/switch-agent"))
+        return Response.json({
+          session_id: "sess",
+          agent: "codex",
+          before_seq: 41,
+          switch_seq: 42,
+          status: "switched",
+        });
+      if (url.endsWith("/acp/context-primer?before_seq=41")) {
+        primerStarted.resolve();
+        return primer.promise;
+      }
+      return originalFetch(url, init);
+    }),
+  );
+  const enqueuePrompt = vi.fn();
+  const original = mount({ enqueuePrompt });
+  act(() => requestSwitchAgent("sess"));
+  fireEvent.click(await screen.findByRole("button", { name: "Switch to codex" }));
+  await primerStarted.promise;
+  original.unmount();
+  const replacement = mount({ currentAgent: "codex", enqueuePrompt });
+  fireEvent.change(replacement.textarea(), { target: { value: "My draft" } });
+  await act(async () =>
+    primer.resolve(Response.json({ primer: "Prior conversation", unprocessed_prompt: "Finish the task" })),
+  );
+  await waitFor(() => expect(replacement.textarea().value).toContain("Prior conversation"));
+  expect(replacement.textarea().value).toContain("Finish the task");
+  expect(replacement.textarea().value).toContain("My draft");
+  expect(enqueuePrompt).not.toHaveBeenCalled();
+  replacement.unmount();
+  expect(localStorage.getItem("acp:draft:sess")).toContain("Prior conversation");
 });
 
 describe("file-edit notification", () => {
