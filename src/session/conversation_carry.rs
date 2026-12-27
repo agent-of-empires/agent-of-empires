@@ -637,7 +637,9 @@ impl ConversationCarry {
             let reserved = instance
                 .agent_session_binding
                 .as_mut()
-                .filter(|binding| binding.provenance == ConversationProvenance::Preallocated)
+                .filter(|binding| {
+                    !unwritten_fork && binding.provenance == ConversationProvenance::Preallocated
+                })
                 .and_then(|binding| binding.execution.as_mut())
                 .filter(|execution| execution.agent == "claude" && execution.filesystem == "host");
             if let (Some(execution), Some(store)) = (reserved, destination.stores.first()) {
