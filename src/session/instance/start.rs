@@ -2913,8 +2913,6 @@ mod tests {
             file.set_len(3 << 30).unwrap();
         }
         match state {
-            // A required carry opens the configured source, as it always has.
-            "required" => std::fs::create_dir_all(directory.path().join(".claude")).unwrap(),
             "unreadable" => {
                 std::fs::write(recorded.as_ref().unwrap().join("projects"), "").unwrap();
             }
@@ -2958,11 +2956,12 @@ mod tests {
         }
         row.source_profile = profile;
         row.swap_account_from("other", false);
-        let moved = carry.map(|mut carry| {
+        let mut refused = false;
+        let moved = carry.and_then(|mut carry| {
             if state.contains("required") {
                 carry.require();
             }
-            carry.run_for(&mut row).unwrap()
+            carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
         let launch = row
             .prepare_launch_command(row.conversation_state())
@@ -2973,6 +2972,9 @@ mod tests {
         let mut store = store.file_name().unwrap().to_str().unwrap().to_owned();
         if landed {
             store += " holding the configured copy";
+        }
+        if refused {
+            store += " refused";
         }
         (moved, launch.is_existing, store)
     }
@@ -3066,6 +3068,8 @@ mod tests {
             (away, other, "stale oversize", Some(true), false, "other-account"),
             (away, other, "stale required oversize", Some(true), false, "other-account"),
             (other, other, "stale newer", Some(false), true, "other-account"),
+            // One store holds the id, so a required copy that fails still refuses.
+            (Some(".claude"), other, "required oversize", None, false, "other-account refused"),
             (away, None, "written", Some(true), true, ".claude"),
             (None, None, "written", Some(false), true, ".claude"),
             (None, None, "new profile", Some(true), true, "incoming-account"),
