@@ -419,6 +419,11 @@ fn cli_tailnet_promotion_and_rollback_refuse_a_foreign_route() {
             assert!(!state.exists(), "core-only started a tailnet route");
             "{}".to_owned()
         };
+        let rollback_files = ["serve.rollback.launch", "serve.rollback.passphrase"]
+            .map(|name| app_dir_in(h.home_path()).join(name));
+        if !rollback {
+            assert!(rollback_files.iter().all(|file| !file.exists()));
+        }
         let foreign = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9"}}}}}"#;
         std::fs::write(&state, foreign).unwrap();
 
@@ -429,6 +434,12 @@ fn cli_tailnet_promotion_and_rollback_refuse_a_foreign_route() {
         assert_eq!(std::fs::read_to_string(&state).unwrap(), foreign);
         for (file, content) in &retained {
             assert_eq!(&std::fs::read_to_string(file).unwrap(), content);
+        }
+        if !rollback {
+            assert!(
+                rollback_files.iter().all(|file| !file.exists()),
+                "refused promotion must not retain a rollback pair"
+            );
         }
         h.run_cli_ok(&["--no-autostart", "profile", "list"]);
 
