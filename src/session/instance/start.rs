@@ -2702,6 +2702,89 @@ mod tests {
         assert!(live.stores[0].ends_with("other-account"));
     }
 
+    /// Launch `row` for real, with `CLAUDE_CONFIG_DIR` naming `store` if given.
+    fn launch_in(row: &mut Instance, store: Option<&std::path::Path>) {
+        let _store = store.map(|store| {
+            crate::session::test_support::EnvGuard::set(&[(
+                "CLAUDE_CONFIG_DIR",
+                store.to_path_buf(),
+            )])
+        });
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        row.apply_prepared_launch_state(&mut prepared, None);
+    }
+
+    /// Swap a reserved session, launched in `recorded`, to a tool configured with `account`.
+    /// Returns what the carry did, then the next launch's resume flag and store.
+    fn swap_reserved(
+        recorded: Option<&str>,
+        account: Option<&str>,
+        state: &str,
+    ) -> (String, bool, String) {
+        use crate::session::conversation_carry::{classify, ToolSwap};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let mut config = "[session.agent_detect_as]\nother = \"claude\"\n".to_owned();
+        if let Some(account) = account {
+            config += &format!("[session.agent_config_dir]\nother = \"~/{account}\"\n");
+        }
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(app.join("config.toml"), config).unwrap();
+        row.command = "claude".into();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
+        let recorded = recorded.map(|name| directory.path().join(name));
+        if let Some(store) = &recorded {
+            std::fs::create_dir(store).unwrap();
+        }
+        launch_in(&mut row, recorded.as_deref());
+        let sid = row.agent_session_id.clone().unwrap();
+        if state != "unwritten" && state != "unreadable" {
+            super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+        }
+        match state {
+            "unreadable" => {
+                std::fs::write(recorded.unwrap().join("projects"), "").unwrap();
+            }
+            "stale default" => {
+                let stale = directory.path().join(".claude/projects/stale");
+                std::fs::create_dir_all(&stale).unwrap();
+                std::fs::write(stale.join(format!("{sid}.jsonl")), "stale").unwrap();
+            }
+            "renamed" => {
+                let renamed = directory.path().join("renamed");
+                std::fs::rename(&row.project_path, &renamed).unwrap();
+                row.project_path = renamed.to_str().unwrap().into();
+            }
+            _ => {}
+        }
+
+        let mut carried = "parked".to_owned();
+        if let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other") {
+            row.swap_account_from("other", false);
+            carried = match carry.map(|carry| carry.run_for(&mut row)) {
+                None => "none".into(),
+                Some(Ok(_)) => "carried".into(),
+                Some(Err(error)) => error.to_string(),
+            };
+        }
+        let launch = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        let store = launch.execution.unwrap().binding.stores.remove(0);
+        if let Ok(projects) = std::fs::read_dir(store.join("projects")) {
+            for project in projects {
+                let file = project.unwrap().path().join(format!("{sid}.jsonl"));
+                let body = std::fs::read_to_string(file).unwrap_or_else(|_| "{}\n".into());
+                assert!(body == "{}\n" || account.is_none(), "{state}: {body}");
+            }
+        }
+        let store = store.file_name().unwrap().to_str().unwrap().to_owned();
+        (carried, launch.is_existing, store)
+    }
+
     #[test]
     #[serial_test::serial]
     fn a_reserved_conversation_resumes_in_the_store_that_holds_it() {
@@ -2713,17 +2796,9 @@ mod tests {
             std::fs::create_dir(&store).unwrap();
             store.canonicalize().unwrap()
         });
-        let configure = |store: &std::path::PathBuf| {
-            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", store.clone())])
-        };
-        {
-            let _store = configure(&old);
-            let mut prepared = row
-                .prepare_launch_command(row.conversation_state())
-                .unwrap();
-            row.apply_prepared_launch_state(&mut prepared, None);
-        }
-        let _store = configure(&new);
+        launch_in(&mut row, Some(&old));
+        let _store =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", new.clone())]);
         let projects = old.join("projects");
         let claude = crate::agents::get_agent("claude").unwrap();
         let (mut seen, mut expected) = (Vec::new(), Vec::new());
@@ -2772,62 +2847,24 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_swapped_reserved_conversation_launches_on_the_new_account() {
-        use crate::session::conversation_carry::{classify, ToolSwap};
-        use crate::session::instance::test_helpers::write_reserved_claude_transcript;
+        let other = Some("other-account");
+        let away = Some("elsewhere");
+        #[rustfmt::skip]
         let cases = [
-            ("configured store", None, Some("other-account")),
-            (
-                "recorded elsewhere",
-                Some("elsewhere"),
-                Some("other-account"),
-            ),
-            ("same configured roots", Some("elsewhere"), None),
+            // recorded store, account dir, row state => carry, resumes, store
+            (None, other, "written", "carried", true, "other-account"),
+            (away, other, "stale default", "carried", true, "other-account"),
+            (away, None, "written", "carried", true, ".claude"),
+            (None, None, "written", "none", true, ".claude"),
+            (None, other, "renamed", "carried", true, "other-account"),
+            (away, other, "unwritten", "carried", false, "other-account"),
+            (away, other, "unreadable", "carried", true, "elsewhere"),
         ];
-        let seen = cases.map(|(case, recorded, account)| {
-            let directory = tempfile::tempdir().unwrap();
-            let (mut row, _env) = claude_row_in(directory.path());
-            let mut config = "[session.agent_detect_as]\nother = \"claude\"\n".to_owned();
-            if let Some(account) = account {
-                config += &format!("[session.agent_config_dir]\nother = \"~/{account}\"\n");
-            }
-            std::fs::write(
-                crate::session::get_app_dir().unwrap().join("config.toml"),
-                config,
-            )
-            .unwrap();
-            row.command = "claude".into();
-            let _registry =
-                crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
-            crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
-            {
-                let _store = recorded.map(|name| {
-                    let store = directory.path().join(name);
-                    std::fs::create_dir(&store).unwrap();
-                    crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", store)])
-                });
-                let mut prepared = row
-                    .prepare_launch_command(row.conversation_state())
-                    .unwrap();
-                row.apply_prepared_launch_state(&mut prepared, None);
-            }
-            write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap());
-
-            if let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other")
-            {
-                row.swap_account_from("other", false);
-                if let Some(carry) = carry {
-                    carry.run_for(&mut row).unwrap();
-                }
-            }
-            let launch = row
-                .prepare_launch_command(row.conversation_state())
-                .unwrap();
-            let store = launch.execution.unwrap().binding.stores.remove(0);
-            let store = store.file_name().unwrap().to_str().unwrap().to_owned();
-            (case, launch.is_existing, store)
+        let seen = cases
+            .map(|(recorded, account, state, ..)| (state, swap_reserved(recorded, account, state)));
+        let expected = cases.map(|(_, _, state, carry, resumes, store)| {
+            (state, (carry.to_owned(), resumes, store.to_owned()))
         });
-        let expected =
-            cases.map(|(case, _, account)| (case, true, account.unwrap_or(".claude").to_owned()));
         assert_eq!(seen, expected);
     }
 
