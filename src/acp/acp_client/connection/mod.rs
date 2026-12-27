@@ -188,8 +188,8 @@ impl PromptTestSession {
         }
     }
 
-    pub(super) fn shared(&self) -> &Arc<Shared> {
-        &self.session.as_ref().unwrap().shared
+    pub(super) fn drop_kept_captures(&self) {
+        self.session.as_ref().unwrap().shared.drop_kept_captures();
     }
 
     pub(super) fn commands(&self) -> mpsc::Sender<ClientCmd> {
