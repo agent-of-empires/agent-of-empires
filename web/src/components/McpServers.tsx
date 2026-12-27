@@ -127,7 +127,7 @@ function ServerRow({
 
 function shadowSentence(name: string, layer: string): string {
   if (layer === "global") {
-    return `A global server named "${name}" also exists. Sessions keep using it, even if you choose the native version.`;
+    return `A global server named "${name}" also exists. Sessions keep using it, even if you choose the native version. Keeping AoE's version does not replace a different global server.`;
   }
   if (layer === "project-local") {
     return `The project's .mcp.json also has a server named "${name}". Sessions in that project keep using it, even if you choose the native version.`;

@@ -93,7 +93,9 @@ describe("McpServers conflict resolution", () => {
     fetchMcpServers.mockResolvedValue(response({ conflicts: [{ ...CONFLICT, shadowedBy: "global" }] }));
     render(<McpServers />);
     fireEvent.click(await screen.findByLabelText("resolve fs"));
-    expect(await screen.findByText(/A global server named "fs" also exists/)).toBeTruthy();
+    expect(
+      await screen.findByText(/A global server named "fs" also exists.*does not replace a different global server/),
+    ).toBeTruthy();
   });
 
   it("sends the agent and store the dialog opened with after the list refreshes", async () => {
