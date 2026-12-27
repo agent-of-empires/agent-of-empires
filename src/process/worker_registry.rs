@@ -193,15 +193,8 @@ impl ControlAdmissionRefusal {
 
 impl std::fmt::Display for ControlAdmissionRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self.reason {
-            ControlRefusalReason::ProtocolUnknown => "retained runtime control protocol is unknown",
-            ControlRefusalReason::ProtocolIncompatible => {
-                "retained runtime control protocol is incompatible"
-            }
-            ControlRefusalReason::OwnershipUnconfirmed => {
-                "retained runtime control ownership could not be confirmed"
-            }
-        })
+        formatter
+            .write_str("We could not reconnect to the agent. Restart the session to try again.")
     }
 }
 

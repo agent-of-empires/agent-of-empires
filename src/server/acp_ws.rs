@@ -1249,6 +1249,7 @@ fn reduced_state_payload(
     state["prompt_wake_eligible"] = serde_json::json!(native.prompt_wake_eligible);
     state["host_prompt_intent"] = serde_json::json!(native.host_prompt_intent);
     state["establishment_revision"] = serde_json::json!(establishment_revision);
+    state["prepared_retry"] = serde_json::json!(native.prepared_retry);
     state["rate_limit_park"] = serde_json::json!(rate_limit_park);
     let channel_loss = native
         .unavailable

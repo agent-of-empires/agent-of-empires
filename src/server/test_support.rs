@@ -989,6 +989,23 @@ pub(crate) async fn managed_control_session(
 }
 
 #[cfg(test)]
+pub(crate) async fn managed_control_session_without_autonomous(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        "claude",
+        "claude",
+        None,
+        (false, false),
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn managed_control_session_as(
     scope: &mut crate::server::managed::ManagedScope,
     label: &str,
@@ -996,6 +1013,28 @@ pub(crate) async fn managed_control_session_as(
     tool: &str,
     options: Option<serde_json::Value>,
     steering: bool,
+    native_store: Option<std::path::PathBuf>,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        agent_key,
+        tool,
+        options,
+        (steering, true),
+        native_store,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn managed_control_session_with_features(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+    agent_key: &str,
+    tool: &str,
+    options: Option<serde_json::Value>,
+    (steering, autonomous): (bool, bool),
     native_store: Option<std::path::PathBuf>,
 ) -> ManagedControlSession {
     let project = scope.tempdir();
@@ -1032,17 +1071,20 @@ pub(crate) async fn managed_control_session_as(
         agent_key,
         tool,
         move |request| match request["method"].as_str().unwrap() {
-            "initialize" => Some(serde_json::json!({
-                "jsonrpc":"2.0", "id":request["id"],
-                "result":{
-                    "protocolVersion":1,
-                    "agentCapabilities":{"loadSession":true},
-                    "_meta":{
-                        "ompAutonomousTurns":{"version":1},
-                        "steering":{"supported":steering}
-                    }
+            "initialize" => {
+                let mut meta = serde_json::json!({"steering":{"supported":steering}});
+                if autonomous {
+                    meta["ompAutonomousTurns"] = serde_json::json!({"version":1});
                 }
-            })),
+                Some(serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{
+                        "protocolVersion":1,
+                        "agentCapabilities":{"loadSession":true},
+                        "_meta":meta
+                    }
+                }))
+            }
             "session/new" | "session/load" => {
                 let sid = if request["method"] == "session/new" {
                     serde_json::Value::String(response_sid.clone())

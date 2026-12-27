@@ -2269,14 +2269,16 @@ impl NativeEstablishmentReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EstablishmentRefusal {
     #[error(
-        "We could not confirm which conversation can receive messages. Choose a recovery option before sending again."
+        "We could not confirm which conversation can receive messages. Open this session in the web dashboard and choose Start fresh to continue in a new conversation."
     )]
     Unresolved,
-    #[error("No retained conversation or fresh-start consent was selected")]
+    #[error("This session has no saved conversation to continue.")]
     NoSelection,
-    #[error("Conversation establishment choice changed")]
+    #[error("The conversation changed while this was running. Check the conversation before trying again.")]
     Superseded,
-    #[error("Conversation establishment or its replay is not durably confirmed")]
+    #[error(
+        "We could not confirm the conversation is ready. Check the session before trying again."
+    )]
     Unconfirmed,
 }
 

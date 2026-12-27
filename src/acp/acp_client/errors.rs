@@ -55,7 +55,7 @@ pub enum AcpError {
     Transport(String),
     #[error("runner attach handshake timed out")]
     AttachTimedOut,
-    #[error("worker registry admission busy")]
+    #[error("The session is busy. Try again in a moment.")]
     RegistryBusy,
     #[error("protocol violation: {0}")]
     Protocol(String),
@@ -63,11 +63,11 @@ pub enum AcpError {
     AgentExited,
     #[error("client task is not running")]
     NotRunning,
-    #[error("ACP connection is unavailable ({:?}, {:?}, {:?})", .0.source, .0.cause, .0.phase)]
+    #[error("The agent is not ready. Try again when it is ready.")]
     ConnectionUnavailable(crate::acp::state::AcpConnectionUnavailability),
     #[error(transparent)]
     Establishment(#[from] crate::acp::establishment::EstablishmentRefusal),
-    #[error("{0}; the existing owner has been preserved")]
+    #[error("{0}")]
     RetainedRuntimeUnavailable(Box<crate::process::worker_registry::ControlAdmissionRefusal>),
     #[error("no pending approval with that nonce")]
     UnknownNonce,

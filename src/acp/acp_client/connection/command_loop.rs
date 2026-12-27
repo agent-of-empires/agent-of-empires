@@ -1039,8 +1039,17 @@ impl Session {
             );
             (capture, text)
         };
-        let captured =
-            capture.or_else(|| text.filter(|_| !shared.aoe.handles(Primitive::RateLimit)));
+        let text = text.filter(|_| !shared.aoe.handles(Primitive::RateLimit));
+        let captured = if native && shared.profile.native_config_agent == Some("claude") {
+            if capture.is_none() && cost_seen && text.is_some() {
+                // A text notice has no Native outcome authority. Leave the cost
+                // marker open for the host's sequence-fenced quota repair.
+                return false;
+            }
+            capture
+        } else {
+            capture.or(text)
+        };
         if let Some(info) = captured {
             if !shared.terminal_claim.claim_failed() {
                 return false;

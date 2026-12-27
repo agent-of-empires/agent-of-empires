@@ -513,12 +513,12 @@ describe("current native snapshot authority", () => {
 
   it("keeps a prompt sign-in refusal when the first ready snapshot arrives", () => {
     const refused = ev(emptyAcpState(), 1, {
-      AgentStartupError: { message: "Authentication required", cause: { kind: "agent_sign_in_required" } },
+      AgentStartupError: { message: "Agent refused the prompt", cause: { kind: "auth_required" } },
     });
     const ready = snapshot(refused, 1);
     expect(nativeInputAvailable(ready)).toBe(true);
-    expect(ready.startupError).toBe("Authentication required");
-    expect(ready.startupCause?.kind).toBe("agent_sign_in_required");
+    expect(ready.startupError).toBe("Agent refused the prompt");
+    expect(ready.startupCause?.kind).toBe("auth_required");
 
     const next = ev(ready, 2, { UserPromptSent: { text: "try again", prompt_id: "retry" } });
     expect(next.startupError).toBeNull();

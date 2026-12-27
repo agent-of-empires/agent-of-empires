@@ -393,7 +393,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                     return target.unavailable(refusal, None);
                 }
             } else {
-                tracing::warn!(target: "acp.supervisor", session = %id, %refusal,
+                tracing::warn!(target: "acp.supervisor", session = %id, ?refusal,
                     "resume: retained runtime admission refused");
                 return target.unavailable(refusal, None);
             }

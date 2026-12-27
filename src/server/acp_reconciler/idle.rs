@@ -109,18 +109,25 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         let Some(_submission) = state.session_service.try_prompt_submission(&id).await else {
             continue;
         };
-        // The journal sequence fences the probe against any newer Native run.
+        // The journal sequence fences both the run-owned probe and the legacy fallback.
         let limit = query_control(
             &state.acp_event_store,
             &id,
             "terminal-repair quota",
-            move |s, id| s.autonomous_turn_limit(id, latest.latest_seq),
+            move |s, id| s.terminal_repair_limit(id, latest.latest_seq),
         )
         .await;
         match limit {
-            Ok(Some((info, identity))) => {
-                park_limited_agent_turn(state, &id, info, identity, latest.latest_seq, observed)
-                    .await;
+            Ok(Some(limit)) => {
+                park_limited_agent_turn(
+                    state,
+                    &id,
+                    limit.info,
+                    limit.autonomous,
+                    latest.latest_seq,
+                    observed,
+                )
+                .await;
                 continue;
             }
             Ok(None) => {}
@@ -147,13 +154,13 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
     }
 }
 
-/// Persists the park for the observed autonomous run, then retires the worker
-/// only if the same lease, admission count and publication sequence still own it.
+/// Persists the observed park, then retires the worker only if the same lease,
+/// admission count and publication sequence still own it.
 async fn park_limited_agent_turn(
     state: &Arc<AppState>,
     id: &str,
     info: crate::acp::state::RateLimitInfo,
-    identity: Arc<crate::acp::event_sender::NativeAutonomousIdentity>,
+    identity: Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
     latest_seq: u64,
     observed: Option<(u64, crate::acp::runner_lifecycle::Lease)>,
 ) {
@@ -163,7 +170,7 @@ async fn park_limited_agent_turn(
         lease.has_unsettled_admission()
             || lease.admissions() != *admissions
             || supervisor.running_lease(id).as_ref() != Some(lease)
-    }) || !supervisor.publish_autonomous_rate_limit_if_seq(id, info, identity, latest_seq)
+    }) || !supervisor.publish_repaired_rate_limit_if_seq(id, info, identity, latest_seq)
     {
         return;
     }
@@ -853,9 +860,8 @@ mod tests {
         .await;
     }
 
-    /// Case 0 replays the real occurrence: an agent-initiated turn after the
-    /// prompt's own `Stopped`, ending on the cost-bearing marker. A turn whose
-    /// only output is the usage-limit text parks instead (#5990). The rest are vetoes.
+    /// An agent-initiated turn after the prompt's own `Stopped` ends on the
+    /// cost-bearing marker. Unknown, recent, and waiting work must not close.
     #[tokio::test]
     #[serial_test::serial]
     async fn terminal_repair_publishes_only_for_known_finished_work() {
@@ -907,12 +913,25 @@ mod tests {
         scope: &mut crate::server::managed::ManagedScope,
         label: &str,
     ) -> crate::server::test_support::ManagedControlSession {
+        managed_idle_session_with_autonomous(scope, label, true).await
+    }
+
+    async fn managed_idle_session_with_autonomous(
+        scope: &mut crate::server::managed::ManagedScope,
+        label: &str,
+        negotiated: bool,
+    ) -> crate::server::test_support::ManagedControlSession {
+        use crate::server::test_support::{
+            managed_control_session, managed_control_session_without_autonomous,
+        };
         crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 60)
             .unwrap();
         crate::server::test_support::refresh_canonical_metadata_for_test(&scope.state).await;
-        let mut live =
-            crate::server::test_support::managed_control_session(scope, label, "claude", None)
-                .await;
+        let mut live = if negotiated {
+            managed_control_session(scope, label, "claude", None).await
+        } else {
+            managed_control_session_without_autonomous(scope, label).await
+        };
         let request = live.start_prompt("establish a real completed turn").await;
         live.finish_prompt(&request, None).await;
         live.make_quota_due();
@@ -921,9 +940,8 @@ mod tests {
         );
         live
     }
-    /// The production shape: a live worker is stopped with a `rate_limited`
-    /// terminal, leaving a workerless park for the reaper (#5990). A prompt
-    /// admitted but not yet stored keeps the worker, however long it takes.
+    /// The production #5990 transcript parks even without Native autonomous
+    /// negotiation, but cannot replay input. Negotiated runs need journal ownership.
     #[tokio::test]
     #[serial_test::serial]
     async fn terminal_repair_stops_the_worker_of_a_limited_agent_turn() {
@@ -931,12 +949,20 @@ mod tests {
 
         with_managed(|scope| {
             Box::pin(async move {
-                for (label, autonomous, admitted_unstored) in [
-                    ("qualified-quota", true, false),
-                    ("unsettled-admission", true, true),
-                    ("ambient-quota", false, false),
+                use crate::acp::event_sender::LegacyIdleQuota;
+                use std::collections::HashSet;
+
+                const LIMIT: &str = "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits";
+                for (label, negotiated, autonomous, admitted_unstored) in [
+                    ("qualified-quota", true, true, false),
+                    ("unsettled-admission", true, true, true),
+                    ("negotiated-without-run", true, false, false),
+                    ("legacy-quota", false, false, false),
+                    ("legacy-unsettled-admission", false, false, true),
+                    ("legacy-mixed-output", false, false, false),
+                    ("legacy-completed-tool", false, false, false),
                 ] {
-                    let mut live = managed_idle_session(scope, label).await;
+                    let mut live = managed_idle_session_with_autonomous(scope, label, negotiated).await;
                     let id = live.id().to_owned();
                     if autonomous {
                         live.native.send(serde_json::json!({
@@ -945,12 +971,25 @@ mod tests {
                                 "runId":uuid::Uuid::new_v4(),"source":"irc"}
                         })).await;
                     }
-                    for update in [
+                    let prefix = match label {
+                        "legacy-mixed-output" => vec![serde_json::json!({
+                            "sessionUpdate":"agent_message_chunk",
+                            "content":{"type":"text","text":"This is a quote, not an actual limit: "}
+                        })],
+                        "legacy-completed-tool" => vec![
+                            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"finished-tool",
+                                "title":"Inspect status","status":"in_progress"}),
+                            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"finished-tool",
+                                "status":"completed"}),
+                        ],
+                        _ => Vec::new(),
+                    };
+                    for update in prefix.into_iter().chain([
                         serde_json::json!({"sessionUpdate":"agent_message_chunk",
-                            "content":{"type":"text","text":"You've hit your 5-hour limit · resets 10pm (America/New_York)"}}),
+                            "content":{"type":"text","text": LIMIT}}),
                         serde_json::json!({"sessionUpdate":"usage_update","used":1,"size":10,
                             "cost":{"amount":0.1,"currency":"USD"}}),
-                    ] {
+                    ]) {
                         live.native.send(serde_json::json!({
                             "jsonrpc":"2.0","method":"session/update",
                             "params":{"sessionId":live.sid,"update":update}
@@ -972,7 +1011,9 @@ mod tests {
                     let state = &live.state;
                     let sup = &state.acp_supervisor;
                     let store = &state.acp_event_store;
-                    assert_eq!(store.has_open_agent_turn(&id).unwrap(), Known(autonomous));
+                    if negotiated {
+                        assert_eq!(store.has_open_agent_turn(&id).unwrap(), Known(autonomous));
+                    }
                     let admission = admitted_unstored.then(|| {
                         sup.test_note_admission(&id).expect("same worker owns admission")
                     });
@@ -984,18 +1025,33 @@ mod tests {
                     state.instances.write().await.iter_mut().find(|row| row.id == id)
                         .unwrap().status = crate::session::Status::Running;
                     let before = store.highest_seq(&id).unwrap();
+                    let should_park = matches!(label, "qualified-quota" | "legacy-quota");
+                    if should_park {
+                        assert!(store.terminal_repair_limit(&id, before - 1).unwrap().is_none());
+                    }
+                    if label == "legacy-completed-tool" {
+                        assert!(!store.has_open_tool_call_in_epoch(&id));
+                    }
+                    let probed = store.terminal_repair_limit(&id, before).unwrap();
+                    if admitted_unstored || should_park {
+                        let limit = probed.expect(label);
+                        assert_eq!(limit.info.status, LIMIT);
+                        assert_eq!(limit.autonomous.is_some(), autonomous);
+                    } else {
+                        assert!(probed.is_none(), "{label}");
+                    }
                     repair_missing_terminal(state).await;
                     drop(admission);
 
                     let tail = store.replay_from(&id, before).unwrap();
-                    if admitted_unstored || !autonomous {
+                    if !should_park {
                         assert!(sup.is_running(&id).await, "{label}");
                         assert!(matches!(store.rate_limit_park(&id).unwrap(), Known(None)));
                         assert!(!tail.iter().any(|row| matches!(
                             row.event.as_ref(), Event::RateLimit { .. }
                         )));
                         if admitted_unstored {
-                            assert!(tail.is_empty());
+                            assert!(tail.is_empty(), "{label}");
                         }
                         live.client.stop_session().await;
                         continue;
@@ -1009,11 +1065,67 @@ mod tests {
                         row.event.as_ref(), Event::Stopped { reason, .. } if reason == "rate_limited"
                     )).expect("the exact worker publishes its terminal");
                     assert!(quota < terminal);
+                    assert_eq!(
+                        tail[quota].metadata.autonomous_rate_limit.is_some(), autonomous
+                    );
                     store.control_cache().forget(&id);
-                    assert!(matches!(store.rate_limit_park(&id).unwrap(), Known(Some(_))));
-                    assert_eq!(store.rate_limit_interrupted_agent_turn(&id).unwrap(), Known(true));
+                    let Known(Some(park)) = store.rate_limit_park(&id).unwrap() else {
+                        panic!("{label}: the workerless park survives cold replay");
+                    };
+                    assert_eq!(park.info.as_ref().unwrap().status, LIMIT);
+                    assert_eq!(store.rate_limit_interrupted_agent_turn(&id).unwrap(), Known(autonomous));
                     assert_eq!(store.rate_limited_turn_prompt(&id).unwrap(), Known(None));
                     assert_eq!(store.has_open_agent_turn(&id).unwrap(), Known(false));
+                    if autonomous {
+                        continue;
+                    }
+                    assert_eq!(tail[quota].metadata.legacy_idle_quota, Some(LegacyIdleQuota::HostPark));
+                    assert!(tail[quota].metadata.native_origin.is_none());
+                    assert!(tail.iter().all(|row| row.metadata.native_autonomous.is_none()));
+                    let parked_control = state.session_service.fold_control_state(&id).await.unwrap();
+                    assert_eq!(parked_control.rate_limit.as_ref().unwrap().status, LIMIT);
+                    assert!(!parked_control.native_autonomous_active);
+                    let cwd = state.instances.read().await.iter().find(|row| row.id == id)
+                        .unwrap().project_path.clone();
+                    let sid = live.sid.clone();
+                    let (config, replacement_peer) = scope.native_peer(
+                        std::path::PathBuf::from(cwd), "claude", "claude",
+                        move |request| match request["method"].as_str().unwrap() {
+                            "initialize" => Some(serde_json::json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}
+                            })),
+                            "session/load" => {
+                                assert_eq!(request["params"]["sessionId"], sid);
+                                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
+                            }
+                            "session/cancel" => None,
+                            method => panic!("a text-only park cannot authorize Native {method}"),
+                        },
+                    );
+                    let _events = scope.bind_external_launch(&id, config);
+                    super::super::test_fixtures::enable_auto_resume(true);
+                    live.make_quota_due();
+                    let released = super::super::rate_limit::reap_rate_limit_resumes(
+                        state, &mut HashSet::new(), &HashSet::new(),
+                    ).await;
+                    assert_eq!(released.get(&id), Some(&super::super::rate_limit::ParkRelease::QuotaTask));
+                    drop(tokio::time::timeout(
+                        Duration::from_secs(10), state.session_service.prompt_submission(&id),
+                    ).await.expect("auto-resume releases submission custody"));
+                    super::super::test_fixtures::enable_auto_resume(false);
+
+                    let control = state.session_service.fold_control_state(&id).await.unwrap();
+                    assert!(control.connection_ready && !control.turn_active);
+                    assert!(sup.is_running(&id).await);
+                    assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
+                    let resumed = store.replay_from(&id, tail[terminal].seq).unwrap();
+                    assert!(resumed.iter().any(|row| matches!(
+                        row.event.as_ref(), Event::RateLimitAutoResumed { manual: false, .. }
+                    )));
+                    assert!(resumed.iter().all(|row| !matches!(
+                        row.event.as_ref(), Event::UserPromptSent { .. }
+                    )));
                 }
             })
         })

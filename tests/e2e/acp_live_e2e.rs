@@ -87,7 +87,7 @@ fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
     h.send_keys("j");
     h.send_keys("j");
     send_approval_key(&h, "Enter", |screen| {
-        screen.contains("Enter=pick") && !screen.contains("Native input not ready")
+        screen.contains("Enter=pick") && !screen.contains("The agent is not ready for an answer")
     });
 
     h.wait_for("permission_option=choice-2");
@@ -225,9 +225,36 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
 #[test]
 #[parallel]
 fn acp_explicit_retry_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    assert_prepared_retry_after_daemon_exit(PreparedRetryRoute::AcpRestart);
+}
+
+#[test]
+#[parallel]
+fn cli_session_restart_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    assert_prepared_retry_after_daemon_exit(PreparedRetryRoute::CliRestart);
+}
+
+#[test]
+#[parallel]
+fn sidebar_session_start_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    assert_prepared_retry_after_daemon_exit(PreparedRetryRoute::SessionStart);
+}
+
+enum PreparedRetryRoute {
+    AcpRestart,
+    CliRestart,
+    SessionStart,
+}
+
+fn assert_prepared_retry_after_daemon_exit(route: PreparedRetryRoute) {
     require_tmux!();
     require_node!();
-    let (h, _, _, session_id) = asserted_claude_store_harness("unissued_restart");
+    let name = match route {
+        PreparedRetryRoute::AcpRestart => "unissued_acp_restart",
+        PreparedRetryRoute::CliRestart => "unissued_cli_restart",
+        PreparedRetryRoute::SessionStart => "unissued_sidebar_start",
+    };
+    let (h, _, _, session_id) = asserted_claude_store_harness(name);
     std::fs::write(
         h.home_path().join("agent.json"),
         r#"{"turns":[],"holdInitialize":true}"#,
@@ -292,26 +319,63 @@ fn acp_explicit_retry_after_daemon_exit_reuses_only_the_unissued_attempt() {
     std::fs::write(h.home_path().join("agent.json.initialize-release"), "").unwrap();
     let port = start_daemon(&h);
     runtime.block_on(async {
-        let base = format!("http://127.0.0.1:{port}/api/sessions/{session_id}/acp");
-        let response = client
-            .post(format!("{base}/restart"))
-            .json(&serde_json::json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            response.status().is_success(),
-            "{}",
-            response.text().await.unwrap()
-        );
-        // Restart admits the worker; only its committed Native projection admits input.
+        let daemon_url = format!("http://127.0.0.1:{port}");
+        let session = format!("{daemon_url}/api/sessions/{session_id}");
+        let base = format!("{session}/acp");
+        let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
+        ))
+        .await
+        .expect("connect to the prepared retry projection");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let message = ws.next().await.expect("ACP stream closed").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state" && frame["state"]["prepared_retry"] == true
+                    {
+                        assert_eq!(frame["state"]["connection_ready"], false);
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the daemon must expose Retry without admitting input");
+        match route {
+            PreparedRetryRoute::CliRestart => {
+                let output = h
+                    .cli_command(&["session", "restart", &session_id])
+                    .env("AOE_DAEMON_URL", daemon_url)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            PreparedRetryRoute::AcpRestart | PreparedRetryRoute::SessionStart => {
+                let endpoint = match route {
+                    PreparedRetryRoute::AcpRestart => format!("{base}/restart"),
+                    _ => format!("{session}/start"),
+                };
+                let response = client
+                    .post(endpoint)
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(
+                    response.status().is_success(),
+                    "{}",
+                    response.text().await.unwrap()
+                );
+            }
+        }
+        // Only a committed Native projection admits input.
         let ready = tokio::time::timeout(Duration::from_secs(30), async {
-            let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-                "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
-            ))
-            .await
-            .expect("connect to the replacement worker's projection");
             loop {
                 let message = ws.next().await.expect("ACP stream closed").unwrap();
                 if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
@@ -734,6 +798,21 @@ fn assert_selected_claude_store_survives_stop_and_respawn(hold_load: bool) {
                 "a stopped Load without a result must require explicit recovery",
             );
 
+            let start = client.post(format!("{base}/start")).send().await.unwrap();
+            assert_eq!(start.status(), reqwest::StatusCode::CONFLICT);
+            let output = h
+                .cli_command(&["session", "restart", &id])
+                .env("AOE_DAEMON_URL", format!("http://127.0.0.1:{port}"))
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("We could not confirm which conversation can receive messages"),
+                "{stderr}"
+            );
+            assert_eq!(wait_for_session_loads(&log, 1), 1);
+
             // Use the same comparison token as the web client; never recover by editing storage.
             let revision = tokio::time::timeout(Duration::from_secs(15), async {
                 let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
@@ -749,6 +828,7 @@ fn assert_selected_claude_store_survives_stop_and_respawn(hold_load: bool) {
                         let revision = &payload["state"]["establishment_revision"];
                         if let Some(bytes) = revision.as_array() {
                             assert_eq!(bytes.len(), 32);
+                            assert_eq!(payload["state"]["prepared_retry"], false);
                             break revision.clone();
                         }
                     }

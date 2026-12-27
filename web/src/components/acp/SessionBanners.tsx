@@ -16,6 +16,12 @@ import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
 import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
 
+const INTEGRATION_FAILURE = {
+  hold_overflow: "too many messages were held back",
+  lease_overflow: "too many requests were left open",
+  proxy_exited: "the connection closed",
+};
+
 /** Worker lifecycle and triage banners stacked above the transcript. */
 export function SessionBanners({
   sessionId,
@@ -53,11 +59,12 @@ export function SessionBanners({
 }) {
   const nativeReady = nativeInputAvailable(state);
   // A prior current input receipt changes the diagnostic, never today's control authority.
-  const startupDiagnosticOnly =
-    (nativeReady || state.sessionAssigned) && state.startupCause?.kind !== "agent_sign_in_required";
+  const startupDiagnosticOnly = (nativeReady || state.sessionAssigned) && state.startupCause?.kind !== "auth_required";
   const reason = state.integrationLost;
   const integrationError = reason
-    ? `Agent integration lost: ${reason.kind === "contract_violation" ? reason.detail : reason.kind.replace("_", " ")}`
+    ? `The agent's connection to a plugin stopped working: ${
+        reason.kind === "contract_violation" ? reason.detail : INTEGRATION_FAILURE[reason.kind]
+      }`
     : null;
   const startupError = state.startupError;
   const needsRecovery =
@@ -83,7 +90,7 @@ export function SessionBanners({
   const errorMessage = state.interactionError?.message ?? state.lastError;
   return (
     <>
-      {integrationError && <InteractionErrorBanner title="Structured view diagnostic" message={integrationError} />}
+      {integrationError && <InteractionErrorBanner title="Agent connection problem" message={integrationError} />}
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
       {startupError &&
         !startupDiagnosticOnly &&
@@ -139,6 +146,7 @@ export function SessionBanners({
           sessionId={sessionId}
           agent={startingAgent ?? state.agent ?? tool ?? "agent"}
           unresolved={needsRecovery}
+          preparedRetry={state.preparedRetry}
           sentPending={state.turnActive || state.hostPromptIntent != null}
           queuedPending={state.queuedPrompts.length > 0}
           canRestart={
@@ -213,6 +221,7 @@ export function StartupWaitLine({
   sessionId,
   agent,
   unresolved = false,
+  preparedRetry = false,
   sentPending = false,
   queuedPending,
   canRestart,
@@ -224,6 +233,7 @@ export function StartupWaitLine({
   sessionId: string;
   agent: string;
   unresolved?: boolean;
+  preparedRetry?: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
   queuedPending: boolean;
   canRestart: boolean;
@@ -240,6 +250,7 @@ export function StartupWaitLine({
   const mounted = useRef(true);
   const [confirmation, setConfirmation] = useState<{ sessionId: string; revision: EstablishmentRevision } | null>(null);
   const [freshError, setFreshError] = useState<string | null>(null);
+  const [retryingSelection, setRetryingSelection] = useState(false);
   const currentSession = useRef(sessionId);
   const currentRevision = useRef(establishmentRevision);
   useLayoutEffect(() => {
@@ -297,12 +308,19 @@ export function StartupWaitLine({
       setFreshError("The conversation changed. Review Start fresh again.");
       return;
     }
-    const epoch = restartEpoch;
+    setRetryingSelection(false);
     const restarted = await respawn({ revision: frozen.revision, action: "fresh" });
     if (currentSession.current !== frozen.sessionId) return;
     if (mounted.current) setConfirmation(null);
-    if (!restarted) return;
-    onRestarted?.(epoch);
+    if (restarted) reportRestart();
+  };
+  const retrySelection = async () => {
+    setRetryingSelection(true);
+    setFreshError(null);
+    if ((await respawn()) && currentSession.current === sessionId) reportRestart();
+  };
+  const reportRestart = () => {
+    onRestarted?.(restartEpoch);
     if (mounted.current) {
       setStartedAt(Date.now());
       setSeconds(0);
@@ -340,6 +358,17 @@ export function StartupWaitLine({
           </span>
         </>
       )}
+      {offerRestart && preparedRetry && establishmentRevision !== null && (
+        <button
+          type="button"
+          className={`${BUTTON_SECONDARY_SM} shrink-0`}
+          disabled={restartState === "retrying" || confirmation !== null}
+          aria-busy={restartState === "retrying" && retryingSelection}
+          onClick={retrySelection}
+        >
+          {restartState === "retrying" && retryingSelection ? "Retrying…" : "Retry"}
+        </button>
+      )}
       {offerRestart && (
         <button
           type="button"
@@ -349,7 +378,7 @@ export function StartupWaitLine({
           disabled={restartState === "retrying" || establishmentRevision === null}
           title={establishmentRevision === null ? "Waiting for current conversation state." : undefined}
           aria-describedby={cost ? costId : undefined}
-          aria-busy={restartState === "retrying"}
+          aria-busy={restartState === "retrying" && !retryingSelection}
           onClick={() => {
             const revision = currentRevision.current;
             if (revision === null) return;
@@ -357,8 +386,8 @@ export function StartupWaitLine({
             setConfirmation({ sessionId: currentSession.current, revision });
           }}
         >
-          {restartState === "retrying" && <Spinner />}
-          {restartState === "retrying" ? "Starting fresh…" : "Start fresh"}
+          {restartState === "retrying" && !retryingSelection && <Spinner />}
+          {restartState === "retrying" && !retryingSelection ? "Starting fresh…" : "Start fresh"}
         </button>
       )}
       {offerRestart && cost && (

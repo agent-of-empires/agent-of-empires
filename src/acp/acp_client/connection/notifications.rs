@@ -38,7 +38,7 @@ use crate::acp::establishment::{
     NativeEstablishmentReceipt, NativeRequestContext, NativeResourceAuthority,
     NativeResourceLocation, NativeResourceSelector, NativeWorkflowSelector,
 };
-use crate::acp::event_sender::{EventMetadata, EventScope, EventSender};
+use crate::acp::event_sender::{EventMetadata, EventScope, EventSender, LegacyIdleQuota};
 use crate::acp::protocol::AcpPromptObservation;
 use crate::acp::state::{
     BackgroundTaskLaunch, Event, MonitorTask, NativeEventOrigin, RateLimitInfo, SubagentRecord,
@@ -1089,10 +1089,27 @@ impl Shared {
                     && original_source == Some(*origin)
                     && history.is_some()
             });
-        if let Some(origin) = idle_origin {
-            self.observe_native_idle(origin, current_scope.as_ref(), &notification.update)
+        let historical = if let Some(origin) = idle_origin {
+            let eligible = self
+                .observe_native_idle(origin, current_scope.as_ref(), &notification.update)
                 .await;
-        }
+            if eligible
+                && self.profile.native_config_agent == Some("claude")
+                && !self.aoe.handles(Primitive::RateLimit)
+                && metadata.child_provenance.is_none()
+                && matches!(
+                    notification.update,
+                    SessionUpdate::AgentMessageChunk(_) | SessionUpdate::UsageUpdate(_)
+                )
+            {
+                metadata.legacy_idle_quota = Some(LegacyIdleQuota::ObservedOutput);
+                self.event_tx.with_metadata(metadata.clone())
+            } else {
+                historical
+            }
+        } else {
+            historical
+        };
         let compaction_sender =
             current_scope
                 .as_ref()
@@ -1299,13 +1316,13 @@ impl Shared {
         origin: NativeEventOrigin,
         scope: Option<&Arc<NativeRequestContext>>,
         update: &SessionUpdate,
-    ) {
+    ) -> bool {
         let _publication = self.state.publication.lock().await;
         if self.prompt_in_flight.load(Ordering::Acquire)
             || self.adopted_turn_active.load(Ordering::Acquire)
             || self.connection_state.loss().is_some()
         {
-            return;
+            return false;
         }
         let (lifecycle, wakeup) = classify_watchdog_notification_signals(
             update,
@@ -1341,6 +1358,7 @@ impl Shared {
         ) {
             self.start_turn().await;
         }
+        true
     }
 
     fn task_launch(event: &Event) -> Option<BackgroundTaskLaunch> {

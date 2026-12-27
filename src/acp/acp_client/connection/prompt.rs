@@ -836,7 +836,7 @@ impl Session {
         }
         let mut diagnostic = if native_sign_in {
             let message = crate::acp::acp_client::errors::public_error_message(&error);
-            Event::agent_sign_in_required(message)
+            Event::auth_required(message)
         } else {
             prompt_runtime_error(
                 &error,

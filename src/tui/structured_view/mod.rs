@@ -2782,7 +2782,7 @@ mod tests {
         assert!(!fixture.view.transcript.turn_active);
         assert!(fixture.view.in_flight);
         let footer = native_footer(&fixture.view);
-        assert!(footer.contains("Host message pending"));
+        assert!(footer.contains("Sending your message"));
         assert!(!footer.contains("● Ready"));
         fixture.view.choice = Some(native_mode_choice());
         fixture.act(Intent::ChoiceAccept).await;

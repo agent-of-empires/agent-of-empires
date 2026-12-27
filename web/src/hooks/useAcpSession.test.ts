@@ -5358,7 +5358,9 @@ describe("live panel cancellation authority", () => {
       await flushAsync();
       expect(posts("/cancel")).toEqual([]);
       for (const region of regions) {
-        await waitFor(() => expect(region.textContent).toContain("Native input is not currently confirmed"));
+        await waitFor(() =>
+          expect(region.textContent).toContain("The agent is not ready. Try again when it is ready."),
+        );
       }
       expect(sockets).toHaveLength(1);
       view.unmount();
@@ -5403,7 +5405,7 @@ describe("live panel cancellation authority", () => {
     expect(clickAtCommit).toBeUndefined();
     await flushAsync();
     expect(posts("/cancel")).toEqual([]);
-    await waitFor(() => expect(region.textContent).toContain("Native input is not currently confirmed"));
+    await waitFor(() => expect(region.textContent).toContain("The agent is not ready. Try again when it is ready."));
 
     await act(async () => updateReadiness(true));
     expect(nativeInputAvailable(hook.result.current.state)).toBe(true);
@@ -5415,7 +5417,9 @@ describe("live panel cancellation authority", () => {
     expect(posts("/cancel")).toEqual([
       { method: "POST", url: `/api/sessions/${id}/acp/subagents/${childId}/cancel`, body: null, headers: {} },
     ]);
-    await waitFor(() => expect(region.textContent).not.toContain("Native input is not currently confirmed"));
+    await waitFor(() =>
+      expect(region.textContent).not.toContain("The agent is not ready. Try again when it is ready."),
+    );
     expect(sockets).toHaveLength(1);
     view.unmount();
     hook.unmount();

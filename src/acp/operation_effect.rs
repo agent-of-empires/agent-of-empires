@@ -250,6 +250,17 @@ impl OperationEffects {
         let owns = correlation.is_some() && correlation == self.active;
         let foreign = correlation.is_some() && self.active.is_some() && !owns;
 
+        if kind == ControlKind::Quota
+            && metadata.legacy_idle_quota
+                == Some(crate::acp::event_sender::LegacyIdleQuota::HostPark)
+        {
+            return if self.active.is_none() && !self.autonomous_open() {
+                ControlEffect::Current
+            } else {
+                ControlEffect::Historical
+            };
+        }
+
         if metadata.host_action {
             if kind.changes_conversation() || matches!(kind, ControlKind::Stopped(_)) {
                 self.active = None;

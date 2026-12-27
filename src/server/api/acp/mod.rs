@@ -148,6 +148,18 @@ fn worker_not_ready_response(body: impl Into<String>) -> Response {
 /// Plain-text status mapping for a `SupervisorError`. The dashboard matches
 /// body prefixes (`worker_not_ready`, `rate_limited`, `spawn_cancelled`).
 pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
+    if matches!(
+        err,
+        SupervisorError::ControlStateUnavailable
+            | SupervisorError::RegistryBusy
+            | SupervisorError::Acp(
+                AcpError::RegistryBusy
+                    | AcpError::ConnectionUnavailable(_)
+                    | AcpError::RetainedRuntimeUnavailable(_)
+            )
+    ) {
+        tracing::debug!(context, error = ?err, "agent control unavailable");
+    }
     let (status, body) = match err {
         SupervisorError::UnknownSession(_) => (
             StatusCode::NOT_FOUND,
@@ -182,11 +194,8 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         SupervisorError::Establishment(_) | SupervisorError::Acp(AcpError::Establishment(_)) => {
             (StatusCode::CONFLICT, err.to_string())
         }
-        SupervisorError::ControlStateUnavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "control_state_unavailable".into(),
-        ),
-        SupervisorError::CapacityFull { .. }
+        SupervisorError::ControlStateUnavailable
+        | SupervisorError::CapacityFull { .. }
         | SupervisorError::TeardownPending(_)
         | SupervisorError::PurgeInProgress(_)
         | SupervisorError::EventStoreUnavailable(_)

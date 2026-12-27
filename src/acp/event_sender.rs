@@ -107,6 +107,14 @@ pub struct NativeAutonomousMetadata {
     pub qualified: bool,
 }
 
+/// Quota-only provenance for Claude's pre-autonomous-protocol idle output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LegacyIdleQuota {
+    ObservedOutput,
+    HostPark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventMetadata {
@@ -141,6 +149,8 @@ pub struct EventMetadata {
     pub native_autonomous: Option<Arc<NativeAutonomousMetadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomous_rate_limit: Option<Arc<NativeAutonomousIdentity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_idle_quota: Option<LegacyIdleQuota>,
 }
 
 impl EventMetadata {
@@ -161,6 +171,7 @@ impl EventMetadata {
             host_action: false,
             native_autonomous: None,
             autonomous_rate_limit: None,
+            legacy_idle_quota: None,
         }
     }
 
@@ -217,6 +228,7 @@ impl EventMetadata {
             && self.child_provenance.is_none()
             && self.native_autonomous.is_none()
             && self.autonomous_rate_limit.is_none()
+            && self.legacy_idle_quota.is_none()
             && !self.availability_denial
             && !self.host_action
     }
@@ -318,6 +330,35 @@ impl EventMetadata {
                     && matches!(kind, ControlKind::Quota)),
             "autonomous quota repair requires a host quota event"
         );
+        if let Some(legacy) = self.legacy_idle_quota {
+            anyhow::ensure!(
+                self.operation.is_none()
+                    && self.native_prompt_id.is_none()
+                    && self.native_autonomous.is_none()
+                    && self.autonomous_rate_limit.is_none()
+                    && self.child_provenance.is_none()
+                    && match legacy {
+                        LegacyIdleQuota::ObservedOutput => {
+                            !self.host_action
+                                && matches!(kind, ControlKind::AgentWork | ControlKind::Other)
+                                && self.prompt_observation
+                                    == Some(AcpPromptObservation::NoWrittenPrompt)
+                                && self.native_origin.is_some_and(|origin| {
+                                    origin
+                                        .owner
+                                        .is_some_and(|owner| owner.birth_fingerprint.is_some())
+                                })
+                                && self.reported_session_id.is_some()
+                        }
+                        LegacyIdleQuota::HostPark => {
+                            self.host_action
+                                && self.native_origin.is_none()
+                                && matches!(kind, ControlKind::Quota)
+                        }
+                    },
+                "legacy idle quota has conflicting or incomplete provenance"
+            );
+        }
         if let Some(autonomous) = self.native_autonomous.as_deref() {
             use super::control_protocol::NativeAutonomousPhase;
             anyhow::ensure!(
@@ -1803,6 +1844,7 @@ impl EventSender {
             host_action: false,
             native_autonomous: None,
             autonomous_rate_limit: None,
+            legacy_idle_quota: None,
         };
         sender.current_scope = Some(context);
         sender.constructor_scope = None;

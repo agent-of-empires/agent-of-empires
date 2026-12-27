@@ -697,6 +697,8 @@ export interface ReducedState {
   prompt_wake_eligible?: boolean | null;
   host_prompt_intent?: string | null;
   establishment_revision?: EstablishmentRevision | null;
+  /** The current pending selection can be retried without replaying an uncertain request. */
+  prepared_retry?: boolean;
   last_seq?: number;
   operation_error?: OperationErrorEvidence | null;
   /** Whether late progress belongs to a failed prompt, even without its terminal frame. */
@@ -743,7 +745,7 @@ export interface InteractionError {
  * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
-  | { kind: "agent_sign_in_required" }
+  | { kind: "auth_required" }
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
@@ -761,7 +763,7 @@ export type AdapterUnavailableReason =
   | "unknown";
 
 const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
-  "agent_sign_in_required",
+  "auth_required",
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
@@ -844,6 +846,8 @@ export interface AcpState {
   /** Live actor-local cancellation identity; never restored from history or cache. */
   hostPromptIntent: string | null;
   establishmentRevision: EstablishmentRevision | null;
+  /** Live daemon eligibility, never inferred from history. */
+  preparedRetry: boolean;
   interactionError: InteractionError | null;
   /** Queued rows shown again while their DELETE is unanswered; they are not editable until it settles. */
   unresolvedRemovals: string[];
@@ -1525,6 +1529,7 @@ export function emptyAcpState(): AcpState {
     promptWakeEligible: false,
     hostPromptIntent: null,
     establishmentRevision: null,
+    preparedRetry: false,
     inflightPromptIds: [],
     integrationLost: null,
     integrationLostSnapshotSeq: null,
@@ -1576,6 +1581,7 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     !state.originalDecisionNonces?.length &&
     state.hostPromptIntent == null &&
     state.establishmentRevision == null &&
+    !state.preparedRetry &&
     state.connectionUnavailable === null &&
     state.rateLimitRetriesExhausted === null &&
     state.rateLimitParked === null
@@ -1589,6 +1595,7 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     promptWakeEligible: false,
     hostPromptIntent: null,
     establishmentRevision: null,
+    preparedRetry: false,
     connectionUnavailableNotice: state.connectionUnavailable ?? state.connectionUnavailableNotice,
     connectionUnavailable: null,
     rateLimitRetriesExhausted: null,
@@ -1708,6 +1715,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   next.nativeSnapshotSeq = state.nativeSnapshotSeq;
   next.hostPromptIntent = state.hostPromptIntent;
   next.establishmentRevision = state.establishmentRevision;
+  next.preparedRetry = state.preparedRetry;
   next.promptFailed = state.promptFailed;
   next.originalDecisionNonces = state.originalDecisionNonces;
   next.promptWakeEligible = state.promptWakeEligible;
@@ -1951,9 +1959,10 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     const diagnosed = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    if (covered && state.connectionReady && diagnosed && diagnosed.kind !== "agent_sign_in_required") return next;
+    if (covered && state.connectionReady && diagnosed && diagnosed.kind !== "auth_required") return next;
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
     // An unreadable config can be published before the Retry's HTTP error.
@@ -1971,6 +1980,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("PromptRuntimeError" in event) {
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
     next.lastError = event.PromptRuntimeError.message;
     next.lastErrorEvidence = event.PromptRuntimeError.evidence ?? null;
     closeTurn(next);
@@ -1983,6 +1993,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.promptWakeEligible = false;
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
     return next;
   }
   if ("ApprovalResolved" in event || "ElicitationResolved" in event) {
@@ -2056,6 +2067,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("SessionContextReset" in event) {
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
     next.lifecycleRuns = [];
     next.sessionUsage = null;
     next.usageBaseline = null;
@@ -2465,6 +2477,7 @@ export function applyReducedState(
         ? state.establishmentRevision
         : (reduced.establishment_revision ?? null)
       : null,
+    preparedRetry: authoritative && reduced.prepared_retry === true,
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
@@ -2517,7 +2530,7 @@ export function applyReducedState(
     if (!state.connectionReady) {
       // Only a current ready projection can confirm that a failed launch recovered.
       next.startupRecoveries += 1;
-      if (next.startupCause?.kind !== "agent_sign_in_required") {
+      if (next.startupCause?.kind !== "auth_required") {
         next.startupError = null;
         next.startupCause = null;
       }
@@ -2805,6 +2818,7 @@ export function normaliseTurnState(
     originalDecisionNonces: [],
     hostPromptIntent: null,
     establishmentRevision: null,
+    preparedRetry: false,
     promptWakeEligible: state.promptWakeEligible === true,
     turnActive: serverTurnActive,
     oldestSeq,

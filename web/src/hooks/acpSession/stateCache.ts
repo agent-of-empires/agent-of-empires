@@ -35,8 +35,7 @@ const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
 const stateListeners = new Map<string, Set<() => void>>();
 
-export const NATIVE_INPUT_UNCONFIRMED =
-  "Native input is not currently confirmed. The retained conversation has not been replaced.";
+export const NATIVE_INPUT_UNCONFIRMED = "The agent is not ready. Try again when it is ready.";
 
 export interface LiveAcpActions {
   cancelPrompt: () => Promise<string | null>;

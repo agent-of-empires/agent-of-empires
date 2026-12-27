@@ -2522,7 +2522,7 @@ pub async fn publish_adopted_completion(
             } else {
                 reason = "prompt_failed".into();
                 if error.kind == crate::acp::aoe_meta::TurnErrorKind::AuthRequired {
-                    Event::agent_sign_in_required(message)
+                    Event::auth_required(message)
                 } else {
                     prompt_runtime_error(
                         &acp_internal_error(message.into()),

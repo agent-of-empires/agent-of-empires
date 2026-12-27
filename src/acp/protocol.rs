@@ -150,6 +150,7 @@ pub struct AcpBroadcastFrame {
     pub host_action: bool,
     pub native_autonomous: Option<Arc<crate::acp::event_sender::NativeAutonomousMetadata>>,
     pub autonomous_rate_limit: Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
+    pub(crate) legacy_idle_quota_park: bool,
     /// Which installed worker produced this frame, for in-process
     /// consumers that must reject a replaced worker's queued frames. Never serialized.
     pub worker_generation: Option<u64>,
@@ -166,7 +167,7 @@ pub struct AcpBroadcastFrame {
 
 impl AcpBroadcastFrame {
     pub fn view_metadata(&self) -> crate::acp::event_sender::EventMetadata {
-        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::event_sender::{EventMetadata, EventScope, LegacyIdleQuota};
         EventMetadata {
             scope: match self.scope {
                 AcpEventScope::HistoryOnly => EventScope::HistoryOnly,
@@ -184,6 +185,9 @@ impl AcpBroadcastFrame {
             host_action: self.host_action,
             native_autonomous: self.native_autonomous.clone(),
             autonomous_rate_limit: self.autonomous_rate_limit.clone(),
+            legacy_idle_quota: self
+                .legacy_idle_quota_park
+                .then_some(LegacyIdleQuota::HostPark),
             reported_session_id: self
                 .native_autonomous
                 .as_ref()
@@ -218,6 +222,8 @@ impl AcpBroadcastFrame {
             host_action: metadata.host_action,
             native_autonomous: metadata.native_autonomous.clone(),
             autonomous_rate_limit: metadata.autonomous_rate_limit.clone(),
+            legacy_idle_quota_park: metadata.legacy_idle_quota
+                == Some(crate::acp::event_sender::LegacyIdleQuota::HostPark),
             worker_generation,
             sidebar_status,
             recorded_at: None,
@@ -295,6 +301,7 @@ impl<'de> Deserialize<'de> for AcpBroadcastFrame {
             host_action: false,
             native_autonomous: None,
             autonomous_rate_limit: None,
+            legacy_idle_quota_park: false,
             worker_generation: None,
             sidebar_status: None,
             recorded_at: None,

@@ -2320,6 +2320,7 @@ async fn resume_structured_stop_inner(
         StructuredResumePolicy {
             arm_selection,
             allow_explicit_stop,
+            retry_active: false,
             restart_body: None,
         },
     )
@@ -2330,6 +2331,7 @@ async fn resume_structured_stop_inner(
 struct StructuredResumePolicy {
     arm_selection: bool,
     allow_explicit_stop: bool,
+    retry_active: bool,
     restart_body: Option<Arc<crate::daemon::RestartSessionBody>>,
 }
 
@@ -2351,6 +2353,7 @@ async fn begin_structured_resume(
     let StructuredResumePolicy {
         arm_selection,
         allow_explicit_stop,
+        retry_active,
         restart_body,
     } = policy;
     use crate::process::worker_registry::{self, ResumeAuthority};
@@ -2366,7 +2369,8 @@ async fn begin_structured_resume(
             crate::acp::establishment::EstablishmentRefusal::Unresolved.into(),
         ));
     }
-    if expected.status != Status::Stopped && !expected.is_idle_dormant() {
+    let stopped_or_dormant = expected.status == Status::Stopped || expected.is_idle_dormant();
+    if !stopped_or_dormant && !retry_active {
         return Ok((expected, None, None));
     }
     let probe_state = state.clone();
@@ -2411,7 +2415,8 @@ async fn begin_structured_resume(
             }
             anyhow::ensure!(
                 row.lifecycle_generation == expected_generation
-                    && row.created_at == expected_created_at,
+                    && row.created_at == expected_created_at
+                    && (row.status == Status::Stopped || row.is_idle_dormant()) == stopped_or_dormant,
                 crate::session::LifecycleReservationError::Superseded
             );
             anyhow::ensure!(
@@ -2582,7 +2587,7 @@ async fn begin_structured_resume(
                     && row.created_at == expected_created_at
                     && crate::acp::state::NativeEventContext::capture(row, native.storage())?
                         == context
-                    && (row.status == Status::Stopped || row.is_idle_dormant()),
+                    && (row.status == Status::Stopped || row.is_idle_dormant()) == stopped_or_dormant,
                 crate::session::LifecycleReservationError::Superseded
             );
             anyhow::ensure!(
@@ -4141,6 +4146,16 @@ async fn admit_restart_sandbox_login(
     }
 }
 
+/// A prepared attempt is tied to its original launch route and settings.
+fn keeps_prepared_restart_route(body: &crate::daemon::RestartSessionBody) -> bool {
+    body.profile.is_none()
+        && body.tool.is_none()
+        && body.command_override.is_none()
+        && body.extra_args.is_none()
+        && !body.discard_sandbox_container
+        && !body.require_account_carry
+}
+
 fn reserve_structured_restart(
     state: Arc<AppState>,
     instance: &Instance,
@@ -4199,6 +4214,16 @@ fn reserve_structured_restart(
         return Err(
             LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
         );
+    }
+    anyhow::ensure!(
+        probe.acp_establishment == instance.acp_establishment,
+        crate::acp::establishment::EstablishmentRefusal::Superseded
+    );
+    if !(matches!(restart_origin, RestartOrigin::Explicit)
+        && keeps_prepared_restart_route(body)
+        && probe.prepared_acp_retry().is_some())
+    {
+        probe.require_resolved_acp_selection()?;
     }
     let launched = crate::session::conversation_carry::launched_account(&probe).is_some();
     let account_swap = keeps_account(
@@ -4279,6 +4304,10 @@ fn reserve_structured_restart(
         anyhow::ensure!(
             row.lifecycle_generation == instance.lifecycle_generation,
             crate::session::LifecycleReservationError::Superseded
+        );
+        anyhow::ensure!(
+            row.acp_establishment == instance.acp_establishment,
+            crate::acp::establishment::EstablishmentRefusal::Superseded
         );
         let resumes_stop = pending.is_some()
             && row.lifecycle_reservation_is_owned(
@@ -5463,11 +5492,20 @@ async fn prepare_agent_session_inner(
             message,
         );
     }
-    match instance.require_resolved_acp_selection() {
-        Err(error) if instance.is_structured() && restart.is_some() => {
+    let explicit = matches!(restart_origin, RestartOrigin::Explicit);
+    let accepts_prepared_retry = explicit
+        && (preparation == AgentPreparation::Start
+            || restart.as_deref().is_some_and(keeps_prepared_restart_route));
+    let prepared_retry = accepts_prepared_retry
+        .then(|| instance.prepared_acp_retry())
+        .flatten();
+    if instance.is_structured()
+        && (restart.is_some() || preparation == AgentPreparation::Start)
+        && prepared_retry.is_none()
+    {
+        if let Err(error) = instance.require_resolved_acp_selection() {
             return structured_lifecycle_error(&state, error.into());
         }
-        _ => {}
     }
     let quota = if restart.as_ref().is_some_and(|body| {
         instance.is_structured()
@@ -5515,19 +5553,24 @@ async fn prepare_agent_session_inner(
     // is an owner stop that automatic work must not consume.
     let mut pending_resume = None;
     let mut resume_reservation = None;
+    // Explicit Start also reaches a prepared selection left on an active row
+    // by a daemon exit. It must retire that exact owner before binding a retry.
+    let retry_active = preparation == AgentPreparation::Start && prepared_retry.is_some();
     if instance.is_structured()
-        && matches!(restart_origin, RestartOrigin::Explicit)
-        && (instance.status == Status::Stopped || instance.is_idle_dormant())
+        && explicit
+        && (instance.status == Status::Stopped || instance.is_idle_dormant() || retry_active)
     {
+        let establishment = prepared_retry.cloned().map(Arc::new);
         (instance, resume_reservation, pending_resume) = match begin_structured_resume(
             &state,
             instance,
             None,
             None,
-            None,
+            establishment,
             StructuredResumePolicy {
                 arm_selection: restart.is_none(),
                 allow_explicit_stop: true,
+                retry_active,
                 restart_body: restart.clone(),
             },
         )
@@ -5557,6 +5600,9 @@ async fn prepare_agent_session_inner(
         .await;
         let (native, reserved, binding) = match reserved {
             Ok(Ok(reserved)) => reserved,
+            Ok(Err(error)) if error.is::<crate::acp::establishment::EstablishmentRefusal>() => {
+                return structured_lifecycle_error(&state, error);
+            }
             Ok(Err(error)) => {
                 return lifecycle_rejection(&state, &error)
                     .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response());

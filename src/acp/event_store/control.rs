@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::IgnoredAny, Deserialize};
 
 use crate::acp::establishment::NativeOperationCorrelation;
-use crate::acp::event_sender::{EventMetadata, EventScope};
+use crate::acp::event_sender::{EventMetadata, EventScope, LegacyIdleQuota};
 use crate::acp::operation_effect::{ControlEffect, ControlKind, OperationEffects};
 use crate::acp::state::{
     AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, AcpConnectionUnavailability,
@@ -494,6 +494,15 @@ impl ControlProjection {
                     cap_reached: false,
                     last_resume_attempt_ms: None,
                 }));
+                if metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark) {
+                    // A host repair can reopen the conversation after reset, but
+                    // cannot replay a prompt or synthesize an agent continuation.
+                    self.operation_prompt = Known(None);
+                    self.agent_work = false;
+                    self.interrupted_prompt = Known(None);
+                    self.interrupted_agent = Known(false);
+                    return Ok(());
+                }
                 if metadata.autonomous_rate_limit.is_some()
                     || metadata.observes_native_idle_boundary()
                 {
@@ -853,6 +862,17 @@ impl super::EventStore {
                 None => ControlCursor::load(&tx, &self.schema, session_id)?,
             };
             let before = next.projection.budget;
+            if metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark) {
+                use ControlKnowledge::Known;
+                anyhow::ensure!(
+                    next.seq.checked_add(1) == Some(seq)
+                        && next.effects.active().is_none()
+                        && next.projection.main_open == Known(false)
+                        && next.projection.autonomous_open == Known(false)
+                        && matches!(next.projection.park, Known(None)),
+                    "legacy idle quota no longer belongs to a closed Native prompt window"
+                );
+            }
             if let Some(identity) = metadata.autonomous_rate_limit.as_deref() {
                 use ControlKnowledge::Known;
                 anyhow::ensure!(

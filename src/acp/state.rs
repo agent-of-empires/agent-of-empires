@@ -393,7 +393,7 @@ pub struct ConfigOptionSwitchFailure {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartupCause {
-    AgentSignInRequired,
+    AuthRequired,
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
     /// The launch waits for the sandbox login. `tool`, `command` and `profile` are what its
@@ -527,17 +527,17 @@ impl StartupCause {
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
-            | Self::AgentSignInRequired
+            | Self::AuthRequired
             | Self::Unknown => None,
         }
     }
 }
 
 impl Event {
-    pub fn agent_sign_in_required(message: impl Into<String>) -> Self {
+    pub fn auth_required(message: impl Into<String>) -> Self {
         Self::AgentStartupError {
             message: format!("Authentication required: {}", message.into()),
-            cause: Some(StartupCause::AgentSignInRequired),
+            cause: Some(StartupCause::AuthRequired),
             scheduled_wake: false,
             native_subject: None,
         }
@@ -1230,6 +1230,7 @@ pub struct NativeAvailabilityProjection {
     pub unavailable: Option<AcpConnectionUnavailability>,
     pub control_failure: Option<(u64, NativeControlFailure)>,
     pub prompt_wake_eligible: bool,
+    pub prepared_retry: bool,
     pub host_prompt_intent: Option<uuid::Uuid>,
     context: Option<NativeEventContext>,
     owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
@@ -1260,6 +1261,7 @@ impl NativeAvailabilityProjection {
                 prompt_wake_eligible: !current.ready
                     && current.unavailable.is_none()
                     && current.client.initial_prompt_intent_available(),
+                prepared_retry: false,
                 host_prompt_intent: current.client.initial_prompt_identity(),
                 context: Some(context),
                 owner: current.owner,
@@ -1286,6 +1288,7 @@ impl NativeAvailabilityProjection {
             control_failure: None,
             context: Some(context),
             prompt_wake_eligible: false,
+            prepared_retry: false,
             host_prompt_intent: None,
             owner: current_refusal
                 .and_then(|refusal| refusal.owner)

@@ -1437,9 +1437,10 @@ fn restart_retirement_error(context: &str, error: &anyhow::Error) -> Response {
         return supervisor_error_response(context, &(*refusal).into());
     }
     if error.is::<crate::session::SessionCommitApplied>() {
+        tracing::warn!(context, error = ?error, "restart change applied but not confirmed");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("{context}: applied/unconfirmed: {error}"),
+            "The restart may have changed the session. Check the session before trying again.",
         )
             .into_response();
     }

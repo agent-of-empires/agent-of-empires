@@ -237,11 +237,11 @@ pub enum SupervisorError {
     /// The event log could not say whether a turn is open; the caller retries.
     #[error("session {0:?} event log is unavailable")]
     EventStoreUnavailable(String),
-    #[error("session control state could not be read")]
+    #[error("We could not check whether the agent is ready. Try again in a moment.")]
     ControlStateUnavailable,
     #[error(transparent)]
     Establishment(#[from] crate::acp::establishment::EstablishmentRefusal),
-    #[error("worker registry admission busy")]
+    #[error("The session is busy. Try again in a moment.")]
     RegistryBusy,
 }
 

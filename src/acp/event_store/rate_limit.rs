@@ -270,6 +270,12 @@ impl EventStore {
                 return Ok(Indeterminate);
             };
             let metadata = EventMetadata::decode_private(scope, qualification.as_deref())?;
+            if metadata.legacy_idle_quota == Some(crate::acp::event_sender::LegacyIdleQuota::HostPark)
+                && prompt_seq.is_none()
+                && !agent_turn
+            {
+                return Ok(Known((None, false)));
+            }
             if !metadata.native_origin.is_some_and(|origin| {
                 origin.context == context && origin.generation == generation
             }) {

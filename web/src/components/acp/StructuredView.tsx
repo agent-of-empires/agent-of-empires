@@ -327,6 +327,7 @@ function AcpChrome({
         ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
         : null,
     readOnly: !!view.serverReadOnly,
+    conversationUnresolved: state.establishmentRevision !== null && !nativeReady && !state.promptWakeEligible,
     serverDown,
     // The app's Daemon-down banner speaks for every Session while it shows.
     offline: !serverDown && connectionRetriesExhausted(ctx),
@@ -545,7 +546,10 @@ function AcpChrome({
                   approval={approval}
                   canDecide={canDecide(approval.nonce)}
                   onResolve={(decision, optionId) => {
-                    if (!canDecide(approval.nonce)) return Promise.reject(new Error("Decision authority unavailable"));
+                    if (!canDecide(approval.nonce))
+                      return Promise.reject(
+                        new Error("The agent is not ready for an answer. Try again when it is ready."),
+                      );
                     return ctx.resolveApproval(approval.nonce, decision, optionId);
                   }}
                 />
@@ -554,7 +558,10 @@ function AcpChrome({
               {state.pendingElicitations.map((elicitation) => {
                 const allowed = canDecide(elicitation.nonce);
                 const onResolve = (resolution: ElicitationResolution) => {
-                  if (!allowed) return Promise.reject(new Error("Decision authority unavailable"));
+                  if (!allowed)
+                    return Promise.reject(
+                      new Error("The agent is not ready for an answer. Try again when it is ready."),
+                    );
                   return ctx.resolveElicitation(elicitation.nonce, resolution);
                 };
                 switch (elicitation.mode) {

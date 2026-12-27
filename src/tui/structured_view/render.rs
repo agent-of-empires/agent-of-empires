@@ -218,7 +218,7 @@ fn render_choice_picker(
     let title = if accepts_choice {
         picker.title.clone()
     } else {
-        " Native input not ready · Esc dismiss ".into()
+        " The agent is not ready for an answer · Esc dismiss ".into()
     };
     let drawn = render_popup_above(frame, composer_area, theme, title, lines);
     if accepts_choice {
@@ -2020,12 +2020,12 @@ fn render_status(
         ));
     } else if state.host_prompt_intent().is_some() && !state.transcript.turn_active {
         spans.push(Span::styled(
-            "· ○ Host message pending ",
+            "· ○ Sending your message ",
             Style::default().fg(theme.hint),
         ));
     } else if !state.native_input_available() {
         let label = if state.can_submit_prompt_intent() {
-            "· ○ Wake eligible "
+            "· ○ Agent asleep, send to wake it "
         } else {
             "· ○ Waiting for agent "
         };
@@ -2113,7 +2113,7 @@ fn render_status(
         }
     }
     let hint = if state.choice.is_some() && !state.can_accept_choice() {
-        " Native input not ready · Esc dismiss · Ctrl+Q exit "
+        " The agent is not ready for an answer · Esc dismiss · Ctrl+Q exit "
     } else if active
         && state.host_prompt_intent().is_some()
         && matches!(state.focus, Focus::Composer | Focus::Transcript)

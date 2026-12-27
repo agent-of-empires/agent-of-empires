@@ -396,15 +396,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|(_, stored)| stored)
     }
 
-    pub fn publish_autonomous_rate_limit_if_seq(
+    pub(crate) fn publish_repaired_rate_limit_if_seq(
         &self,
         session_id: &str,
         info: crate::acp::state::RateLimitInfo,
-        identity: Arc<crate::acp::event_sender::NativeAutonomousIdentity>,
+        identity: Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
         expected_seq: u64,
     ) -> bool {
         let mut data = AcpEventData::from_host(Event::RateLimit { info });
-        data.metadata.autonomous_rate_limit = Some(identity);
+        if let Some(identity) = identity {
+            data.metadata.autonomous_rate_limit = Some(identity);
+        } else {
+            data.metadata.legacy_idle_quota =
+                Some(crate::acp::event_sender::LegacyIdleQuota::HostPark);
+        }
         self.sink
             .queue_persisted(
                 session_id,

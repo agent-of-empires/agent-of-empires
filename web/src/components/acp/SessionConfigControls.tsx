@@ -68,7 +68,7 @@ export function SessionConfigControls({
 }: Props) {
   const model = findByCategory(configOptions, "model");
   const effort = findByCategory(configOptions, "thought_level");
-  const nativeLockedReason = nativeAvailable ? null : "Native input is not currently confirmed";
+  const nativeLockedReason = nativeAvailable ? null : "You can change settings when the agent is ready.";
   const toggles = configOptions.filter(isModelConfigToggle);
 
   if (!model && !effort && toggles.length === 0 && !onSetProvider) return null;

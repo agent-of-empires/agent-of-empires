@@ -552,7 +552,9 @@ describe("StartupWaitLine", () => {
         incompatible: null,
         containerGone: null,
         readOnly: false,
+        conversationUnresolved: false,
         serverDown: false,
+        offline: false,
         waitingFor: startingAgent,
         workerStarting: state.workerRestarting,
         workerDown: state.workerStopped,
@@ -808,7 +810,8 @@ describe("SessionBanners startup line", () => {
 });
 
 describe("accepted integration-loss snapshot diagnostics", () => {
-  const message = "Agent integration lost: hold overflow";
+  const diagnostic = "The agent's connection to a plugin stopped working:";
+  const message = `${diagnostic} too many messages were held back`;
   const banners = (state: AcpState) => (
     <SessionBanners
       sessionId="snapshot-diagnostic"
@@ -837,12 +840,13 @@ describe("accepted integration-loss snapshot diagnostics", () => {
 
   it.each<[IntegrationLostReason, string]>([
     [{ kind: "contract_violation", detail: "invalid primitive epoch" }, "invalid primitive epoch"],
-    [{ kind: "hold_overflow" }, "hold overflow"],
-    [{ kind: "lease_overflow" }, "lease overflow"],
+    [{ kind: "hold_overflow" }, "too many messages were held back"],
+    [{ kind: "lease_overflow" }, "too many requests were left open"],
+    [{ kind: "proxy_exited" }, "the connection closed"],
   ])("renders snapshot-only reason %j without a raw frame or native authority (%s)", (reason, detail) => {
     const state = snapshot(emptyAcpState(), reason, 20);
     render(banners(state));
-    expect(screen.getByText(`Agent integration lost: ${detail}`)).toBeTruthy();
+    expect(screen.getByText(`${diagnostic} ${detail}`)).toBeTruthy();
     expect(screen.queryByTestId("startup-error-banner")).toBeNull();
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
     expect(state).toMatchObject({
@@ -890,7 +894,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     const view = render(banners(state));
     const expectDiagnostic = () => {
       if (reason) expect(screen.getByText(message)).toBeTruthy();
-      else expect(screen.queryByText(/Agent integration lost:/)).toBeNull();
+      else expect(screen.queryByText(diagnostic, { exact: false })).toBeNull();
       expect(nativeInputAvailable(state)).toBe(false);
     };
     expectDiagnostic();
@@ -927,7 +931,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     }
     state = snapshot(state, null, 24);
     view.rerender(banners(state));
-    expect(screen.queryByText(/Agent integration lost:/)).toBeNull();
+    expect(screen.queryByText(diagnostic, { exact: false })).toBeNull();
     expect(state.integrationLost).toBeNull();
     expect(nativeInputAvailable(state)).toBe(false);
   });
@@ -967,7 +971,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     expect(screen.getByText(message)).toBeTruthy();
     const cleared = snapshot(lost, null, 21);
     view.rerender(banners(cleared));
-    expect(screen.queryByText(/Agent integration lost:/)).toBeNull();
+    expect(screen.queryByText(diagnostic, { exact: false })).toBeNull();
     expect(cleared.startupError).toBe("Unrelated startup diagnostic");
     expect(cleared.lastError).toBe("Retained operation diagnostic");
     expect(cleared.interactionError).toEqual(initial.interactionError);
@@ -1042,6 +1046,38 @@ describe("host-only Stop while the same Native constructor is pending", () => {
       expect(screen.queryByText("Structured view worker stopped")).toBeNull();
     },
   );
+
+  it("offers plain Retry only for the daemon's current prepared selection", async () => {
+    const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    vi.stubGlobal("fetch", post);
+    const snapshot = currentControlSnapshot(emptyAcpState(), { ready: false }, 2);
+    snapshot.state.establishment_revision = revision;
+    const recovery = (state: AcpState) => (
+      <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" />
+    );
+    const unresolved = reducer(emptyAcpState(), snapshot);
+    const view = render(recovery(unresolved));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+
+    const prepared = currentControlSnapshot(unresolved, { ready: false }, 2);
+    prepared.unchanged.push("establishment_revision");
+    delete prepared.state.establishment_revision;
+    prepared.state.prepared_retry = true;
+    const eligible = reducer(unresolved, prepared);
+    view.rerender(recovery(eligible));
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]![0]).toBe(`/api/sessions/${props.sessionId}/acp/restart`);
+    expect(JSON.parse(post.mock.calls[0]![1].body)).toEqual({});
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    prepared.state.prepared_retry = false;
+    view.rerender(recovery(reducer(eligible, prepared)));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+  });
 
   it("offers explicit recovery with a current revision even after the agent stops responding", async () => {
     const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });

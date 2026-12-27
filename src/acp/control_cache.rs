@@ -813,7 +813,7 @@ impl ControlStateCache {
             .as_ref()
             .filter(|current| current.scope.context == scope.context)
             .map_or(scope, |current| current.scope.clone());
-        let (_native_guard, (selected, establishment_revision)) =
+        let (_native_guard, (selected, establishment_revision, prepared_retry)) =
             match scope.fence.lock_observation_project(
                 |row, storage| {
                     let selected = scope
@@ -830,7 +830,12 @@ impl ControlStateCache {
                     } else {
                         None
                     };
-                    Ok((selected, expected))
+                    let prepared_retry = if let Some(attempt) = row.prepared_acp_retry() {
+                        expected.is_some() && attempt.matches_pending(row, storage)?
+                    } else {
+                        false
+                    };
+                    Ok((selected, expected, prepared_retry))
                 },
                 true,
             ) {
@@ -895,6 +900,7 @@ impl ControlStateCache {
             historical_owner_current,
             refusal,
         );
+        projection.prepared_retry = prepared_retry;
         projection.control_failure = failed_control
             .filter(|(seq, subject)| {
                 *seq > control_seq

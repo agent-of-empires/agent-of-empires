@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::acp::establishment::{NativeResourceSelector, NativeResourceWitness};
-use crate::acp::event_sender::EventMetadata;
+use crate::acp::event_sender::{EventMetadata, LegacyIdleQuota, NativeAutonomousIdentity};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::sync::Arc;
@@ -14,7 +14,8 @@ use super::{
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
-    BackgroundTaskLaunch, Event, MonitorTask, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
+    BackgroundTaskLaunch, Event, MonitorTask, Plan, RateLimitInfo, SubagentRecord, TurnIdentity,
+    WorkflowAgents,
 };
 use crate::events;
 use crate::time::Timestamp;
@@ -56,6 +57,11 @@ pub struct TerminalRepairProbe {
     pub substantive_at_ms: i64,
     /// Identity from the last `TurnStarted` before the substantive event.
     pub owner: Option<TurnIdentity>,
+}
+
+pub(crate) struct TerminalRepairLimit {
+    pub info: RateLimitInfo,
+    pub autonomous: Option<Arc<NativeAutonomousIdentity>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1219,30 +1225,43 @@ impl EventStore {
         })
     }
 
-    /// A lone usage-limit sentence and cost marker from the active Native run.
-    pub fn autonomous_turn_limit(
+    /// A sole quota notice and cost marker. Negotiated runs must own the output
+    /// through the journal; older Claude adapters can report an idle quota only.
+    pub(crate) fn terminal_repair_limit(
         &self,
         session_id: &str,
         latest_seq: u64,
-    ) -> Result<
-        Option<(
-            crate::acp::state::RateLimitInfo,
-            Arc<crate::acp::event_sender::NativeAutonomousIdentity>,
-        )>,
-    > {
+    ) -> Result<Option<TerminalRepairLimit>> {
         use ControlKnowledge::Known;
         self.with_control_snapshot(session_id, |conn, cursor| {
             if cursor.seq != latest_seq
                 || cursor.projection.main_open != Known(false)
-                || cursor.projection.autonomous_open != Known(true)
                 || !matches!(cursor.projection.park, Known(None))
             {
                 return Ok(None);
             }
-            let Some(run) = Self::autonomous_commit(conn, session_id)?
-                .filter(|run| run.activity() == Known(true))
-            else {
-                return Ok(None);
+            let (start, identity) = match cursor.projection.autonomous_open {
+                Known(true) => {
+                    let Some(run) = Self::autonomous_commit(conn, session_id)?
+                        .filter(|run| run.activity() == Known(true))
+                    else {
+                        return Ok(None);
+                    };
+                    (run.started, Some(run.identity))
+                }
+                Known(false) => {
+                    let terminal = conn.query_row(
+                        "SELECT COALESCE(MAX(seq), 0) FROM acp_events
+                         WHERE session_id = ?1 AND discriminant IN (
+                             'Stopped', 'AgentStartupError', 'AcpConnectionUnavailable',
+                             'AgentSwitched', 'SessionCleared', 'SessionContextReset', 'AcpSessionAssigned'
+                         )",
+                        [session_id],
+                        |row| row.get::<_, i64>(0),
+                    )?;
+                    (u64::try_from(terminal)?, None)
+                }
+                ControlKnowledge::Indeterminate => return Ok(None),
             };
             let mut statement = conn.prepare_cached(
                 "SELECT seq, discriminant, event_json, scope, qualification_json
@@ -1251,10 +1270,11 @@ impl EventStore {
             )?;
             let mut rows = statement.query(params![
                 session_id,
-                i64::try_from(run.started)?,
+                i64::try_from(start)?,
                 i64::try_from(latest_seq)?,
             ])?;
-            let mut next = run.started + 1;
+            let mut next = start + 1;
+            let mut legacy_source = None;
             let mut text = String::new();
             let mut terminal_usage = false;
             while let Some(row) = rows.next()? {
@@ -1272,11 +1292,25 @@ impl EventStore {
                 }
                 let qualification = row.get_ref(4)?.as_str_or_null()?;
                 let metadata = EventMetadata::decode_private(row.get(3)?, qualification)?;
-                if metadata.native_origin != Some(run.identity.origin)
-                    || metadata.reported_session_id.as_ref() != Some(&run.identity.root_session_id)
-                    || metadata.operation.is_some()
-                {
-                    return Ok(None);
+                if let Some(identity) = &identity {
+                    if metadata.native_origin != Some(identity.origin)
+                        || metadata.reported_session_id.as_ref() != Some(&identity.root_session_id)
+                        || metadata.operation.is_some()
+                    {
+                        return Ok(None);
+                    }
+                } else {
+                    if metadata.legacy_idle_quota != Some(LegacyIdleQuota::ObservedOutput) {
+                        return Ok(None);
+                    }
+                    let source = (metadata.native_origin, metadata.reported_session_id);
+                    if let Some(known) = &legacy_source {
+                        if *known != source {
+                            return Ok(None);
+                        }
+                    } else {
+                        legacy_source = Some(source);
+                    }
                 }
                 match serde_json::from_str::<Event>(row.get_ref(2)?.as_str()?)? {
                     Event::AgentMessageChunk { text: chunk, .. } => {
@@ -1300,8 +1334,12 @@ impl EventStore {
             if next != latest_seq + 1 || !terminal_usage {
                 return Ok(None);
             }
-            Ok(crate::acp::state::rate_limit_from_agent_text(&text)
-                .map(|info| (info, run.identity)))
+            Ok(crate::acp::state::rate_limit_from_agent_text(&text).map(|info| {
+                TerminalRepairLimit {
+                    info,
+                    autonomous: identity,
+                }
+            }))
         })
     }
 
