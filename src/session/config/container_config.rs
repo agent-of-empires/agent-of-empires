@@ -8661,14 +8661,24 @@ sandbox = "pane_scoped"
         assert_eq!(service, Some("keychain"));
     }
 
-    /// The login runs the command of the takeover the launch selects, on the same
+    /// The helper container runs the login of the takeover the launch selects, on the same
     /// shared file; a session keeping the bundled command keeps the bundled login.
-    #[test]
+    #[cfg(unix)]
+    #[tokio::test]
     #[serial_test::serial]
-    fn a_takeover_with_its_own_command_logs_in_through_it() {
-        let home = TempDir::new().unwrap();
+    async fn a_takeover_with_its_own_command_logs_in_through_it() {
+        use crate::session::sandbox_login::helper::LoginHelper;
         let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let home = crate::session::test_support::isolate_app_dir();
+        // Finds the image, then logs `run` and fails it, so each login ends at once.
+        let (_runtime, calls) =
+            crate::session::test_support::existing_container_runtime(home.path(), "claude", false);
+        crate::session::update_config(|c| {
+            c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
+            c.sandbox.container_runtime = crate::session::config::ContainerRuntimeName::Docker;
+            c.sandbox.default_image = Some("login:test".into());
+        })
+        .unwrap();
         let bundled = include_str!("../../../assets/agents/claude.toml");
         let start = bundled.find("[agent_integrations.credential]").unwrap();
         let end = bundled.find("[agent_integrations.reply_fallback]").unwrap();
@@ -8681,11 +8691,18 @@ sandbox = "pane_scoped"
 
         let target = |command| login_target_with_command("default", "claude", command).unwrap();
         let retained = target(Some("claude"));
-        assert_eq!(retained.argv, ["claude", "auth", "login"]);
-        for command in [None, Some("claude-next")] {
-            let own = target(command);
-            assert_eq!(own.argv, ["claude-next", "signin"], "{command:?}");
-            assert_eq!(own.credential, retained.credential, "{command:?}");
+        for (command, client) in [
+            (None, "claude-next signin"),
+            (Some("claude-next"), "claude-next signin"),
+            (Some("claude"), "claude auth login"),
+        ] {
+            assert_eq!(target(command).credential, retained.credential);
+            let _ = fs::remove_file(&calls);
+            let login = LoginHelper::start("default", "claude", command, true).await;
+            assert!(login.is_err(), "the fake runtime runs no client");
+            let log = fs::read_to_string(&calls).unwrap();
+            let run = log.lines().find(|call| call.starts_with("run ")).unwrap();
+            assert!(run.ends_with(&format!(" login:test {client}")), "{run}");
         }
         // Logging in without the session's command would run the takeover's client.
         let recovery = login_required_for("default", "claude", Some("claude"), &retained);
