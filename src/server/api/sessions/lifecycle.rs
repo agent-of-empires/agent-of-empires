@@ -4485,7 +4485,7 @@ struct GuardedStart {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct ImportLaunchIdentity {
+pub struct ImportLaunchIdentity {
     profile: super::maintenance::BoundProfile,
     generation: u64,
     fingerprint: [u8; 32],

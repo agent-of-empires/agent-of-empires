@@ -169,7 +169,7 @@ pub struct RuntimeInfo {
     #[serde(default)]
     pub cli_orphan_session_cleanup: bool,
     #[serde(default)]
-    pub cli_session_import_selection: bool,
+    pub cli_session_import_per_target: bool,
     #[serde(default)]
     pub cli_set_session_id: bool,
     #[serde(default)]

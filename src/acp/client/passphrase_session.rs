@@ -745,7 +745,7 @@ pub mod test_daemon {
                 cli_terminal_start: false,
                 cli_terminal_restart_all: false,
                 cli_orphan_session_cleanup: false,
-                cli_session_import_selection: false,
+                cli_session_import_per_target: false,
                 cli_set_session_id: false,
                 cli_worktree_cleanup: false,
                 epoch: "epoch".into(),

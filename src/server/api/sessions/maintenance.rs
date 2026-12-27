@@ -187,7 +187,12 @@ mod tests {
                 state.clone(),
                 headers.clone(),
                 peer(),
-                Json(super::super::import::ImportLaunchSelection::empty_for_test()),
+                Json(crate::daemon::ImportLaunchSelection {
+                    epoch: String::new(),
+                    profile: String::new(),
+                    targets: Vec::new(),
+                    size: None,
+                }),
             )
             .await,
             super::super::plan_worktree_cleanup(

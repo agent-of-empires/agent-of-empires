@@ -557,7 +557,7 @@ impl NativeRuntime {
             cli_terminal_start: true,
             cli_terminal_restart_all: true,
             cli_orphan_session_cleanup: true,
-            cli_session_import_selection: true,
+            cli_session_import_per_target: true,
             cli_set_session_id: true,
             cli_worktree_cleanup: true,
             epoch: self.epoch.clone(),

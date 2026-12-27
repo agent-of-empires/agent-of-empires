@@ -1369,9 +1369,9 @@ impl DaemonClient {
 
     pub async fn launch_session_import(
         &self,
-        body: &serde_json::Value,
+        body: &ImportLaunchSelection,
         epoch: &str,
-    ) -> Result<MutationReceipt<Vec<ImportedSessionLaunch>>, DaemonClientError> {
+    ) -> Result<MutationReceipt<ImportedSessionLaunch>, DaemonClientError> {
         let url = format!("{}/import/launch", self.sessions_url);
         let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
         self.request_mutation_with_outcome(request, epoch).await

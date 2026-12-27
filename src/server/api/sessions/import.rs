@@ -10,8 +10,9 @@ use axum::{
 
 use crate::{
     daemon::{
-        ApiErrorCode, ApplyMaintenancePlanBody, ImportedSessionLaunch, SessionImportCandidate,
-        SessionImportOutcome, SessionImportPlan, SessionImportPlanBody, TerminalSize,
+        ApiErrorCode, ApplyMaintenancePlanBody, ImportLaunchSelection, ImportedSessionLaunch,
+        SessionImportCandidate, SessionImportOutcome, SessionImportPlan, SessionImportPlanBody,
+        TerminalSize,
     },
     server::{
         api::{api_error_with_code_header, cityhall_block, read_only_block},
@@ -39,26 +40,6 @@ pub(in crate::server) struct ImportPlan {
     group: String,
     launch: bool,
     size: Option<TerminalSize>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct ImportLaunchSelection {
-    epoch: String,
-    profile: String,
-    targets: Vec<(String, ImportLaunchIdentity)>,
-    size: Option<TerminalSize>,
-}
-
-#[cfg(test)]
-impl ImportLaunchSelection {
-    pub(super) fn empty_for_test() -> Self {
-        Self {
-            epoch: String::new(),
-            profile: String::new(),
-            targets: Vec::new(),
-            size: None,
-        }
-    }
 }
 
 pub async fn plan_session_import(
@@ -188,7 +169,7 @@ pub async fn launch_session_import(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
-    Json(selection): Json<ImportLaunchSelection>,
+    Json(mut selection): Json<ImportLaunchSelection<ImportLaunchIdentity>>,
 ) -> Response {
     if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
         return response;
@@ -199,46 +180,46 @@ pub async fn launch_session_import(
     if selection_epoch(&headers) != Some(selection.epoch.as_str()) {
         return maintenance::stale_plan();
     }
-    if selection.targets.is_empty() || selection.targets.len() > MAX_SESSIONS {
+    if selection.targets.len() != 1 {
         return api_error_with_code_header(
             ApiErrorCode::ImportRefused,
-            "Invalid import launch selection",
+            "An import launch request must select exactly one Session",
         );
     }
-    let mut launches = Vec::with_capacity(selection.targets.len());
-    for (id, identity) in selection.targets {
-        let title = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .find(|row| row.id == id)
-            .map_or_else(|| id.clone(), |row| row.title.clone());
-        let response = start_imported_session(
-            state.clone(),
-            id.clone(),
-            selection.profile.clone(),
-            identity,
-            selection.size,
-        )
-        .await;
-        let unconfirmed = launch_unconfirmed(&response);
-        let failure = if unconfirmed {
-            Some(format!(
-                "Start unconfirmed; inspect Session {id} on the same Daemon before retrying"
-            ))
-        } else {
-            launch_failure(response).await
-        };
-        launches.push(ImportedSessionLaunch {
+    let (id, identity) = selection.targets.pop().expect("checked target count");
+    let title = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .map_or_else(|| id.clone(), |row| row.title.clone());
+    let response = start_imported_session(
+        state.clone(),
+        id.clone(),
+        selection.profile,
+        identity,
+        selection.size,
+    )
+    .await;
+    let unconfirmed = launch_unconfirmed(&response);
+    let failure = if unconfirmed {
+        Some(format!(
+            "Start unconfirmed; inspect Session {id} on the same Daemon before retrying"
+        ))
+    } else {
+        launch_failure(response).await
+    };
+    maintenance::receipt(
+        &state,
+        ImportedSessionLaunch {
             id,
             title,
             failure,
             unconfirmed,
-        });
-    }
-
-    maintenance::receipt(&state, launches).await
+        },
+    )
+    .await
 }
 
 fn launch_unconfirmed(response: &Response) -> bool {
@@ -344,7 +325,7 @@ fn preview_import(
 fn apply_import(
     store: &dyn SessionStore,
     plan: ImportPlan,
-) -> Result<SessionImportOutcome<ImportLaunchSelection>> {
+) -> Result<SessionImportOutcome<ImportLaunchIdentity>> {
     use crate::git::GitWorktree;
     use std::path::Path;
 
@@ -653,26 +634,31 @@ mod import_tests {
                 Ok(())
             })
             .unwrap();
-        let selection = receipt.launch_selection.unwrap();
-        let launch = |headers| {
+        let selection = serde_json::to_value(receipt.launch_selection.unwrap()).unwrap();
+        let launch = |headers, selection| {
             launch_session_import(
                 State(state.clone()),
                 headers,
                 local(),
-                Json(serde_json::from_value(selection.clone()).unwrap()),
+                Json(serde_json::from_value(selection).unwrap()),
             )
         };
         let mut new_epoch = headers.clone();
         new_epoch.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "new".parse().unwrap());
-        let stale = launch(new_epoch).await;
+        let stale = launch(new_epoch, selection.clone()).await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
-        let response = launch(headers).await;
+        let mut batch = selection.clone();
+        let targets = batch["targets"].as_array_mut().unwrap();
+        targets.push(targets[0].clone());
+        let refused = launch(headers.clone(), batch).await;
+        assert_eq!(refused.status(), ApiErrorCode::ImportRefused.status());
+        let response = launch(headers, selection).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let launches: Vec<ImportedSessionLaunch> =
+        let launch: ImportedSessionLaunch =
             serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
-        assert_eq!(launches[0].id, imported.id);
+        assert_eq!(launch.id, imported.id);
         assert_eq!(
-            launches[0].failure.as_deref(),
+            launch.failure.as_deref(),
             Some(ApiErrorCode::StaleTarget.as_str())
         );
         assert_eq!(storage.load().unwrap()[0].lifecycle_generation, 0);

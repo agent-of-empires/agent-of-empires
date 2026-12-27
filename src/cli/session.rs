@@ -869,7 +869,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use crate::daemon::{ApplyMaintenancePlanBody, SessionImportPlanBody, TerminalSize};
 
     let (daemon, info) = super::maintenance_daemon("CLI session import", |info| {
-        info.cli_session_import_selection
+        info.cli_session_import_per_target
     })
     .await?;
     anyhow::ensure!(
@@ -1012,16 +1012,27 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         use std::io::Write;
         println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
         std::io::stdout().flush()?;
-        let selection = outcome.launch_selection.context(
+        let mut selection = outcome.launch_selection.context(
             "Sessions were imported, but no launch selection was returned. Start them on the same Daemon.",
         )?;
-        let launches = daemon
-            .launch_session_import(&selection, &info.epoch)
-            .await
-            .map_err(super::maintenance_apply_error)
-            .context("Sessions were imported. Inspect the listed Session IDs on the same Daemon before starting again.")?
-            .outcome;
-        for launch in launches {
+        let targets = std::mem::take(&mut selection.targets);
+        for target in targets {
+            selection.targets.push(target);
+            let launch = daemon
+                .launch_session_import(&selection, &info.epoch)
+                .await
+                .map_err(super::maintenance_apply_error)
+                .with_context(|| format!(
+                    "Sessions were imported. Inspect Session {} on the same Daemon before retrying; later starts were not requested.",
+                    terminal_text(&selection.targets[0].0)
+                ))?
+                .outcome;
+            anyhow::ensure!(
+                launch.id == selection.targets[0].0,
+                "Start unconfirmed for {}; inspect this Session on the same Daemon before retrying. Later starts were not requested.",
+                terminal_text(&selection.targets[0].0)
+            );
+            selection.targets.clear();
             if launch.unconfirmed {
                 eprintln!(
                     "Warning: start unconfirmed for {} ({}); inspect this Session on the same Daemon before retrying",
@@ -1037,6 +1048,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
             } else {
                 println!("✓ Started {}", terminal_text(&launch.title));
             }
+            std::io::stdout().flush()?;
         }
     } else if !outcome.created_ids.is_empty() {
         println!("Start them with `aoe session start <id>` (or launch on import with --launch).");
