@@ -18,6 +18,46 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     }
 }
 
+pub(super) fn own_service(_by_user_manager: bool) -> Option<super::Service> {
+    let signals = supervisor_signals();
+    signals.is_launchd_job().then(|| super::Service {
+        manager: super::ServiceManager::Launchd,
+        name: signals
+            .xpc_service_name
+            .and_then(|label| label.into_string().ok()),
+    })
+}
+
+pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::ServiceState {
+    const NO_SUCH_SERVICE: i32 = 113;
+    let uid = nix::unistd::getuid();
+    let mut every_domain_answered = true;
+    for (domain, sudo) in [
+        (format!("gui/{uid}"), ""),
+        (format!("user/{uid}"), ""),
+        ("system".to_owned(), "sudo "),
+    ] {
+        let target = format!("{domain}/{label}");
+        let mut query = Command::new("/bin/launchctl");
+        query
+            .args(["print", &target])
+            .stdin(std::process::Stdio::null());
+        match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
+            Ok(Some(output)) if output.status.success() => {
+                return super::ServiceState::Loaded(format!("{sudo}launchctl kickstart {target}"));
+            }
+            Ok(Some(output)) if output.status.code() == Some(NO_SUCH_SERVICE) => {}
+            // Over SSH, the domain of the graphical login can be missing.
+            _ => every_domain_answered = false,
+        }
+    }
+    if every_domain_answered {
+        super::ServiceState::NotLoaded
+    } else {
+        super::ServiceState::Unknown
+    }
+}
+
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
 /// every Git writer before calling `close`. Deliberately no Drop cleanup: an
 /// interrupted attach or detach must leave its image available for recovery.

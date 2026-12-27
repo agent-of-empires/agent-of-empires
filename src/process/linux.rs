@@ -18,6 +18,40 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     }
 }
 
+pub(super) fn own_service(by_user_manager: bool) -> Option<super::Service> {
+    super::systemd::notify::requested().then(|| super::Service {
+        manager: if by_user_manager {
+            super::ServiceManager::SystemdUser
+        } else {
+            super::ServiceManager::SystemdSystem
+        },
+        name: fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|cgroup| super::systemd::unit_from_cgroup(&cgroup)),
+    })
+}
+
+pub(super) fn service_state(manager: super::ServiceManager, unit: &str) -> super::ServiceState {
+    let user = manager == super::ServiceManager::SystemdUser;
+    let mut query = Command::new("systemctl");
+    if user {
+        query.arg("--user");
+    }
+    query
+        .args(["show", "-p", "LoadState", "--value", unit])
+        .stdin(Stdio::null());
+    let output = match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
+        Ok(Some(output)) if output.status.success() => output.stdout,
+        _ => return super::ServiceState::Unknown,
+    };
+    match String::from_utf8_lossy(&output).trim() {
+        "" => super::ServiceState::Unknown,
+        "not-found" => super::ServiceState::NotLoaded,
+        _ if user => super::ServiceState::Loaded(format!("systemctl --user start {unit}")),
+        _ => super::ServiceState::Loaded(format!("sudo systemctl start {unit}")),
+    }
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))

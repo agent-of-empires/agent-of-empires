@@ -351,19 +351,30 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
     );
 }
 
-/// A home whose Daemon runs under a stand-in for systemd: this process.
+/// A home whose Daemon runs under a stand-in for systemd: this process, and a `systemctl`
+/// that knows the service while `unit-loaded` exists.
+#[cfg(target_os = "linux")]
 struct Supervised {
     h: TuiTestHarness,
     notify_path: std::path::PathBuf,
     notify: tokio::net::UnixDatagram,
 }
 
+#[cfg(target_os = "linux")]
 impl Supervised {
     fn new(name: &str) -> Self {
         let mut h = TuiTestHarness::new_in_tmp(name);
         h.stop_daemon_on_drop();
         h.append_config("[logging]\nfile_path = \"client.log\"\nrotation = \"never\"");
         h.set_env("AOE_LOG_LEVEL", "info");
+        let systemctl = h.install_path_command("systemctl").join("systemctl");
+        let loaded = h.home_path().join("unit-loaded");
+        fs::write(&loaded, "").unwrap();
+        let script = format!(
+            "#!/bin/sh\n[ -e '{}' ] && echo loaded || echo not-found\n",
+            loaded.display()
+        );
+        fs::write(systemctl, script).unwrap();
         let notify_path = h.home_path().join("ready.sock");
         let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
         Self {
@@ -401,6 +412,15 @@ impl Supervised {
         daemon
     }
 
+    /// The unit is the one this test happens to run in, or none, so it needs a fixed name.
+    fn name_unit(&self) {
+        fs::write(
+            app_dir_in(self.h.home_path()).join("serve.supervisor"),
+            r#"{"manager":"SystemdUser","name":"aoe.service"}"#,
+        )
+        .unwrap();
+    }
+
     fn wait_for_log(&self, line: &str) {
         let log = app_dir_in(self.h.home_path()).join("client.log");
         wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
@@ -410,17 +430,20 @@ impl Supervised {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn terminate(daemon: &tokio::process::Child) {
     let pid = nix::unistd::Pid::from_raw(daemon.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 async fn stop(mut daemon: tokio::process::Child) {
     terminate(&daemon);
     assert!(daemon.wait().await.unwrap().success());
 }
 
 /// Under a service manager, a Client leaves the restart to that manager.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[parallel]
 async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
@@ -433,6 +456,7 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     let client = service.h.spawn_cli(&["acp", "status", "no-such-session"]);
     service.wait_for_log("waiting for the service manager");
     stop(first).await;
+    service.name_unit();
 
     // Agents run the command an error names, so it must not name one that starts a daemon.
     for args in [
@@ -441,10 +465,21 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
         &["url"],
     ] {
         let advice = service.h.run_cli_err(args);
-        assert!(advice.contains("systemd runs this Daemon"), "{advice}");
+        assert!(
+            advice.contains("`systemctl --user start aoe.service`"),
+            "{advice}"
+        );
         assert!(!advice.contains("with: aoe serve"), "{advice}");
         assert!(!advice.contains("`aoe serve"), "{advice}");
     }
+    let loaded = service.h.home_path().join("unit-loaded");
+    fs::remove_file(&loaded).unwrap();
+    let advice = service.h.run_cli_err(&["serve", "--status"]);
+    assert!(
+        advice.contains("aoe.service is not loaded") && advice.contains("run `aoe serve` once"),
+        "{advice}"
+    );
+    fs::write(&loaded, "").unwrap();
 
     let second = service.start();
     let output = tokio::task::spawn_blocking(move || client.wait_with_output())
@@ -460,6 +495,7 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
 }
 
 /// Holds a start that comes after the signal handlers, until dropped.
+#[cfg(target_os = "linux")]
 fn block_start(app: &std::path::Path) -> fs::File {
     // A forced exit leaves its report behind.
     let _ = fs::remove_file(app.join("daemon/startup.progress"));
@@ -469,6 +505,7 @@ fn block_start(app: &std::path::Path) -> fs::File {
 }
 
 /// Waits for the second step, which follows the signal handlers.
+#[cfg(target_os = "linux")]
 fn wait_for_blocked_start(app: &std::path::Path) {
     wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
         let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
@@ -476,6 +513,7 @@ fn wait_for_blocked_start(app: &std::path::Path) {
     });
 }
 
+#[cfg(target_os = "linux")]
 fn stop_blocked_start(h: &TuiTestHarness) {
     let stopped = h.run_cli_ok(&["serve", "--stop"]);
     assert!(stopped.contains("Stopped aoe serve daemon"), "{stopped}");
@@ -483,6 +521,7 @@ fn stop_blocked_start(h: &TuiTestHarness) {
 }
 
 /// A stop must not wait for a startup step that never ends.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[parallel]
 async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
@@ -512,6 +551,7 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
 }
 
 /// An older Daemon left no record, so a Client can win the first restart after an update.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[parallel]
 async fn a_service_that_finds_another_daemon_gets_the_next_start() {
@@ -530,5 +570,5 @@ async fn a_service_that_finds_another_daemon_gets_the_next_start() {
     service.h.run_cli_ok(&["serve", "--stop"]);
     other.wait().unwrap();
     let status = service.h.run_cli_err(&["serve", "--status"]);
-    assert!(status.contains("systemd runs this Daemon"), "{status}");
+    assert!(status.contains("systemd runs aoe"), "{status}");
 }

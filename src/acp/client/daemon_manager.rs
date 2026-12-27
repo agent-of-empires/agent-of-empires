@@ -24,7 +24,7 @@ pub enum ManagerError {
 
 /// Under a service manager the reason already says what to do.
 fn autostart_advice() -> &'static str {
-    if crate::daemon::serve_files::recorded_service_manager().is_some() {
+    if crate::daemon::serve_files::recorded_service().is_some() {
         return "";
     }
     "\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"

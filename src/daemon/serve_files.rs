@@ -1,39 +1,33 @@
 //! What a running Daemon leaves on disk for Clients: its addresses and its log.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 
 use super::serve_launch::launch_file;
-use crate::process::ServiceManager;
+use crate::process::{Service, ServiceState};
 
 /// Outlives the Daemon, unlike the rest of the serve state, so a Client can tell a restart
 /// by the service manager from a Daemon that nobody runs.
 const SUPERVISOR_FILE: &str = "serve.supervisor";
 
-/// Records who starts this Daemon again; `None` forgets an earlier service.
-pub fn record_service_manager(manager: Option<ServiceManager>) -> Result<()> {
+/// Records what starts this Daemon again; `None` forgets an earlier service.
+pub fn record_service(service: Option<Service>) -> Result<()> {
     let file = launch_file(SUPERVISOR_FILE)?;
-    match manager {
-        Some(manager) => file.replace(manager_name(manager).as_bytes()),
+    match service {
+        Some(service) => file.replace(&serde_json::to_vec(&service)?),
         None if file.read()?.is_some() => file.remove(),
         None => Ok(()),
     }
 }
 
-/// The service manager that ran the last Daemon.
-pub fn recorded_service_manager() -> Option<ServiceManager> {
+/// The service that ran the last Daemon. The app dir can be synced between machines, so a
+/// record from another OS does not count.
+pub fn recorded_service() -> Option<Service> {
     let raw = launch_file(SUPERVISOR_FILE).ok()?.read().ok()??;
-    [ServiceManager::Launchd, ServiceManager::Systemd]
-        .into_iter()
-        .find(|manager| manager_name(*manager) == raw.trim())
-}
-
-pub fn manager_name(manager: ServiceManager) -> &'static str {
-    match manager {
-        ServiceManager::Launchd => "launchd",
-        ServiceManager::Systemd => "systemd",
-    }
+    let service: Service = serde_json::from_str(&raw).ok()?;
+    service.manager.is_on_this_os().then_some(service)
 }
 
 /// What to do when no local Daemon runs.
@@ -46,20 +40,49 @@ pub fn dashboard_start_advice() -> String {
     supervised_advice().unwrap_or_else(|| "Start one with: aoe serve".into())
 }
 
-/// `None` when no service manager runs the Daemon. Agents follow this text, so it must not
-/// name a command that starts a second Daemon.
-pub fn supervised_advice() -> Option<String> {
-    let manager = recorded_service_manager()?;
-    let control = match manager {
-        ServiceManager::Launchd => "`launchctl`",
-        ServiceManager::Systemd => "`systemctl --user` (`sudo systemctl` for a system unit)",
+fn supervised_advice() -> Option<String> {
+    let service = recorded_service()?;
+    Some(service_advice(&service, &service.state(), None))
+}
+
+/// For a Daemon that its service manager did not bring back within `waited`.
+pub fn not_restarted(service: &Service, waited: Duration) -> String {
+    service_advice(service, &service.state(), Some(waited))
+}
+
+/// Agents follow this text, so it names `aoe serve`, which would start a second Daemon, only
+/// once the manager says that the service is gone.
+fn service_advice(service: &Service, state: &ServiceState, waited: Option<Duration>) -> String {
+    let manager = service.manager.name();
+    let name = service.name.as_deref().unwrap_or("for aoe");
+    let start = match state {
+        ServiceState::NotLoaded => {
+            let lead = if waited.is_some() {
+                "aoe is not running, and its"
+            } else {
+                "the"
+            };
+            return format!(
+                "{lead} {manager} service {name} is not loaded. Load the service again. If you \
+                 removed it, run `aoe serve` once, and aoe will start by itself from then on."
+            );
+        }
+        ServiceState::Loaded(command) => format!("it with `{command}`."),
+        ServiceState::Unknown => format!(
+            "its service {name} again. If you removed that service, see \"Running under systemd \
+             or launchd\" in the web dashboard guide."
+        ),
     };
-    Some(format!(
-        "{} runs this Daemon, so do not start another one. Wait a moment and retry the same \
-         command. If it stays down, start its service with {control}. If that service was \
-         removed, see \"Running under systemd or launchd\" in the web dashboard guide",
-        manager_name(manager)
-    ))
+    match waited {
+        Some(waited) => format!(
+            "aoe is not running, and {manager} did not restart it within {} seconds. Start {start}",
+            waited.as_secs()
+        ),
+        None => format!(
+            "{manager} runs aoe, so do not start another one. Wait a moment and retry the same \
+             command. If aoe stays down, start {start}"
+        ),
+    }
 }
 
 /// One URL we can show in the Active state. Tunnel mode has a public primary
@@ -126,4 +149,34 @@ pub(crate) fn stdio_redirect_logging() -> Result<(PathBuf, crate::session::confi
         .unwrap_or_default();
     let path = crate::logging::resolve_log_path(&log_cfg, &dir);
     Ok((path, log_cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::ServiceManager;
+
+    #[test]
+    fn only_a_missing_service_gets_the_advice_to_run_aoe_serve() {
+        let service = Service {
+            manager: ServiceManager::Launchd,
+            name: Some("com.example.aoe".into()),
+        };
+        let kickstart = "launchctl kickstart gui/501/com.example.aoe";
+        for waited in [None, Some(Duration::from_secs(30))] {
+            for (state, names, serve) in [
+                (ServiceState::Loaded(kickstart.into()), kickstart, false),
+                (
+                    ServiceState::NotLoaded,
+                    "com.example.aoe is not loaded",
+                    true,
+                ),
+                (ServiceState::Unknown, "com.example.aoe", false),
+            ] {
+                let advice = service_advice(&service, &state, waited);
+                assert!(advice.contains(names), "{advice}");
+                assert_eq!(advice.contains("aoe serve"), serve, "{advice}");
+            }
+        }
+    }
 }

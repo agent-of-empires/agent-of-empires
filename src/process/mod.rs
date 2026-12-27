@@ -148,32 +148,84 @@ pub fn supervisor() -> Option<&'static str> {
     supervised_by(&supervisor_signals())
 }
 
-/// The service manager that started this process and starts it again once it exits. Every
-/// shell and tmux pane under a service inherits its markers, so only a direct child counts.
-pub fn service_manager() -> Option<ServiceManager> {
+/// The service that started this process and starts it again once it exits. Every shell and
+/// tmux pane under a service inherits its markers, so only a direct child counts.
+pub fn own_service() -> Option<Service> {
     #[cfg(unix)]
     {
         let parent = std::os::unix::process::parent_id();
         let user_manager = std::env::var("MANAGERPID").ok();
-        if parent != 1 && user_manager.and_then(|pid| pid.parse().ok()) != Some(parent) {
-            return None;
+        let by_user_manager = user_manager.and_then(|pid| pid.parse().ok()) == Some(parent);
+        (parent == 1 || by_user_manager)
+            .then(|| platform::own_service(by_user_manager))
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Service {
+    pub manager: ServiceManager,
+    /// The launchd label or systemd unit, when it is known.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ServiceManager {
+    Launchd,
+    SystemdUser,
+    SystemdSystem,
+}
+
+impl ServiceManager {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Launchd => "launchd",
+            Self::SystemdUser | Self::SystemdSystem => "systemd",
         }
     }
-    let signals = supervisor_signals();
-    if signals.notify_socket {
-        Some(ServiceManager::Systemd)
-    } else if signals.is_launchd_job() {
-        Some(ServiceManager::Launchd)
-    } else {
-        None
+
+    pub fn is_on_this_os(self) -> bool {
+        match self {
+            Self::Launchd => cfg!(target_os = "macos"),
+            Self::SystemdUser | Self::SystemdSystem => cfg!(target_os = "linux"),
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServiceManager {
-    Launchd,
-    Systemd,
+/// What a service manager says about one of its services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceState {
+    /// Holds the command that starts it.
+    Loaded(String),
+    NotLoaded,
+    /// The manager gave no clear answer.
+    Unknown,
 }
+
+impl Service {
+    /// Asks the service manager, so it can take a few seconds.
+    pub fn state(&self) -> ServiceState {
+        match self.name.as_deref() {
+            Some(name) if self.manager.is_on_this_os() && is_plain_service_name(name) => {
+                platform::service_state(self.manager, name)
+            }
+            _ => ServiceState::Unknown,
+        }
+    }
+}
+
+/// The name comes from a file and ends up in a command that a user or an agent runs.
+fn is_plain_service_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-@:".contains(c))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SERVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn supervisor_signals() -> SupervisorSignals {
     let mut signals = platform::supervisor_signals();
@@ -208,6 +260,15 @@ use macos as platform;
 mod platform {
     pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         super::SupervisorSignals::default()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn own_service(_: bool) -> Option<super::Service> {
+        None
+    }
+
+    pub(super) fn service_state(_: super::ServiceManager, _: &str) -> super::ServiceState {
+        super::ServiceState::Unknown
     }
 
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}
@@ -3553,6 +3614,16 @@ mod tests {
                 xpc_service_name: xpc.map(Into::into),
             };
             assert_eq!(supervised_by(&signals).is_some(), want, "{signals:?}");
+        }
+    }
+
+    #[test]
+    fn a_service_name_that_a_shell_would_read_is_not_used() {
+        for name in ["com.example.aoe", "aoe@1.service"] {
+            assert!(is_plain_service_name(name), "{name}");
+        }
+        for name in ["", "--user", "a b", "a;reboot", "$(id)", "a`b`"] {
+            assert!(!is_plain_service_name(name), "{name}");
         }
     }
 
