@@ -278,9 +278,6 @@ pub fn existing_container_runtime(
     )
 }
 
-/// A runtime whose containers are the files of the returned directory, each holding whether it
-/// runs. `refusal` is run by the shell before a removal.
-#[cfg(unix)]
 /// Points Docker at an engine in a VM on this machine, or at a remote one. Call it after
 /// [`isolate_app_dir`], whose home it uses.
 pub fn docker_engine(vm: bool) -> EnvGuard {
@@ -294,6 +291,9 @@ pub fn docker_engine(vm: bool) -> EnvGuard {
     EnvGuard::set(&[("DOCKER_HOST", endpoint)])
 }
 
+/// A runtime whose containers are the files of the returned directory, each holding whether it
+/// runs. `refusal` is run by the shell before a removal.
+#[cfg(unix)]
 pub fn container_files_runtime(root: &Path, refusal: &str) -> (EnvGuard, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
     let containers = root.join("containers");
