@@ -111,7 +111,9 @@ fn service_advice(service: &Service, state: &ServiceState) -> String {
 
 fn how_to_start(service: &Service, state: &ServiceState) -> String {
     match state {
-        ServiceState::Loaded(command) => format!("it with `{command}`."),
+        ServiceState::Loaded(command) => format!(
+            "it with `{command}`. If it does not stay up, look for the reason with `aoe logs`."
+        ),
         _ => format!(
             "the {} again. If you removed it, see \"Running under systemd or launchd\" in the web \
              dashboard guide.",
