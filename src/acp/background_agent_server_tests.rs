@@ -65,6 +65,7 @@ async fn spawn_tailer_is_a_noop_when_the_agent_id_is_already_active() {
     .await;
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[serial_test::serial]
 async fn tailer_completes_after_initial_and_recurring_registry_contention() {

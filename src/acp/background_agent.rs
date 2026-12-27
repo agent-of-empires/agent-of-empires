@@ -147,21 +147,21 @@ impl TranscriptSource {
 #[derive(Debug, Default)]
 pub struct ActiveAgents {
     owners: Mutex<HashMap<String, Arc<AgentOwner>>>,
-    #[cfg(test)]
-    pub(crate) test_initial_read: Mutex<Option<TestReadGate>>,
-    #[cfg(test)]
-    pub(crate) test_recurring_read: Mutex<Option<TestReadGate>>,
-    #[cfg(test)]
-    pub(crate) test_read_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(debug_assertions)]
+    pub test_initial_read: Mutex<Option<TestReadGate>>,
+    #[cfg(debug_assertions)]
+    pub test_recurring_read: Mutex<Option<TestReadGate>>,
+    #[cfg(debug_assertions)]
+    pub test_read_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
-#[cfg(test)]
-pub(crate) type TestReadGate = (
+#[cfg(debug_assertions)]
+pub type TestReadGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
 
-#[cfg(test)]
+#[cfg(debug_assertions)]
 async fn wait_for_test_read(gate: &Mutex<Option<TestReadGate>>) {
     let gate = gate.lock().unwrap().take();
     if let Some((ready, release)) = gate {
@@ -278,7 +278,7 @@ pub struct ActiveGuard {
 impl ActiveGuard {
     fn read_busy(&self, error: &anyhow::Error) -> bool {
         let busy = error.is::<RegistryBusy>();
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         if busy {
             if let Some(observed) = self.active.test_read_busy.lock().unwrap().take() {
                 let _ = observed.send(());
@@ -299,7 +299,7 @@ impl ActiveGuard {
                 Err(crate::acp::establishment::EstablishmentRefusal::Superseded.into())
             }
             result = async {
-                #[cfg(test)]
+                #[cfg(debug_assertions)]
                 wait_for_test_read(&self.active.test_initial_read).await;
                 loop {
                     match source.exists(path, &self.owner).await {
@@ -665,7 +665,7 @@ async fn run_tailer(
     let mut stalled_emitted = false;
 
     loop {
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         wait_for_test_read(&tracking.active.test_recurring_read).await;
         let grew = match read_new_lines(
             &source,
