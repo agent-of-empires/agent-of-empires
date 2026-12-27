@@ -803,18 +803,8 @@ fn session_capture_exists(
                 .as_ref()
                 .filter(|binding| binding.session_id == sid && binding.execution.is_some())
                 .map(|binding| &binding.provenance);
-            // A sidecar poll can publish the minted id as Observed before any conversation
-            // exists, so absence must also apply to that.
-            let accepted = match provenance {
-                Some(&ConversationProvenance::Preallocated | &ConversationProvenance::Observed) => {
-                    true
-                }
-                Some(&ConversationProvenance::Asserted | &ConversationProvenance::Imported) => {
-                    exists
-                }
-                Some(&ConversationProvenance::Unknown) | None => false,
-            };
-            if !accepted {
+            // Any known provenance: the minted-launch check below is what guards absence.
+            if matches!(provenance, Some(&ConversationProvenance::Unknown) | None) {
                 return Ok(Some("unbound"));
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
