@@ -77,16 +77,12 @@ function keptCopies(sessionId: string) {
   return parseEntry<{ savedAt: number; state: OnlyCopies }>(safeGetItem(keptKey(sessionId)));
 }
 
-/** Drops kept rows and rejected prompts that `state` no longer has, for a write that found no room. */
-function trimKeptCopies(sessionId: string, state: AcpState): boolean {
+/** Makes room by dropping a kept row that this tab removed; false when there is none. */
+function dropKeptRow(sessionId: string, id: string): boolean {
   const kept = keptCopies(sessionId);
-  if (!kept) return false;
-  const rows = new Set(state.queuedPrompts.map((q) => q.id));
-  const rejected = new Set(state.rejectedPrompts.map((r) => r.id));
-  const queuedPrompts = kept.state.queuedPrompts.filter((q) => rows.has(q.id));
-  const rejectedPrompts = kept.state.rejectedPrompts.filter((r) => rejected.has(r.id));
-  const body = JSON.stringify({ ...kept, state: { ...kept.state, queuedPrompts, rejectedPrompts } });
-  return safeSetItem(keptKey(sessionId), body);
+  if (!kept?.state.queuedPrompts.some((q) => q.id === id)) return false;
+  const queuedPrompts = kept.state.queuedPrompts.filter((q) => q.id !== id);
+  return safeSetItem(keptKey(sessionId), JSON.stringify({ ...kept, state: { ...kept.state, queuedPrompts } }));
 }
 
 /** The saved transcript, with the kept copies unless it is newer than those. */
@@ -336,12 +332,11 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
   const written = writtenPendingText.get(sessionId);
   const known = new Set(ids);
   let retired = false;
-  const store = (write: () => boolean) => write() || (trimKeptCopies(sessionId, state) && write());
   try {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
       if (ids.has(id)) continue;
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
-      if (!store(() => writeDoneMark(sessionId, id))) {
+      if (!writeDoneMark(sessionId, id) && !(dropKeptRow(sessionId, id) && writeDoneMark(sessionId, id))) {
         known.add(id);
         continue;
       }
@@ -356,7 +351,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      store(() => writePendingRow(sessionId, row));
+      writePendingRow(sessionId, row);
     }
   } catch {
     // Storage unavailable.

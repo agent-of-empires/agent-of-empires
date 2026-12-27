@@ -510,19 +510,13 @@ describe("pending queued rows", () => {
     expect(loadPersistedState("pr-tie")?.rejectedPrompts).toMatchObject([{ id: "c" }]);
   });
 
-  it("stores a removal and an edit in the room of kept copies that are gone from the state", () => {
-    const big = { ...rejection, text: "x".repeat(500) };
-    for (const [id, after] of [
-      ["pr-remove", []],
-      ["pr-edit", [row("a", { text: "edited" })]],
-    ] as const) {
-      cacheSet(id, { ...unique, rejectedPrompts: [big] });
-      flushPersist(id);
-      leaveRoom(0);
-      cacheSet(id, { ...plain, queuedPrompts: [...after] });
-      expect(loadPersistedState(id)?.queuedPrompts.map((q) => q.text)).toEqual(after.map((q) => q.text));
-      vi.restoreAllMocks();
-    }
+  it("stores a removal in the room of the row's kept copy, and leaves another tab's row", () => {
+    const [mine, theirs] = [row("mine", { text: "x".repeat(200) }), row("theirs")];
+    persistState("pr-remove", { ...plain, queuedPrompts: [mine, theirs] });
+    leaveRoom(0);
+    cacheSet("pr-remove", { ...plain, queuedPrompts: [mine] });
+    cacheSet("pr-remove", plain);
+    expect(loadedIds("pr-remove")).toEqual(["theirs"]);
   });
 
   it("saves nothing, and throws nothing, when the browser refuses storage", () => {
