@@ -1911,7 +1911,9 @@ When the container keeps the worktree in place, the session is still trashed and
 the `failed` relocation outcome carries `container_removal_required: true`. Repeat
 the request with `remove_container: true` to move the worktree. The rename,
 worktree name and attach requests take the same field; there the refusal is
-`409 container_removal_required` and the folder has not moved.
+`409 container_removal_required` and the folder has not moved. The `reason` of a
+`failed` outcome is text to show: it says where the worktree is and, after a
+request with `remove_container`, whether the container is still there.
 
 Repeating any other completed request for an already-trashed session succeeds
 without repeating teardown or relocation. A fresh lifecycle reservation returns

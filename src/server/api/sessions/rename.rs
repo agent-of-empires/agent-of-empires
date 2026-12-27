@@ -863,10 +863,10 @@ async fn edit_session(
                     FsPath::new(&after.project_path),
                     target_branch,
                 )?;
-            } else if (cli_rename || remove_container)
-                && change.moves_dir
-                && (before.is_structured() || before.is_sandboxed())
+            } else if change.moves_dir
+                && (before.is_sandboxed() || (cli_rename && before.is_structured()))
             {
+                // For a sandbox, before the user is asked about its container.
                 let worktree = before
                     .worktree_info
                     .as_ref()
@@ -992,11 +992,21 @@ async fn edit_session(
     let new_title = after.title.clone();
     let (log_before, log_after) = (before.clone(), after.clone());
     let structured = before.is_structured();
+    let stops_container = structured && remove_container && moves_directory && recovered.is_none();
     let profiles = vec![before.source_profile.clone(), after.source_profile.clone()];
     let committed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let changes = [(before, after)];
         let (before, after) = (&changes[0].0, &changes[0].1);
         let current_path = edit_checkout(before, recovered.as_deref());
+        if stops_container {
+            // The worker's container outlives it, and the user agreed to stop and remove it.
+            if let Err(error) =
+                worktree_edit::stop_sandbox_container(&before.id, before.is_sandboxed())
+            {
+                tracing::warn!(target: "containers.runtime", session = %before.id, %error,
+                    "could not stop the sandbox container before its removal");
+            }
+        }
         let effect = |candidate: &Instance| -> anyhow::Result<()> {
             if let Some(edit) = &explicit_branch {
                 if let Some(found) = &recovered {

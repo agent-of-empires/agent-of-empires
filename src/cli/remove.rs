@@ -163,7 +163,7 @@ fn trash_result(relocation: TrashRelocationOutcome, title: &str, id: &str) -> Re
             "  Note: left the worktree in place. {reason} If you agree, run `aoe rm --remove-container {id}`."
         ),
         TrashRelocationOutcome::Failed { reason, .. } => {
-            eprintln!("  Note: left worktree in place ({reason}).")
+            eprintln!("  Note: {title} is in the trash. {reason}")
         }
         TrashRelocationOutcome::Relocated { warning: None } | TrashRelocationOutcome::Skipped => {}
     }
