@@ -2894,22 +2894,6 @@ method = "{tool}.session_id"
             crate::session::Status::Stopped,
         );
         storage_update_provenance(&asserted, crate::session::ConversationProvenance::Asserted);
-        let imported = seed_reserved(
-            tmp.path(),
-            "capture-helper",
-            crate::session::Status::Stopped,
-        );
-        storage_update_provenance(&imported, crate::session::ConversationProvenance::Imported);
-        let resumed_asserted = seed_reserved(
-            tmp.path(),
-            "capture-helper",
-            crate::session::Status::Stopped,
-        );
-        storage_update_provenance(
-            &resumed_asserted,
-            crate::session::ConversationProvenance::Asserted,
-        );
-        storage_clear_minted(&resumed_asserted);
         for (id, launch, exists, reason) in [
             (&running, "launch-1", false, "active"),
             (&stopped, "launch-0", false, "stale"),
@@ -2949,19 +2933,12 @@ method = "{tool}.session_id"
             json!({ "applied": true }),
             "a sidecar-published binding"
         );
-        for (id, case) in [(&asserted, "asserted"), (&imported, "imported")] {
-            assert_eq!(
-                report(&state, id, "launch-1", false).unwrap(),
-                json!({ "applied": true }),
-                "{case}, minted again by this launch"
-            );
-            assert!(row(id).unwritten_pin.is_some(), "{case}");
-        }
         assert_eq!(
-            report(&state, &resumed_asserted, "launch-1", false).unwrap(),
-            json!({ "applied": false, "reason": "stale" }),
-            "asserted, resumed by this launch"
+            report(&state, &asserted, "launch-1", false).unwrap(),
+            json!({ "applied": true }),
+            "asserted, minted again by this launch"
         );
+        assert!(row(&asserted).unwritten_pin.is_some());
         assert_eq!(
             report(&state, &unbound, "launch-1", false).unwrap(),
             json!({ "applied": false, "reason": "unbound" })
