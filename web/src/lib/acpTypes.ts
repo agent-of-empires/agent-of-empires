@@ -1475,11 +1475,6 @@ function isSteeredContinuation(state: AcpState): boolean {
 const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
 const ADAPTER_SETUP_NOTICE_ID = "notice-adapter-setup";
 
-/** Its attachments tell, since the queue can join its text to others. */
-function isSentAgain({ attachments = [] }: RejectedPrompt, sent: PromptAttachmentRefWire[]): boolean {
-  return attachments.length > 0 && attachments.every((a) => sent.some((s) => s.name === a.name && s.size === a.size));
-}
-
 function applyNewTurnResets(next: AcpState): void {
   next.startupRecoveries += 1;
   next.startupError = null;
@@ -1495,8 +1490,7 @@ function applyNewTurnResets(next: AcpState): void {
   next.workerIdleStopped = false;
   next.rateLimitRetriesExhausted = false;
   next.rateLimitParked = false;
-  // A queued prompt can be refused for its files with nobody there to see it, so that one stays.
-  next.rejectedPrompts = next.rejectedPrompts.filter((r) => r.reason === "attachment_not_saved");
+  next.rejectedPrompts = [];
   next.agentUnresponsive = false;
   next.agentOrphaned = false;
   // A mid-wait user prompt is not the /loop wake; only clear once the wake time has passed.
@@ -1791,8 +1785,6 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.inflightPromptIds = next.inflightPromptIds.filter((id) => !merged.includes(id));
       next.optimisticRows = next.optimisticRows.filter((r) => !merged.includes(r.id));
     }
-    const sent = event.UserPromptSent.attachments ?? [];
-    next.rejectedPrompts = next.rejectedPrompts.filter((r) => !isSentAgain(r, sent));
     next.serverTurnActive = true;
     next.turnActive = true;
     if (!isSteeredContinuation(state)) {

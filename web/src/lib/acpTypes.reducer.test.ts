@@ -149,17 +149,6 @@ describe("applyEvent / PromptRejected (#1196)", () => {
     expect(state.turnActive).toBe(false);
   });
 
-  it("keeps a prompt whose files could not be saved until they are sent", () => {
-    const file = { id: "a", kind: "resource" as const, mime_type: "application/zip", name: "q3.zip", size: 3 };
-    const reason = "attachment_not_saved";
-    let state = ev(emptyAcpState(), 1, { PromptRejected: { reason, text: "read", attachments: [file] } });
-    state = ev(state, 2, { UserPromptSent: { text: "go on" } });
-    expect(state.rejectedPrompts).toHaveLength(1);
-    const attachments = [{ ...file, id: "b" }];
-    state = ev(state, 3, { UserPromptSent: { text: "go on\n\nread", attachments } });
-    expect(state.rejectedPrompts).toEqual([]);
-  });
-
   it("keeps the rejected prompt's stored attachments for Retry (#5662)", () => {
     const attachments = [{ id: "a 1", kind: "image" as const, mime_type: "image/png", name: "shot.png", size: 3 }];
     const state = applyEvent(emptyAcpState(), {

@@ -60,6 +60,12 @@ pub(crate) fn save_attachments(
         return attached_files::save(worktree, project.into(), &instance.id, files);
     }
     let sandbox = inspect_sandbox(instance, false).map_err(anyhow::Error::msg)?;
+    let info = instance.sandbox_info.as_ref();
+    if let Some(mounted) = info.and_then(|info| info.workspace_root_identity) {
+        // The container keeps the folder it was made with, whatever is at that path now.
+        let same = worktree.directory_identity()? == mounted;
+        anyhow::ensure!(same, "the Sandbox has another folder than this one");
+    }
     let agent_root = instance.container_workdir().into();
     let saved = attached_files::save(worktree, agent_root, &instance.id, files)?;
     for (host, agent) in saved.places() {
@@ -228,20 +234,28 @@ mod tests {
             ordinary_mounts: vec![],
             opaque_mounts: vec![],
         };
-        let save = |container: &InspectedContainer| {
+        let save = |instance: &Instance, container: &InspectedContainer| {
             let container = container.clone();
             INSPECT_HOOK.set(Some(Box::new(move |_| Some(container.clone()))));
-            let saved = save_attachments(&instance, &[file("application/zip")]);
+            let saved = save_attachments(instance, &[file("application/zip")]);
             INSPECT_HOOK.take();
             Some(saved.ok()?.keep()["id"].clone())
         };
+        let mut made_with = |folder: &tempfile::TempDir| {
+            let folder = AnchoredDir::open(&folder.path().canonicalize().unwrap()).unwrap();
+            let info = instance.sandbox_info.as_mut().unwrap();
+            info.workspace_root_identity = Some(folder.directory_identity().unwrap());
+            instance.clone()
+        };
+        let (instance, replaced) = (made_with(&repo), made_with(&other));
         let path = "/workspace/repo/.aoe-attachments/1/a.zip";
-        assert_eq!(save(&container), Some(path.into()));
+        assert_eq!(save(&instance, &container), Some(path.into()));
+        assert_eq!(save(&replaced, &container), None);
         // A second mount of the checkout is not where the agent works.
         let hiding = mount(&other, "/workspace/repo/.aoe-attachments");
         let mirror = mount(&repo, "/mirror");
         container.bind_mounts.extend([hiding, mirror]);
-        assert_eq!(save(&container), None);
+        assert_eq!(save(&instance, &container), None);
     }
 
     #[test]

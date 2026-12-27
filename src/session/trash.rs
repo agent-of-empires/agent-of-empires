@@ -35,6 +35,14 @@ pub fn trash_holding_path(original: &Path, session_id: &str) -> Option<PathBuf> 
     Some(original.parent()?.join(TRASH_DIR_NAME).join(session_id))
 }
 
+/// The checkouts that moving Sessions to the Trash took from beside `original`.
+pub(crate) fn held_beside(original: &Path) -> Vec<PathBuf> {
+    let trash = original.parent().map(|parent| parent.join(TRASH_DIR_NAME));
+    let held = trash.and_then(|trash| std::fs::read_dir(trash).ok());
+    let held = held.into_iter().flatten();
+    held.filter_map(|entry| Some(entry.ok()?.path())).collect()
+}
+
 /// True when `path` is already a holding path for this session, i.e. its leaf
 /// is the session id sitting directly under a `.aoe-trash` dir. Guards the
 /// backfill branch of reconciliation from nesting an already-relocated (but

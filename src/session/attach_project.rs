@@ -2020,8 +2020,9 @@ pub fn attach_planned(
         inst.workspace_info = workspace.take();
         if let Some(new_project_path) = moved_to.take() {
             let left = std::mem::replace(&mut inst.project_path, new_project_path);
-            inst.pre_workspace_project_path = Some(left);
-            inst.worktree_info = None;
+            // AoE's own worktree moved along, with what was attached in it.
+            let moved = inst.worktree_info.take().is_some_and(|w| w.managed_by_aoe);
+            inst.pre_workspace_project_path = (!moved).then_some(left);
         }
         staged = true;
         Ok(())

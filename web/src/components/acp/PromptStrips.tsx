@@ -97,9 +97,7 @@ export function RejectedPromptsStrip({
                   ? "The agent rejected the prompt."
                   : r.reason === "mode_not_applied"
                     ? "The agent did not accept the session's mode; prompt was not sent."
-                    : r.reason === "attachment_not_saved"
-                      ? "Its files could not be saved in the project folder; prompt was not sent."
-                      : "Agent was busy; prompt was not sent."}
+                    : "Agent was busy; prompt was not sent."}
               </p>
             </div>
             <button

@@ -317,8 +317,7 @@ pub struct PendingInitialTurn {
     pub error: Option<String>,
     /// Stable machine-readable form of `error`, for the causes a client can act
     /// on (`agent_folder_not_trusted`, `agent_folder_trust_refused`,
-    /// `agent_bypass_not_accepted`, `agent_waiting`, `input_line_busy`, `mode_not_applied`,
-    /// `attachment_not_saved`).
+    /// `agent_bypass_not_accepted`, `agent_waiting`, `input_line_busy`, `mode_not_applied`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// Identifies this turn across reloads, so state kept for one turn never

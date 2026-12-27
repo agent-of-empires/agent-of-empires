@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use unicode_normalization::UnicodeNormalization;
 
 use super::AnchoredDir;
 use crate::acp::event_store::AttachmentBlob;
@@ -115,11 +116,12 @@ fn marked_file(marker: &[u8], session_id: &str) -> Option<String> {
     (name == file_name(Some(name))).then(|| name.to_string())
 }
 
-/// The end of `name`, without what a path or a shell treats specially.
+/// The end of `name`, without what a path or a shell treats specially. Composed, as git on macOS
+/// compares names.
 fn file_name(name: Option<&str>) -> String {
     let name: Vec<char> = name
         .unwrap_or_default()
-        .chars()
+        .nfc()
         .map(|c| match c {
             '.' | '_' | '-' => c,
             c if c.is_alphanumeric() => c,
@@ -152,6 +154,8 @@ pub(crate) fn file_uri(path: &Path) -> String {
 pub(crate) fn remove(worktree: &Path, session_id: &str) -> Result<()> {
     let worktree = match worktree.canonicalize() {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        // The checkout is gone, and its path has another use.
+        Ok(other) if !other.is_dir() => return Ok(()),
         found => AnchoredDir::open(&found?)?,
     };
     let is_dir = |path: &Path| worktree.directory_modified(path).map(|time| time.is_some());
@@ -212,6 +216,7 @@ pub(crate) mod tests {
             (Some("../../Q3 (final).xlsx"), "1/Q3--final-.xlsx"),
             (Some(MARKER), "2/gitignore"),
             (None, "3/file"),
+            (Some("re\u{301}sume\u{301}.pdf"), "4/r\u{e9}sum\u{e9}.pdf"),
         ] {
             let saved = save_in(repo.path(), "session", name).keep();
             assert_eq!(saved["id"], repo.path().join(DIR).join(expected));

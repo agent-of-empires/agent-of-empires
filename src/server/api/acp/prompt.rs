@@ -249,7 +249,7 @@ pub async fn acp_prompt(
             SendTurnError::ModeApplication(e) => {
                 supervisor_error_response("mode application failed", &e)
             }
-            SendTurnError::AttachmentNotSaved => {
+            SendTurnError::AttachmentNotSaved { .. } => {
                 (StatusCode::CONFLICT, e.to_string()).into_response()
             }
             SendTurnError::PromptReceipt { .. } => {
