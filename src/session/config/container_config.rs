@@ -926,8 +926,9 @@ fn rewrite_value_home_paths(
                             .strip_prefix(host_home)
                             .filter(|rest| rest.is_empty() || rest.starts_with('/'))
                         {
-                            *path = format!("{CONTAINER_HOME}{rest}");
-                            changed = true;
+                            let moved = format!("{CONTAINER_HOME}{rest}");
+                            changed |= moved != *path;
+                            *path = moved;
                         }
                     }
                 }
