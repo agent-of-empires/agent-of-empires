@@ -130,7 +130,8 @@ describe("LiveTerminalView Restart with the real hook", () => {
     ]);
   });
 
-  it("keeps the draft despite a fresh grant on the outgoing socket until the new agent connects", async () => {
+  const pendingUpdates = [{ status: "Starting" }, { status: "Running", statusOnly: true }] as const;
+  it.each(pendingUpdates)("keeps the draft despite an outgoing grant during $status", async (update) => {
     const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
     const replacement = {
       ...session,
@@ -148,7 +149,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     old.deliver({ type: "released" });
     const sent = mutationControls(old);
-    view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
+    view.rerender(<TerminalView session={{ ...session, ...update }} readOnly={false} />);
     old.deliver({ type: "size_owner", is_owner: true });
     const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
     send();
@@ -166,6 +167,24 @@ describe("LiveTerminalView Restart with the real hook", () => {
     expect(fresh.controls().filter(({ type }) => type === "paste")).toEqual([
       { type: "paste", text: "unsent draft", submit: true },
     ]);
+  });
+
+  it("regains control on the same pane after a refused restart", async () => {
+    const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const socket = FakeWS.sockets[0]!;
+    socket.open();
+    socket.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    socket.deliver({ type: "size_owner", is_owner: true });
+    view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
+    socket.deliver({ type: "released" });
+    const recovered = { ...session, lifecycle_generation: session.lifecycle_generation + 1 };
+    view.rerender(<TerminalView session={{ ...recovered, status: "Starting" }} readOnly={false} />);
+    view.rerender(<TerminalView session={{ ...recovered, status: "Error" }} readOnly={false} />);
+    view.rerender(<TerminalView session={recovered} readOnly={false} />);
+    expect(mutationControls(socket).slice(-2)).toEqual([{ type: "release" }, { type: "claim_if_vacant" }]);
+    expect(FakeWS.sockets).toHaveLength(1);
   });
 
   it("restores clipboard after a transient Error but rejects the outgoing agent's late writes", async () => {
@@ -193,7 +212,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "starting", agent_launch_at: session.agent_launch_at });
-    view.rerender(<TerminalView session={session} readOnly={false} />);
+    view.rerender(<TerminalView session={{ ...session, statusOnly: true }} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "late", agent_launch_at: session.agent_launch_at });
     expect(writeText.mock.calls).toEqual([["visible"], ["restored"]]);
     expect(FakeWS.sockets).toHaveLength(1);

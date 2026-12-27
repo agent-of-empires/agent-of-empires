@@ -95,14 +95,14 @@ export function useLiveTerminal(
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
-  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string },
+  agent?: { errorHeld: boolean; starting: boolean; statusOnly?: boolean; launchAt?: string },
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
   const agentRef = useRef(agent);
-  const releasedRef = useRef<{ launchAt?: string; restarting: boolean } | null>(null);
+  const releasedRef = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -141,25 +141,18 @@ export function useLiveTerminal(
     agentRef.current = agent;
     const ws = wsRef.current;
     if (connected && agent && ws?.readyState === WebSocket.OPEN) {
-      const released = releasedRef.current;
-      if (errorHeld && !released) {
-        releasedRef.current = { launchAt: agent.launchAt, restarting: false };
+      const launchMatches = !agent.statusOnly && transport && agentLaunchAt === agent.launchAt;
+      if (errorHeld && !releasedRef.current) {
+        releasedRef.current = true;
         ownerKnownRef.current = true;
         setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
         if (!readOnly) {
           pendingReleasesRef.current++;
           ws.send(encodeControl({ type: "release" }));
         }
-      } else if (released && !errorHeld) {
-        if (agent.starting) released.restarting = true;
-        else if (
-          transport &&
-          agentLaunchAt === agent.launchAt &&
-          (!released.restarting || agent.launchAt !== released.launchAt)
-        ) {
-          releasedRef.current = null;
-          if (!readOnly) requestControl(ws, desiredRef.current.resize);
-        }
+      } else if (releasedRef.current && !errorHeld && !agent.starting && launchMatches) {
+        releasedRef.current = false;
+        if (!readOnly) requestControl(ws, desiredRef.current.resize);
       }
     }
     readOnlyRef.current = readOnly || errorHeld;
@@ -319,7 +312,7 @@ export function useLiveTerminal(
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
       pendingReleasesRef.current = 0;
-      releasedRef.current = null;
+      releasedRef.current = false;
       const launchAtDial = agentRef.current?.launchAt;
 
       const flushPendingInput = () => {

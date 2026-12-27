@@ -215,7 +215,14 @@ export function LiveTerminalView(props: Props) {
       else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
       else holdNotice("Not sent: terminal not connected.");
     },
-    agent ? { errorHeld, starting: agent.status === "Starting", launchAt: agent.agent_launch_at } : undefined,
+    agent
+      ? {
+          errorHeld,
+          starting: agent.status === "Starting",
+          statusOnly: agent.statusOnly,
+          launchAt: agent.agent_launch_at,
+        }
+      : undefined,
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).

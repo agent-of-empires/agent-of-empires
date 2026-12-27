@@ -96,13 +96,14 @@ const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
 const laterIdle = (row: string | null | undefined, pushed: string) =>
   row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
 
-const applyHeld = (row: SessionResponse, held: PushedStatus): SessionResponse =>
-  held.lastIdleAt
-    ? { ...row, status: held.status, last_idle_at: laterIdle(row.last_idle_at, held.lastIdleAt) }
-    : { ...row, status: held.status };
+function withStatusOnly(row: SessionResponse, status: SessionResponse["status"], lastIdleAt?: string): SessionResponse {
+  const next = { ...row, status, statusOnly: true };
+  if (lastIdleAt) next.last_idle_at = laterIdle(row.last_idle_at, lastIdleAt);
+  return next;
+}
 
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
-  return held && outranks(held, observed) ? applyHeld(row, held) : row;
+  return held && outranks(held, observed) ? withStatusOnly(row, held.status, held.lastIdleAt) : row;
 }
 
 export function useSessions() {
@@ -612,14 +613,20 @@ export function useSessions() {
         if (prev.epoch !== cursor.epoch) return prev;
         const observed = prev.observedById[id];
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-        return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
+        return {
+          ...prev,
+          sessions: prev.sessions.map((s) => (s.id === id ? withStatusOnly(s, status, lastIdleAt) : s)),
+        };
       });
     },
     [],
   );
 
   const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
-    setState((prev) => ({ ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) }));
+    setState((prev) => ({
+      ...prev,
+      sessions: prev.sessions.map((s) => (s.id === id ? withStatusOnly(s, status) : s)),
+    }));
   }, []);
 
   const clearDeletingStatus = useCallback((selected: SessionResponse[]) => {
@@ -638,7 +645,7 @@ export function useSessions() {
           row.trash_lifecycle_id === original.trash_lifecycle_id
         ) {
           sessions ??= previous.sessions.slice();
-          sessions[index] = { ...row, status: original.status };
+          sessions[index] = { ...row, status: original.status, statusOnly: original.statusOnly };
         }
       }
       return sessions ? { ...previous, sessions } : previous;
