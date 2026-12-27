@@ -1103,6 +1103,9 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
             body["outcome"]["relocation"]["status"], "teardown_failed",
             "{body}"
         );
+        let reason = body["outcome"]["relocation"]["reason"].as_str().unwrap();
+        assert!(reason.contains("left the session's folder as it was"));
+        assert!(!reason.contains("teardown-fault"), "{reason}");
         let stored = storage
             .load()?
             .into_iter()
