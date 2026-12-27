@@ -2,9 +2,12 @@
 //! NDJSON stream, one JSON-RPC frame per line.
 
 use super::ordering::{Arrival, ArrivalOrder};
-use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
-use agent_client_protocol::v1::schema::Meta;
-use serde::Serialize;
+use super::{option_previews, Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
+use agent_client_protocol::v1::schema::{
+    CreateElicitationRequest, ElicitationMode, ElicitationPropertySchema, EnumOption, Meta,
+    MultiSelectItems, PermissionOptionKind, RequestPermissionRequest,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 
@@ -113,9 +116,17 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
 
         let method = frame.get("method").and_then(|m| m.as_str());
         if method != Some("session/update") {
+            let mut has_preview = false;
             for meta in request_metas(&frame) {
-                if let Err(e) = Envelope::from_meta(meta) {
-                    add(n, code_of(&e), e.to_string());
+                match Envelope::from_meta(meta) {
+                    Ok(Some(env)) => has_preview |= env.option_preview.is_some(),
+                    Ok(None) => {}
+                    Err(e) => add(n, code_of(&e), e.to_string()),
+                }
+            }
+            if has_preview {
+                for (code, message) in request_preview_findings(&frame) {
+                    add(n, code, message);
                 }
             }
             continue;
@@ -328,6 +339,106 @@ fn request_metas(frame: &serde_json::Value) -> Vec<&Meta> {
         .collect()
 }
 
+/// The target rules follow `approval_options` and `parse_elicitation`. Decode the
+/// ACP request for these checks; malformed envelopes are reported separately above.
+fn request_preview_findings(frame: &serde_json::Value) -> Vec<(&'static str, String)> {
+    let mut findings = Vec::new();
+    let params = &frame["params"];
+    match frame["method"].as_str() {
+        Some("session/request_permission") => {
+            let Ok(request) = RequestPermissionRequest::deserialize(params) else {
+                return findings;
+            };
+            for preview in option_previews(
+                std::iter::once(&request.meta).chain(request.options.iter().map(|o| &o.meta)),
+            ) {
+                if !request.options.iter().any(|o| {
+                    o.option_id.0.as_ref() == preview.option_id.as_str()
+                        && matches!(
+                            o.kind,
+                            PermissionOptionKind::AllowOnce
+                                | PermissionOptionKind::AllowAlways
+                                | PermissionOptionKind::RejectOnce
+                                | PermissionOptionKind::RejectAlways
+                        )
+                }) {
+                    findings.push((
+                        "unknown_option_preview",
+                        format!(
+                            "option_preview names no permission option: {:?}",
+                            preview.option_id
+                        ),
+                    ));
+                }
+            }
+        }
+        Some("elicitation/create") => {
+            let Ok(request) = CreateElicitationRequest::deserialize(params) else {
+                return findings;
+            };
+            let ElicitationMode::Form(form) = &request.mode else {
+                return findings;
+            };
+            let mut values = Vec::new();
+            for property in form.requested_schema.properties.values() {
+                let (titled, bare): (&[EnumOption], &[String]) = match property {
+                    ElicitationPropertySchema::String(s) => match (&s.one_of, &s.enum_values) {
+                        (Some(options), _) => (options, &[]),
+                        (None, Some(values)) => (&[], values),
+                        _ => (&[], &[]),
+                    },
+                    ElicitationPropertySchema::Array(a) => match &a.items {
+                        MultiSelectItems::Titled(t) => (&t.options, &[]),
+                        MultiSelectItems::String(u) => (&[], &u.values),
+                        _ => (&[], &[]),
+                    },
+                    _ => (&[], &[]),
+                };
+                values.extend(bare.iter().map(String::as_str));
+                for option in titled {
+                    values.push(option.value.as_str());
+                    for preview in option_previews([&option.meta]) {
+                        if preview.option_id != option.value {
+                            findings.push((
+                                "unknown_option_preview",
+                                format!(
+                                    "option_preview names {:?}, not its form option {:?}",
+                                    preview.option_id, option.value
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            for preview in option_previews([&request.meta]) {
+                let matches = values
+                    .iter()
+                    .filter(|value| **value == preview.option_id.as_str())
+                    .count();
+                match matches {
+                    0 => findings.push((
+                        "unknown_option_preview",
+                        format!(
+                            "option_preview names no form option: {:?}",
+                            preview.option_id
+                        ),
+                    )),
+                    1 => {}
+                    _ => findings.push((
+                        "ambiguous_option_preview",
+                        format!(
+                            "option_preview matches {matches} form options with value {:?}",
+                            preview.option_id
+                        ),
+                    )),
+                }
+            }
+        }
+        _ => {}
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,7 +493,8 @@ mod tests {
             elicitation(json!({"_meta": bad})),
             field(json!({"oneOf": [{"_meta": bad}]})),
             field(json!({"items": {"anyOf": [{"_meta": bad}]}})),
-            permission(json!({"_meta": good, "options": [{"_meta": good}]})),
+            permission(json!({"sessionId": "s", "toolCall": {"toolCallId": "t"},
+                "_meta": good, "options": [{"optionId": "no", "name": "No", "kind": "reject_once", "_meta": good}]})),
             permission(json!({"toolCall": {"_meta": bad, "rawInput": {"_meta": bad}}})),
         ]
         .join("\n");
