@@ -957,6 +957,14 @@ impl Shared {
         Some(info)
     }
 
+    /// The runner's kept frames belong to a turn that ended before this daemon
+    /// attached, so their windows must not park a later one.
+    pub(super) fn drop_kept_captures(&self) {
+        if !self.prompt_in_flight.load(Ordering::Acquire) {
+            clear_captured_rejections(&self.rate_limit_rejections);
+        }
+    }
+
     /// Whether no `turn_error` means none was sent, so core's own parsing stays off.
     fn turn_errors_claimed(&self) -> bool {
         self.aoe.handles(Primitive::TurnError)

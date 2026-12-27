@@ -92,6 +92,8 @@ enum CompletionDelivery {
         control_protocol::PromptOutcome,
     ),
     Adopted(control_protocol::PromptOutcome),
+    /// An adopted completion this daemon has no turn for.
+    Dropped,
 }
 
 pub(super) enum PromptCompletion {
@@ -310,11 +312,13 @@ impl DaemonControlClient {
 
     /// Releases the oldest settled completion when the crate reaches its marker.
     /// A local outcome goes to its waiter; an adopted one is returned only
-    /// while this client still owns the adopted turn.
+    /// while this client still owns the adopted turn. `dropped` runs for one
+    /// the reader discarded, after the kept frames ahead of it.
     pub(super) fn deliver_prompt_completion(
         &self,
         _: PromptCompletedMarker,
         mut delivered: impl FnMut(bool),
+        dropped: impl FnOnce(),
     ) -> Option<control_protocol::PromptOutcome> {
         let completion = self.completion.lock().expect("completion mutex poisoned");
         let settled = self
@@ -335,6 +339,10 @@ impl DaemonControlClient {
             {
                 delivered(true);
                 Some(outcome)
+            }
+            Some(CompletionDelivery::Dropped) => {
+                dropped();
+                None
             }
             _ => None,
         }
@@ -581,7 +589,7 @@ pub(super) async fn connect_runner_control_v3(
                         },
                         _,
                     ))) => {
-                        let waiter = {
+                        let delivery = {
                             let mut completion =
                                 reader_completion.lock().expect("completion mutex poisoned");
                             match &*completion {
@@ -593,7 +601,9 @@ pub(super) async fn connect_runner_control_v3(
                                         &mut *completion,
                                         PromptCompletion::LocalIdle,
                                     ) {
-                                        PromptCompletion::Pending { tx, .. } => Some(tx),
+                                        PromptCompletion::Pending { tx, .. } => {
+                                            CompletionDelivery::Local(tx, outcome)
+                                        }
                                         _ => unreachable!(),
                                     }
                                 }
@@ -603,16 +613,13 @@ pub(super) async fn connect_runner_control_v3(
                                     {
                                         reader_prompt_in_flight
                                             .store(false, AtomicOrdering::Relaxed);
-                                        continue;
+                                        CompletionDelivery::Dropped
+                                    } else {
+                                        CompletionDelivery::Adopted(outcome)
                                     }
-                                    None
                                 }
                                 _ => continue,
                             }
-                        };
-                        let delivery = match waiter {
-                            Some(tx) => CompletionDelivery::Local(tx, outcome),
-                            None => CompletionDelivery::Adopted(outcome),
                         };
                         reader_settled
                             .lock()
@@ -1178,7 +1185,16 @@ mod tests {
                 markers += 1;
                 let marker: PromptCompletedMarker =
                     serde_json::from_value(notification["params"].clone()).unwrap();
-                if let Some(outcome) = self.client.deliver_prompt_completion(marker, |_| {}) {
+                let consumer = &self.consumer;
+                let dropped = || {
+                    if let Some(consumer) = consumer {
+                        consumer.shared().drop_kept_captures();
+                    }
+                };
+                if let Some(outcome) =
+                    self.client
+                        .deliver_prompt_completion(marker, |_| {}, dropped)
+                {
                     self.consumer().await.finish(outcome).await;
                 }
             }
@@ -1381,6 +1397,23 @@ mod tests {
         })
         .await
         .expect("adopted completion must settle under event backpressure");
+    }
+
+    /// A daemon with no turn in flight drops the completion, and with it the
+    /// windows captured from the kept frames ahead of it.
+    #[tokio::test]
+    async fn a_dropped_completion_drops_the_kept_windows() {
+        let mut peer = PromptControlPeer::new().await;
+        peer.in_flight.store(false, AtomicOrdering::Relaxed);
+        let shared = peer.consumer().await.shared().clone();
+        shared
+            .rate_limit_rejections
+            .lock()
+            .unwrap()
+            .insert(String::new(), None);
+        peer.completed(7, "end_turn").await;
+        assert_eq!(peer.drain().await, 1);
+        assert!(shared.rate_limit_rejections.lock().unwrap().is_empty());
     }
 
     /// An adopted turn that fails on a missing login ends the connection, as a local one does.
