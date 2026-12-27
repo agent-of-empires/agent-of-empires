@@ -632,6 +632,7 @@ async function postQueuedRow(
     bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
     if ("delivery_unknown" in saved) {
+      if (entry.taken.has(row.id) || posting.retired) return "cleared";
       if (fresh) {
         dispatchQueueAction(sessionId, {
           kind: "mark_prompt_unconfirmed",
