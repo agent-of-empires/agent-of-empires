@@ -1030,7 +1030,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).phase(session_id).into()
     }
 
-    pub(crate) fn can_reuse_or_admit_worker(&self, session_id: &str) -> bool {
+    pub fn can_reuse_or_admit_worker(&self, session_id: &str) -> bool {
         lock_recover(&self.lifecycle).can_reuse_or_admit(session_id)
     }
 
