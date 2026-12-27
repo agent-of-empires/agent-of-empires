@@ -1724,7 +1724,7 @@ async fn acquire_for_autostart(
         // other answer counts only once the wait is over.
         let serving = matches!(status, DaemonStatus::Verified(_))
             && transaction.try_lifetime()?.is_none()
-            && accepts_connections()?;
+            && accepts_connections().await?;
         let expired = deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
         if serving || (expired && status != DaemonStatus::Absent) {
             return Ok((transaction, status));
@@ -1755,9 +1755,10 @@ async fn acquire_for_autostart(
     }
 }
 
-fn accepts_connections() -> Result<bool> {
+/// Never blocks: a stuck Daemon with a full backlog counts as one that accepts.
+async fn accepts_connections() -> Result<bool> {
     let socket = crate::daemon::host_transport::local_socket_path()?;
-    match std::os::unix::net::UnixStream::connect(socket) {
+    match tokio::net::UnixStream::connect(socket).await {
         Err(error) => Ok(!matches!(
             error.kind(),
             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
