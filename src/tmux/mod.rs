@@ -3780,11 +3780,11 @@ pub struct AvailableTools {
 
 impl AvailableTools {
     /// Startup's local snapshot. Login shells and executable probes run later.
-    pub fn detect_on_path() -> Self {
+    pub fn detect_on_path(profile: &str) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let session = crate::session::config::Config::load()
             .ok()
-            .map(load_session);
+            .map(|config| load_session(config, profile));
         Self::from_detected(
             agent_availability_snapshot(&refs),
             false,
@@ -3799,7 +3799,7 @@ impl AvailableTools {
         let found = probe_agents_available(&refs);
         let session = crate::session::config::Config::load()
             .ok()
-            .map(load_session);
+            .map(|config| load_session(config, ""));
         Self::from_detected(found, true, None, false, session.as_ref())
     }
 
@@ -3810,12 +3810,16 @@ impl AvailableTools {
         Self::from_detected(found, true, None, false, Some(session))
     }
 
-    pub fn detect_cancellable(cancel: &tokio_util::sync::CancellationToken, force: bool) -> Self {
+    pub fn detect_cancellable(
+        cancel: &tokio_util::sync::CancellationToken,
+        force: bool,
+        profile: &str,
+    ) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
-            .map(load_session);
+            .map(|config| load_session(config, profile));
         Self::from_detected(found, true, Some(cancel), force, session.as_ref())
     }
 
@@ -3959,10 +3963,19 @@ fn unlisted_custom_names(
     names
 }
 
-/// Load the effective session config once and surface its misconfiguration
-/// warnings here, so discovery and the picker do not reload it or warn twice.
-fn load_session(config: crate::session::config::Config) -> crate::session::config::SessionConfig {
-    config.session.warn_custom_agent_issues();
+/// Keep the global custom-agent inventory for reuse across profiles, but surface
+/// misconfiguration warnings about the active profile's effective command and alias.
+fn load_session(
+    config: crate::session::config::Config,
+    profile: &str,
+) -> crate::session::config::SessionConfig {
+    if profile.is_empty() {
+        config.session.warn_custom_agent_issues();
+    } else {
+        crate::session::config::profile_config::resolve_config_or_warn(profile)
+            .session
+            .warn_custom_agent_issues();
+    }
     config.session
 }
 
@@ -4273,7 +4286,7 @@ pub(crate) mod tests {
         let executable = home.path().join("bin/claude");
         std::fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tools = AvailableTools::detect_on_path();
+        let tools = AvailableTools::detect_on_path("");
         assert_eq!(tools.available_list(), &["claude"]);
         assert!(!home.path().join("probes").exists());
         assert!(
@@ -4726,11 +4739,12 @@ global-wrap = "/clear"
         for startup in [true, false] {
             let logs = crate::session::test_support::LogCapture::start();
             let tools = if startup {
-                AvailableTools::detect_on_path()
+                AvailableTools::detect_on_path("work")
             } else {
                 AvailableTools::detect_cancellable(
                     &tokio_util::sync::CancellationToken::new(),
                     false,
+                    "work",
                 )
             };
             let work = tools.for_profile("work");

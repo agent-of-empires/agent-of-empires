@@ -533,10 +533,11 @@ impl App {
         self.available_tools_rx = Some(rx);
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
+        let profile = self.home.active_profile.clone().unwrap_or_default();
         match std::thread::Builder::new()
             .name("aoe-tool-detection".into())
             .spawn(move || {
-                let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
+                let tools = AvailableTools::detect_cancellable(&worker_cancel, force, &profile);
                 let _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {

@@ -278,7 +278,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         std::process::exit(1);
     }
 
-    let available_tools = crate::tmux::AvailableTools::detect_on_path();
+    let available_tools = crate::tmux::AvailableTools::detect_on_path(profile);
 
     // Without a tty the event loop would busy-loop after the parent terminal dies.
     if !io::stdin().is_terminal() {
