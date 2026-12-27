@@ -234,20 +234,22 @@ pub fn custom_structured_fork_capable(
             .is_some_and(|base| structured_fork_capable(base, None))
 }
 
-/// Whether a structured fork of a parent running `tool`/`agent_name` in
-/// `parent_profile` may run in `profile`. A built-in launches the same adapter
+/// One side of a structured fork: the profile it runs in and the agent it launches.
+#[derive(Debug, Clone, Copy)]
+pub struct ForkSide<'a> {
+    pub profile: &'a str,
+    pub tool: &'a str,
+    pub agent_name: Option<&'a str>,
+}
+
+/// Whether a structured fork of `parent` may run as `child`. A built-in launches the same adapter
 /// everywhere, but a custom agent launches what its profile declares, and a
 /// repository cannot override those keys, so the profile fixes its command and
 /// store.
-pub fn structured_fork_profile_compatible(
-    tool: &str,
-    agent_name: Option<&str>,
-    parent_profile: &str,
-    profile: &str,
-) -> bool {
-    structured_fork_capable(tool, agent_name)
-        || crate::session::config::effective_profile(parent_profile)
-            == crate::session::config::effective_profile(profile)
+pub fn structured_fork_profile_compatible(parent: ForkSide<'_>, child: ForkSide<'_>) -> bool {
+    structured_fork_capable(parent.tool, parent.agent_name)
+        || crate::session::config::effective_profile(parent.profile)
+            == crate::session::config::effective_profile(child.profile)
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -681,4 +683,97 @@ mod tests {
             ]
         );
     }
+
+    fn take_over_claude() {
+        let plugin = crate::plugin::plugins_dir().unwrap().join("aoe.claude");
+        std::fs::create_dir_all(plugin.join("bin")).unwrap();
+        std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+        crate::session::test_support::install_agent_plugin("aoe.claude", CLAUDE_TAKEOVER);
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        assert!(registry.builtin_row("claude").is_none());
+        assert!(registry.resolved("claude").unwrap().proxy.is_some());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_crosses_profiles_only_on_the_same_adapter_and_claude_folder() {
+        use crate::session::config::profile_config::save_profile_config;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let dir = |dir: &str| format!("[session.agent_config_dir]\nclaude = \"{dir}\"");
+        let env = |dir: &str| format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
+        let (no, x, y, tilde) = (String::new(), dir("/x"), dir("/y"), dir("~/.claude"));
+        let env_x = env("/x");
+        let env_home = env(&format!("{}/.claude", home.path().display()));
+        let acp = "[session.agent_acp_cmd]\nclaude = \"/x/acp.sh\"".to_string();
+        let wrap = "session.agent_detect_as.claude-acct = \"claude\"\n\
+                    session.agent_config_dir.claude-acct = \"/acct\""
+            .to_string();
+        let own = ("b", "claude", None);
+        let acct = ("b", "claude-acct", Some("claude"));
+        let same = ("a", "claude", None);
+        let cases = [
+            ("no config", &no, &no, own, "", true),
+            ("same folder", &x, &x, own, "", true),
+            ("other folder", &x, &y, own, "", false),
+            ("environment folder", &env_x, &no, own, "", false),
+            ("declared default", &tilde, &no, own, "", true),
+            ("daemon folder", &env_home, &no, own, "daemon", false),
+            ("wrapper folder", &no, &wrap, acct, "", false),
+            ("takeover", &no, &no, own, "takeover", true),
+            ("takeover acp cmd", &no, &acp, own, "takeover", false),
+            ("same profile", &acp, &no, same, "takeover", true),
+        ];
+        let mut failed = Vec::new();
+        for (case, a, b, (profile, tool, agent_name), setup, want) in cases {
+            let builtin = crate::acp::AgentRegistry::with_defaults();
+            if setup == "takeover" && builtin.builtin_row("claude").is_some() {
+                take_over_claude();
+            }
+            for (name, config) in [("a", a), ("b", b)] {
+                save_profile_config(name, &toml::from_str(config).unwrap()).unwrap();
+            }
+            let _daemon = (setup == "daemon").then(|| {
+                crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")])
+            });
+            let parent = ForkSide {
+                profile: "a",
+                tool: "claude",
+                agent_name: None,
+            };
+            let child = ForkSide {
+                profile,
+                tool,
+                agent_name,
+            };
+            if structured_fork_profile_compatible(parent, child) != want {
+                failed.push(case);
+            }
+        }
+        assert!(failed.is_empty(), "wrong verdict for: {failed:?}");
+    }
+
+    const CLAUDE_TAKEOVER: &str = r#"
+id = "aoe.claude"
+name = "Claude"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+
+[[agent_integrations]]
+tool = "claude"
+
+[agent_integrations.acp]
+id = "claude"
+display_name = "Claude"
+failure_policy = "refuse"
+
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 4
+
+[agent_integrations.acp.env]
+allowlist = ["ZZ_KEY"]
+"#;
 }

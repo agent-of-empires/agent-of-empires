@@ -4981,7 +4981,9 @@ async fn force_smart_rename_answers_a_terminal_session_with_its_row() {
 /// A structured `fork_from` runs the agent of the row that recorded the
 /// conversation, since the TUI and web forks send only the parent's tool.
 #[test]
+#[serial_test::serial]
 fn a_structured_fork_runs_the_parents_agent() {
+    let _home = crate::session::test_support::isolate_app_dir();
     let row = |tool: &str, agent_name: Option<&str>, acp: &str| {
         let mut inst = make_test_instance();
         inst.tool = tool.into();

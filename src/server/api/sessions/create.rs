@@ -338,10 +338,16 @@ pub(super) async fn resolve_canonical_fork_seed(
             ));
         }
         if !crate::session::fork::structured_fork_profile_compatible(
-            &source.tool,
-            source.agent_name.as_deref(),
-            &source.source_profile,
-            &profile,
+            crate::session::fork::ForkSide {
+                profile: &source.source_profile,
+                tool: &source.tool,
+                agent_name: source.agent_name.as_deref(),
+            },
+            crate::session::fork::ForkSide {
+                profile: &profile,
+                tool: &body.tool,
+                agent_name: body.agent_name.as_deref(),
+            },
         ) {
             return Err(api_error(
                 StatusCode::CONFLICT,
@@ -423,10 +429,16 @@ pub(super) fn structured_fork_agent_name(
     }
     if !parents.iter().all(|row| {
         crate::session::fork::structured_fork_profile_compatible(
-            &row.tool,
-            row.agent_name.as_deref(),
-            &row.source_profile,
-            profile,
+            crate::session::fork::ForkSide {
+                profile: &row.source_profile,
+                tool: &row.tool,
+                agent_name: row.agent_name.as_deref(),
+            },
+            crate::session::fork::ForkSide {
+                profile,
+                tool,
+                agent_name: agent_name.as_deref(),
+            },
         )
     }) {
         return Err(FORK_PROFILE_MISMATCH);
