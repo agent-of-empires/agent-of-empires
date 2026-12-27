@@ -8,40 +8,73 @@ vi.mock("../../lib/api", () => ({ fetchHomeTerminals: async () => null, killTerm
 
 beforeEach(() => localStorage.clear());
 
-const mount = (sessions: string[], listed: boolean) =>
-  renderHook(
-    (p) =>
-      useHomeTerminal({
-        enabled: true,
-        onPage: true,
-        listed: p.listed,
-        tabAvailable: (id) => p.sessions.some((s) => id.startsWith(`terminal:${s}:`)),
-      }),
-    { initialProps: { sessions, listed } },
-  );
+type Row = { trashed_at?: string | null };
+
+/** `list` renders the panel on a Session list. The `unread` ones were just created, so no read has held them. */
+function mount(first: Record<string, Row>, listed = true) {
+  const props = (rows: Record<string, Row>, listed = true, unread: string[] = []) => ({
+    enabled: true,
+    onPage: true,
+    listed,
+    sessions: new Map(Object.entries(rows)),
+    observedById: Object.fromEntries(Object.keys(rows).flatMap((id) => (unread.includes(id) ? [] : [[id, {}]]))),
+  });
+  const { result, rerender, unmount } = renderHook(useHomeTerminal, { initialProps: props(first, listed) });
+  return {
+    list: (...args: Parameters<typeof props>) => rerender(props(...args)),
+    open: (session: string) => act(() => result.current.open(`terminal:${session}:0`)),
+    close: (session: string) => act(() => result.current.close(`terminal:${session}:0`)),
+    shown: () => result.current.shown,
+    unmount,
+  };
+}
 
 it("closes with the last tab it can show, and a restored Session does not open it", () => {
-  const { result, rerender, unmount } = mount(["s1", "s2"], true);
-  act(() => result.current.open("terminal:s1:0"));
-  act(() => result.current.open("terminal:s2:0"));
-  rerender({ sessions: ["s1"], listed: true });
-  expect(result.current.shown).toBe(true);
-  rerender({ sessions: [], listed: true });
-  rerender({ sessions: ["s1", "s2"], listed: true });
-  expect(result.current.shown).toBe(false);
-  // Another window opens it on a Session this list does not hold yet.
-  rerender({ sessions: [], listed: true });
-  act(() => result.current.open("terminal:s1:0"));
-  rerender({ sessions: ["s1"], listed: true });
-  expect(result.current.shown).toBe(true);
-  unmount();
+  const panel = mount({ s1: {}, s2: {} });
+  panel.open("s1");
+  panel.open("s2");
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(true);
+  panel.list({});
+  panel.list({ s1: {}, s2: {} });
+  expect(panel.shown()).toBe(false);
+  panel.open("s1");
+  panel.unmount();
 
   // After a reload no Session is known until the list is read.
-  const reloaded = mount([], false);
-  reloaded.rerender({ sessions: ["s1"], listed: true });
-  expect(reloaded.result.current.shown).toBe(true);
+  const reloaded = mount({}, false);
+  reloaded.list({ s1: {} });
+  expect(reloaded.shown()).toBe(true);
   reloaded.unmount();
-  const trashed = mount([], true);
-  trashed.rerender({ sessions: ["s1"], listed: true });
-  expect(trashed.result.current.shown).toBe(false);
+  const trashed = mount({});
+  trashed.list({ s1: {} });
+  expect(trashed.shown()).toBe(false);
+});
+
+it("closes for a trashed Session that stays in the list", () => {
+  const panel = mount({ s1: {} });
+  panel.open("s1");
+  panel.list({ s1: { trashed_at: "2026-01-01T00:00:00Z" } });
+  expect(panel.shown()).toBe(false);
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(false);
+});
+
+it("stays open on a Session another window created, which this list does not hold yet", async () => {
+  const panel = mount({ s1: {} });
+  panel.open("s1");
+  const other = mount({ s1: {}, s2: {} });
+  other.open("s2");
+  await other.close("s1");
+  panel.list({ s1: {}, s2: {} });
+  expect(panel.shown()).toBe(true);
+});
+
+it("stays open on a just created Session that a list read already under way leaves out", () => {
+  const panel = mount({});
+  panel.list({ s1: {} }, true, ["s1"]);
+  panel.open("s1");
+  panel.list({});
+  panel.list({ s1: {} });
+  expect(panel.shown()).toBe(true);
 });

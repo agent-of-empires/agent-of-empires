@@ -1027,7 +1027,8 @@ function AppContent({
     enabled: homeTerminalOffered,
     onPage: isMdUp && !activeSessionId && terminalMatch === null,
     listed: sessionsLoaded && !error && !sessionsIncomplete,
-    tabAvailable,
+    sessions: sessionById,
+    observedById,
   });
   const closePaneAny = useCallback(
     (id: string) => {

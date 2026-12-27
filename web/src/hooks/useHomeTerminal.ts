@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
 import { fetchHomeTerminals, killTerminal } from "../lib/api";
@@ -7,6 +7,7 @@ import { reportError } from "../lib/toastBus";
 import { freeHomeIndex } from "../lib/pairedShells";
 import { usePagePanel } from "../lib/paneLayout";
 import { HOME_OWNER, homeTabId, parseTerminalTabId } from "../lib/panes";
+import type { SessionResponse } from "../lib/types";
 import { dispatchFocusTerminal, setPendingTerminalFocus } from "../lib/terminalFocus";
 import { useLatestReader } from "./useLatestRef";
 
@@ -20,13 +21,25 @@ interface Args {
   onPage: boolean;
   /** The Session list is read in full, so a Session missing from it is trashed or gone. */
   listed: boolean;
-  tabAvailable: (id: string) => boolean;
+  /** The listed Sessions by id, trashed ones included once Trash was opened. */
+  sessions: ReadonlyMap<string, Pick<SessionResponse, "trashed_at">>;
+  /** Holds the Sessions a list read has shown; one just created here is not among them yet. */
+  observedById: Readonly<Record<string, unknown>>;
 }
 
 /** The home terminal and the panel that shows it on every page without a Session. */
-export function useHomeTerminal({ enabled, onPage, listed, tabAvailable }: Args) {
+export function useHomeTerminal({ enabled, onPage, listed, sessions, observedById }: Args) {
   const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
+  const tabAvailable = useCallback(
+    (id: string) => {
+      const { sessionId } = parseTerminalTabId(id)!;
+      if (sessionId === HOME_OWNER) return enabled;
+      const session = sessions.get(sessionId);
+      return !!session && !session.trashed_at;
+    },
+    [enabled, sessions],
+  );
   const latestAvailable = useLatestReader(tabAvailable);
   const mounted = useRef(true);
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -48,20 +61,20 @@ export function useHomeTerminal({ enabled, onPage, listed, tabAvailable }: Args)
     return subscribeHomeShells(() => void refresh());
   }, [enabled, refresh]);
 
-  const tabs = panel.tabs.filter(tabAvailable);
+  const tabs = useMemo(() => panel.tabs.filter(tabAvailable), [panel.tabs, tabAvailable]);
   const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
-  const hasTab = tabs.length > 0;
-  const shown = enabled && onPage && panel.open && hasTab;
+  const shown = enabled && onPage && panel.open && tabs.length > 0;
 
-  // Closes with the last tab, or a restored Session would open it. After a load, a saved tab counts as one it had; a
-  // tab never seen here may belong to a Session another window just created.
-  const hadTab = useRef(true);
+  // Closes with the last tab, or a restored Session would open it. Only tabs saved at load or shown here since can be
+  // gone: another one may belong to a new Session that the list, older than the tab, does not hold yet.
+  const seen = useRef(new Set(panel.tabs));
   useEffect(() => {
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- the list is polled
+    /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- the list is polled */
     if (!enabled || !listed) return;
-    if (panel.open && hadTab.current && !hasTab) hide();
-    hadTab.current = hasTab;
-  }, [enabled, listed, panel.open, hasTab, hide]);
+    for (const id of tabs) if (observedById[parseTerminalTabId(id)!.sessionId]) seen.current.add(id);
+    if (panel.open && tabs.length === 0 && panel.tabs.every((id) => seen.current.has(id))) hide();
+    /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
+  }, [enabled, listed, observedById, panel, tabs, hide]);
 
   /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. A shell that
    *  `remounts` takes focus once it is back. */
