@@ -2243,12 +2243,14 @@ impl Storage {
         )
     }
 
+    /// The title of another Session that works in `checkout`.
     pub fn checkout_claimed_elsewhere(
         selected: &Path,
         id: &str,
         checkout: &Path,
         include_descendants: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
+        let mut claimant = None;
         Self::any_peer_claim(selected, id, |row| {
             let paths = std::iter::once(row.project_path)
                 .chain(row.pre_trash_project_path)
@@ -2262,6 +2264,7 @@ impl Storage {
                         if path == checkout
                             || (include_descendants && path.starts_with(checkout)) =>
                     {
+                        claimant = Some(row.title);
                         return Ok(true);
                     }
                     Ok(_) => {}
@@ -2274,7 +2277,8 @@ impl Storage {
                 }
             }
             Ok(false)
-        })
+        })?;
+        Ok(claimant)
     }
 
     pub fn any_peer_claim(
