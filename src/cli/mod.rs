@@ -107,6 +107,18 @@ async fn maintenance_daemon(
     operation: &str,
     supported: impl FnOnce(&crate::daemon::RuntimeInfo) -> bool,
 ) -> Result<(crate::daemon::DaemonClient, crate::daemon::RuntimeInfo)> {
+    let (client, info) = maintenance_client(operation, supported).await?;
+    anyhow::ensure!(
+        info.health == crate::daemon::RuntimeHealth::Healthy,
+        "Daemon runtime is not ready"
+    );
+    Ok((client, info))
+}
+
+async fn maintenance_client(
+    operation: &str,
+    supported: impl FnOnce(&crate::daemon::RuntimeInfo) -> bool,
+) -> Result<(crate::daemon::DaemonClient, crate::daemon::RuntimeInfo)> {
     anyhow::ensure!(
         !matches!(
             std::env::var("AOE_DAEMON_URL"),
@@ -125,10 +137,6 @@ async fn maintenance_daemon(
     anyhow::ensure!(
         supported(&info),
         "Daemon does not support {operation}; upgrade the Daemon"
-    );
-    anyhow::ensure!(
-        info.health == crate::daemon::RuntimeHealth::Healthy,
-        "Daemon runtime is not ready"
     );
     Ok((client, info))
 }

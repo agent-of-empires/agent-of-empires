@@ -38,7 +38,8 @@ pub async fn set_resume_target(
     let Some((principal, _, _)) = caller(&headers, principal, login, token) else {
         return denied(&headers);
     };
-    if body.store.is_some() && !principal.is_local_peer() {
+    let local_peer = principal.is_local_peer();
+    if body.store.is_some() && !local_peer {
         return api_error_with_code_header(
             ApiErrorCode::LocalOwnerRequired,
             "An explicit --store requires the Daemon's local Unix socket",
@@ -59,9 +60,6 @@ pub async fn set_resume_target(
         Err(error) => return maintenance::apply_failed(error),
     };
     let namespace = state.profile_namespace.clone().read_owned().await;
-    if let Err(response) = maintenance::profile(&state, Some(body.expected_profile.clone())).await {
-        return response;
-    }
     let Some(submission) = state
         .session_service
         .prompt_submission_for_session(&id)
@@ -97,7 +95,8 @@ pub async fn set_resume_target(
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _guards = (namespace, submission, guard, driver);
-        let store = NativeSessionStore::open(worker, &body.expected_profile, None)?;
+        let store =
+            NativeSessionStore::open_for_resume_target(worker, &body.expected_profile, local_peer)?;
         identity
             .verify_storage(store.storage())
             .context(maintenance::StalePlan)?;
@@ -111,6 +110,14 @@ pub async fn set_resume_target(
         Ok(Err(error)) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
+            }
+            if error.is::<crate::session::NativeStoreUnavailable>()
+                && !error.is::<crate::session::SessionCommitApplied>()
+            {
+                return api_error_with_code_header(
+                    ApiErrorCode::ResumeTargetRefused,
+                    "No resume target was written. Restore the Daemon's profile data and retry.",
+                );
             }
             if error.is::<ResumeRefused>() {
                 return api_error_with_code_header(
@@ -458,6 +465,73 @@ mod session_mutation_tests {
         let cleared = request(None).await;
         assert!(cleared.status().is_success(), "{cleared:?}");
         assert_eq!(stored(&storage, &id).resume_intent, ResumeIntent::Cleared);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn local_resume_repair_survives_an_unreadable_other_profile() {
+        use super::*;
+        use crate::server::test_support::{
+            accept_runtime_read_cache_for_test, build_native_test_app_state,
+        };
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let other = Storage::new_unwatched("unreadable").unwrap();
+        let mut row = Instance::new("repair target", home.path().to_str().unwrap());
+        row.resume_intent = ResumeIntent::Use(SID_A.into());
+        let state = build_native_test_app_state(vec![row.clone()]).await;
+        std::fs::write(other.sessions_path(), b"broken json").unwrap();
+        accept_runtime_read_cache_for_test(&state).await;
+        let degradation = state.canonical_health.read().await.clone();
+        assert!(matches!(
+            degradation,
+            crate::daemon::RuntimeHealth::Degraded { .. }
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let request = || {
+            set_resume_target(
+                State(state.clone()),
+                Path(row.id.clone()),
+                headers.clone(),
+                Some(Extension(Principal::LocalPeer { uid: 1000 })),
+                None,
+                None,
+                Json(SetSessionIdBody {
+                    expected_profile: "default".into(),
+                    expected_title: row.title.clone(),
+                    expected_created_at: row.created_at.to_rfc3339(),
+                    expected_generation: row.lifecycle_generation,
+                    expected_view: row.view,
+                    session_id: String::new(),
+                    store: None,
+                }),
+            )
+        };
+        let storage = Storage::open_unwatched("default").unwrap();
+        std::fs::remove_file(other.sessions_path()).unwrap();
+        std::os::unix::fs::symlink(storage.sessions_path(), other.sessions_path()).unwrap();
+        let response = request().await;
+        assert_eq!(
+            ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(ApiErrorCode::ResumeTargetRefused)
+        );
+        assert_eq!(stored(&storage, &row.id).resume_intent, row.resume_intent);
+        std::fs::remove_file(other.sessions_path()).unwrap();
+        std::fs::write(other.sessions_path(), b"broken json").unwrap();
+
+        let response = request().await;
+        assert!(response.status().is_success(), "{response:?}");
+        assert_eq!(
+            stored(&storage, &row.id).resume_intent,
+            crate::session::ResumeIntent::Cleared
+        );
+        assert_eq!(*state.canonical_health.read().await, degradation);
+        assert_eq!(
+            std::fs::read(other.sessions_path()).unwrap(),
+            b"broken json"
+        );
     }
 
     fn stored(storage: &Storage, id: &str) -> Instance {

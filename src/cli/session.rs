@@ -1162,7 +1162,14 @@ async fn snapshot_row<R>(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
     );
-    let snapshot = daemon.runtime_snapshot(&info.epoch).await?;
+    select_snapshot_row(daemon.runtime_snapshot(&info.epoch).await?, profile, pick)
+}
+
+fn select_snapshot_row<R>(
+    snapshot: crate::daemon::RuntimeSnapshot,
+    profile: Option<&str>,
+    pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
+) -> Result<(crate::daemon::RuntimeCursor, R)> {
     let contents = snapshot.contents;
     let mut sessions = contents.sessions;
     if let Some(profile) = profile {
@@ -2033,14 +2040,29 @@ async fn current_session(args: CurrentArgs) -> Result<()> {
 
 async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
     let (daemon, info) =
-        super::maintenance_daemon("CLI set-session-id", |info| info.cli_set_session_id).await?;
-    let (_, row) = snapshot_row(
-        &daemon,
-        &info,
+        super::maintenance_client("CLI set-session-id", |info| info.cli_set_session_id).await?;
+    let snapshot = daemon.runtime_snapshot(&info.epoch).await?;
+    let contents = &snapshot.contents;
+    if contents.health != RuntimeHealth::Healthy {
+        use crate::daemon::ReloadFailureCode;
+        if info.local_owner && profile.is_empty() {
+            bail!("No resume target was written. Specify --profile to repair a known profile while the Daemon is degraded.");
+        }
+        anyhow::ensure!(
+            info.local_owner
+                && contents.profiles.iter().any(|entry| entry.name == profile)
+                && matches!(&contents.health, RuntimeHealth::Degraded {
+                    code: ReloadFailureCode::ProfileData,
+                    profiles,
+                } if !profiles.is_empty() && !profiles.iter().any(|name| name == profile)),
+            "No resume target was written. Restore the Daemon's profile data and retry."
+        );
+    }
+    let (_, row) = select_snapshot_row(
+        snapshot,
         Some(profile),
         pick_by_identifier(&args.identifier),
-    )
-    .await?;
+    )?;
     let body = crate::daemon::SetSessionIdBody {
         expected_profile: row.profile,
         expected_title: row.title,

@@ -2749,6 +2749,32 @@ impl Storage {
             .is_some_and(|files| files.sessions.is_alias() || files.groups.is_alias())
     }
 
+    pub fn verify_exclusive_profile_data(&self) -> Result<()> {
+        let own = self
+            .files
+            .as_deref()
+            .context("profile store is not bound")?;
+        own.verify_current(&self.sessions_path)?;
+        anyhow::ensure!(
+            !self.has_data_file_aliases(),
+            "Profile data contains aliases"
+        );
+        for profile in super::list_profiles()? {
+            if profile == self.profile() {
+                continue;
+            }
+            let path = super::get_profile_dir_path(&profile)?.join("sessions.json");
+            let other = ProfileFiles::open(&path, ProfileRootPolicy::Canonical)?;
+            for target in [&own.sessions, &own.groups] {
+                anyhow::ensure!(
+                    !target.same_target(&other.sessions)? && !target.same_target(&other.groups)?,
+                    "Profile data is shared with another profile"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_bound_profile(&self) -> Result<()> {
         self.files
             .as_deref()
