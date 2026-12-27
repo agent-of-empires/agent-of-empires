@@ -101,37 +101,13 @@ const MAX_KEPT_TURN_SIGNALS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TurnSignal {
     TurnError,
-    RateLimit {
-        window: Option<String>,
-        dated: bool,
-        /// A rejection with no reset, which leaves the daemon's known reset in place.
-        undated_rejection: bool,
-    },
-}
-
-impl TurnSignal {
-    fn supersedes(&self, older: &TurnSignal) -> bool {
-        match (self, older) {
-            (
-                TurnSignal::RateLimit {
-                    window,
-                    undated_rejection,
-                    ..
-                },
-                TurnSignal::RateLimit {
-                    window: older_window,
-                    dated,
-                    ..
-                },
-            ) => window == older_window && !(*undated_rejection && *dated),
-            _ => self == older,
-        }
-    }
+    RateLimit(Option<String>),
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct TurnSignals {
     signals: Vec<TurnSignal>,
+    rate_limit: Option<serde_json::Value>,
     /// Replayed instead of the frame itself when its content already reached the transcript.
     replay: Option<Arc<[u8]>>,
 }
@@ -151,16 +127,9 @@ fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
     if !aoe["turn_error"].is_null() {
         signals.push(TurnSignal::TurnError);
     }
-    let limit = &aoe["rate_limit"];
-    if !limit.is_null() {
-        let dated = !limit["resets_at"].is_null();
-        signals.push(TurnSignal::RateLimit {
-            window: limit["window"].as_str().map(str::to_owned),
-            dated,
-            undated_rejection: !dated
-                && limit["status"] == "rejected"
-                && limit["overage"] != "allowed",
-        });
+    if !aoe["rate_limit"].is_null() {
+        let window = aoe["rate_limit"]["window"].as_str().map(str::to_owned);
+        signals.push(TurnSignal::RateLimit(window));
     }
     signals
 }
@@ -206,11 +175,37 @@ pub(super) struct QueuedControl {
     pub(super) turn_signals: Option<TurnSignals>,
 }
 
-/// The open prompt's delivered turn-signal frames that no newer one supersedes.
+/// The open prompt's delivered turn-signal frames, the latest per signal.
 pub(super) struct KeptTurn {
     /// The prompt's session: a subagent's frames are not kept.
     session: Option<String>,
     frames: Vec<QueuedControl>,
+    /// Each window's dated rejection, as last received.
+    resets: HashMap<Option<String>, crate::time::Timestamp>,
+}
+
+impl KeptTurn {
+    /// The daemon's rule, by this clock: a rejection with no reset does not
+    /// replace one still ahead.
+    fn admits(&mut self, report: &serde_json::Value) -> bool {
+        let window = report["window"].as_str().map(str::to_owned);
+        let rejected = report["status"] == "rejected" && report["overage"] != "allowed";
+        let now = crate::time::Timestamp::now();
+        if rejected
+            && report["resets_at"].is_null()
+            && self.resets.get(&window).is_some_and(|at| *at > now)
+        {
+            return false;
+        }
+        let reset = report["resets_at"]
+            .as_str()
+            .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok());
+        match reset.filter(|_| rejected) {
+            Some(at) => self.resets.insert(window, at),
+            None => self.resets.remove(&window),
+        };
+        true
+    }
 }
 
 #[derive(Default)]
@@ -347,17 +342,17 @@ impl ControlChannel {
             .chain(completion.map(|wire| (QueuedKind::ReplayedCompletion, wire, 0)))
     }
 
-    /// A queued signal frame a newer one supersedes may be shed again.
+    /// A queued signal frame a newer one replaces may be shed again, so at most one
+    /// per signal is protected.
     fn unprotect_superseded(&mut self, latest: &[TurnSignal]) {
         let in_flight = self.in_flight;
         for frame in &mut self.queue {
             let superseded = frame.kind == QueuedKind::TurnSignal
                 && in_flight != Some(frame.id)
-                && frame.turn_signals.as_ref().is_some_and(|t| {
-                    t.signals
-                        .iter()
-                        .all(|old| latest.iter().any(|new| new.supersedes(old)))
-                });
+                && frame
+                    .turn_signals
+                    .as_ref()
+                    .is_some_and(|t| t.signals.iter().all(|s| latest.contains(s)));
             if superseded {
                 frame.kind = QueuedKind::Notify;
             }
@@ -407,7 +402,7 @@ impl ControlChannel {
             !k.turn_signals
                 .iter()
                 .flat_map(|t| &t.signals)
-                .all(|old| latest.iter().any(|new| new.supersedes(old)))
+                .all(|s| latest.contains(s))
         });
         kept.frames.push(frame);
         if kept.frames.len() > MAX_KEPT_TURN_SIGNALS {
@@ -939,6 +934,7 @@ impl RunnerShared {
                         session.to_owned(),
                         TurnSignals {
                             signals: found,
+                            rate_limit: update.pointer("/_meta/aoe/rate_limit").cloned(),
                             replay,
                         },
                     )
@@ -982,7 +978,15 @@ impl RunnerShared {
                                 .as_ref()
                                 .is_some_and(|kept| kept.session.as_deref() == Some(session))
                     })
-                    .map(|(_, signals)| signals.clone());
+                    .map(|(_, signals)| signals.clone())
+                    .and_then(|mut turn| {
+                        let kept = channel.kept_turn.as_mut()?;
+                        if turn.rate_limit.as_ref().is_some_and(|r| !kept.admits(r)) {
+                            turn.signals
+                                .retain(|s| !matches!(s, TurnSignal::RateLimit(_)));
+                        }
+                        (!turn.signals.is_empty()).then_some(turn)
+                    });
                 let kind = match &turn_signals {
                     Some(signals) => {
                         channel.unprotect_superseded(&signals.signals);
@@ -1107,6 +1111,7 @@ impl RunnerShared {
         channel.drop_replay_copies(true);
         channel.last_prompt_completion = None;
         channel.kept_turn = Some(KeptTurn {
+            resets: HashMap::new(),
             session,
             frames: Vec::new(),
         });
@@ -1798,17 +1803,19 @@ mod tests {
         }
     }
 
-    /// An undated rejection does not replace the dated report of its window.
+    /// An undated rejection does not replace a reset of its window that is still ahead.
     #[tokio::test]
     async fn kept_rate_limits_follow_the_daemons_reset_rule() {
         let dated = &serde_json::json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"});
         let undated = &serde_json::json!({"status": "rejected"});
+        let past = &serde_json::json!({"status": "rejected", "resets_at": "2000-01-01T00:00:00Z"});
         let allowed = &serde_json::json!({"status": "allowed"});
         let overage = &serde_json::json!({"status": "rejected", "overage": "allowed"});
         for (reports, kept) in [
-            (vec![dated, undated, undated], vec![dated, undated]),
+            (vec![dated, undated, undated], vec![dated]),
+            (vec![past, undated], vec![undated]),
             (vec![undated, dated], vec![dated]),
-            (vec![dated, undated, allowed], vec![allowed]),
+            (vec![dated, allowed, undated], vec![undated]),
             (vec![dated, overage], vec![overage]),
         ] {
             let (shared, stdin, _child) = shared_with_stdin().await;
