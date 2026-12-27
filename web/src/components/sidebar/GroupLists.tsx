@@ -11,6 +11,7 @@ import {
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
 import { workspaceIsHidden, workspaceIsListed, workspaceIsPinned } from "../../lib/sidebarSort";
+import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { dropTargetAmongSiblings, type ListRow } from "../../lib/sidebarReorder";
@@ -291,8 +292,9 @@ export function FlatGroupList({
 }
 
 function IndentedLevel({ testId, repoId, children }: { testId: string; repoId: string; children: ReactNode }) {
+  const compact = useSidebarCompact();
   return (
-    <div className="pl-3" data-testid={testId} data-repo-id={repoId}>
+    <div className={compact ? "pl-[4px]" : "pl-3"} data-testid={testId} data-repo-id={repoId}>
       {children}
     </div>
   );

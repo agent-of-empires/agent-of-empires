@@ -147,7 +147,16 @@ pub async fn session_surfaces(
         // The guard above reads `state.instances` separately, so a Session removed in between
         // lands here; CityHall answers 403 for an id that matches no Session.
         None if state.cityhall_mode => crate::server::api::cityhall_response(),
-        None => session_not_found(),
+        None => {
+            // The refusal names the missing Session through its ApiErrorCode so a Client can
+            // tell it apart from a generic 404.
+            let mut response = session_not_found();
+            crate::server::api::insert_code_header(
+                &mut response,
+                crate::daemon::ApiErrorCode::SessionNotFound,
+            );
+            response
+        }
     }
 }
 
