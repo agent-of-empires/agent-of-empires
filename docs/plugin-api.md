@@ -457,7 +457,13 @@ keychain = { service = "Claude Code-credentials" }
 argv = ["claude", "auth", "login"]
 home_seed = "claude_onboarding"
 output_parser = "claude"
-rejected_output = ["invalid code", "look like the full code"]
+rejected_output = [
+    "invalid code",
+    "look like the full code",
+    "looks like a verification code",
+    "only works in a browser",
+    "not the code",
+]
 ```
 
 - `mount` is the `container_dir` of a declared `sandbox_mounts` row, and `file` a plain ASCII name in it.

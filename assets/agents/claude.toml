@@ -128,8 +128,15 @@ keychain = { service = "Claude Code-credentials" }
 argv = ["claude", "auth", "login"]
 home_seed = "claude_onboarding"
 output_parser = "claude"
-# A code without `#` (2.1.294, then 2.1.357): claude keeps running after it.
-rejected_output = ["invalid code", "look like the full code"]
+# Pastes claude refuses itself and keeps running after: "invalid code" is 2.1.294,
+# the others 2.1.357 (no `#`, a short code, a localhost link, any other link).
+rejected_output = [
+    "invalid code",
+    "look like the full code",
+    "looks like a verification code",
+    "only works in a browser",
+    "not the code",
+]
 
 [agent_integrations.reply_fallback]
 allow = [{ kind = "literal", value = "1" }]

@@ -199,8 +199,8 @@ pub fn bundled_login(tool: &str) -> Option<&'static AgentLogin> {
 mod tests {
     use super::*;
 
-    /// Measured with a code that has no `#`: claude refuses it and keeps running. A refusal by
-    /// the server exits instead, so the exit status ends that one.
+    /// Measured: claude refuses these pastes itself and keeps running. A refusal by the server
+    /// exits instead, so the exit status ends that one.
     #[test]
     fn claude_declares_every_refusal_that_keeps_the_client_running() {
         let login = bundled_login("claude").unwrap();
@@ -212,7 +212,23 @@ mod tests {
                 "That doesn't look like the full code. Copy all of it, including the # in the middle.",
                 true,
             ),
+            (
+                "That looks like a verification code. Enter it in your browser, on the page that asks for it.",
+                true,
+            ),
+            (
+                "That address only works in a browser on this machine. Open the sign-in address shown above instead",
+                true,
+            ),
+            (
+                "That's a web address, not the code. If it's a sign-in link, open it in your browser.",
+                true,
+            ),
             ("Login failed: Request failed with status code 400", false),
+            (
+                "Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used",
+                false,
+            ),
         ] {
             assert_eq!(login.rejected(output), rejected, "{output}");
         }
