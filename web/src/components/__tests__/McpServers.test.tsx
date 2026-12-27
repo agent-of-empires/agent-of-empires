@@ -6,19 +6,19 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import type { McpMutationResult, McpServerInput, McpServersResponse, McpResolveResult } from "../../lib/api";
 
 const fetchMcpServers = vi.fn<[string?], Promise<McpServersResponse | null>>();
-const resolveMcpConflict = vi.fn<[string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
-const keepMcpServer = vi.fn<[string, string], Promise<boolean>>();
-const dropMcpServer = vi.fn<[string, string], Promise<boolean>>();
+const resolveMcpConflict = vi.fn<[string, string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
+const keepMcpServer = vi.fn<[string, string, string], Promise<boolean>>();
+const dropMcpServer = vi.fn<[string, string, string], Promise<boolean>>();
 const createMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const updateMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const deleteMcpServer = vi.fn<[string], Promise<McpMutationResult>>();
 
 vi.mock("../../lib/api", () => ({
   fetchMcpServers: (agent?: string) => fetchMcpServers(agent),
-  resolveMcpConflict: (name: string, agent: string, winner: "aoe" | "native", fingerprint: string) =>
-    resolveMcpConflict(name, agent, winner, fingerprint),
-  keepMcpServer: (name: string, agent: string) => keepMcpServer(name, agent),
-  dropMcpServer: (name: string, agent: string) => dropMcpServer(name, agent),
+  resolveMcpConflict: (name: string, agent: string, store: string, winner: "aoe" | "native", fingerprint: string) =>
+    resolveMcpConflict(name, agent, store, winner, fingerprint),
+  keepMcpServer: (name: string, agent: string, store: string) => keepMcpServer(name, agent, store),
+  dropMcpServer: (name: string, agent: string, store: string) => dropMcpServer(name, agent, store),
   createMcpServer: (name: string, input: McpServerInput) => createMcpServer(name, input),
   updateMcpServer: (name: string, input: McpServerInput) => updateMcpServer(name, input),
   deleteMcpServer: (name: string) => deleteMcpServer(name),
@@ -37,6 +37,7 @@ function response(overrides: Partial<McpServersResponse> = {}): McpServersRespon
     disabled: [],
     conflicts: [],
     driftPaused: false,
+    nativeStore: "/h/.claude.json",
     ...overrides,
   };
 }
@@ -79,7 +80,9 @@ describe("McpServers conflict resolution", () => {
       // After an applied resolution the surface reloads with no conflict.
       fetchMcpServers.mockResolvedValue(response());
       fireEvent.click(within(dialog).getByText(button));
-      await waitFor(() => expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", winner, "fp-123"));
+      await waitFor(() =>
+        expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", "/h/.claude.json", winner, "fp-123"),
+      );
       await waitFor(() => expect(screen.queryByLabelText("resolve fs")).toBeNull());
     },
   );
@@ -119,7 +122,7 @@ describe("McpServers keep / drop", () => {
     const button = await screen.findByLabelText(`${action} gone`);
     fetchMcpServers.mockResolvedValue(response());
     fireEvent.click(button);
-    await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude"));
+    await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude", "/h/.claude.json"));
     await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
   });
 });

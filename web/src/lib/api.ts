@@ -4165,6 +4165,8 @@ export interface McpServersResponse {
   disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
+  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  nativeStore: string;
 }
 
 export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
@@ -4182,12 +4184,13 @@ export type McpResolveResult = "applied" | "stale" | "error";
 export async function resolveMcpConflict(
   name: string,
   agent: string,
+  store: string,
   winner: "aoe" | "native",
   fingerprint: string,
 ): Promise<McpResolveResult> {
   const url = mcpPath(name, "resolve");
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", { agent, store, winner, fingerprint }));
     if (res.ok) return "applied";
     return res.status === 409 ? "stale" : "error";
   } catch {
@@ -4195,12 +4198,12 @@ export async function resolveMcpConflict(
   }
 }
 
-export async function keepMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent }));
+export async function keepMcpServer(name: string, agent: string, store: string): Promise<boolean> {
+  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent, store }));
 }
 
-export async function dropMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent }));
+export async function dropMcpServer(name: string, agent: string, store: string): Promise<boolean> {
+  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent, store }));
 }
 
 /** `value` omitted keeps the stored secret on edit. */

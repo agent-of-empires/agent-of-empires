@@ -180,7 +180,7 @@ function ConflictModal({
 export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [data, setData] = useState<McpServersResponse | null>(null);
   const [error, setError] = useState(false);
-  const [active, setActive] = useState<McpConflictView | null>(null);
+  const [active, setActive] = useState<(McpConflictView & { store: string }) | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [form, setForm] = useState<{ server?: McpServerView } | null>(null);
@@ -254,6 +254,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   }, [checking, settling, load]);
 
   const agent = data?.agent ?? "";
+  const nativeStore = data?.nativeStore ?? "";
 
   useEffect(() => {
     ownListRef.current = ownList;
@@ -304,7 +305,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const onResolve = async (winner: "aoe" | "native") => {
     if (!active) return;
     setBusy(true);
-    const result = await resolveMcpConflict(active.name, agent, winner, active.fingerprint);
+    const result = await resolveMcpConflict(active.name, agent, active.store, winner, active.fingerprint);
     setBusy(false);
     setActive(null);
     if (result === "stale") {
@@ -319,7 +320,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const onKeep = async (name: string) => {
     setBusy(true);
-    const ok = await keepMcpServer(name, agent);
+    const ok = await keepMcpServer(name, agent, nativeStore);
     setBusy(false);
     if (!ok) {
       setNotice(`Could not keep "${name}".`);
@@ -331,7 +332,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const onDrop = async (name: string) => {
     setBusy(true);
-    const ok = await dropMcpServer(name, agent);
+    const ok = await dropMcpServer(name, agent, nativeStore);
     setBusy(false);
     if (!ok) {
       setNotice(`Could not drop "${name}".`);
@@ -445,7 +446,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
                   {!readOnly && (
                     <button
                       type="button"
-                      onClick={() => setActive(c)}
+                      onClick={() => setActive({ ...c, store: data.nativeStore })}
                       aria-label={`resolve ${c.name}`}
                       className={BUTTON_SECONDARY_SM}
                     >
