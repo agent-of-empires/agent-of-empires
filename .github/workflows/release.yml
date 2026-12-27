@@ -197,6 +197,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.release.outputs.version }}
@@ -255,6 +256,30 @@ jobs:
             fi
           fi
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest="$make_latest"
+
+      # docker.yml has its own gate, so a release can ship before its images, or without them.
+      - name: Warn when the sandbox image is missing
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          image="ghcr.io/agent-of-empires/aoe-sandbox:$version"
+          if docker manifest inspect "$image" > /dev/null; then exit 0; fi
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/docker.yml/runs?branch=$TAG&per_page=1" \
+            --jq '.workflow_runs[] | "\(.conclusion // .status) \(.id) \(.html_url)"')"
+          read -r state id url <<< "$run"
+          fix="gh workflow run docker.yml --ref $TAG -f tag=$version"
+          case "$state" in
+            success) ;;
+            queued | in_progress | requested | waiting | pending)
+              echo "::notice::docker.yml is still running for $TAG ($url). If it fails, $image is missing."
+              ;;
+            *)
+              [ -z "$id" ] || fix="gh run rerun $id --failed (once tests.yml and ci.yml are green), or if an advisory holds it: $fix"
+              echo "::warning::Found no $image; docker.yml: ${state:-no run} $url. To build it: $fix. This moves latest to $TAG, so do it only for the newest release."
+              ;;
+          esac
 
   publish-clawhub:
     name: Publish to ClawHub
