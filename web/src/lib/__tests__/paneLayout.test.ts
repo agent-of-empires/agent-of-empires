@@ -246,19 +246,6 @@ describe("page terminal panel", () => {
     expect(page.current.panel).toMatchObject({ open: false, tabs: ["terminal:trashed:0", "terminal:s1:3"] });
   });
 
-  it("closes with the last tab of a gone Session, and stays closed", () => {
-    const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS)).result;
-    const page = renderHook(() => usePagePanel()).result;
-    act(() => page.current.show("terminal:s2:0"));
-    // The stored panel does not hold this one yet, but shows it.
-    act(() => session.current.addTerminal("right"));
-    act(() => sweepOrphanPaneLayouts(new Set(["s1"])));
-    expect(page.current.panel).toMatchObject({ open: true, tabs: ["terminal:s1:1"] });
-    act(() => sweepOrphanPaneLayouts(new Set()));
-    act(() => session.current.addTerminal("right", 2));
-    expect(page.current.panel).toMatchObject({ open: false, tabs: ["terminal:s1:2"] });
-  });
-
   it("closes a Session's tab there too when the layouts were saved before tabs were shared", () => {
     const sessions = { s1: layout(["terminal:s1:0", "terminal:s1:1"]), s2: layout(["terminal:s2:0"]) };
     localStorage.setItem(V3_KEY, JSON.stringify({ version: 3, sessions }));

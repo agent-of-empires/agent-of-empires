@@ -572,7 +572,7 @@ export function storedLayoutSessionIds(): string[] {
 }
 
 /** Drops saved layouts of Sessions not in `live` and terminal tabs of their shells, writes v4 if it was read from
- *  an older store, then deletes the old stores. The page panel closes if no tab is left. */
+ *  an older store, then deletes the old stores. */
 export function sweepOrphanPaneLayouts(live: ReadonlySet<string>): void {
   const upgrading = safeGetItem(LAYOUT_KEY) === null;
   const kept = ownerLive(live);
@@ -592,9 +592,7 @@ export function sweepOrphanPaneLayouts(live: ReadonlySet<string>): void {
     changed ||= (terminals?.length ?? 0) !== (s.terminals?.length ?? 0);
     const page = s.page && { ...s.page, tabs: s.page.tabs.filter(kept) };
     changed ||= page?.tabs.length !== s.page?.tabs.length;
-    const next: LayoutStore = { version: 4, sessions, terminals, page };
-    if (page) page.open &&= shownPage(next).tabs.length > 0;
-    return changed ? next : s;
+    return changed ? { version: 4, sessions, terminals, page } : s;
   });
   if (safeGetItem(LAYOUT_KEY) !== null) for (const key of REPLACED_KEYS) safeRemoveItem(key);
 }

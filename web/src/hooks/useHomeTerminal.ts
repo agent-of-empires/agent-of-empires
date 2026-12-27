@@ -18,11 +18,13 @@ interface Args {
   enabled: boolean;
   /** The current page has room for the panel and no Session docks of its own. */
   onPage: boolean;
+  /** The Session list is read in full, so a Session missing from it is trashed or gone. */
+  listed: boolean;
   tabAvailable: (id: string) => boolean;
 }
 
 /** The home terminal and the panel that shows it on every page without a Session. */
-export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
+export function useHomeTerminal({ enabled, onPage, listed, tabAvailable }: Args) {
   const { panel, currentTabs, show, hide, closeTab } = usePagePanel();
   const [running, setRunning] = useState<number[]>([]);
   const latestAvailable = useLatestReader(tabAvailable);
@@ -48,7 +50,18 @@ export function useHomeTerminal({ enabled, onPage, tabAvailable }: Args) {
 
   const tabs = panel.tabs.filter(tabAvailable);
   const active = panel.active && tabs.includes(panel.active) ? panel.active : (tabs[0] ?? null);
-  const shown = enabled && onPage && panel.open && tabs.length > 0;
+  const hasTab = tabs.length > 0;
+  const shown = enabled && onPage && panel.open && hasTab;
+
+  // Closes with the last tab, or a restored Session would open it. After a load, a saved tab counts as one it had; a
+  // tab never seen here may belong to a Session another window just created.
+  const hadTab = useRef(true);
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- the list is polled
+    if (!enabled || !listed) return;
+    if (panel.open && hadTab.current && !hasTab) hide();
+    hadTab.current = hasTab;
+  }, [enabled, listed, panel.open, hasTab, hide]);
 
   /** Shows and focuses `tabId`; without one, the tab shown last, once "This computer" is among them. A shell that
    *  `remounts` takes focus once it is back. */
