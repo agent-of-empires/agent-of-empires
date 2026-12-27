@@ -521,10 +521,10 @@ impl StartupCause {
             Self::SandboxConfigUnreadable { path, repair: None } => Some(format!(
                 "Give the Daemon's user access to {path}, then Retry"
             )),
+            Self::AuthRequired => Some("Sign in to the agent where it runs, then Retry".into()),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
-            | Self::AuthRequired
             | Self::Unknown => None,
         }
     }
