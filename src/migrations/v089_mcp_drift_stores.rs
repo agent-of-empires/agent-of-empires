@@ -34,9 +34,13 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
             path.display()
         )
     };
-    if !path.try_exists().with_context(unreadable)? {
-        return Ok(());
-    }
+    // A symlink whose target is away is unreadable, not absent.
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        link => link
+            .and_then(|_| std::fs::metadata(&path))
+            .with_context(unreadable)?,
+    };
     let lock = LockedDataFile::open(&path).with_context(unreadable)?;
     // Content that can never parse would block every start, so leave it as it is.
     let parsed = match lock.read() {
