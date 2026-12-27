@@ -675,8 +675,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: the adapter did not confirm the session's persisted
     /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
-    /// Pre-publish: a file for the agent could not be saved where it can read it.
-    AttachmentNotSaved(String),
+    /// Pre-publish: a file for the agent could not be saved where it can read it. The log has why.
+    AttachmentNotSaved,
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
@@ -715,7 +715,7 @@ impl SendTurnError {
             Self::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
                 crate::acp::acp_client::AcpError::ModeNotApplied(_),
             )) => Some("mode_not_applied"),
-            Self::AttachmentNotSaved(_) => Some("attachment_not_saved"),
+            Self::AttachmentNotSaved => Some("attachment_not_saved"),
             _ => None,
         }
     }
@@ -785,10 +785,11 @@ impl std::fmt::Display for SendTurnError {
             Self::SessionNotFound => write!(f, "session not found"),
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
-            Self::AttachmentNotSaved(cause) => write!(
+            Self::AttachmentNotSaved => write!(
                 f,
-                "The attached files could not be saved for the agent. Send the message again, or \
-                 remove the files first. ({cause})"
+                "The attached files could not be saved in the project folder, where the agent \
+                 reads them. Check its free space and permissions, and in a Sandbox its volumes. \
+                 The daemon log has the cause."
             ),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
@@ -1921,17 +1922,21 @@ impl SessionService {
                 },
             )
             .await;
-        let saved = saved.map(SavedFiles::keep).unwrap_or_default();
+        let forward = matches!(
+            published.disposition,
+            crate::acp::supervisor::PromptDisposition::Forward
+        );
+        // A reset drops the files, as it drops what goes inline.
+        let saved = saved
+            .filter(|_| forward)
+            .map(SavedFiles::keep)
+            .unwrap_or_default();
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
             let service = Arc::clone(self);
             let (id, text) = (id.to_string(), text.to_string());
             let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
-            let forward = matches!(
-                published.disposition,
-                crate::acp::supervisor::PromptDisposition::Forward
-            );
             let submission = submission.clone();
             async move {
                 let _submission = submission;
@@ -2087,7 +2092,14 @@ impl SessionService {
             .await
             .unwrap_or_else(|error| Err(error.into()))
             .map(Some)
-            .map_err(|error| SendTurnError::AttachmentNotSaved(format!("{error:#}")))
+            .map_err(|error| {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    "attached files not saved: {error:#}"
+                );
+                SendTurnError::AttachmentNotSaved
+            })
     }
 
     /// `text` with the configured default instructions prepended when it is the
@@ -9282,7 +9294,6 @@ ready_markers = ["ask anything"]
     async fn a_refused_queued_prompt_keeps_its_attachment() {
         for (code, mode, mime) in [
             ("mode_not_applied", Some("refused"), "text/plain"),
-            // The project of an idle test row does not exist.
             ("attachment_not_saved", None, "application/zip"),
         ] {
             refuse_a_queued_attachment(code, mode, mime).await;
@@ -9291,8 +9302,11 @@ ready_markers = ["ask anything"]
 
     async fn refuse_a_queued_attachment(code: &str, mode: Option<&str>, mime: &str) {
         let _home = crate::session::test_support::isolate_app_dir();
+        let parent = tempfile::tempdir().unwrap();
         let id = "session-refused-attachment";
         let mut row = structured_idle_row(id, "claude");
+        // A file cannot be saved there.
+        row.project_path = parent.path().join("gone").to_string_lossy().into_owned();
         row.created_by_plugin = Some("cron".into());
         row.acp_mode_id = mode.map(str::to_string);
         let profile = row.source_profile.clone();

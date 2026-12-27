@@ -1739,31 +1739,38 @@ fn perform_deletion_core(
 }
 
 /// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
-/// Attaching a repo moves a Session out of such a checkout, so every checkout of its repos counts.
 fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
     let instance = &request.instance;
     let mut checkouts = BTreeSet::from([PathBuf::from(&instance.project_path)]);
+    let mut others = BTreeSet::new();
     for repo in instance.all_repos() {
-        let main_repo = PathBuf::from(&repo.main_repo_path);
-        checkouts.insert(main_repo.clone());
-        match GitWorktree::new(main_repo).and_then(|git| git.list_worktrees()) {
-            Ok(worktrees) => checkouts.extend(worktrees.into_iter().map(|entry| entry.path)),
-            // The repo is gone, and no other checkout works without it.
-            Err(crate::git::error::GitError::NotAGitRepo) => {}
-            Err(error) => {
-                errors.push(format!("Attached files in {} not deleted: {error}", repo.name));
-            }
-        }
+        checkouts.extend([&repo.main_repo_path, &repo.worktree_path].map(PathBuf::from));
+        let git = GitWorktree::new(PathBuf::from(&repo.main_repo_path));
+        let listed = git.and_then(|git| git.list_worktrees()).unwrap_or_default();
+        others.extend(listed.into_iter().map(|entry| entry.path));
     }
-    for checkout in checkouts {
-        remove_attached_files(request, &checkout, errors);
+    for checkout in &checkouts {
+        remove_attached_files(request, checkout, errors);
+    }
+    // Attaching a repo can move a Session out of a worktree of the user's. Nothing records which,
+    // so one that cannot be read is no reason to refuse the purge.
+    for checkout in others.difference(&checkouts) {
+        remove_attached_files(request, checkout, &mut Vec::new());
     }
 }
 
 fn remove_attached_files(request: &DeletionRequest, checkout: &Path, errors: &mut Vec<String>) {
-    if let Err(error) = super::attached_files::remove(checkout, &request.instance.id) {
-        let checkout = checkout.display();
-        errors.push(format!("Attached files in {checkout} not deleted: {error:#}"));
+    use super::attached_files::{remove, DIR};
+    if let Err(error) = remove(checkout, &request.instance.id) {
+        let path = checkout.join(DIR).display().to_string();
+        tracing::warn!(target: "session.delete",
+            session_id = %request.session_id,
+            %path,
+            "perform_deletion: attached files not deleted: {error:#}"
+        );
+        errors.push(format!(
+            "The attached files in {path} could not be deleted. Check the folder's permissions."
+        ));
     }
 }
 
@@ -5546,7 +5553,16 @@ mod tests {
                     (fork, parent)
                 };
                 let (main, member) = (&repos[0].main_repo_path, &repos[0].worktree_path);
-                let checkouts = [workspace.as_path(), Path::new(main), Path::new(member)];
+                // One that the user made, and a Session left when a repo was attached.
+                let left = tmp.path().join("left");
+                let git = git2::Repository::open(main).unwrap();
+                git.worktree("left", &left, None).unwrap();
+                let checkouts = [
+                    workspace.as_path(),
+                    Path::new(main),
+                    Path::new(member),
+                    &left,
+                ];
                 let attached = [&first, &second].map(|(_, row)| {
                     checkouts.map(|checkout| {
                         let saved = save_in(checkout, &row.id, None).keep();

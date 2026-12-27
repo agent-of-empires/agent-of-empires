@@ -43,9 +43,8 @@ impl Drop for SavedFiles {
     }
 }
 
-/// Saves each file in a numbered directory of its own: Codex does not copy a path that contains an
-/// id, it opens the first file of that type it finds. `agent_root` is the worktree's path for the
-/// agent.
+/// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
+/// the first file of that type it found instead. `agent_root` is the worktree's path for the agent.
 pub fn save(
     worktree: AnchoredDir,
     agent_root: PathBuf,
@@ -59,17 +58,16 @@ pub fn save(
     };
     for file in files {
         let name = file_name(file.name.as_deref());
-        let (path, mut marker, mut copy) = create(&saved.worktree, &name)?;
+        let (path, mut copy) = create(&saved.worktree, session_id, &name)?;
         saved.paths.insert(file.id.clone(), path);
-        marker.write_all(marker_text(session_id, &name).as_bytes())?;
         copy.write_all(&file.data)?;
     }
     Ok(saved)
 }
 
-/// Makes the next numbered directory, with an empty marker and file. A directory that exists is
-/// never used, whatever is in it.
-fn create(worktree: &AnchoredDir, name: &str) -> Result<(PathBuf, File, File)> {
+/// Makes the next numbered directory, with the marker and an empty file. A directory that exists
+/// is never used, whatever is in it.
+fn create(worktree: &AnchoredDir, session_id: &str, name: &str) -> Result<(PathBuf, File)> {
     let files = worktree.create_child(Path::new(DIR))?;
     let mut number = 0;
     loop {
@@ -80,27 +78,34 @@ fn create(worktree: &AnchoredDir, name: &str) -> Result<(PathBuf, File, File)> {
         }
         files.ensure_dir(&dir)?;
         // `None` when another Session took the number just now.
-        let Some(marker) = files.create_new_regular(&dir.join(MARKER))? else {
+        let Some(mut marker) = files.create_new_regular(&dir.join(MARKER))? else {
             continue;
         };
-        let path = dir.join(name);
-        if let Some(copy) = files.create_new_regular(&path)? {
-            return Ok((Path::new(DIR).join(path), marker, copy));
+        let text = marker_head(session_id) + name + "\n";
+        let marked = marker.write_all(text.as_bytes()).map_err(Into::into);
+        let path = Path::new(DIR).join(&dir).join(name);
+        match marked.and_then(|()| files.create_new_regular(&dir.join(name))) {
+            Ok(Some(copy)) => return Ok((path, copy)),
+            // Only the marker goes: a file that is there now is not ours.
+            other => {
+                let _ = discard(worktree, &path.with_file_name(MARKER));
+                other?;
+            }
         }
     }
 }
 
-/// `*` ignores the marker too, so git sees nothing of the directory.
-fn marker_text(session_id: &str, name: &str) -> String {
-    format!("# Attached in session {session_id}: {name}\n*\n")
+/// The file's name follows. Git hides only these two, and shows what an agent puts beside them.
+fn marker_head(session_id: &str) -> String {
+    format!("# Attached in session {session_id}\n/{MARKER}\n/")
 }
 
 /// The file that this Session's marker names.
 fn marked_file(marker: &[u8], session_id: &str) -> Option<String> {
     let name = std::str::from_utf8(marker)
         .ok()?
-        .strip_prefix(&format!("# Attached in session {session_id}: "))?
-        .strip_suffix("\n*\n")?;
+        .strip_prefix(&marker_head(session_id))?
+        .strip_suffix('\n')?;
     (name == file_name(Some(name))).then(|| name.to_string())
 }
 
@@ -147,7 +152,7 @@ pub(crate) fn remove(worktree: &Path, session_id: &str) -> Result<()> {
     if !is_dir(Path::new(DIR))? {
         return Ok(());
     }
-    for name in worktree.read_dir(Path::new(DIR), usize::MAX)? {
+    for name in worktree.read_dir_complete(Path::new(DIR), usize::MAX)? {
         let dir = Path::new(DIR).join(name);
         if !is_dir(&dir)? {
             continue;
@@ -199,9 +204,16 @@ pub(crate) mod tests {
             assert_eq!(saved["id"], repo.path().join(DIR).join(expected));
             assert_eq!(std::fs::read(&saved["id"]).unwrap(), b"cells");
         }
-        let mut untracked = git2::StatusOptions::new();
-        untracked.include_untracked(true);
-        assert!(git.statuses(Some(&mut untracked)).unwrap().is_empty());
+        // What an agent puts beside one shows up, so its worktree is not deleted unnoticed.
+        std::fs::write(repo.path().join(DIR).join("1/out.csv"), "agent").unwrap();
+        let mut options = git2::StatusOptions::new();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        let shown = git.statuses(Some(&mut options)).unwrap();
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|entry| entry.path().unwrap().to_string())
+            .collect();
+        assert_eq!(shown, [".aoe-attachments/1/out.csv"]);
     }
 
     #[test]
@@ -226,11 +238,11 @@ pub(crate) mod tests {
             ("2/a.csv", None),
             ("2/out.csv", Some("agent")),
             ("3/a.csv", Some("cells")),
-            ("4", None),
         ] {
             let left = std::fs::read_to_string(files.join(path)).ok();
             assert_eq!(left.as_deref(), expected, "{path}");
         }
+        assert!(!files.join("4").exists());
     }
 
     #[test]
@@ -240,7 +252,7 @@ pub(crate) mod tests {
         let link = repo.path().join(DIR);
         std::os::unix::fs::symlink(outside.path().join(DIR), link).unwrap();
         let worktree = AnchoredDir::open(repo.path()).unwrap();
-        assert!(create(&worktree, "file").is_err());
+        assert!(create(&worktree, "session", "file").is_err());
         remove(repo.path(), "session").unwrap();
         assert!(outside.path().join(DIR).join("1/file").exists());
     }

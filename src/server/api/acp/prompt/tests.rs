@@ -31,6 +31,19 @@ async fn seed_native_row(state: &Arc<AppState>) {
     crate::server::test_support::refresh_canonical_metadata_for_test(state).await;
 }
 
+/// A previous run reported the agent's capabilities, so attachments are accepted.
+fn seed_capabilities(state: &AppState, id: &str) {
+    let capabilities = Event::PromptCapabilities {
+        image: true,
+        audio: true,
+        embedded_context: true,
+        load_session: None,
+        steering: false,
+    };
+    state.acp_event_store.record(id, 1, &capabilities).unwrap();
+    state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
+}
+
 async fn structured_state(id: &str, idle: bool) -> Arc<AppState> {
     let state =
         crate::server::test_support::build_test_app_state(vec![structured_instance(id, idle)]);
@@ -2481,7 +2494,7 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
 }
 
 /// A published prompt opens a turn that only the agent ends, so a prompt whose file cannot be
-/// saved is refused before that.
+/// saved is refused before that. A reset keeps no file, because the agent never gets it.
 #[tokio::test]
 async fn a_prompt_is_published_once_its_file_is_saved() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -2492,21 +2505,17 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     row.project_path = project.to_string_lossy().into_owned();
     let state = crate::server::test_support::build_test_app_state(vec![row]);
     seed_native_row(&state).await;
-    let capabilities = Event::PromptCapabilities {
-        image: true,
-        audio: true,
-        embedded_context: true,
-        load_session: None,
-        steering: false,
-    };
-    state.acp_event_store.record(id, 1, &capabilities).unwrap();
-    state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
+    seed_capabilities(&state, id);
     let _cmds = state
         .acp_supervisor
         .test_insert_worker_cmd_recording(id)
         .await;
-    for status in [StatusCode::CONFLICT, StatusCode::ACCEPTED] {
-        let mut request = prompt_req("read this").unwrap();
+    for (text, status) in [
+        ("read this", StatusCode::CONFLICT),
+        ("/clear", StatusCode::ACCEPTED),
+        ("read this", StatusCode::ACCEPTED),
+    ] {
+        let mut request = prompt_req(text).unwrap();
         let file = crate::acp::protocol::PromptAttachmentUpload {
             kind: crate::daemon::PromptAttachmentKind::Resource,
             mime_type: "application/zip".into(),
@@ -2520,9 +2529,13 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
         let sent = published(&state, id, |e| matches!(e, Event::UserPromptSent { .. }));
         assert_eq!(sent, status == StatusCode::ACCEPTED);
         std::fs::create_dir_all(&project).unwrap();
+        // The fake agent does not end the turn that the reset opened.
+        let supervisor = &state.acp_supervisor;
+        supervisor.publish_stopped_if_seq(id, "session_reset", 2);
     }
-    let saved = std::fs::read(project.join(".aoe-attachments/1/cells.zip"));
-    assert_eq!(saved.unwrap(), b"cells");
+    let files = project.join(".aoe-attachments");
+    assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
+    assert!(!files.join("2").exists());
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {
@@ -2852,22 +2865,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
     });
     crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
     let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
-    // A previous run reported the agent's capabilities, so attachments are accepted.
-    state
-        .acp_event_store
-        .record(
-            &id,
-            1,
-            &Event::PromptCapabilities {
-                image: true,
-                audio: false,
-                embedded_context: false,
-                load_session: None,
-                steering: false,
-            },
-        )
-        .expect("seed the capabilities");
-    state.acp_supervisor.hydrate_seqs([(id.clone(), 1)]);
+    seed_capabilities(&state, &id);
     let message = crate::session::test_support::login_required("claude").to_string();
     let body = |response: Response| async move {
         let bytes = axum::body::to_bytes(response.into_body(), 4096)

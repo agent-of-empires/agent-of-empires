@@ -90,7 +90,7 @@ Tapping anywhere in the transcript focuses the composer and raises the soft keyb
 
 The web composer sends files of any type alongside the prompt: the paperclip button, Cmd/Ctrl+V, or drag and drop. Staged attachments show as removable chips, images with a thumbnail, and a prompt can be attachment-only. One prompt takes 8 files of up to 10 MiB each, 20 MiB together.
 
-An image, audio, plain text, Markdown, JSON or PDF file goes to the agent inline when the agent advertises support for that kind. `claude-agent-acp` advertises images and embedded resources; others vary. Every other file is saved in the session's worktree under `.aoe-attachments/`, which git ignores, and the agent gets the path; a file that can't be saved there keeps the prompt from being sent. Permanently deleting the session deletes these copies, also from your own checkout.
+PNG, JPEG, GIF and WebP images, MP3, WAV, WebM, Ogg and MP4 audio, plain text, Markdown, JSON and PDF files go to the agent inline when the agent advertises support for that kind. `claude-agent-acp` advertises images and embedded resources; others vary. Every other file is saved under `.aoe-attachments/` in the session's worktree, where git ignores it, and the agent gets the path; a file that can't be saved there keeps the prompt from being sent. Permanently deleting the session deletes these copies, also from your own checkout.
 
 Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Everything but an image renders as a labelled chip that opens or downloads the file.
 
