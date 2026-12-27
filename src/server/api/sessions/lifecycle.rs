@@ -988,9 +988,11 @@ pub async fn trash_session(
             || matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. })
             || crate::session::trash::trashed_worktree_location_is_verified(&instance)
             || crate::session::trash::trashed_worktree_paths_are_missing(&instance);
-        let outcome = if retrying && !terminal && matches!(outcome, crate::session::trash::RelocateOutcome::Skipped) {
+        let outcome = if retrying && !terminal && matches!(outcome,
+            crate::session::trash::RelocateOutcome::Skipped | crate::session::trash::RelocateOutcome::Failed { .. })
+        {
             crate::session::trash::RelocateOutcome::Failed {
-                reason: "Retained worktree location is unproven; Trash transition remains unfinished".into(),
+                reason: "AoE could not confirm where its worktree is, so the move to the trash is not finished. Move the session to the trash again.".into(),
             }
         } else {
             outcome
