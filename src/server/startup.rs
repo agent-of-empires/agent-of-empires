@@ -1296,6 +1296,7 @@ pub(crate) async fn start_server(
     state.session_service.bind_native_state(&state);
 
     let app = build_router(state.clone());
+    let recovers_serve_settings = before_serving.is_some();
     let activated = before_serving.as_ref().map(|_| {
         let gate = CancellationToken::new();
         unix_listener.restrict_to_self_until(gate.clone());
@@ -1727,6 +1728,20 @@ pub(crate) async fn start_server(
     super::systemd_reconcile::push_status(&state).await;
 
     drop(transaction);
+    if recovers_serve_settings {
+        let shutdown = state.shutdown.clone();
+        state.runtime.work.spawn("server.serve_settings_recovery", async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {}
+                result = crate::cli::serve::recover_staged_serve_policy() => {
+                    if let Err(error) = result {
+                        tracing::warn!(target: "serve.lifecycle", "Could not recover staged Web settings: {error:#}");
+                    }
+                }
+            }
+        });
+    }
     let signal_task = tokio::spawn(shutdown_signal);
     let tcp_shutdown = state.shutdown.clone();
     let serve_result = tokio::try_join!(unix_serve, async {

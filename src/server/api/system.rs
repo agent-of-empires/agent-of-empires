@@ -809,20 +809,14 @@ fn apply_machine_patch(
         if patch.pointer("/serve/remote").is_some() {
             updated.serve.tunnel_opt_in = updated.serve.remote;
         }
-        if let (Some(pending), Some(fields)) = (
-            updated.serve.pending_update.as_mut(),
-            patch.get("serve").and_then(serde_json::Value::as_object),
-        ) {
-            for field in fields
-                .keys()
-                .map(String::as_str)
-                .chain(fields.contains_key("remote").then_some("tunnel_opt_in"))
-                .chain(["tunnel_name", "tunnel_url"].into_iter().filter(|_| {
-                    fields.contains_key("tunnel_name") || fields.contains_key("tunnel_url")
-                }))
-            {
-                pending.before.remove(field);
-                pending.after.remove(field);
+        if let Some(fields) = patch.get("serve").and_then(serde_json::Value::as_object) {
+            let revision = uuid::Uuid::new_v4();
+            for field in fields.keys() {
+                let group = crate::cli::serve::serve_settings_group(field);
+                updated
+                    .serve
+                    .machine_revisions
+                    .insert(group.to_owned(), revision);
             }
         }
         let logging_changed = config.logging.default_level != updated.logging.default_level

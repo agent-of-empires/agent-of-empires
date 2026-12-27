@@ -2959,6 +2959,10 @@ pub struct ServeConfig {
     #[setting(skip)]
     pub pending_update: Option<ServeSettingsPending>,
 
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[setting(skip)]
+    pub machine_revisions: std::collections::BTreeMap<String, uuid::Uuid>,
+
     /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[setting(skip)]
@@ -3046,6 +3050,7 @@ impl Default for ServeConfig {
             bootstrap: None,
             last_update: None,
             pending_update: None,
+            machine_revisions: Default::default(),
             tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
@@ -3063,6 +3068,8 @@ pub struct ServeSettingsCommit {
     pub id: uuid::Uuid,
     pub predecessor_instance: Option<String>,
     pub successor_pid: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_fields: Vec<String>,
 }
 
 /// Durable launch intent awaiting the external readiness check.
@@ -3070,6 +3077,10 @@ pub struct ServeSettingsCommit {
 pub struct ServeSettingsPending {
     pub commit: ServeSettingsCommit,
     pub successor_instance: String,
+    #[serde(default)]
+    pub baseline_revisions: std::collections::BTreeMap<String, uuid::Uuid>,
+    #[serde(default)]
+    pub fields: Vec<String>,
     pub before: toml::Table,
     pub after: toml::Table,
 }

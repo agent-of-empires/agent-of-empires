@@ -46,7 +46,15 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     let bin = h.install_path_command("cloudflared");
     std::fs::write(
         bin.join("cloudflared"),
-        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then\n\
+           if [ -e \"$HOME/tunnel-preflight-gate\" ]; then\n\
+             kill -STOP \"$PPID\"\n\
+             printf '%s %s\\n' \"$PPID\" \"$$\" > \"$HOME/tunnel-preflight-pids\"\n\
+             mv \"$HOME/tunnel-preflight-pids\" \"$HOME/tunnel-preflight-waiting\"\n\
+             while [ -e \"$HOME/tunnel-preflight-gate\" ]; do sleep 0.05; done\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
          if [ -e \"$HOME/tunnel-gate\" ]; then\n\
            touch \"$HOME/tunnel-waiting\"\n\
            while [ -e \"$HOME/tunnel-gate\" ]; do sleep 0.05; done\n\
@@ -169,18 +177,46 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
 
     h.run_cli_ok(&["serve", "--stop"]);
     h.run_cli_ok(&["serve", "--core-only"]);
-    let snapshot = std::fs::read(&config).unwrap();
+    patch_saved_remote(&app, &[false]);
+    #[cfg(target_os = "linux")]
+    let preflight = {
+        let path = h.home_path().join("tunnel-preflight-gate");
+        std::fs::write(&path, "").unwrap();
+        path
+    };
     std::fs::write(&gate, "").unwrap();
     let mut pending = h.spawn_cli(&["serve", "--remote", "--auth", "token"]);
+    #[cfg(target_os = "linux")]
+    {
+        let ready = h.home_path().join("tunnel-preflight-waiting");
+        wait_for_tunnel_fixture(&ready, &mut pending);
+        let pids = std::fs::read_to_string(&ready).unwrap();
+        let mut pids = pids
+            .split_whitespace()
+            .map(|pid| pid.parse::<i32>().unwrap());
+        let helper = suspend_verified_settings_helper(pids.next().unwrap());
+        let probe = pids.next().unwrap();
+        patch_saved_remote(&app, &[true, false]);
+        std::fs::remove_file(preflight).unwrap();
+        wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+            let status = std::fs::read_to_string(format!("/proc/{probe}/status"))
+                .map_err(|error| error.to_string())?;
+            status
+                .lines()
+                .any(|line| line.starts_with("State:\tZ"))
+                .then_some(())
+                .ok_or_else(|| "Tunnel preflight has not exited".into())
+        });
+        drop(helper);
+    }
     wait_for_tunnel_fixture(&waiting, &mut pending);
-    let pending_config = std::fs::read(&config).unwrap();
     let saved_tcp_port = pick_free_port();
     h.append_config(&format!(
         "[serve]\nport = {saved_tcp_port}\nfunnel_port = \"10000\"\n"
     ));
     #[cfg(target_os = "linux")]
     let suspended = suspend_settings_helper(read_launch()["pid"].as_u64().unwrap() as i32);
-    std::fs::remove_file(gate).unwrap();
+    std::fs::remove_file(&gate).unwrap();
     #[cfg(target_os = "linux")]
     {
         let staged = wait_for_staged_policy(&config);
@@ -196,8 +232,19 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
         "{}",
         String::from_utf8_lossy(&completed.stderr)
     );
-    assert_eq!(pending_config, snapshot);
+    #[cfg(target_os = "linux")]
+    {
+        let output = String::from_utf8_lossy(&completed.stdout);
+        assert!(
+            output.contains("newer saved values were preserved for: remote"),
+            "{output}"
+        );
+    }
     let committed: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+    assert_eq!(
+        committed["serve"]["remote"].as_bool(),
+        Some(!cfg!(target_os = "linux"))
+    );
     assert_eq!(committed["serve"]["funnel_port"].as_str(), Some("10000"));
     assert_eq!(
         committed["serve"]["port"].as_integer(),
@@ -215,13 +262,7 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
     assert_eq!(read_launch()["remote"], false);
     h.run_cli_ok(&["serve", "--remote", "--no-tailscale"]);
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock"))
-            .unwrap()
-            .patch_settings(&serde_json::json!({"serve": {"remote": false}}))
-            .await
-            .unwrap();
-    });
+    patch_saved_remote(&app, &[false]);
     h.run_cli_ok(&["serve", "--port", &pick_free_port().to_string()]);
     assert_eq!(read_launch()["remote"], true);
     let future_config: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
@@ -257,6 +298,75 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     ] {
         assert_eq!(autostart[field], predecessor[field], "{field}");
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::remove_file(&waiting).unwrap();
+        std::fs::write(&gate, "").unwrap();
+        let mut restricted = h.spawn_cli(&[
+            "serve",
+            "--remote",
+            "--no-tailscale",
+            "--read-only",
+            "--cityhall",
+        ]);
+        wait_for_tunnel_fixture(&waiting, &mut restricted);
+        let suspended = suspend_settings_helper(read_launch()["pid"].as_u64().unwrap() as i32);
+        std::fs::remove_file(&gate).unwrap();
+        wait_for_staged_policy(&config);
+        nix::sys::signal::kill(suspended.0, nix::sys::signal::Signal::SIGKILL).unwrap();
+        drop(suspended);
+        let completed = restricted.wait_with_output().unwrap();
+        assert!(
+            completed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&completed.stderr)
+        );
+        let confirmed: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(
+            confirmed["serve"]["bootstrap"]["read_only"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            confirmed["serve"]["bootstrap"]["cityhall"].as_bool(),
+            Some(true)
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let client =
+                agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
+            let denied = client
+                .patch_serve_settings(
+                    daemon_pid(&h).unwrap(),
+                    &serde_json::json!({
+                        "revision": 2, "request_id": uuid::Uuid::new_v4(), "port": 8090,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(denied, agent_of_empires::daemon::DaemonClientError::Status { status, .. }
+                if status == reqwest::StatusCode::FORBIDDEN),
+                "{denied}"
+            );
+        });
+    }
+}
+
+fn patch_saved_remote(app: &std::path::Path, values: &[bool]) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let client =
+                agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
+            for remote in values {
+                client
+                    .patch_settings(&serde_json::json!({"serve": {"remote": remote}}))
+                    .await
+                    .unwrap();
+            }
+        });
 }
 
 #[cfg(target_os = "linux")]
@@ -285,11 +395,6 @@ impl Drop for ResumeSettingsHelper {
 
 #[cfg(target_os = "linux")]
 fn suspend_settings_helper(successor: i32) -> ResumeSettingsHelper {
-    use nix::{
-        sys::signal::{kill, Signal},
-        unistd::Pid,
-    };
-
     let child_status = std::fs::read_to_string(format!("/proc/{successor}/status")).unwrap();
     let parent: i32 = child_status
         .lines()
@@ -298,6 +403,16 @@ fn suspend_settings_helper(successor: i32) -> ResumeSettingsHelper {
         .trim()
         .parse()
         .unwrap();
+    suspend_verified_settings_helper(parent)
+}
+
+#[cfg(target_os = "linux")]
+fn suspend_verified_settings_helper(parent: i32) -> ResumeSettingsHelper {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+
     let cmdline = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
     assert!(cmdline
         .split(|byte| *byte == 0)
