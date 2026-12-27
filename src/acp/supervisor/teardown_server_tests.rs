@@ -122,6 +122,7 @@ async fn native_binding_checkpoint_rejects_a_successor_and_never_enriches_its_se
         "route_marker",
         "legacy_store",
         "journal_owner",
+        "restart_owner",
     ] {
         let (_home, tmp) = isolate_home();
         let mut row =
@@ -257,6 +258,36 @@ async fn native_binding_checkpoint_rejects_a_successor_and_never_enriches_its_se
                         Duration::from_secs(5),
                     ))
                     .unwrap();
+                if case == "restart_owner" {
+                    let runtime = tokio::runtime::Handle::current();
+                    let restart = runtime
+                        .block_on(state.acp_supervisor.try_begin_restart_with_reason(&row.id))
+                        .expect("claim restart checkpoint");
+                    runtime.block_on(crate::server::acp_events::commit_background_bindings(
+                        &state,
+                    ));
+                    assert_eq!(
+                        native.load().unwrap()[0].acp_establishment,
+                        row.acp_establishment
+                    );
+                    assert_eq!(
+                        state.acp_supervisor.current_lease(&row.id).as_ref(),
+                        Some(&lease)
+                    );
+
+                    drop(restart);
+                    runtime.block_on(crate::server::acp_events::commit_background_bindings(
+                        &state,
+                    ));
+                    assert_eq!(
+                        native.load().unwrap()[0].acp_establishment,
+                        Some(AcpEstablishment::Applied {
+                            attempt_id: attempt.id,
+                        })
+                    );
+                    assert!(state.acp_supervisor.current_lease(&row.id).is_none());
+                    return;
+                }
                 if case == "journal_owner" {
                     let mut journal_target = retirement.target.clone();
                     journal_target.claim_journal_ack();

@@ -1636,10 +1636,13 @@ pub(crate) async fn commit_background_bindings(state: &Arc<AppState>) {
                 None,
             )?;
             let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
-            if captured
-                .lease
-                .as_ref()
-                .is_none_or(|lease| !lease.retirement().binding_checkpoint_delegated())
+            // A live restart owns the checkpoint it prepared under this same lock.
+            // Maintenance may recover the delegated debt once the restart exits.
+            if owner.acp_supervisor.restart_in_progress(&id)
+                || captured
+                    .lease
+                    .as_ref()
+                    .is_none_or(|lease| !lease.retirement().binding_checkpoint_delegated())
             {
                 return Ok(());
             }

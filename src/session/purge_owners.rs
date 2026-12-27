@@ -1059,6 +1059,10 @@ impl PurgeOwner {
             request.instance.source_profile = storage.profile().to_owned();
             request.instance.lifecycle_generation = row.lifecycle_generation;
             request.instance.lifecycle_reservation = row.lifecycle_reservation.clone();
+            request
+                .instance
+                .acp_establishment
+                .clone_from(&row.acp_establishment);
         }
         journal.owners.push(Owner {
             token: uuid::Uuid::new_v4().to_string(),
@@ -1201,13 +1205,13 @@ impl PurgeOwner {
             Some(AcpEstablishment::Applied { attempt_id }) => *attempt_id == attempt.id,
             None => false,
         };
+        // Instance::source_profile is runtime-only; the journal owns the persisted profile.
         anyhow::ensure!(
             owner.runner == self.runner
                 && Some(&owner.session_id) == self.session_id.as_ref()
                 && owner.session_id == attempt.session_id
                 && request.session_id == owner.session_id
                 && owner.profile == storage.profile()
-                && row.source_profile == owner.profile
                 && row.lifecycle_reservation_is_owned(
                     super::LifecycleOperation::Purge,
                     owner.generation

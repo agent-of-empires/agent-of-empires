@@ -3908,14 +3908,20 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
-    let mut row = Instance::new("lifecycle receipt", "/tmp/lifecycle-receipt");
+    let project = tempfile::tempdir()?;
+    let agent = crate::acp::supervisor::test_support::ScriptedAcpAgent::new();
+    let mut row = Instance::new("lifecycle receipt", project.path().to_str().unwrap());
     row.source_profile = "receipt".into();
     row.view = crate::session::View::Structured;
     row.status = Status::Idle;
+    row.agent_name = Some("claude-code".into());
     row.acp_session_id = Some("retained-lifecycle-receipt".into());
     row.resume_intent = crate::session::ResumeIntent::Use("retained-lifecycle-receipt".into());
     let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![row.clone()],
+        agent.launcher(true),
+    );
 
     let storage = Storage::new("receipt", state.file_watch.clone())?;
     storage.update(|rows, _| {
@@ -3932,7 +3938,7 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
         rows.push(peer);
         Ok(())
     })?;
-    for stopped in [true, true, false, false] {
+    for (step, stopped) in [true, true, false, false].into_iter().enumerate() {
         let response = if stopped {
             stop_session(
                 State(state.clone()),
@@ -3952,7 +3958,14 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
             .await
             .into_response()
         };
-        assert_eq!(response.status(), StatusCode::OK);
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            anyhow::bail!(
+                "lifecycle step {step}: {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
         let receipt = response
             .headers()
             .get(crate::daemon::RUNTIME_REVISION_HEADER)
@@ -3992,7 +4005,13 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
             .unwrap();
         assert_eq!(stored.status == Status::Stopped, stopped);
         assert_eq!(stored.idle_dormant_since.is_some(), stopped);
+        if step == 2 {
+            // Start reports the lifecycle commit before the detached native load settles.
+            // The next Start is an active no-op, not an explicit retry of that pending load.
+            state.acp_supervisor.wait_until_ready(&id).await?;
+        }
     }
+    agent.settle(&state.acp_supervisor, &id).await;
     Ok(())
 }
 
