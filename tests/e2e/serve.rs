@@ -459,9 +459,21 @@ fn serve_settings_preserve_token_mode_second_factor() {
     h.stop_daemon_on_drop();
     h.remove_env("AOE_SERVE_PORT");
     const SECRET: &str = "fixture-original-serve-passphrase";
-    h.set_env("AOE_SERVE_PASSPHRASE", SECRET);
+    h.set_env("AOE_SERVE_PASSPHRASE", "");
     h.run_cli_ok(&["serve", "--core-only"]);
+    let pid = daemon_pid(&h).unwrap();
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    let before = std::fs::read(&config).unwrap();
     let port = pick_free_port().to_string();
+    let refused = h.run_cli_err(&["serve", "--port", &port, "--auth", "token", "--no-open"]);
+    assert!(
+        refused.contains("passphrase must not be empty"),
+        "{refused}"
+    );
+    assert_eq!(daemon_pid(&h), Some(pid));
+    assert_eq!(std::fs::read(config).unwrap(), before);
+
+    h.set_env("AOE_SERVE_PASSPHRASE", SECRET);
     h.run_cli_ok(&["serve", "--port", &port, "--auth", "token", "--no-open"]);
     assert_original_passphrase_login(&h, SECRET);
 

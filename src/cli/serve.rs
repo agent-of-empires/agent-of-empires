@@ -2776,6 +2776,10 @@ impl ServeSettingsChange {
             Some(AuthMode::None) => None,
             _ => passphrase.map(str::to_owned).or(self.env_passphrase),
         });
+        anyhow::ensure!(
+            !args.passphrase.as_deref().is_some_and(str::is_empty),
+            "The Web serving passphrase must not be empty"
+        );
         args.check_saved_passphrase(saved_policy.is_some_and(|policy| policy.require_passphrase))?;
         if self.remote || self.tailnet {
             args.remote = self.remote;
