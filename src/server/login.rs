@@ -1511,6 +1511,22 @@ mod tests {
         mgr.create_session(secret, "127.0.0.1", "test-agent").await
     }
 
+    fn bound(endpoint: &str, login: &str) -> crate::server::push::Subscription {
+        crate::server::push::Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [0u8; 32],
+            user_agent: "UA".into(),
+            created_at: crate::time::Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example.test".into(),
+            login: Some(crate::server::push::login_binding(login)),
+            registration: "reg-1".into(),
+            client: None,
+        }
+    }
+
     #[test]
     fn passphrase_verification_is_all_or_nothing() {
         let mgr = LoginManager::new(Some("my_secret"));
@@ -1540,23 +1556,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn every_sign_out_route_drops_the_subscriptions_of_the_logins_it_ends() {
-        use crate::server::push::{device_id, PushState, Subscription};
-
-        fn bound(endpoint: &str, login: &str) -> Subscription {
-            Subscription {
-                endpoint: endpoint.into(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: [0u8; 32],
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example.test".into(),
-                login: Some(crate::server::push::login_binding(login)),
-                registration: "reg-1".into(),
-                client: None,
-            }
-        }
+        use crate::server::push::{device_id, PushState};
 
         /// Two logins, each with its own device.
         async fn fixture() -> (tempfile::TempDir, Arc<AppState>, String, String) {
@@ -1859,6 +1859,29 @@ mod tests {
         sessions.get_mut(&id).unwrap().expires_at = Instant::now();
         drop(sessions);
         assert!(!live.await);
+    }
+
+    #[tokio::test]
+    async fn a_subscription_is_not_removed_while_a_send_waits_for_its_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let push = crate::server::push::PushState::init(dir.path()).unwrap();
+        let mgr = LoginManager::new(Some("pass"));
+        let id = session(&mgr, &binding(0xF7)).await;
+        let endpoint = "https://p/a";
+        push.store.upsert(bound(endpoint, &id)).await.unwrap();
+        let row = push.store.get(endpoint).await.unwrap();
+
+        let sessions = mgr.sessions.write().await;
+        let mut check = std::pin::pin!(crate::server::push::subscription_is_current(
+            &push, &mgr, &row
+        ));
+        assert!(futures_util::poll!(check.as_mut()).is_pending());
+        let mut removal = Box::pin(push.store.remove_if_owner(endpoint, &row.owner_token_hash));
+        assert!(futures_util::poll!(removal.as_mut()).is_pending());
+        drop(sessions);
+        assert!(check.await);
+        drop(removal);
+        assert!(push.store.get(endpoint).await.is_some());
     }
 
     const PEER_IP: [u8; 4] = [127, 0, 0, 1];

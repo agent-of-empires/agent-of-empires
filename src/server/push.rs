@@ -1797,7 +1797,9 @@ pub(crate) async fn subscription_is_current(
     login: &super::login::LoginManager,
     observed: &Subscription,
 ) -> bool {
-    let Some(current) = push.store.get(&observed.endpoint).await else {
+    // Held through the login check, so the row cannot be removed while that waits.
+    let rows = push.store.subs.read().await;
+    let Some(current) = rows.get(&observed.endpoint) else {
         return false;
     };
     if current.generation != observed.generation
