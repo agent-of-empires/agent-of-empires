@@ -822,6 +822,8 @@ pub struct PushState {
     /// test-push handler (`send_one` in the `/api/push/test` route) is
     /// intentionally ungated since it is a one-shot user-triggered send.
     pub send_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Sessions the idle stop is stopping, whose notification stays.
+    auto_stops: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// VAPID `sub` claim (RFC 8292). Spec requires a `mailto:` or `https://`
@@ -1011,7 +1013,20 @@ impl PushState {
             store,
             subject: VAPID_SUBJECT.to_string(),
             send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
+            auto_stops: Default::default(),
         })
+    }
+
+    /// Announces that the idle stop is about to stop `session_id`. The session's next status
+    /// change takes the mark.
+    pub(super) fn expect_auto_stop(&self, session_id: &str) {
+        let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
+        marks.insert(session_id.to_string());
+    }
+
+    pub(super) fn take_auto_stop(&self, session_id: &str) -> bool {
+        let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
+        marks.remove(session_id)
     }
 }
 
@@ -1100,6 +1115,8 @@ struct DwellState {
     /// for a shared per-session cooldown: rapid-fire events like
     /// Error → brief Running → Error don't double-buzz.
     last_notified: Option<std::time::Instant>,
+    /// The status notification last sent, with its `seq`, until it is withdrawn.
+    shown: Option<(NotificationEvent, i64)>,
     /// Cached title for the payload body.
     title: String,
 }
@@ -1180,12 +1197,19 @@ pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
                 recv = rx.recv() => {
                     match recv {
                         Ok(change) => {
-                            if matches!(change.new, Status::Stopped | Status::Deleting) {
+                            let id = change.instance_id.clone();
+                            let auto_stop = state.push.as_ref().is_some_and(|p| p.take_auto_stop(&id));
+                            let withdraw = withdrawn_by(&mut dwell, &change, auto_stop);
+                            if withdraw != Withdraw::Nothing {
                                 let state = state.clone();
-                                let id = change.instance_id.clone();
                                 let work = state.runtime.work.clone();
                                 work.spawn("server.push_clear_session", async move {
-                                    fire_clear_push(state, &format!("session-{}", id), &id).await;
+                                    match withdraw {
+                                        Withdraw::Status(seq) => {
+                                            fire_clear_push(&state, &session_tag(&id), &id, seq).await
+                                        }
+                                        _ => clear_session_pushes(&state, &id).await,
+                                    }
                                 });
                             }
                             handle_status_change(&mut dwell, change)
@@ -1224,6 +1248,61 @@ pub(crate) fn pushes_for_test(changes: Vec<StatusChange>) -> usize {
     pushes
 }
 
+/// Tag of a session's status and wakeup notifications: a newer one replaces the older.
+fn session_tag(session_id: &str) -> String {
+    format!("session-{session_id}")
+}
+
+/// Its own tag, so a status notification does not replace the login request.
+fn sandbox_login_tag(session_id: &str) -> String {
+    format!("sandbox-login-{session_id}")
+}
+
+/// Which of a session's notifications a status change withdraws.
+#[derive(Debug, PartialEq, Eq)]
+enum Withdraw {
+    Nothing,
+    /// Its status notification, by a clear with this `seq`: above the notification's own, so a
+    /// late copy is dropped too, and below that of a wakeup notification that replaced it.
+    Status(i64),
+    All,
+}
+
+fn withdrawn_by(
+    dwell: &mut HashMap<String, DwellState>,
+    change: &StatusChange,
+    auto_stop: bool,
+) -> Withdraw {
+    if auto_stop && change.new == Status::Stopped {
+        return Withdraw::Nothing;
+    }
+    let shown = dwell
+        .get_mut(&change.instance_id)
+        .map(|state| &mut state.shown);
+    if matches!(change.new, Status::Stopped | Status::Deleting) {
+        if let Some(shown) = shown {
+            *shown = None;
+        }
+        return Withdraw::All;
+    }
+    let Some(shown) = shown else {
+        return Withdraw::Nothing;
+    };
+    match *shown {
+        // A Retry can still roll back to this error, which then sends no second notification.
+        Some((NotificationEvent::Error, _))
+            if matches!(change.new, Status::Error | Status::Starting) =>
+        {
+            Withdraw::Nothing
+        }
+        Some((_, seq)) => {
+            *shown = None;
+            Withdraw::Status(seq + 1)
+        }
+        None => Withdraw::Nothing,
+    }
+}
+
 fn handle_status_change(dwell: &mut HashMap<String, DwellState>, change: StatusChange) {
     if change.boot_seed {
         return;
@@ -1259,8 +1338,9 @@ fn handle_status_change(dwell: &mut HashMap<String, DwellState>, change: StatusC
         _ => {}
     }
     // Drop entries for transitions into Stopped/Deleting so the map doesn't grow forever in
-    // long-running servers that create and destroy many sessions.
-    if matches!(change.new, Status::Stopped | Status::Deleting) {
+    // long-running servers that create and destroy many sessions. An idle stop keeps the entry
+    // of the notification it leaves up.
+    if matches!(change.new, Status::Stopped | Status::Deleting) && entry.shown.is_none() {
         dwell.remove(&change.instance_id);
     }
 }
@@ -1493,10 +1573,13 @@ async fn fire_due_pushes(
             format!("{}: {}", body_prefix, instance_title)
         };
         let path = format!("/session/{}", instance_id);
-        let tag = format!("session-{}", instance_id);
+        let tag = session_tag(&instance_id);
         // Comparable with clear seqs so a delayed clear cannot close a newer alert
         // and a delayed status push cannot resurrect a cleared one.
         let seq = crate::time::Timestamp::now().as_millis();
+        if let Some(state) = dwell.get_mut(&instance_id) {
+            state.shown = Some((event, seq));
+        }
         let work = app_state.runtime.work.clone();
         let inner_work = work.clone();
         let app_state = app_state.clone();
@@ -1604,6 +1687,33 @@ pub async fn fire_wake_fired_push(
         }
     };
 
+    let path = format!("/session/{}", session_id);
+
+    for sub in subs {
+        let Some(url) = build_push_url(&sub, &path) else {
+            continue;
+        };
+        let client = client.clone();
+        let push = push.clone();
+        let permit_sem = push.send_semaphore.clone();
+        let payload = wake_fired_payload(session_id, session_title, reason, &url);
+        let login = state.login_manager.clone();
+        state.runtime.work.spawn("server.wake_push", async move {
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return;
+            };
+            deliver(&push, &login, &client, &sub, &payload, PUSH_TTL_SECS).await;
+        });
+    }
+}
+
+/// Its `seq` keeps it when the status notification it replaces is withdrawn as the session wakes.
+fn wake_fired_payload(
+    session_id: &str,
+    session_title: &str,
+    reason: Option<&str>,
+    url: &str,
+) -> serde_json::Value {
     let body_suffix = if session_title.is_empty() {
         String::new()
     } else {
@@ -1613,32 +1723,14 @@ pub async fn fire_wake_fired_push(
         Some(r) if !r.is_empty() => format!("Agent resumed{}: {}", body_suffix, r),
         _ => format!("Agent resumed{}", body_suffix),
     };
-    let path = format!("/session/{}", session_id);
-    let tag = format!("session-{}", session_id);
-
-    for sub in subs {
-        let Some(url) = build_push_url(&sub, &path) else {
-            continue;
-        };
-        let client = client.clone();
-        let push = push.clone();
-        let permit_sem = push.send_semaphore.clone();
-        let payload_clone = super::push_send::PushPayload {
-            kind: None,
-            title: "Scheduled wakeup fired".to_string(),
-            body: body.clone(),
-            url,
-            tag: tag.clone(),
-            session_id: session_id.to_string(),
-        };
-        let login = state.login_manager.clone();
-        state.runtime.work.spawn("server.wake_push", async move {
-            let Ok(_permit) = permit_sem.acquire_owned().await else {
-                return;
-            };
-            deliver(&push, &login, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
-        });
-    }
+    serde_json::json!({
+        "title": "Scheduled wakeup fired",
+        "body": body,
+        "url": url,
+        "tag": session_tag(session_id),
+        "session_id": session_id,
+        "seq": Timestamp::now().as_millis(),
+    })
 }
 
 /// Pushes each "sandbox login required" notice (at most one per episode). `notices` is
@@ -1681,7 +1773,7 @@ impl SandboxLoginPush {
             title: "Sandbox login required",
             body: format!("Log in {tool} to continue: {name}"),
             path: format!("/session/{session_id}"),
-            tag: format!("session-{session_id}"),
+            tag: sandbox_login_tag(session_id),
         }
     }
 }
@@ -1840,11 +1932,31 @@ pub fn build_push_url(sub: &Subscription, path: &str) -> Option<String> {
     Some(format!("{origin}{path}"))
 }
 
-/// Send a clear (retract) push for `tag` to every non-Apple subscriber. `session_id`
+/// Withdraw every notification of a session that stopped, or was archived or deleted.
+pub async fn clear_session_pushes(state: &std::sync::Arc<super::AppState>, session_id: &str) {
+    let seq = Timestamp::now().as_millis();
+    for tag in [session_tag(session_id), sandbox_login_tag(session_id)] {
+        fire_clear_push(state, &tag, session_id, seq).await;
+    }
+}
+
+/// Withdraw the login request of a session that no longer waits for the login.
+pub async fn clear_sandbox_login_push(state: &std::sync::Arc<super::AppState>, session_id: &str) {
+    let seq = Timestamp::now().as_millis();
+    fire_clear_push(state, &sandbox_login_tag(session_id), session_id, seq).await;
+}
+
+/// Send a clear (retract) push for `tag` to every non-Apple subscriber. It closes only
+/// notifications up to `seq`, and those without one. `session_id`
 /// names the session the tag is about; an empty string targets every subscriber.
 /// Retractions reach every subscriber, not just the foreground device, so an alert
 /// shown on a phone while no dashboard was open is still withdrawn.
-pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, session_id: &str) {
+async fn fire_clear_push(
+    state: &std::sync::Arc<super::AppState>,
+    tag: &str,
+    session_id: &str,
+    seq: i64,
+) {
     let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
@@ -1860,9 +1972,6 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
         Ok(c) => c,
         Err(_) => return,
     };
-    let seq = crate::time::Timestamp::now().as_millis();
-    let tag = tag.to_string();
-    let session_id = session_id.to_string();
     for sub in subs {
         if !accepts_silent_push(&sub) {
             continue;
@@ -3912,6 +4021,86 @@ mod tests {
             },
         );
         assert!(dwell.get(&id).unwrap().waiting_since.is_none());
+    }
+
+    #[test]
+    fn a_status_notification_is_withdrawn_when_the_session_leaves_that_status() {
+        use NotificationEvent::{Error, Idle, Waiting};
+        let change = |old, new| StatusChange {
+            instance_id: "s".into(),
+            instance_title: String::new(),
+            effective_profile: "default".into(),
+            old,
+            new,
+            at: Timestamp::now(),
+            restores_prior: false,
+            boot_seed: false,
+        };
+        let cases = [
+            (Waiting, Status::Running, false, Withdraw::Status(8)),
+            (Idle, Status::Running, false, Withdraw::Status(8)),
+            (Error, Status::Running, false, Withdraw::Status(8)),
+            (Error, Status::Starting, false, Withdraw::Nothing),
+            (Error, Status::Error, false, Withdraw::Nothing),
+            (Idle, Status::Stopped, false, Withdraw::All),
+            (Idle, Status::Stopped, true, Withdraw::Nothing),
+        ];
+        for (event, new, auto_stop, want) in cases {
+            let shown = DwellState {
+                shown: Some((event, 7)),
+                ..DwellState::default()
+            };
+            let mut dwell = HashMap::from([("s".to_string(), shown)]);
+            let got = withdrawn_by(&mut dwell, &change(Status::Unknown, new), auto_stop);
+            assert_eq!(got, want, "{event:?} to {new:?}, auto_stop={auto_stop}");
+            // What stayed is withdrawn once the session runs again, and nothing is twice.
+            handle_status_change(&mut dwell, change(Status::Unknown, new));
+            let again = withdrawn_by(&mut dwell, &change(new, Status::Running), false);
+            let want = match want {
+                Withdraw::Nothing => Withdraw::Status(8),
+                _ => Withdraw::Nothing,
+            };
+            assert_eq!(again, want, "{event:?} to {new:?}, then running");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sent_status_notification_is_remembered_with_its_state() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
+        let semaphore = push.send_semaphore.clone();
+        let mut row = crate::session::Instance::new("s", "/tmp");
+        row.status = Status::Waiting;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state_configured(vec![row], |s| {
+            s.push = Some(Arc::new(push));
+        });
+        let entered = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        let waiting = DwellState {
+            waiting_since: entered,
+            ..DwellState::default()
+        };
+        let mut dwell = HashMap::from([(id.clone(), waiting)]);
+        let client = super::super::push_send::build_client().unwrap();
+        fire_due_pushes(state, &client, &semaphore, &mut dwell, &mut None).await;
+        let shown = dwell[&id].shown.map(|(event, _)| event);
+        assert_eq!(shown, Some(NotificationEvent::Waiting));
+    }
+
+    /// The worker closes a notification without a `seq` on every clear of its tag.
+    #[test]
+    fn a_wakeup_outlives_the_clear_of_the_status_notification_it_replaces() {
+        let shown = Timestamp::now().as_millis() - 1;
+        let wake = wake_fired_payload("s", "", None, "https://aoe.example.test/session/s");
+        assert_eq!(wake["tag"], session_tag("s"));
+        assert!(wake["seq"].as_i64().is_some_and(|seq| seq > shown));
+    }
+
+    #[test]
+    fn a_status_notification_does_not_replace_a_login_request() {
+        let login = SandboxLoginPush::new("s", "claude", None);
+        assert_ne!(login.tag, session_tag("s"));
     }
 
     /// #5671: a Retry's rollback to Error resumes the earlier error instead of arming a second

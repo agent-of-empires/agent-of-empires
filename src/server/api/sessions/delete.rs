@@ -1032,7 +1032,7 @@ pub async fn delete_session(
             let id = id.clone();
             let work = state.runtime.work.clone();
             work.spawn("server.push_clear_session", async move {
-                crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
+                crate::server::push::clear_session_pushes(&state, &id).await;
             });
         }
         let snapshot = match state.runtime.publish(&state).await {
