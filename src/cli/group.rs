@@ -336,7 +336,7 @@ mod tests {
         let is_expected = err.chain().any(|cause| {
             cause
                 .downcast_ref::<DaemonClientError>()
-                .map_or(false, |error| {
+                .is_some_and(|error| {
                     matches!(error, DaemonClientError::InvalidMutationReceipt)
                 })
         });
