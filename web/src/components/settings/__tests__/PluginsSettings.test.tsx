@@ -358,7 +358,9 @@ describe("updates", () => {
     );
     expect(screen.getByTestId("plugin-update-changelog").textContent).toContain("v0.2.0");
     await click("plugin-update-approve");
-    await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
+    await waitFor(() =>
+      expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community", "0.2.0"),
+    );
     await waitFor(() => expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull());
     await screen.findByTestId("plugin-job-modal");
   });
@@ -405,7 +407,9 @@ describe("updates", () => {
     api.dismissPluginUpdate.mockResolvedValue(result);
     await openReview(consentPreview());
     await click("plugin-update-decline");
-    await waitFor(() => expect(api.dismissPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
+    await waitFor(() =>
+      expect(api.dismissPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community", "0.2.0"),
+    );
     expect(api.applyPluginUpdate).not.toHaveBeenCalled();
     if (failed) {
       expect((await screen.findByTestId("plugin-update-consent-error")).textContent).toContain("read-only");

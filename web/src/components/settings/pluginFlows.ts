@@ -211,7 +211,7 @@ export function usePluginUpdates(
   const decline = () =>
     review?.consent &&
     withBusy(async () => {
-      const res = await dismissPluginUpdate(review.plugin.id, review.consent!.fingerprint);
+      const res = await dismissPluginUpdate(review.plugin.id, review.consent!.fingerprint, review.toVersion);
       if (res.kind !== "ok") return setReviewError(res.message);
       clearBadge(review.plugin.id);
       announceChange();

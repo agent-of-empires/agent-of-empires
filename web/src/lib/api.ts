@@ -1438,9 +1438,16 @@ export type PluginDismissResult = { kind: "ok" } | { kind: "error"; message: str
 
 /** Record an in-app decline of an available update so it stops nagging until the
  *  next version. */
-export async function dismissPluginUpdate(id: string, fingerprint: string): Promise<PluginDismissResult> {
+export async function dismissPluginUpdate(
+  id: string,
+  fingerprint: string,
+  version: string,
+): Promise<PluginDismissResult> {
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/update/dismiss`, jsonInit("POST", { fingerprint }));
+    const res = await fetch(
+      `/api/plugins/${encodeURIComponent(id)}/update/dismiss`,
+      jsonInit("POST", { fingerprint, version }),
+    );
     if (res.ok) return { kind: "ok" };
     const payload = (await res.json().catch(() => null)) as Payload | null;
     return { kind: "error", message: stringField(payload, "message") ?? `Dismiss failed (HTTP ${res.status}).` };

@@ -746,9 +746,10 @@ impl PluginManagerDialog {
                             // resyncs and cannot clobber the dismissal.
                             self.mutated = true;
                             self.info = Some(format!("Declined update for {}.", review.id));
-                            if let Err(e) =
-                                crate::plugin::update_check::dismiss_declined(&review.id)
-                            {
+                            if let Err(e) = crate::plugin::update_check::dismiss_declined(
+                                &review.id,
+                                &review.to_version,
+                            ) {
                                 tracing::warn!(target: "plugin.host", plugin = %review.id, "its update notice stays: {e:#}");
                             }
                         }

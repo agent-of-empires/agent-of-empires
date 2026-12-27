@@ -4408,7 +4408,10 @@
       "id": "app-shell.plugin-update-banner",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/PluginUpdateBanner.test.tsx", "src/components/__tests__/BannerStack.test.tsx"],
+      "specs": [
+        "src/components/__tests__/PluginUpdateBanner.test.tsx",
+        "src/components/__tests__/BannerStack.test.tsx"
+      ],
       "components": ["web/src/components/PluginUpdateBanner.tsx", "web/src/hooks/usePluginUpdateNotice.ts"],
       "notes": "Names the plugins with a newer version and dismisses that version (#8057)."
     },

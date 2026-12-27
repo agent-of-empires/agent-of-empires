@@ -2428,6 +2428,12 @@ fn remove_external(id: &str) -> Result<()> {
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
+    // A dismissed version says nothing about whatever is installed here next.
+    if let Err(e) =
+        crate::session::update_app_state(|state| state.dismissed_plugin_updates.remove(id))
+    {
+        tracing::warn!(target: "plugin.install", plugin = %id, "its dismissed update is kept: {e:#}");
+    }
     if let Ok(app_dir) = crate::session::get_app_dir() {
         crate::acp::adapters::remove_plugin_adapters(&app_dir, id);
     }

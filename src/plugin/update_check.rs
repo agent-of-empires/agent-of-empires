@@ -112,22 +112,38 @@ async fn check_all(force: bool) -> Vec<UpdateStatus> {
     }
     // With no lockfile nothing can be matched, so keep what is stored.
     if lock.is_ok() {
-        let installed: Vec<String> = self::targets().into_iter().map(|t| t.id).collect();
-        for (id, stored) in load_cache().entries {
-            let newer = entries
-                .get(&id)
-                .is_none_or(|e| e.checked_at < stored.checked_at);
-            if newer && installed.contains(&id) {
-                entries.insert(id, stored);
-            }
-        }
-        save_cache(&Cache {
-            aoe_version: env!("CARGO_PKG_VERSION").to_string(),
-            entries,
-        });
+        merge_and_save(entries);
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// Saves this run's entries without overwriting a newer one another process
+/// saved meanwhile.
+fn merge_and_save(mut entries: BTreeMap<String, Entry>) {
+    // Held from the read to the write; released when dropped.
+    let _lock = cache_path()
+        .and_then(|path| {
+            let file = std::fs::File::create(path.with_extension("lock"))?;
+            fs2::FileExt::lock_exclusive(&file)?;
+            Ok(file)
+        })
+        .inspect_err(|e| {
+            tracing::warn!(target: "plugin.install", "saving the plugin update cache unlocked: {e:#}");
+        });
+    let installed: Vec<String> = targets().into_iter().map(|t| t.id).collect();
+    for (id, stored) in load_cache().entries {
+        let newer = entries
+            .get(&id)
+            .is_none_or(|e| e.checked_at < stored.checked_at);
+        if newer && installed.contains(&id) {
+            entries.insert(id, stored);
+        }
+    }
+    save_cache(&Cache {
+        aoe_version: env!("CARGO_PKG_VERSION").to_string(),
+        entries,
+    });
 }
 
 /// What a check leaves in the cache. A candidate that was judged, even as a
@@ -210,9 +226,26 @@ fn announce(
         .collect()
 }
 
-/// Silences the notice for an update declined in the consent dialog. No network:
-/// a candidate newer than the cached one is announced once.
-pub fn dismiss_declined(id: &str) -> anyhow::Result<()> {
+/// Silences the notice for the version declined in the consent dialog, whatever
+/// the cache holds by now. A ref-tracked source announces commits, which the
+/// dialog does not show, so its cached one is dismissed.
+pub fn dismiss_declined(id: &str, reviewed: &str) -> anyhow::Result<()> {
+    let tracks_ref = targets().iter().any(|t| {
+        t.id == id
+            && matches!(
+                PluginSource::parse(&t.source),
+                Ok(PluginSource::Github {
+                    reference: Some(_),
+                    ..
+                })
+            )
+    });
+    if !tracks_ref {
+        return dismiss(&[PendingUpdate {
+            id: id.to_string(),
+            version: reviewed.to_string(),
+        }]);
+    }
     let mut declined = announce(cached(), &BTreeMap::new());
     declined.retain(|update| update.id == id);
     dismiss(&declined)
@@ -413,8 +446,14 @@ async fn github_available(
         super::fetch::fetch(&candidate, Some(operation)).await
     } else {
         super::fetch::fetch_source(&candidate, Some(operation)).await
-    }
-    .map_err(|e| format!("{e:#}"))?;
+    };
+    let fetched = fetched.map_err(|e| {
+        // A refused candidate is judged; only an unreached one is retried.
+        if e.downcast_ref::<super::fetch::Rejected>().is_some() {
+            *probed = Some(remote.clone());
+        }
+        format!("{e:#}")
+    })?;
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
     let reported_commit = fetched
@@ -430,7 +469,6 @@ async fn github_available(
         Some(asset) => asset.exists().await.map_err(|e| format!("{e:#}"))?,
         None => true,
     };
-    // Only from here is the candidate judged; a failed fetch is retried.
     *probed = Some(remote);
     // An error, so the verdict is not reused: assets can arrive after the tag.
     if !downloadable {
@@ -626,5 +664,56 @@ mod tests {
         };
         assert!(settled(Some("commit-b")).is_some(), "judged: not refetched");
         assert!(settled(None).is_none(), "never reached: retried");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_saved_verdict_is_announced_until_that_version_is_dismissed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| {
+            let plugin = config.plugins.entry("acme.kit".into()).or_default();
+            plugin.source = Some("gh:acme/kit".into());
+        })
+        .unwrap();
+        let mut lock = Lockfile::default();
+        lock.upsert(
+            "acme.kit",
+            LockedPlugin {
+                source: "gh:acme/kit".into(),
+                requested_ref: None,
+                resolved_commit: Some("abc".into()),
+                version: "1.0.0".into(),
+                manifest_hash: String::new(),
+                tree_hash: "tree".into(),
+                trust: "community".into(),
+                release_tag: None,
+                asset_name: None,
+                asset_sha256: None,
+            },
+        );
+        lock.save().unwrap();
+        let save = |available: &str| {
+            let status = UpdateStatus {
+                id: "acme.kit".into(),
+                source: "gh:acme/kit".into(),
+                current: "1.0.0".into(),
+                available: Some(available.into()),
+                needs_update: true,
+                error: None,
+            };
+            let entry = Entry {
+                checked_at: crate::time::Timestamp::now(),
+                installed: "abc tree".into(),
+                remote: None,
+                status,
+            };
+            merge_and_save(BTreeMap::from([("acme.kit".to_string(), entry)]));
+        };
+        save("1.1.0");
+        assert_eq!(pending()[0].version, "1.1.0");
+        dismiss_declined("acme.kit", "1.1.0").unwrap();
+        assert!(pending().is_empty());
+        save("1.2.0");
+        assert_eq!(pending()[0].version, "1.2.0");
     }
 }

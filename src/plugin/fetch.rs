@@ -313,6 +313,12 @@ async fn await_asset_download(
     }
 }
 
+/// The source was fetched and its content refused, so fetching the same commit
+/// again cannot help. A clone that failed does not carry this.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Rejected(String);
+
 fn stage(
     source: PluginSource,
     plugins_root: PathBuf,
@@ -383,18 +389,23 @@ fn stage_with_limits(
                 (None, None)
             }
         };
-        let (manifest, manifest_bytes) = read_manifest(&tree)?;
-        if tree.join(super::integrity::BUILD_OUTPUT_DIR).exists() {
-            bail!(
-                "plugin source ships the reserved build-output directory {:?}; it must only be produced by build steps, not committed",
-                super::integrity::BUILD_OUTPUT_DIR
-            );
-        }
-        let tree_hash = super::integrity::tree_hash(&tree)?;
-        let publication_hash = complete_tree_hash_with_budget(
-            &tree,
-            CopyBudget::for_source_with_limits(&source, limit, entry_limit),
-        )?;
+        let inspect = || -> Result<_> {
+            let (manifest, manifest_bytes) = read_manifest(&tree)?;
+            if tree.join(super::integrity::BUILD_OUTPUT_DIR).exists() {
+                bail!(
+                    "plugin source ships the reserved build-output directory {:?}; it must only be produced by build steps, not committed",
+                    super::integrity::BUILD_OUTPUT_DIR
+                );
+            }
+            let tree_hash = super::integrity::tree_hash(&tree)?;
+            let publication_hash = complete_tree_hash_with_budget(
+                &tree,
+                CopyBudget::for_source_with_limits(&source, limit, entry_limit),
+            )?;
+            Ok((manifest, manifest_bytes, tree_hash, publication_hash))
+        };
+        let (manifest, manifest_bytes, tree_hash, publication_hash) =
+            inspect().map_err(|e| Rejected(format!("{e:#}")))?;
         #[cfg(any(test, debug_assertions))]
         test_gate::reach_observed(&staging.directory, &tree, "source-prepared");
         Ok(FetchedPlugin {
@@ -1076,8 +1087,12 @@ impl ReleaseAsset {
             user_agent: DEFAULT_USER_AGENT.to_string(),
             timeout: Duration::from_secs(60),
         })?;
-        let release = find_release(&client, &self.owner, &self.repo, self.tag.as_deref()).await?;
-        Ok(release.assets.iter().any(|a| a.name == self.name))
+        // A ref with no release, such as a branch, has no asset either.
+        match find_release(&client, &self.owner, &self.repo, self.tag.as_deref()).await {
+            Ok(release) => Ok(release.assets.iter().any(|a| a.name == self.name)),
+            Err(e) if matches!(e.downcast_ref(), Some(GitHubError::NotFound { .. })) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1793,6 +1808,29 @@ mod tests {
             "id = \"acme.stage\"\nname = \"Stage\"\nversion = \"1.0.0\"\napi_version = 2\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_fetched_and_refused_source_is_rejected() {
+        use crate::git::test_support::run_git;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("aoe-plugin.toml"), "api_version = 999\n").unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["add", "."]);
+        run_git(&source, &["commit", "-qm", "fixture"]);
+        let rejected = |repo: &Path| {
+            let slug = PluginSource::parse("gh:acme/newer").unwrap();
+            match stage_remote_fixture(slug, repo) {
+                Ok(_) => panic!("staged"),
+                Err(e) => e.downcast_ref::<Rejected>().is_some(),
+            }
+        };
+        assert!(rejected(&source));
+        assert!(!rejected(&fixture.path().join("unreachable")));
     }
 
     #[test]
