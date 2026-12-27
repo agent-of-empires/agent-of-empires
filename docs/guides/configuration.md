@@ -288,25 +288,18 @@ Put specific states such as `waiting` and `error` before broad `running` matches
 
 #### OMP terminal status
 
-When no approved, enabled OMP status integration owns the session, the bundled
-OMP detector reads the visible pane and locates activity, pinned errors,
-and blocking dialogs relative to the current composer. Question dialogs remain
-waiting when paging hides the selected option; session pickers accept bracketed
-key legends. Extension status rows, including plugin badges, do not need
-agent-specific matching rules.
-Editable composer text is excluded from dialog controls, even without status segments.
-
-A recognized working terminal title supplements visible controls; it does not
-override a blocking dialog or pinned error. Visible retry and compaction controls
-can indicate activity even when the turn timer is stopped. Disabling OMP title
-updates or terminal program-status reports does not disable visible-control detection.
-
-Untimed interrupt hints must start in the native two-space key column; alignment
-padding alone does not supply activity evidence.
-Custom editors or widgets can hide or replace these controls. Without a recognizable
-turn timer or working title, passive text that exactly reproduces a loader row
-remains indistinguishable from that control. Use the explicit status rules above
-for such interfaces; they remain authoritative, including their no-match behavior.
+OMP status comes from an approved, enabled OMP status integration. The plugin's
+manifest declares pane rules for activity, pinned errors and blocking dialogs,
+including question dialogs that stay waiting while paging hides the selected
+option. Without that integration, AoE keeps OMP's launch contract but reads no
+pane-derived status for OMP, and the session shows the fallback definition's
+default status. A markerless OMP session can still launch without the plugin,
+but when the Daemon cannot obtain a detector result, an initial Prompt is
+recorded as `agent_waiting` and is not retried: submit the retained Prompt
+directly in the Terminal view once OMP is ready. Working state that appears only
+in the terminal title is not represented by declared pane rules, so it is not
+available while the plugin's report is missing or stale. Use the explicit status
+rules above when a custom OMP setup needs different matching.
 
 ### Running a custom agent in the structured view
 
@@ -543,7 +536,7 @@ tasks_max = 0
 | `enabled` | `true` | Start every session through `systemd-run --user --scope`, so it runs in its own transient systemd scope. Sessions start unscoped when `systemd-run` is missing or the user manager is unreachable. `false` only prevents new scopes and skips the check below; stopping, deleting and trashing sessions still stop their existing scopes. Global only. |
 | `slice` | `"background-aoe-{profile}-{session}.slice"` | Template for the slice a session's scopes live in; must end in `.slice`. `{profile}` expands to the session's profile name and `{session}` to its id, both escaped for systemd: every byte other than ASCII alphanumerics, `:` and `.` becomes `_<hex>` (so `-` and `_` are escaped too, as are spaces, `/` and non-ASCII characters). A value without a placeholder is used as is. An invalid value falls back to the default with a warning. Global only. |
 | `survive_daemon_restart` | `true` | Keep sessions running when the aoe daemon service stops: agents live in their own scopes, outside the daemon's cgroup. `false` binds the scopes the daemon creates to its service with `PartOf=`, so stopping or restarting the daemon service stops them, and systemd does not start them again; this only takes effect when the daemon itself runs as a `.service`, otherwise it is ignored with a warning. Scopes created from the CLI or TUI are never bound. Global only. |
-| `memory_max` | unset | Memory cap for each session scope, a number followed by `b`, `k`, `m`, or `g` (e.g. `4G`, `512M`, `512b`). Unset or empty means unlimited; any other value is ignored with a warning. Global only. |
+| `memory_max` | unset | Memory cap for each session scope, a number followed by `b`, `k`, `m`, or `g` (e.g. `4G`, `512M`, `512b`). Unset or empty means unlimited; any other value is ignored with a warning. When the cap cannot be met (a host with swap swaps first), the kernel kills one process (usually the largest, which can be the agent), not the whole session; sessions already running keep the old behavior until restarted. Global only. |
 | `tasks_max` | `0` | Task cap for each session scope (0 to 4194304). `0` means unlimited. Global only. |
 
 Each session start runs the agent through a fresh unit named `aoe-session-<escaped-id>-<app-namespace>-<start-ms>-<nonce>.scope`. The app-directory namespace and random per-launch nonce distinguish separate installations and repeated starts; they are ownership-consistency keys, not authentication. The scope description contains only the first eight id characters, and `aoe list` maps the id to the title. With the default `slice` template each session gets its own slice, `background.slice/background-aoe.slice/background-aoe-<profile>.slice/background-aoe-<profile>-<id>.slice`; a custom slice has its own hierarchy. Inspect them with:

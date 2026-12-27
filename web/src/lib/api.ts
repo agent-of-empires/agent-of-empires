@@ -37,6 +37,8 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
+import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
+import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
@@ -533,6 +535,40 @@ export async function ensureTerminal(
   }
 }
 
+// Starts without an answer yet. The Daemon finishes one whose tab is gone, so none is aborted and a close waits for it.
+const homeStarts = new Map<number, Promise<EnsureSessionResult>>();
+
+/** Starts shell `index` of the home terminal, or finds the running one. */
+export function ensureHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  const start = homeStarts.get(index) ?? startHomeTerminal(index).finally(() => homeStarts.delete(index));
+  homeStarts.set(index, start);
+  return start;
+}
+
+async function startHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  try {
+    const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      rememberHomeShell(index, body.input_pane);
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: typeof body.error === "string" ? body.error : undefined,
+      message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
+    };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "Network error" };
+  }
+}
+
+/** The home terminal's running shells, or null when the Daemon didn't say. */
+export async function fetchHomeTerminals(): Promise<number[] | null> {
+  const body = await fetchJson<{ running?: unknown }>("/api/home-terminal");
+  return Array.isArray(body?.running) ? body.running.filter((i): i is number => typeof i === "number") : null;
+}
+
 function fileToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -598,9 +634,28 @@ export async function pasteImage(
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
  *  from the web UI (the server rejects it); closing that tab only hides it. */
-export async function killTerminal(id: string, index: number): Promise<boolean> {
+export function killTerminal(id: string, index: number): Promise<boolean> {
+  if (id !== HOME_OWNER) return fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+  const kill = homeKills.get(index) ?? killHomeTerminal(index).finally(() => homeKills.delete(index));
+  homeKills.set(index, kill);
+  return kill;
+}
+
+// Closes without an answer yet. A second one shares it: a later answer of its own could close a new tab with the number.
+const homeKills = new Map<number, Promise<boolean>>();
+
+/** Ends shell `index` of the home terminal. One that ended needs no request. */
+async function killHomeTerminal(index: number): Promise<boolean> {
   try {
-    return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    await homeStarts.get(index);
+    const pane = homeShellPane(index);
+    if (pane !== null) {
+      const init = jsonInit("DELETE", { input_pane: JSON.parse(pane) as unknown });
+      const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, { ...init, signal }))) return false;
+    }
+    homeShellClosed(index);
+    return true;
   } catch {
     return false;
   }
@@ -1534,10 +1589,11 @@ export async function invokePluginAction(
   params: Record<string, unknown> = {},
 ): Promise<PluginActionAccepted | null> {
   try {
-    const res = await fetch(
-      `/api/plugins/${encodeURIComponent(pluginId)}/action`,
-      jsonInit("POST", { method, params, session_id: sessionId ?? null }),
-    );
+    // The Daemon answers without waiting for the worker, so a slow action never runs into this.
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action`, {
+      ...jsonInit("POST", { method, params, session_id: sessionId ?? null }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (!res.ok) return null;
     const payload = (await res.json().catch(() => null)) as Payload | null;
     // A missing baseline is a sentinel, not revision 0, which would wedge the spinner.
@@ -2479,6 +2535,13 @@ async function queueWrite<T>(
   return "unconfirmed";
 }
 
+/** Every answer the Daemon gives to an enqueue has an id; any other body says nothing about the queue. */
+async function enqueueReceipt<T extends { id: string }>(response: Response): Promise<T> {
+  const receipt = (await response.json()) as T | null;
+  if (typeof receipt?.id !== "string") throw new TypeError("not an enqueue receipt");
+  return receipt;
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
@@ -2510,7 +2573,7 @@ export async function enqueueServerPrompt(
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
     sessionId,
     request,
-    (response) => (response.status === 200 ? response.json() : undefined),
+    (response) => (response.status === 200 ? enqueueReceipt(response) : undefined),
   );
 }
 
@@ -2524,17 +2587,26 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
   return Array.isArray(rows) ? rows : null;
 }
 
-/** Replace a queued prompt's text (PATCH /queue/{id}). */
+const isQueuedPromptGone = async (response: Response) =>
+  response.status === 404 && (await response.text()) === "queued prompt not found";
+
+/** Replace a queued prompt's text (PATCH /queue/{id}). "saved" and "gone" are the Daemon's own answers; a proxy can
+ *  give the same status class. */
 export async function editServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   text: string,
 ): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
   try {
-    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
-    if (response.ok) return "saved";
-    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
-    return response.status === 404 ? "gone" : "failed";
+    const response = await fetch(queuePath(sessionId, promptId), {
+      ...jsonInit("PATCH", { text }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    if (response.status === 204) return "saved";
+    // The Daemon's reason is plain text; a proxy's page is not one to show.
+    if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("text/plain"))
+      return { conflict: (await response.text()).slice(0, 200) };
+    return (await isQueuedPromptGone(response)) ? "gone" : "failed";
   } catch {
     return "failed";
   }
@@ -2561,7 +2633,7 @@ export async function removeServerQueuedPrompt(
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
     if (response.status === 204) return "removed";
-    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
+    if (await isQueuedPromptGone(response)) return "gone";
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
     }
@@ -4936,6 +5008,75 @@ export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
   return askSpeech("/api/speech", { method: "DELETE" });
 }
 
+/** The Daemon words what went wrong with speech, the same for every Client. */
+export function explainSpeech({ code, message }: SpeechRefusal): string {
+  if (code === "elevation_required") return "Confirm your passphrase, then try again.";
+  if (code === null) return "Could not reach the Daemon.";
+  return message ?? "That did not work.";
+}
+
+export interface SpeechWord {
+  word: string;
+  /** What is always replaced by it. */
+  heard: string[];
+}
+
+export interface SpeechWords {
+  /** Newest first. */
+  words: SpeechWord[];
+  /** How many of them go to the Speech server as hints: the ones used last. */
+  hinted: number;
+}
+
+async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechWords>("/api/speech/words", init);
+  if (!reply.ok || Array.isArray(reply.words)) return reply;
+  // An older Daemon answers an unknown path with the dashboard's page.
+  return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
+}
+
+let lastAsked: Promise<unknown> = Promise.resolve();
+/** One at a time: each answer is the whole list, so a late one would bring an old list back. */
+function askWordsInTurn(init: RequestInit, deadline = SETUP_REQUEST_TIMEOUT_MS) {
+  // With a deadline, so that one without an answer cannot hold back the rest.
+  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(deadline) }));
+  lastAsked = asked;
+  return asked;
+}
+
+export const fetchSpeechWords = () => askWordsInTurn({});
+
+/** Without an answer a change may still be saved, so `saved` looks for it in the list. */
+async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await askWordsInTurn(init);
+  if (answer.ok || answer.code !== null) return answer;
+  // Shorter, since the user has waited for one deadline already.
+  const now = await askWordsInTurn({}, 5_000);
+  return now.ok && saved(now.words) ? now : answer;
+}
+
+/** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
+const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+const sameText = (a: string, b: string) => lower(a) === lower(b);
+
+/** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
+export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
+
+/** `replaces` is the word as it was before an edit. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
+    // The Daemon drops extra spaces, repeats and the word itself.
+    const word = cleanSpeechWord(entry.word);
+    const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
+    const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
+    // The new name can also be another word of the list, and then the rename was not saved.
+    if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
+    return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
+  });
+
+export const deleteSpeechWord = (word: string) =>
+  changeWords(jsonInit("DELETE", { word }), (words) => !words.some((known) => sameText(known.word, word)));
+
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
 /** The first hints that make a short header, since a proxy may refuse 8 KB. The Daemon uses 50 characters of each and
@@ -4967,9 +5108,17 @@ export function transcribeSpeech(wav: Blob, hints: string[], provider: string): 
 async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
     const reply = await fetch(url, init);
-    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    const body = await reply.json().catch((error: Error) => {
+      // By name, since Safari's error for a body that is not JSON is no `SyntaxError` object.
+      if (error.name === "SyntaxError" || !reply.ok) return null;
+      // The deadline passed or the connection broke while the body was read.
+      throw error;
+    });
+    const payload = (body as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
-    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    // A 4xx is a refusal, whatever became of its body. A 5xx can come from a proxy after the Daemon did the work.
+    const unnamed = reply.status < 500 ? "refused" : null;
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? unnamed;
     return { ok: false, code, message: stringField(payload, "message") ?? null };
   } catch {
     return { ok: false, code: null, message: null };

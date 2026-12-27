@@ -1262,11 +1262,11 @@ fn report_failed_auto_spawn(
         return;
     }
     tracing::warn!(target: "acp.supervisor", session = %id,
-        "auto-spawn after create failed: {error}");
+        "auto-spawn after create failed: {error:#}");
     service.acp_supervisor.publish_startup_error_with_cause(
         id,
-        error.to_string(),
-        crate::session::SandboxLoginUnsupported::cause_of(error),
+        crate::server::acp_sandbox::launch_error_text(error),
+        crate::acp::state::StartupCause::of_launch_error(error),
     );
 }
 

@@ -95,6 +95,7 @@ pub use instance::resume_profile_config;
 pub use instance::test_helpers::publish_host_pi_transcript;
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
+pub(crate) use instance::CaptureContext;
 pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
@@ -108,10 +109,11 @@ pub use instance::{
     Instance, LaunchDeclaration, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption,
     LegacyToolIdentity, LegacyToolObservation, LifecycleOperation, LifecycleReservation,
     LifecycleReservationError, ManagedResumeCause, PaneObservation, PanePresence,
-    PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxInfo, SandboxLoginRequired,
-    SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked, StartOutcome, Status,
-    SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo,
-    WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
+    PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxConfigUnreadable, SandboxInfo,
+    SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked,
+    StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo,
+    WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR,
+    TMUX_SESSION_GONE_ERROR,
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,

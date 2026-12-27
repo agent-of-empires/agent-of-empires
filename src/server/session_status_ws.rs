@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 use crate::daemon::RuntimeCursor;
 
+use super::login::SocketStop;
 use super::push::{NotificationEvent, StatusChange};
 use super::runtime::PublishedSnapshot;
 use super::sound_cues::Dwells;
@@ -30,9 +31,12 @@ const PONG_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub async fn session_status_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    stop: SocketStop,
 ) -> Response {
     ws.protocols(["aoe-auth"])
-        .on_upgrade(move |socket| serve(socket, state))
+        .on_upgrade(move |socket| async move {
+            stop.run(serve(socket, state)).await;
+        })
         .into_response()
 }
 
@@ -155,7 +159,6 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
 
     loop {
         let next = tokio::select! {
-            _ = state.shutdown.cancelled() => break,
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(Message::Pong(_))) => {
@@ -181,7 +184,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
         };
         let frames = match next {
             Next::Frames(due) => sound_due_frames(&state, due).await,
-            Next::Change(change) => match state.runtime.publish(&state).await {
+            Next::Change(change) => match state.runtime.publish_detached(&state).await {
                 Ok(published) => frame_for(&change, &published).into_iter().collect(),
                 Err(error) => {
                     tracing::error!(target: "server.runtime", %error, "status move not published");

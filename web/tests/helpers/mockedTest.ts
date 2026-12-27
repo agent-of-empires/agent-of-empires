@@ -49,6 +49,7 @@ export async function installDefaultMocks(page: Page) {
   );
   await inert("/api/tips", { enabled: false, tips: [] });
   await inert("/api/projects", []);
+  await inert("/api/home-terminal", { running: [] });
   await inert("/api/suggestions/presets", { presets: [] });
   await inert("/api/theme/current", {
     name: "empire",

@@ -192,7 +192,7 @@ Run without arguments to launch the TUI dashboard.
 * `sounds` — Test the built-in sound effects
 * `theme` — Manage color themes (list, export, customize)
 * `settings` — Inspect resolved settings and their provenance
-* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers)
+* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
 * `telemetry` — Manage anonymous opt-in usage telemetry
 * `mcp` — Inspect the effective MCP server set (provenance, conflicts, drift)
 * `skill` — Query and manage agent skills
@@ -252,7 +252,7 @@ Add a new session
 * `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
-* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Cannot be combined with --fork-from
+* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Refused while `sandbox.required` is on. Cannot be combined with --fork-from
 * `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
@@ -1600,14 +1600,14 @@ Explain where a setting's effective value comes from. KEY is a core `section.fie
 
 ## `aoe cityhall`
 
-Export and apply the CityHall config bundle (settings, projects, MCP servers)
+Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
 
 **Usage:** `aoe cityhall <COMMAND>`
 
 ###### **Subcommands:**
 
 * `export` — Write a bundle describing this install's settings and projects
-* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
+* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install plugins and the git identity)
 
 
 
@@ -1625,7 +1625,7 @@ Write a bundle describing this install's settings and projects
 
 ## `aoe cityhall apply`
 
-Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
+Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install plugins and the git identity)
 
 **Usage:** `aoe cityhall apply <FILE>`
 
