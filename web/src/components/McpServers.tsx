@@ -305,7 +305,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const onResolve = async (winner: "aoe" | "native") => {
     if (!active) return;
     setBusy(true);
-    const result = await resolveMcpConflict(active.name, agent, active.store, winner, active.fingerprint);
+    const result = await resolveMcpConflict(active.name, active.agent, active.store, winner, active.fingerprint);
     setBusy(false);
     setActive(null);
     if (result === "stale") {
