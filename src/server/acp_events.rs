@@ -2217,7 +2217,10 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
 
 /// A launch refused because a change kept off disk for its session still does not land.
 #[derive(Debug, thiserror::Error)]
-#[error("the session's conversation changes are not saved yet, or its event log cannot be read")]
+#[error(
+    "This Session's latest conversation change is not saved yet, so AoE stopped here. \
+     Your messages are kept. Try again in a moment."
+)]
 pub(crate) struct SessionChangesUnsaved;
 
 /// Land the changes kept for `id`, then the assignment queued behind them; true once nothing

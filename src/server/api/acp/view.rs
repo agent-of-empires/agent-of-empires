@@ -366,7 +366,7 @@ fn spawn_enabled_worker(
                     if error.is::<crate::server::acp_events::SessionChangesUnsaved>() {
                         publish_startup_error_if_current(&state, &session_id,
                             &expected.source_profile, expected.lifecycle_generation,
-                            format!("{error}; retry shortly")).await;
+                            error.to_string()).await;
                     }
                     return;
                 }
