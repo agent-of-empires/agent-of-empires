@@ -559,7 +559,8 @@ describe("ProfilesSection", () => {
     fireEvent.click(api.getByRole("button", { name: "Try again" }));
     await waitFor(() => api.getByText("Saved"), { timeout: 3000 });
     expect(sentDescriptions()).toEqual(["client repos", "client repos", "client repos"]);
-  });
+    // Room for all the waits above, one after another.
+  }, 20_000);
 
   it("closes a rename form once another Profile is shown, and a new one names that Profile", async () => {
     const api = await mountAndSelectWork();
