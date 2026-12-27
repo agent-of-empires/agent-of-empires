@@ -394,7 +394,13 @@ fn cli_tailnet_promotion_and_rollback_refuse_a_foreign_route() {
         let port = pick_free_port();
         let port_text = port.to_string();
         let (args, retained) = if rollback {
-            let running_port = pick_free_port().to_string();
+            // The retained launch and its running predecessor must be distinct routes.
+            let running_port = loop {
+                let candidate = pick_free_port();
+                if candidate != port {
+                    break candidate.to_string();
+                }
+            };
             h.run_cli_ok(&["serve", "--tailnet", "--port", &running_port]);
             (vec!["serve", "--rollback"], seed_tailnet_rollback(&h, port))
         } else {
