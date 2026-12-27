@@ -426,6 +426,122 @@ describe("usePushSubscription health", () => {
     );
   });
 
+  it("re-registers a subscription stored before rows recorded their login session", async () => {
+    installFetch({
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    // Only a bound row gets notification buttons on a passphrase daemon.
+    expect(result.current.health).toBe("healthy");
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it.each<[string, () => void, number, string]>([
+    [
+      "keeps key-mismatch after an unbound rebind",
+      () => {
+        currentSub = makeSubscription(undefined, keyBytes("XYZ"));
+      },
+      200,
+      "key-mismatch",
+    ],
+    [
+      "keeps key-mismatch when an unbound rebind POST fails",
+      () => {
+        currentSub = makeSubscription(undefined, keyBytes("XYZ"));
+      },
+      500,
+      "key-mismatch",
+    ],
+    [
+      "keeps delivery-failed after an unbound rebind",
+      () => {
+        installFetch({
+          status: {
+            ok: true,
+            body: {
+              enabled: true,
+              public_key: SERVER_KEY,
+              login_required: true,
+              subscription: serverSub({
+                session_bound: false,
+                last_failure: "rejected",
+                last_failure_at: "2026-09-01T10:00:00Z",
+              }),
+            },
+          },
+        });
+      },
+      200,
+      "delivery-failed",
+    ],
+  ])("%s", async (_label, arrange, subscribe, health) => {
+    installFetch({
+      subscribe,
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    arrange();
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe(health);
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it("marks an unbound subscription incomplete when its rebind POST fails", async () => {
+    installFetch({
+      subscribe: 500,
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe("server-forgot");
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it("keeps a failed save incomplete on a token-only daemon after a fresh status fetch", async () => {
+    installFetch({
+      subscribe: 500,
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe("server-forgot");
+    expect(called("/api/push/subscribe")).toBe(true);
+
+    calls.length = 0;
+    await act_(result, "refresh");
+    expect(result.current.health).toBe("server-forgot");
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
   it("records intent on enable, clears it on disable, and treats an existing subscription as wanted", async () => {
     const { result } = await mountAndSettle();
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
@@ -440,6 +556,10 @@ describe("usePushSubscription health", () => {
   it.each([
     ["key-mismatch", "The push service rejected this device's key. Enable notifications again."],
     ["gone", "This device's subscription has expired. Enable notifications again."],
+    [
+      "ineligible",
+      "This device is not registered for notifications with your current login. Enable notifications again.",
+    ],
     ["rejected", "The push service did not deliver the test (rejected)."],
   ])("sendTest surfaces an undelivered %s test", async (reason, message) => {
     const { result } = await mountAndSettle();

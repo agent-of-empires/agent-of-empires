@@ -963,6 +963,26 @@ test.describe("Plugin pages (#4460)", () => {
     }
   });
 
+  test("Reopen leaves the focus on the page view, and Tab goes on from there", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    // The first document replaces itself, which loses the page; the reopened one stays.
+    let served = 0;
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({
+        contentType: "text/html",
+        body: served++ ? "<p>reopened</p>" : "<script>onload = () => setTimeout(() => location.reload())</script>",
+      }),
+    );
+    await page.goto("/plugins/acme.kit/board");
+    await page.getByRole("button", { name: "Reopen" }).press("Enter");
+    const view = page.getByTestId("plugin-page-view");
+    await expect(view).toBeFocused();
+    await expect(page.frameLocator('[data-testid="plugin-page-frame"]').getByText("reopened")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("plugin-page-frame")).toBeFocused();
+    await expect(view).not.toHaveAttribute("tabindex");
+  });
+
   test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {
     await mockApis(page, [PAGE]);
     const trashed = sessionResponse({

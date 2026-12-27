@@ -971,6 +971,47 @@ pub enum McpRedirectMode {
     Paste,
 }
 
+/// A one-time code that signs in a new device, as answered to the device that made it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewDeviceCode {
+    pub id: String,
+    pub code: String,
+    /// Where the new device can open the dashboard.
+    pub address: String,
+    /// `address` with the code after `#`.
+    pub link: String,
+    /// None from a Daemon built without the dashboard.
+    pub qr_svg: Option<String>,
+    pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for NewDeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewDeviceCode")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the device that made a code sees of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeviceCodeStatus {
+    Open {
+        expires_in_secs: u64,
+    },
+    Claimed {
+        number: u8,
+        user_agent: String,
+        ip: String,
+        expires_in_secs: u64,
+    },
+    Allowed,
+    SignedIn,
+    /// Too many wrong codes ended it.
+    TooManyGuesses,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpLoginStarted {
     pub attempt_id: String,
@@ -1351,6 +1392,43 @@ pub struct PluginPageTerminalBody {
     /// See [`StartSessionBody::only_if_running`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_running: bool,
+}
+
+/// Opens a home terminal shell.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
+}
+
+/// Ends a home terminal shell.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseHomeTerminalBody {
+    /// The shell that is meant, as [`HomeTerminal::input_pane`] gave it.
+    pub input_pane: crate::LegacyToolObservation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
+    /// See [`PluginPageTerminal::input_pane`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
+/// The home terminal shells that run, by index.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeTerminals {
+    pub running: Vec<u32>,
+    /// The tmux session of shell 0 while it runs, on the Daemon's tmux server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

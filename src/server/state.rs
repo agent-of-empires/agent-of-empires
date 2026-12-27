@@ -351,6 +351,9 @@ pub struct AppState {
     pub lifecycle: Arc<super::lifecycle_feed::LifecycleFeed>,
     /// Web Push state; absent when web notifications are disabled.
     pub push: Option<Arc<PushState>>,
+    /// Orders login sign-out against subscription registration, so a refresh authenticated
+    /// before logout cannot store a row after logout removes that login's subscriptions.
+    pub(crate) push_login_gate: tokio::sync::Mutex<()>,
     /// Cached value of `web.notifications_enabled` at startup. Changes
     /// to the config flag require a server restart to take effect; this
     /// is a documented limitation of the toggle for v1.
@@ -388,6 +391,8 @@ pub struct AppState {
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
     pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
     pub mcp_callback_base: Option<String>,
+    /// The Tunnel's address, while it answers.
+    pub(super) remote_serve_url: Option<Arc<super::startup::RemoteServeUrl>>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.

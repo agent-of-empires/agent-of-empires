@@ -3,7 +3,7 @@
 
 const PREFIXES = [
   'src/process/', 'src/git/', 'src/migrations/', 'src/containers/',
-  'src/tmux/', 'src/acp/', 'src/daemon/',
+  'src/tmux/', 'src/acp/', 'src/daemon/', 'src/plugin/', 'src/update/',
   'src/session/config/container_config/',
   '.github/actions/rust-toolchain/',
 ];
@@ -12,7 +12,7 @@ const LINUX_ONLY = ['src/process/linux.rs'];
 // Existing macOS-only bodies can change without touching their cfg.
 const EXACT = [
   'src/hooks/dir_guard.rs',
-  'src/cli/serve.rs', 'src/server/peer.rs', 'src/server/startup.rs',
+  'src/cli/serve.rs', 'src/cli/update.rs', 'src/server/peer.rs', 'src/server/startup.rs',
   'src/status_hooks.rs',
   'src/session/storage.rs', 'src/session/deletion.rs', 'src/session/trash.rs',
   'src/session/purge_owners.rs', 'src/session/projects.rs',
@@ -22,6 +22,9 @@ const EXACT = [
   'src/session/config/container_config.rs',
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
+  'tests/integration/cli_read_daemon.rs', 'tests/integration/common/mod.rs',
+  'tests/integration/migration_pipeline.rs', 'tests/integration/plugin_install.rs',
+  'tests/integration/storage_concurrency.rs', 'tests/integration/update_command.rs',
   'build.rs', 'aoe-core/build.rs', 'build_linker.rs', 'rust-toolchain.toml',
 ];
 // A PR lockfile bump runs post-merge; the queue still checks it.

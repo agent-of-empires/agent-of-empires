@@ -32,8 +32,9 @@ function renderCard(
     requested_at: "2026-01-01T00:00:00Z",
     resolved: null,
   };
-  render(<UrlElicitationCard elicitation={elicitation} stale={stale} onResolve={onResolve} />);
-  return onResolve;
+  const card = (stale: boolean) => <UrlElicitationCard elicitation={elicitation} stale={stale} onResolve={onResolve} />;
+  const { rerender } = render(card(stale));
+  return Object.assign(onResolve, { setStale: (next: boolean) => rerender(card(next)) });
 }
 
 const button = (name: string) => screen.getByRole("button", { name });
@@ -51,6 +52,7 @@ describe("UrlElicitationCard", () => {
     const onResolve = renderCard();
     fireEvent.click(button("Open link"));
     expect(openSpy).toHaveBeenCalledWith(URL_, "_blank");
+    expect((openSpy.mock.results[0].value as Window).opener).toBeNull();
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
   });
 
@@ -59,10 +61,14 @@ describe("UrlElicitationCard", () => {
     const onResolve = renderCard();
     fireEvent.click(button("Open link"));
     expect(onResolve).not.toHaveBeenCalled();
+    const hint = "Your browser blocked the popup. Open the link above, then confirm.";
+    onResolve.setStale(true);
+    expect(screen.queryByText(hint)).toBeNull();
+    onResolve.setStale(false);
+    expect(screen.getByText(hint)).toBeTruthy();
     const link = screen.getByRole("link") as HTMLAnchorElement;
     expect(link.href).toBe(URL_);
     expect(link.rel).toBe("noopener noreferrer");
-    expect(screen.getByText("Your browser blocked the popup. Open the link above, then confirm.")).toBeTruthy();
     expect(button("I opened the link")).toBeTruthy();
     expect((button("Decline") as HTMLButtonElement).disabled).toBe(false);
   });

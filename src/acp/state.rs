@@ -56,7 +56,7 @@ pub struct ToolCall {
     /// ACP `ToolKind`, lowercased.
     #[serde(default)]
     pub kind: String,
-    /// Capped at 16 KB at ingest, control chars stripped.
+    /// Capped at 16 KB at ingest; removed control characters mark it truncated.
     pub args_preview: String,
     /// The `prompt` argument in full, set only when `args_preview` was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -428,6 +428,8 @@ pub enum StartupCause {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repair: Option<String>,
     },
+    /// The agent refused to start or to answer a prompt for want of a login.
+    AuthRequired,
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -519,6 +521,7 @@ impl StartupCause {
             Self::SandboxConfigUnreadable { path, repair: None } => Some(format!(
                 "Give the Daemon's user access to {path}, then Retry"
             )),
+            Self::AuthRequired => Some("Sign in to the agent where it runs, then Retry".into()),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
