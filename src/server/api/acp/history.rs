@@ -1184,6 +1184,42 @@ done
     }
 
     #[tokio::test]
+    async fn a_rows_page_splits_distinct_messages_in_provider_turns() {
+        use crate::acp::state::test_support::stopped;
+        for mixed in [false, true] {
+            for cap in [0, 100] {
+                let prefix = if mixed {
+                    vec![(1, stopped("prompt_complete"))]
+                } else {
+                    Vec::new()
+                };
+                let (state, id) = state_with_capped_log(&prefix, cap);
+                let first = prefix.len() as u64 + 1;
+                let turn = vec![
+                    prompt("go"),
+                    agent_message("First.", Some("t#1")),
+                    agent_message("Second.", Some("t#2")),
+                    stopped("prompt_complete"),
+                ];
+                let store = &state.acp_event_store;
+                store.append_provider_turn(&id, "t", first, &turn).unwrap();
+                let fold = folded(&store.replay_from(&id, 0));
+                let second = first + 2;
+                assert_eq!(
+                    store.transcript_grouping_before(&id, second).is_some(),
+                    cap == 0
+                );
+                for cursor in [Cursor::Since(second - 1), Cursor::Before(second + 1)] {
+                    let rows = rows_page(&state, &id, cursor, Some(1)).await;
+                    assert_eq!(rows.len(), 1);
+                    assert!(rows[0].message_start, "{mixed} {cap} {cursor:?}");
+                    assert_follows_fold(&rows, &fold, &format!("{mixed} {cap} {cursor:?}"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_handoff_does_not_end_the_run_a_page_continues() {
         use crate::acp::state::test_support::handoff_failed;
         let thought = |text: &str| Event::AgentThoughtChunk {

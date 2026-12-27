@@ -169,16 +169,48 @@ pub enum TurnAppend {
     Duplicate,
 }
 
-/// Create the provider turn table if this database predates it.
-fn ensure_provider_turns(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
+/// Create the provider turn table and invalidate grouping that predates indexed appends.
+fn ensure_provider_turns(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS {PROVIDER_TURN_TABLE} (
             session_id TEXT NOT NULL,
             turn_id TEXT NOT NULL,
+            grouping_accounted INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (session_id, turn_id)
         ) WITHOUT ROWID"
     ))
-    .context("create provider turn table")
+    .context("create provider turn table")?;
+    let has_accounted: bool = tx.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM pragma_table_info('{PROVIDER_TURN_TABLE}')
+             WHERE name = 'grouping_accounted'"
+        ),
+        [],
+        |row| row.get::<_, i64>(0).map(|count| count > 0),
+    )?;
+    if !has_accounted {
+        tx.execute_batch(&format!(
+            "ALTER TABLE {PROVIDER_TURN_TABLE}
+             ADD COLUMN grouping_accounted INTEGER NOT NULL DEFAULT 0"
+        ))?;
+    }
+    // Legacy turn ids do not identify their seq range. Any grouping for such a session
+    // may cross an unindexed turn, even if a later ordinary write refreshed the index.
+    // Clear only the derived states (never the events or dedup ids) and account for
+    // those ids atomically, so subsequent opens preserve fresh grouping. An older
+    // daemon writing after a downgrade leaves the new column at its legacy default.
+    tx.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_acp_provider_turns_pending_grouping
+         ON {PROVIDER_TURN_TABLE}(session_id) WHERE grouping_accounted = 0;
+         UPDATE acp_events SET transcript_grouping = NULL
+         WHERE transcript_grouping IS NOT NULL AND session_id IN (
+             SELECT DISTINCT session_id FROM {PROVIDER_TURN_TABLE} WHERE grouping_accounted = 0
+         );
+         UPDATE {PROVIDER_TURN_TABLE} SET grouping_accounted = 1 WHERE grouping_accounted = 0"
+    ))
+    .context("invalidate legacy provider transcript grouping")?;
+    tx.commit().context("migrate provider turn grouping")
 }
 
 /// Whether `turn_id` already names a turn in this session, by the turn's own record rather
@@ -256,7 +288,7 @@ impl EventStore {
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;
-        ensure_provider_turns(&conn)?;
+        ensure_provider_turns(&mut conn)?;
         wakeups::ensure_waits(&conn).context("create waits table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
@@ -580,10 +612,17 @@ impl EventStore {
             last_seq += 1;
             let json = serde_json::to_string(event)?;
             events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+            if self.max_events_per_session == 0 {
+                transcript_grouping::record(&tx, session_id, last_seq, event)?;
+            }
         }
-        // With the turn's rows, so the identity cannot be recorded for a block that rolled back.
+        // With the turn's rows and grouping, so the identity cannot be recorded for a
+        // block that rolled back. Capped stores intentionally keep no grouping.
         tx.execute(
-            &format!("INSERT INTO {PROVIDER_TURN_TABLE} (session_id, turn_id) VALUES (?1, ?2)"),
+            &format!(
+                "INSERT INTO {PROVIDER_TURN_TABLE} (session_id, turn_id, grouping_accounted)
+                 VALUES (?1, ?2, 1)"
+            ),
             rusqlite::params![session_id, turn_id],
         )?;
         tx.commit()?;
@@ -1720,6 +1759,141 @@ mod tests {
                 .is_err(),
             "an empty turn is not a turn"
         );
+    }
+
+    fn provider_grouping_turn(id: &str) -> Vec<Event> {
+        vec![
+            user_prompt("go"),
+            Event::AgentMessageChunk {
+                text: "first".into(),
+                message_id: Some(format!("{id}#1")),
+            },
+            Event::AgentMessageChunk {
+                text: "second".into(),
+                message_id: Some(format!("{id}#2")),
+            },
+            stopped("prompt_complete"),
+        ]
+    }
+
+    fn grouping_at(
+        store: &EventStore,
+        id: &str,
+        before: u64,
+    ) -> crate::acp::transcript::TranscriptGrouping {
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        for (seq, event) in store.replay_from(id, 0) {
+            if seq >= before {
+                break;
+            }
+            model.observe_prior(seq, &event);
+        }
+        model.grouping()
+    }
+
+    #[test]
+    fn provider_appends_keep_grouping_and_dedup_in_one_transaction() {
+        for cap in [0, 100] {
+            for mixed in [false, true] {
+                let store = EventStore::temporary_for_test(cap).unwrap();
+                let first = if mixed {
+                    store.record("s", 1, &stopped("prompt_complete")).unwrap();
+                    2
+                } else {
+                    1
+                };
+                let turn = provider_grouping_turn("t");
+                store.append_provider_turn("s", "t", first, &turn).unwrap();
+                let before_second = first + 2;
+                let expected = (cap == 0).then(|| grouping_at(&store, "s", before_second));
+                assert_eq!(
+                    store.transcript_grouping_before("s", before_second),
+                    expected
+                );
+                assert_eq!(
+                    store
+                        .append_provider_turn("s", "t", first + 4, &turn)
+                        .unwrap(),
+                    TurnAppend::Duplicate
+                );
+                assert_eq!(store.highest_seq("s"), first + 3);
+                // A failed append must leave neither events, grouping nor the turn id.
+                store.conn().execute_batch("CREATE TRIGGER reject_provider_id BEFORE INSERT ON acp_provider_turns BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+                assert!(store
+                    .append_provider_turn("s", "next", first + 4, &provider_grouping_turn("next"))
+                    .is_err());
+                assert_eq!(store.highest_seq("s"), first + 3);
+                store
+                    .conn()
+                    .execute_batch("DROP TRIGGER reject_provider_id")
+                    .unwrap();
+                assert!(matches!(
+                    store
+                        .append_provider_turn(
+                            "s",
+                            "next",
+                            first + 4,
+                            &provider_grouping_turn("next")
+                        )
+                        .unwrap(),
+                    TurnAppend::Appended { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_provider_grouping_is_invalidated_once_without_losing_events_or_dedup() {
+        for downgrade in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.db");
+            let old_events = {
+                let store = EventStore::open(&path, 0).unwrap();
+                store.record("s", 1, &stopped("prompt_complete")).unwrap();
+                store
+                    .append_provider_turn("s", "t", 2, &provider_grouping_turn("t"))
+                    .unwrap();
+                store
+                    .record("ordinary", 1, &user_prompt("unrelated"))
+                    .unwrap();
+                let conn = store.conn();
+                conn.execute_batch("UPDATE acp_events SET transcript_grouping = NULL WHERE session_id = 's' AND seq >= 2").unwrap();
+                if downgrade {
+                    // A legacy writer only knows the original two columns.
+                    conn.execute_batch("DELETE FROM acp_provider_turns WHERE session_id = 's'; INSERT INTO acp_provider_turns(session_id, turn_id) VALUES ('s', 't')").unwrap();
+                } else {
+                    conn.execute_batch("DROP INDEX idx_acp_provider_turns_pending_grouping; ALTER TABLE acp_provider_turns DROP COLUMN grouping_accounted").unwrap();
+                }
+                drop(conn);
+                store.replay_from("s", 0)
+            };
+            let store = EventStore::open(&path, 0).unwrap();
+            assert!(store.transcript_grouping_before("s", 4).is_none());
+            assert!(store.transcript_grouping_before("ordinary", 2).is_some());
+            // Compare the old rows themselves, not just the highest seq.
+            assert_eq!(
+                serde_json::to_value(store.replay_from("s", 0)).unwrap(),
+                serde_json::to_value(old_events).unwrap()
+            );
+            assert_eq!(
+                store
+                    .append_provider_turn("s", "t", 6, &provider_grouping_turn("t"))
+                    .unwrap(),
+                TurnAppend::Duplicate
+            );
+            store
+                .append_provider_turn("s", "next", 6, &provider_grouping_turn("next"))
+                .unwrap();
+            let expected = grouping_at(&store, "s", 8);
+            assert_eq!(
+                store.transcript_grouping_before("s", 8),
+                Some(expected.clone())
+            );
+            drop(store);
+            let reopened = EventStore::open(&path, 0).unwrap();
+            assert_eq!(reopened.transcript_grouping_before("s", 8), Some(expected));
+            assert_eq!(reopened.highest_seq("s"), 9);
+        }
     }
 
     #[test]
