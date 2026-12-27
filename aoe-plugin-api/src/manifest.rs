@@ -3263,6 +3263,16 @@ impl PluginManifest {
                         launch.capture.is_some(),
                         format!("agent_integrations[{i}].launch.fork requires launch.capture"),
                     );
+                    // Only the capture worker can report a chosen child as never written.
+                    // AoE reads a claude takeover's transcript itself.
+                    check(
+                        !fork.args.contains("{child}")
+                            || integration.session_id.is_some()
+                            || integration.tool == "claude",
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args with {{child}} requires session_id"
+                        ),
+                    );
                     check(
                         fork_args_ok(&fork.args),
                         format!(

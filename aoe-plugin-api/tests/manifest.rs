@@ -2462,12 +2462,16 @@ fn fork_requires_api_75_and_a_flag_only_template() {
              [agent_integrations.launch.fork]\nargs = \"{args}\"\n"
         )
     };
-    for good in [
-        "--fork {parent}",
-        "--resume {parent} --fork-session --session-id {child}",
-    ] {
-        parse(75, &declaration(good));
-    }
+    parse(75, &declaration("--fork {parent}"));
+    // `{child}` needs the worker that reports the child.
+    parse(
+        75,
+        &format!(
+            "capabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
+             {}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n",
+            declaration("--resume {parent} --fork-session --session-id {child}")
+        ),
+    );
     let long = format!("--{} {{parent}}", "a".repeat(130));
     for (version, args, want) in [
         (74, "--fork {parent}", "fork requires api_version >= 75"),
@@ -2482,6 +2486,7 @@ fn fork_requires_api_75_and_a_flag_only_template() {
         (75, "--fork {parent} --x;ls", "fork.args must be"),
         (75, long.as_str(), "fork.args must be"),
         (75, "--verbose {parent}", "selector, resume or fork flag"),
+        (75, "--fork {parent} --id {child}", "requires session_id"),
     ] {
         let errors = invalid(version, &declaration(args));
         assert!(

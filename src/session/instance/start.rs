@@ -1881,7 +1881,6 @@ new_session = "--as-new"
 backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "unsupported"
-preassign = true
 "#,
         );
         seed_reserved(tmp.path(), "fork-helper", crate::session::Status::Stopped);
@@ -1931,19 +1930,38 @@ preassign = true
             let rows = storage.load().unwrap();
             rows.into_iter().find(|row| row.id == id).unwrap()
         };
-        let launch = || {
+        let prepare = || {
             let mut row = load();
             let mut prepared = row
                 .prepare_launch_command(row.conversation_state())
                 .unwrap();
             row.apply_prepared_launch_state(&mut prepared, None);
             row.record_abandoned_launch_conversation(&prepared);
+            (row, prepared)
+        };
+        let publish = |(mut row, prepared): (Instance, PreparedLaunch)| {
             assert_eq!(
                 row.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
                 SidPersistOutcome::Published
             );
             let launch_id = row.active_execution.unwrap().launch_id;
             (prepared.command.unwrap(), launch_id)
+        };
+        let launch = || publish(prepare());
+        let reserve = |held: bool| {
+            storage
+                .update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                    row.lifecycle_reservation =
+                        held.then(|| crate::session::LifecycleReservation {
+                            op: crate::session::LifecycleOperation::Launch,
+                            generation: row.lifecycle_generation,
+                            at: crate::time::Timestamp::now(),
+                            owner: None,
+                        });
+                    Ok(())
+                })
+                .unwrap();
         };
         let recorded_parent = || load().resume_binding.map(|parent| parent.session_id);
         let state = state(tmp.path());
@@ -1955,14 +1973,35 @@ preassign = true
         assert_eq!(recorded_parent().as_deref(), Some("source"));
 
         assert_eq!(report(&state, &id, &first, false).unwrap(), applied);
-        let (command, second) = launch();
+        // A delayed report naming the old launch must not change the row under the retry.
+        reserve(true);
+        let retry = prepare();
+        let before = load().conversation_state();
+        assert_eq!(
+            set_capture(&state, &id, &first).unwrap(),
+            serde_json::json!({ "applied": false, "reason": "active" })
+        );
+        assert!(before.matches(&load()));
+        let (command, second) = publish(retry);
+        assert!(command.contains(fork), "{command}");
+        assert_eq!(load().active_execution.unwrap().launch_id, second);
+        reserve(false);
+
+        // A restart before any report resumes the child, whose absence still forks again.
+        let (command, resumed) = launch();
+        assert!(
+            command.contains("--from minted") && !command.contains("--branch"),
+            "{command}"
+        );
+        assert_eq!(report(&state, &id, &resumed, false).unwrap(), applied);
+        let (command, third) = launch();
         assert!(command.contains(fork), "{command}");
 
-        assert_eq!(set_capture(&state, &id, &second).unwrap(), applied);
+        assert_eq!(set_capture(&state, &id, &third).unwrap(), applied);
         assert!(load().agent_session_binding.unwrap().is_known());
         assert_eq!(recorded_parent().as_deref(), Some("source"));
 
-        assert_eq!(report(&state, &id, &second, true).unwrap(), applied);
+        assert_eq!(report(&state, &id, &third, true).unwrap(), applied);
         let (command, _) = launch();
         assert!(
             command.contains("--from minted") && !command.contains("--branch"),
