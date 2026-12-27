@@ -5440,6 +5440,13 @@
       "notes": "The two mobile stories cover reader escape, streaming follow and reload. Hook consumers distinguish a coarse viewport resize from an actual reader gesture while retaining the unchanged coarse fold-movement contract."
     },
     {
+      "id": "acp.prompt-bar",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/acp-prompt-bar.spec.ts"],
+      "components": ["web/src/components/acp/PromptBar.tsx", "web/src/components/acp/StructuredView.tsx"]
+    },
+    {
       "id": "acp.tool-stopped-sweep",
       "kind": "vitest",
       "risk": "high",
