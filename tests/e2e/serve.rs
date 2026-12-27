@@ -2590,6 +2590,53 @@ fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
     assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
 }
 
+/// The plugin host starts last, after the route, and its start can wait on the plugin database.
+#[test]
+#[parallel]
+fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_plugin_blocked_start");
+    h.append_config("[logging]\nfile_path = \"start.log\"\nrotation = \"never\"");
+    h.set_env("AOE_LOG_LEVEL", "info");
+    let state = fake_tailnet(&mut h);
+    let go = h.home_path().join("serve.go");
+    h.set_env("AOE_TEST_SERVE_GO", &go);
+    let app = app_dir_in(h.home_path());
+    // Each owed cleanup waits out SQLite's 5 s busy timeout, so together they outlast this test.
+    let owed = app.join("suggestions-cleanup-pending");
+    std::fs::create_dir_all(&owed).unwrap();
+    for n in 0..12 {
+        std::fs::write(owed.join(format!("acme.gone{n}")), "").unwrap();
+    }
+    let port = pick_free_port().to_string();
+    let mut daemon = h
+        .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
+        .spawn()
+        .unwrap();
+    let wait_for_file = |path: &std::path::Path, text: &str| {
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let found = std::fs::read_to_string(path).unwrap_or_default();
+            found.contains(text).then_some(()).ok_or(found)
+        });
+    };
+    wait_for_file(&state, "Proxy");
+    // The host has opened its database by now, and does not write to it before it starts.
+    let db = rusqlite::Connection::open(app.join("plugin_events.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::fs::write(&go, "").unwrap();
+    wait_for_file(
+        &app.join("start.log"),
+        "could not clear published suggestions",
+    );
+
+    let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+        let exited = daemon.try_wait().unwrap();
+        exited.ok_or_else(|| "still starting".to_string())
+    });
+    assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+}
+
 /// Answer one CityHall bundle request and report its head.
 fn serve_one_bundle() -> (String, std::sync::mpsc::Receiver<String>) {
     use std::io::{Read, Write};

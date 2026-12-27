@@ -742,6 +742,11 @@ impl PluginHost {
 
         let to_teardown: Vec<(String, RunningWorker)> = {
             let mut table = self.state.lock().await;
+            // Checked under the lock: a worker launched after `shutdown` drained the table
+            // would outlive the Daemon.
+            if self.work.shutdown.is_cancelled() {
+                return;
+            }
             // Forget the crash tombstone for any plugin that is no longer
             // desired (an explicit disable), so an off then on relaunches it.
             table.crashed.retain(|id| desired.contains(id));
@@ -3853,6 +3858,24 @@ variables = []
         assert_eq!(published(), 0);
         assert!(!crate::plugin::install::suggestions_cleanup_owed(plugin_id));
         host.shutdown().await;
+    }
+
+    /// A forced exit drains the workers while a blocked start may still be about to launch some.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_start_launches_no_worker_once_the_daemon_is_shutting_down() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        install_sleeper("acme.late");
+        let registry = crate::plugin::reload_registry();
+        let work = Arc::new(crate::runtime_work::RuntimeWork::default());
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let host = PluginHost::new(&app_dir, "default", None, work.clone()).unwrap();
+        work.shutdown.cancel();
+        host.shutdown().await;
+        host.start(&registry).await;
+        assert!(host.state.lock().await.running.is_empty());
     }
 
     /// A daemon that starts with a persisted marker clears the old publication
