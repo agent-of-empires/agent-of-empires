@@ -56,10 +56,10 @@ test("the focus stays with a suggestion that is cancelled, added or brought back
   const fix = { heard: "crown job", wanted: "cron job" };
   let dismissed = [{ heard: "sir day", wanted: "serde" }, fix];
   const to = { word: "cron job", heard: ["crown job"] };
-  let changed: object | undefined = { from: null, to };
+  let saved: object | undefined = { id: "one", new: true };
   await page.route("**/api/speech/words", (r) => {
     const added = r.request().method() === "PUT";
-    return r.fulfill({ json: added ? { words: [to], hinted: 1, changed } : { words: [], hinted: 0 } });
+    return r.fulfill({ json: added ? { words: [to], hinted: 1, saved } : { words: [], hinted: 0 } });
   });
   await page.route("**/api/speech/suggestions", (r) => {
     if (r.request().method() === "PATCH") dismissed = dismissed.slice(1);
@@ -86,7 +86,7 @@ test("the focus stays with a suggestion that is cancelled, added or brought back
   await page.getByRole("button", { name: "Add cron job" }).press("Enter");
   await page.getByRole("button", { name: "Undo cron job" }).press("Enter");
   // Another browser added it first now, so there is no Undo.
-  changed = undefined;
+  saved = undefined;
   const add = page.getByRole("button", { name: "Add cron job" });
   await expect(add).toBeFocused();
   await add.press("Enter");

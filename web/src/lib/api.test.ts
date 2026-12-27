@@ -2254,7 +2254,7 @@ it.each([
 });
 
 it("asks once more for an Undo without an answer", async () => {
-  const undo = [{ from: null, to: speechWord("GitHub", "git tub") }];
+  const undo = ["one", "two"];
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: [], hinted: 0 }));
   expect((await api.undoSpeechWord(undo)).ok).toBe(true);

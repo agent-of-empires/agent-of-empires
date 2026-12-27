@@ -182,7 +182,7 @@ pub async fn get_speech_words(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn change_words(
-    change: impl FnOnce(&mut words::MyWords) -> Result<Option<words::Changed>, String> + Send + 'static,
+    change: impl FnOnce(&mut words::MyWords) -> Result<Option<words::Saved>, String> + Send + 'static,
 ) -> Response {
     match stored_words(|| words::change(change)).await {
         Ok(Ok(shown)) => Json(shown).into_response(),
@@ -198,22 +198,14 @@ pub async fn put_speech_word(Json(request): Json<SaveWord>) -> Response {
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 pub enum DeleteWord {
-    /// Oldest first.
-    Undo {
-        undo: Vec<words::Changed>,
-    },
-    Word {
-        word: String,
-    },
+    Undo { undo: Vec<uuid::Uuid> },
+    Word { word: String },
 }
 
 pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
     change_words(move |list| {
         match request {
-            DeleteWord::Undo { undo } => undo
-                .into_iter()
-                .rev()
-                .try_for_each(|changed| list.undo(changed))?,
+            DeleteWord::Undo { undo } => undo.into_iter().rev().try_for_each(|id| list.undo(id))?,
             DeleteWord::Word { word } => list.remove(&word),
         }
         Ok(None)
@@ -241,12 +233,10 @@ pub struct SentFixes {
 
 /// Keeps nothing unless the user's own Speech server is connected.
 pub async fn post_speech_suggestions(Json(sent): Json<SentFixes>) -> Response {
-    match configured().await {
-        Ok(connection) if connection.strategy().my_words() => {}
-        Ok(_) => return StatusCode::NO_CONTENT.into_response(),
-        Err(response) => return response,
+    if let Err(response) = configured().await {
+        return response;
     }
-    match stored_suggestions(move || suggestions::note(&sent.fixes)).await {
+    match stored_suggestions(move || speech::while_own(|| suggestions::note(&sent.fixes))).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(response) => response,
     }

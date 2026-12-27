@@ -11,15 +11,19 @@ import {
   type SpeechSuggestions,
   type SpeechWord,
   type SpeechWords,
-  type WordChange,
 } from "../lib/api";
 
 export type WaitingFix = SpeechSuggestions["waiting"][number];
 /** What the user chose for a row. It stays in its place with Undo, so the next tap does not hit a row that moved. */
 export type FixChoice =
   | "dismissed"
-  /** Its saves, oldest first. Without any there is no Undo: it changed nothing, or no answer came. */
-  | { word: string; changes: WordChange[] };
+  | {
+      word: string;
+      /** The word as this row found it, or null when a save made it. */
+      from: string | null;
+      /** Without any there is no Undo: it changed nothing, or no answer came. */
+      saves: { id: string; word: string }[];
+    };
 
 /** As the Daemon judges it: already replaced, or another word of the list. */
 const settled = ({ heard, wanted }: SpeechFix, words: SpeechWord[]) =>
@@ -67,17 +71,20 @@ export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
   };
   const choose = (fix: SpeechFix, choice: FixChoice | undefined) =>
     setChoices((old) => ({ ...old, [fixKey(fix)]: choice }));
-  const leave = (word: string, { words }: SpeechWords) =>
-    setLeft((old) => ({ ...old, [lower(word)]: look(words, word) }));
+  const leave = (changed: string[], { words }: SpeechWords) =>
+    setLeft((old) => ({ ...old, ...Object.fromEntries(changed.map((word) => [lower(word), look(words, word)])) }));
+  // Made again it is another word, which the saves from here are not part of.
+  const gone = Object.keys(left).filter((word) => left[word] && !look(words, word));
+  if (gone.length) leave(gone, { words, hinted: 0 });
   const added = (fix: SpeechFix, word: string, next: SpeechWords) => {
-    const { changed } = next;
-    if (changed) leave(word, next);
+    const { saved } = next;
+    if (saved) leave([word], next);
     setChoices((old) => {
       const known = old[fixKey(fix)];
-      const before = known && known !== "dismissed" ? known.changes : [];
-      // It can be saved again from a form opened meanwhile, and Undo then takes both back.
-      const changes = changed ? [...(changed.from ? before : []), changed] : before;
-      return { ...old, [fixKey(fix)]: { word, changes } };
+      const before = known && known !== "dismissed" ? known : { from: word, saves: [] };
+      // It can be saved again from a form opened meanwhile, also as another word, and Undo then takes all back.
+      const saves = saved ? [...before.saves, { id: saved.id, word }] : before.saves;
+      return { ...old, [fixKey(fix)]: { word, from: saved?.new ? null : before.from, saves } };
     });
   };
 
@@ -89,11 +96,14 @@ export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
     waiting: list && rows.filter((fix) => !choices[fixKey(fix)]).length,
     choice: (fix: SpeechFix) => choices[fixKey(fix)],
     /** A word edited in the list since then has no Undo in its rows. */
-    undoable: (choice: FixChoice | undefined) =>
-      choice === "dismissed" || (!!choice?.changes.length && left[lower(choice.word)] === look(words, choice.word)),
+    undoable: (choice: FixChoice | undefined) => {
+      if (choice === "dismissed") return true;
+      const now = choice?.saves.length && look(words, choice.word);
+      return !!now && left[lower(choice.word)] === now;
+    },
     added,
-    undone: (fix: SpeechFix, word: string, next: SpeechWords) => {
-      leave(word, next);
+    undone: (fix: SpeechFix, changed: string[], next: SpeechWords) => {
+      leave(changed, next);
       choose(fix, undefined);
     },
     turn: (on: boolean) => change({ on }),

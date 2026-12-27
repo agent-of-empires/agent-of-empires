@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::anyhow;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use uuid::Uuid;
 
 use super::{clean_hint, MAX_HINT_CHARS};
 use crate::session::LoadSource;
@@ -14,6 +15,8 @@ use crate::util::secure_store::{check_path_security, write_private};
 
 const MAX_WORDS: usize = 1000;
 const MAX_HEARD: usize = 20;
+/// How many saves of one word can still be undone.
+const MAX_SAVES: usize = 20;
 /// What My words may take of the room for hints; the rest is for what is on screen.
 const MAX_HINTED_CHARS: usize = 400;
 const MAX_HINTED: usize = 50;
@@ -30,6 +33,52 @@ struct Word {
     heard: Vec<String>,
     /// When it was last in a text or edited, in Unix seconds.
     used: u64,
+    /// What made it as it is, oldest first. Undo drops one, and the rest still count.
+    #[serde(default)]
+    saves: Vec<Save>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Save {
+    id: Uuid,
+    /// Its new name.
+    word: Option<String>,
+    added: Vec<String>,
+    removed: Vec<String>,
+    /// It made the word, or left it without texts, as a hint. Without such a save, the word goes with its last text.
+    keeps: bool,
+}
+
+impl Save {
+    /// All of a word in one save, which nobody can undo.
+    fn whole(word: String, heard: Vec<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            word: Some(word),
+            added: heard,
+            removed: Vec::new(),
+            keeps: true,
+        }
+    }
+}
+
+impl Word {
+    /// Works out its name and texts from its saves.
+    fn replay(&mut self) {
+        self.heard.clear();
+        for save in &self.saves {
+            if let Some(word) = &save.word {
+                self.word.clone_from(word);
+            }
+            self.heard.retain(|text| !has(&save.removed, text));
+            for text in &save.added {
+                if !has(&self.heard, text) {
+                    self.heard.push(text.clone());
+                }
+            }
+        }
+        self.heard.retain(|text| *text != self.word);
+    }
 }
 
 /// Newest first.
@@ -43,32 +92,23 @@ pub struct Shown {
     words: Vec<ShownWord>,
     /// How many of them go along as hints.
     hinted: usize,
-    /// What the save did to its word, if anything.
+    /// The save just made, if it changed anything.
     #[serde(skip_serializing_if = "Option::is_none")]
-    changed: Option<Changed>,
+    saved: Option<Saved>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct ShownWord {
     word: String,
     heard: Vec<String>,
 }
 
-impl From<&Word> for ShownWord {
-    fn from(Word { word, heard, .. }: &Word) -> Self {
-        Self {
-            word: word.clone(),
-            heard: heard.clone(),
-        }
-    }
-}
-
-/// A word right before and after one save, so that Undo takes back nothing of another Client.
-#[derive(Serialize, Deserialize)]
-pub struct Changed {
-    /// `None` for a new word.
-    from: Option<ShownWord>,
-    to: ShownWord,
+#[derive(Serialize)]
+pub struct Saved {
+    /// For [`MyWords::undo`].
+    id: Uuid,
+    /// The save made the word.
+    new: bool,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +130,10 @@ pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+fn too_many() -> String {
+    format!("A word can replace at most {MAX_HEARD} others")
 }
 
 /// Stops at the first difference, since a request can hold a long text.
@@ -132,17 +176,17 @@ fn parse<T: DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
 
 /// Saves what `change` did, unless it refused with a message for the user.
 pub fn change(
-    change: impl FnOnce(&mut MyWords) -> Result<Option<Changed>, String>,
+    change: impl FnOnce(&mut MyWords) -> Result<Option<Saved>, String>,
 ) -> anyhow::Result<Result<Shown, String>> {
     let _list = LIST.lock();
     let mut list = load()?;
-    let changed = match change(&mut list) {
-        Ok(changed) => changed,
+    let saved = match change(&mut list) {
+        Ok(saved) => saved,
         Err(refused) => return Ok(Err(refused)),
     };
     list.save()?;
     Ok(Ok(Shown {
-        changed,
+        saved,
         ..list.shown()
     }))
 }
@@ -189,8 +233,12 @@ impl MyWords {
     pub fn shown(self) -> Shown {
         Shown {
             hinted: self.hints().len(),
-            words: self.words.iter().map(ShownWord::from).collect(),
-            changed: None,
+            words: self
+                .words
+                .into_iter()
+                .map(|Word { word, heard, .. }| ShownWord { word, heard })
+                .collect(),
+            saved: None,
         }
     }
 
@@ -212,8 +260,7 @@ impl MyWords {
             .collect()
     }
 
-    pub fn set(&mut self, request: SaveWord) -> Result<Option<Changed>, String> {
-        let too_many = || format!("A word can replace at most {MAX_HEARD} others");
+    pub fn set(&mut self, request: SaveWord) -> Result<Option<Saved>, String> {
         if request.heard.len() > MAX_HEARD {
             return Err(too_many());
         }
@@ -240,6 +287,64 @@ impl MyWords {
                 heard.push(text);
             }
         }
+        self.check(old, &word, &heard)?;
+        let id = Uuid::new_v4();
+        let Some(index) = old else {
+            if self.words.len() >= MAX_WORDS {
+                return Err(format!("The list is full, at {MAX_WORDS} words"));
+            }
+            let made = Save {
+                id,
+                ..Save::whole(word.clone(), heard.clone())
+            };
+            self.words.insert(
+                0,
+                Word {
+                    word,
+                    heard,
+                    used: now(),
+                    saves: vec![made],
+                },
+            );
+            return Ok(Some(Saved { id, new: true }));
+        };
+        let known = &mut self.words[index];
+        let missing = |from: &[String], texts: &[String]| -> Vec<String> {
+            let gone = texts.iter().filter(|text| !has(from, text));
+            gone.cloned().collect()
+        };
+        let save = Save {
+            id,
+            word: (known.word != word).then(|| word.clone()),
+            added: missing(&known.heard, &heard),
+            removed: missing(&heard, &known.heard),
+            keeps: heard.is_empty(),
+        };
+        let changed = save.word.is_some() || !save.added.is_empty() || !save.removed.is_empty();
+        if changed {
+            if known.saves.is_empty() {
+                // From a file of before Undo.
+                let before = Save::whole(known.word.clone(), known.heard.clone());
+                known.saves.push(before);
+            }
+            known.saves.push(save);
+        }
+        if known.saves.len() > MAX_SAVES {
+            let mut first = known.clone();
+            first.saves.truncate(2);
+            first.replay();
+            known
+                .saves
+                .splice(..2, [Save::whole(first.word, first.heard)]);
+        }
+        known.word = word;
+        known.heard = heard;
+        known.used = now();
+        Ok(changed.then_some(Saved { id, new: false }))
+    }
+
+    /// Whether the list can have this word, in the place of the one at `old`.
+    fn check(&self, old: Option<usize>, word: &str, heard: &[String]) -> Result<(), String> {
         if heard.len() > MAX_HEARD {
             return Err(too_many());
         }
@@ -247,10 +352,10 @@ impl MyWords {
             if Some(index) == old {
                 continue;
             }
-            if same(&known.word, &word) {
+            if same(&known.word, word) {
                 return Err(format!("“{}” is already in the list", known.word));
             }
-            if has(&heard, &known.word) {
+            if has(heard, &known.word) {
                 let kept = &known.word;
                 return Err(format!(
                     "“{kept}” is in the list, so “{word}” cannot replace it"
@@ -258,33 +363,15 @@ impl MyWords {
             }
             if let Some(text) = heard
                 .iter()
-                .chain([&word])
+                .map(String::as_str)
+                .chain([word])
                 .find(|text| has(&known.heard, text))
             {
                 let word = &known.word;
                 return Err(format!("“{text}” is already replaced by “{word}”"));
             }
         }
-        let entry = Word {
-            word,
-            heard,
-            used: now(),
-        };
-        let from = old.map(|index| ShownWord::from(&self.words[index]));
-        let to = ShownWord::from(&entry);
-        match old {
-            Some(index) => self.words[index] = entry,
-            None if self.words.len() >= MAX_WORDS => {
-                return Err(format!("The list is full, at {MAX_WORDS} words"))
-            }
-            None => self.words.insert(0, entry),
-        }
-        let unchanged = from.as_ref().is_some_and(|from| {
-            from.word == to.word
-                && from.heard.len() == to.heard.len()
-                && from.heard.iter().all(|text| has(&to.heard, text))
-        });
-        Ok((!unchanged).then_some(Changed { from, to }))
+        Ok(())
     }
 
     pub(super) fn all(&self) -> impl Iterator<Item = &str> {
@@ -302,30 +389,21 @@ impl MyWords {
         self.words.retain(|known| !same(&known.word, word));
     }
 
-    /// Takes back what of a save is still there, so asking twice does no harm. The word goes along with its last
-    /// text, unless it had none before the save.
-    pub fn undo(&mut self, Changed { from, to }: Changed) -> Result<(), String> {
-        let known = |word: &Word| same(&word.word, &to.word);
-        let Some(now) = self.words.iter().position(known) else {
+    /// Takes one save back. It is gone then, so a repeat does nothing, and neither does a word made again know it.
+    pub fn undo(&mut self, id: Uuid) -> Result<(), String> {
+        let made = |word: &Word| word.saves.iter().any(|save| save.id == id);
+        let Some(index) = self.words.iter().position(made) else {
             return Ok(());
         };
-        let Word { word, heard, .. } = self.words[now].clone();
-        // Another Client can have kept the word as a hint since.
-        let takes_word = from.as_ref().is_none_or(|from| !from.heard.is_empty())
-            && (!heard.is_empty() || to.heard.is_empty());
-        let (name, texts) = from
-            .map(|from| (Some(from.word), from.heard))
-            .unwrap_or_default();
-        self.set(SaveWord {
-            // Its capitals too, unless they changed since.
-            word: name.filter(|_| word == to.word).unwrap_or(word.clone()),
-            heard: texts,
-            replaces: Some(word),
-            was: Some(to.heard),
-        })?;
-        if takes_word && self.words[now].heard.is_empty() {
-            self.words.remove(now);
+        let mut word = self.words[index].clone();
+        word.saves.retain(|save| save.id != id);
+        word.replay();
+        if word.heard.is_empty() && !word.saves.iter().any(|save| save.keeps) {
+            self.words.remove(index);
+            return Ok(());
         }
+        self.check(Some(index), &word.word, &word.heard)?;
+        self.words[index] = word;
         Ok(())
     }
 
@@ -483,76 +561,127 @@ mod tests {
     }
 
     #[test]
-    fn undo_takes_back_only_what_is_left_of_its_save() {
+    fn undo_takes_back_only_what_its_own_save_made() {
+        enum Step {
+            Save(&'static [&'static str]),
+            Undo(usize),
+            Delete,
+        }
+        use Step::*;
         type Texts = &'static [&'static str];
-        let cases: [(Option<Texts>, Texts, Texts, Option<Texts>); 9] = [
-            (None, &["ratty"], &["ratty"], None),
-            (None, &["ratty"], &["ratty", "theirs"], Some(&["theirs"])),
-            // Its replacement was taken out elsewhere, to keep it as a hint.
-            (None, &["ratty"], &[], Some(&[])),
-            (None, &[], &[], None),
-            (None, &[], &["theirs"], Some(&["theirs"])),
-            (Some(&[]), &["ratty"], &["ratty"], Some(&[])),
+        let cases: [(Option<Texts>, &[Step], Option<Texts>); 11] = [
+            (None, &[Save(&["a"]), Undo(0)], None),
+            // The older text goes elsewhere. The word was there before, or only as long as its saves.
             (
-                Some(&["a", "b"]),
-                &["b", "c"],
-                &["b", "c", "theirs"],
-                Some(&["a", "b", "theirs"]),
+                Some(&["a"]),
+                &[Save(&["a", "b"]), Save(&["b"]), Undo(0)],
+                Some(&[]),
             ),
             (
-                Some(&["a", "b"]),
-                &["a", "b", "c"],
-                &["b", "c"],
+                None,
+                &[Save(&["a"]), Save(&["a", "b"]), Undo(0), Undo(1)],
+                None,
+            ),
+            (
+                Some(&[]),
+                &[Save(&["a"]), Save(&["a", "b"]), Undo(0), Undo(1)],
+                Some(&[]),
+            ),
+            // Kept as a hint elsewhere.
+            (None, &[Save(&["a"]), Save(&[]), Undo(0)], Some(&[])),
+            (
+                None,
+                &[Save(&["a"]), Save(&["a", "b"]), Undo(0)],
                 Some(&["b"]),
             ),
-            // The save that added "a" was taken back first.
-            (Some(&["a"]), &["a", "b"], &["b"], None),
+            (
+                Some(&["a", "b"]),
+                &[Save(&["b", "c"]), Save(&["b", "c", "d"]), Undo(0)],
+                Some(&["a", "b", "d"]),
+            ),
+            // Asked again, also after the same text or word was added again.
+            (
+                Some(&["a"]),
+                &[
+                    Save(&["b"]),
+                    Save(&["b", "a"]),
+                    Undo(1),
+                    Undo(0),
+                    Undo(1),
+                    Undo(0),
+                ],
+                Some(&["a"]),
+            ),
+            (
+                Some(&["a"]),
+                &[Save(&["a", "b"]), Undo(0), Save(&["a", "b"]), Undo(0)],
+                Some(&["a", "b"]),
+            ),
+            (
+                None,
+                &[Save(&["a"]), Undo(0), Save(&["a"]), Undo(0)],
+                Some(&["a"]),
+            ),
+            (
+                None,
+                &[Save(&["a"]), Delete, Save(&["a"]), Undo(0)],
+                Some(&["a"]),
+            ),
         ];
-        for (from, to, now, left) in cases {
-            let mut list = list(&[("Ratatui", now)]);
-            for again in [false, true] {
-                let from = from.map(|heard| json!({ "word": "ratatui", "heard": heard }));
-                let changed = json!({ "from": from, "to": { "word": "Ratatui", "heard": to } });
-                list.undo(serde_json::from_value(changed).unwrap()).unwrap();
-                let words: Vec<_> = list.words.iter().map(ShownWord::from).collect();
-                let kept = serde_json::to_value(words).unwrap();
-                let word = if from.is_some() { "ratatui" } else { "Ratatui" };
-                let left = left.map(|heard| json!([{ "word": word, "heard": heard }]));
-                assert_eq!(
-                    kept,
-                    left.unwrap_or(json!([])),
-                    "{from:?} {to:?} {now:?} {again}"
-                );
+        for (index, (before, steps, left)) in cases.into_iter().enumerate() {
+            // As a file of before Undo has it.
+            let words = before.map(|heard| json!({ "word": "Ratatui", "heard": heard, "used": 1 }));
+            let file = json!({ "words": words.as_slice() });
+            let mut list: MyWords = serde_json::from_value(file).unwrap();
+            let mut ids = Vec::new();
+            for step in steps {
+                match step {
+                    Save(heard) => {
+                        let replaces = list.words.first().map(|known| known.word.clone());
+                        let request =
+                            json!({ "word": "Ratatui", "heard": heard, "replaces": replaces });
+                        let saved = list.set(serde_json::from_value(request).unwrap());
+                        ids.push(saved.unwrap().unwrap().id);
+                    }
+                    Undo(save) => list.undo(ids[*save]).unwrap(),
+                    Delete => list.remove("Ratatui"),
+                }
             }
+            let now = list.words.first().map(|word| word.heard.clone());
+            assert_eq!(json!(now), json!(left), "case {index}");
         }
     }
 
     #[test]
-    fn a_save_tells_only_what_it_changed_itself() {
+    fn a_word_keeps_its_texts_when_its_oldest_saves_are_no_longer_kept() {
+        let mut list = list(&[("Ratatui", &["0"])]);
+        let mut last = None;
+        for text in 1..MAX_SAVES + 5 {
+            let request = json!({ "word": "Ratatui", "heard": [text.to_string(), "kept"], "replaces": "Ratatui" });
+            last = list.set(serde_json::from_value(request).unwrap()).unwrap();
+        }
+        assert_eq!(list.words[0].saves.len(), MAX_SAVES);
+        list.undo(last.unwrap().id).unwrap();
+        assert_eq!(
+            list.words[0].heard,
+            ["kept".to_string(), (MAX_SAVES + 3).to_string()]
+        );
+    }
+
+    #[test]
+    fn a_save_names_itself_only_when_it_changed_something() {
         let mut list = list(&[("Ratatui", &["rat a two ease"])]);
         // All three read the word before any of them saved.
-        for (added, changed) in [
-            (
-                "ratty",
-                json!({ "from": { "word": "Ratatui", "heard": ["rat a two ease"] },
-                    "to": { "word": "Ratatui", "heard": ["rat a two ease", "ratty"] } }),
-            ),
-            ("Ratty", json!(null)),
-            (
-                "rata tooy",
-                json!({ "from": { "word": "Ratatui", "heard": ["rat a two ease", "Ratty"] },
-                    "to": { "word": "Ratatui", "heard": ["rat a two ease", "rata tooy", "Ratty"] } }),
-            ),
-        ] {
+        for (added, changed) in [("ratty", true), ("Ratty", false), ("rata tooy", true)] {
             let request = json!({ "word": "Ratatui", "heard": ["rat a two ease", added],
                 "replaces": "Ratatui", "was": ["rat a two ease"] });
-            let told = list.set(serde_json::from_value(request).unwrap()).unwrap();
-            assert_eq!(serde_json::to_value(told).unwrap(), changed, "{added}");
+            let saved = list.set(serde_json::from_value(request).unwrap()).unwrap();
+            assert_eq!(
+                saved.map(|saved| saved.new),
+                changed.then_some(false),
+                "{added}"
+            );
         }
-        let request = json!({ "word": "serde", "heard": ["sir day"] });
-        let told = list.set(serde_json::from_value(request.clone()).unwrap());
-        let changed = json!({ "from": null, "to": request });
-        assert_eq!(serde_json::to_value(told.unwrap()).unwrap(), changed);
     }
 
     #[test]

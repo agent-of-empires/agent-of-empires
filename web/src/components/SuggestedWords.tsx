@@ -47,7 +47,7 @@ function Row({
   words: SpeechWord[];
   onChange: (list: SpeechWords) => void;
   onAdded: (word: string, list: SpeechWords) => void;
-  onUndone: (word: string, list: SpeechWords) => void;
+  onUndone: (changed: string[], list: SpeechWords) => void;
   /** Dismisses it or brings it back, and returns why that failed. */
   dismiss: (away: boolean) => Promise<string | null>;
 }) {
@@ -62,9 +62,9 @@ function Row({
   const word = done?.word ?? fix.wanted;
   const before = words.find((known) => sameText(known.word, word));
   /** The word as it was before this row changed it. */
-  const known = done?.changes.length ? done.changes[0]!.from : before;
+  const known = done?.saves.length ? done.from : before?.word;
   /** Another name typed in the form means another word, not a new name for this one. */
-  const other = !!known && draft?.word !== undefined && !sameText(cleanSpeechWord(draft.word), known.word);
+  const other = !!known && draft?.word !== undefined && !sameText(cleanSpeechWord(draft.word), known);
   const entry =
     before && !other
       ? {
@@ -99,10 +99,13 @@ function Row({
   const undo = () =>
     act(async () => {
       if (!done) return dismiss(false);
-      const result = await undoSpeechWord(done.changes);
+      const result = await undoSpeechWord(done.saves.map(({ id }) => id));
       if (!result.ok) return explainSpeech(result);
       onChange(result);
-      onUndone(done.word, result);
+      onUndone(
+        done.saves.map((save) => save.word),
+        result,
+      );
       return null;
     });
 
@@ -253,7 +256,7 @@ export function SuggestedWords({
               words={words}
               onChange={onChange}
               onAdded={(word, next) => added(fix, word, next)}
-              onUndone={(word, next) => undone(fix, word, next)}
+              onUndone={(changed, next) => undone(fix, changed, next)}
               dismiss={(away) => dismiss(fix, away)}
             />
           </li>

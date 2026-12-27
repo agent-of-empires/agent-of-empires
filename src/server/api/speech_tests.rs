@@ -485,15 +485,12 @@ async fn an_edit_or_undo_keeps_what_another_client_saved_meanwhile() {
     // Begun before "ratty" went away and "rata tooy" came.
     let edit = json!({ "word": "ratatui", "heard": ["ratty", "rat a two E", "Rat a tooey"],
         "replaces": "Ratatui", "was": ["rat a tooey", "ratty"] });
-    let undo = json!({ "undo": [
-        { "from": null, "to": { "word": "Ratatui", "heard": ["Rat a tooey"] } },
-        { "from": { "word": "ratatui", "heard": ["rat a tooey"] },
-            "to": { "word": "ratatui", "heard": ["rat a tooey", "rat a two e"] } },
-    ] });
+    let undo = json!({ "undo": [] });
     let rest = json!({ "word": "ratatui" });
     let meanwhile =
         json!({ "word": "Ratatui", "heard": ["rat a tooey", "rata tooy"], "replaces": "Ratatui" });
-    for (method, change, left) in [
+    let mut ids = Vec::new();
+    for (method, mut change, left) in [
         (Method::PUT, add, json!(["rat a tooey", "ratty"])),
         (Method::PUT, meanwhile, json!(["rat a tooey", "rata tooy"])),
         (
@@ -504,12 +501,17 @@ async fn an_edit_or_undo_keeps_what_another_client_saved_meanwhile() {
         (Method::DELETE, undo, json!(["rata tooy"])),
         (Method::DELETE, rest, json!(null)),
     ] {
+        if change["undo"].is_array() {
+            // The first and the last.
+            change["undo"] = json!([ids[0], ids[2]]);
+        }
         let (status, body) = fixture
             .call(method, "/api/speech/words", "", change.to_string())
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let list: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(list["words"][0]["heard"], left, "{change}");
+        ids.push(list["saved"]["id"].clone());
     }
 }
 

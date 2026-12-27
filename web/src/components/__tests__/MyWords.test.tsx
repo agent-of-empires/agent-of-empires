@@ -21,13 +21,14 @@ afterEach(() => {
 afterAll(() => server.close());
 
 type Saved = { word: string; heard: string[] };
-/** Saves as the Daemon does: it keeps what others changed since the edit began, and tells what this save changed. */
+const idOf = ({ word, heard }: Saved) => [word, ...heard].join(", ");
+/** Saves as the Daemon does: it keeps what others changed since the edit began, and names this save. */
 const save = (words: Saved[], change: Saved & { replaces?: string; was?: string[] }) => {
   const from = words.find((known) => known.word === change.replaces) ?? null;
   const others = (from?.heard ?? []).filter((text) => !change.was?.includes(text));
   const to = { word: change.word, heard: [...new Set([...change.heard, ...others])] };
   const now = [to, ...words.filter((known) => known !== from)];
-  return { words: now, hinted: now.length, changed: { from, to } };
+  return { words: now, hinted: now.length, saved: { id: idOf(to), new: !from } };
 };
 
 const rows = () => screen.queryAllByRole("button", { name: /^Edit / }).map((row) => row.getAttribute("aria-label"));
@@ -340,7 +341,7 @@ it("adds a suggested word to the one in the list, dismisses another, and takes b
     { word: "Ratatui", heard: ["rat a two ease", "rat a tooey"], replaces: "Ratatui" },
     { dismiss: fix },
     { bring_back: fix },
-    { undo: [{ from: known, to: { word: "Ratatui", heard: ["rat a two ease", "rat a tooey"] } }] },
+    { undo: ["Ratatui, rat a two ease, rat a tooey"] },
   ]);
   expect(changed).toHaveBeenCalledTimes(4);
 
@@ -391,8 +392,8 @@ it("says what each edit of a word began with, so that the Daemon keeps the texts
   expect(sent).toEqual([
     { ...edit, heard: ["odd os", "o dose"], was: ["odd os"] },
     { ...edit, heard: ["odd os", "oh dos"], was: ["odd os"] },
-    { undo: [{ from: text("odd os", "o dose"), to: text("odd os", "oh dos", "o dose") }] },
-    { undo: [{ from: text("odd os"), to: text("odd os", "o dose") }] },
+    { undo: [idOf(text("odd os", "oh dos", "o dose"))] },
+    { undo: [idOf(text("odd os", "o dose"))] },
   ]);
 });
 
@@ -432,7 +433,7 @@ it("keeps two corrections apart that only differ in a case the Daemon tells apar
   expect(screen.getByRole("button", { name: "Add λογος" })).toBeTruthy();
 });
 
-it("undoes a word saved as it was heard by the texts the Daemon kept", async () => {
+it("undoes a word saved as it was heard", async () => {
   const word = { word: "cron job", heard: [] };
   const undone = vi.fn();
   let words = [] as (typeof word)[];
@@ -458,7 +459,71 @@ it("undoes a word saved as it was heard by the texts the Daemon kept", async () 
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
   fireEvent.click(await screen.findByRole("button", { name: "Undo cron job" }));
   await screen.findByRole("button", { name: "Add cronjob" });
-  expect(undone).toHaveBeenCalledExactlyOnceWith({ undo: [{ from: null, to: word }] });
+  expect(undone).toHaveBeenCalledExactlyOnceWith({ undo: ["cron job"] });
+});
+
+it("takes back every save of a row, and has no Undo for a word that was made again since", async () => {
+  const known = { word: "Ratatui", heard: [] as string[] };
+  const first = Promise.withResolvers<void>();
+  const sent: object[] = [];
+  let words = [known];
+  server.use(
+    http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: 1 })),
+    http.put("*/api/speech/words", async ({ request }) => {
+      const change = (await request.json()) as Saved;
+      sent.push(change);
+      await first.promise;
+      const answer = save(words, change);
+      words = answer.words;
+      return HttpResponse.json(answer);
+    }),
+    http.delete("*/api/speech/words", async ({ request }) => {
+      const change = (await request.json()) as object;
+      sent.push(change);
+      words = "undo" in change ? [known] : [];
+      return HttpResponse.json({ words, hinted: 1 });
+    }),
+    http.get("*/api/speech/suggestions", () =>
+      HttpResponse.json({ on: true, waiting: [{ heard: "tat", wanted: "Ratatui", times: 2 }], dismissed: [] }),
+    ),
+  );
+  const restore = Promise.withResolvers<() => void>();
+  toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction: (_, __, act) => (restore.resolve(act), () => {}) };
+  render(<MyWords showSuggested={{}} />);
+  await screen.findByRole("button", { name: "Add Ratatui" });
+  const openAs = (word: string) => {
+    press(/^Change Ratatui/);
+    fireEvent.change(screen.getByLabelText("Word"), { target: { value: word } });
+  };
+  // Each form is closed and opened again before its answer.
+  for (const word of ["Ratatui", "Tatami"]) {
+    openAs(word);
+    press("Add");
+    fireEvent.keyDown(screen.getByLabelText("Word"), { key: "Escape" });
+  }
+  openAs("Tatamy");
+  first.resolve();
+  await screen.findByRole("button", { name: "All 2" });
+  press("Add");
+  fireEvent.click(await screen.findByRole("button", { name: "Undo Tatamy" }));
+  await screen.findByRole("button", { name: "Add Ratatui" });
+  // The row made Tatami itself, so another name for it is a new name.
+  expect(sent.slice(-2)).toEqual([
+    { word: "Tatamy", heard: ["tat"], replaces: "Tatami", was: ["tat"] },
+    { undo: ["Ratatui, tat", "Tatami, tat", "Tatamy, tat"] },
+  ]);
+
+  press("Add Ratatui");
+  await screen.findByRole("button", { name: "Undo Ratatui" });
+  press(/^All/);
+  press(/^Edit Ratatui/);
+  press("Delete");
+  const undoDelete = await restore.promise;
+  await waitFor(() => expect(rows()).toEqual([]));
+  undoDelete();
+  await waitFor(() => expect(rows()).toHaveLength(1));
+  press(/^Suggested/);
+  expect(screen.queryByRole("button", { name: "Undo Ratatui" })).toBeNull();
 });
 
 it.each(["Add GitHub", "Change GitHub"])("%s gives a word in the list the capitals the user wrote", async (first) => {
@@ -488,7 +553,7 @@ it.each(["Add GitHub", "Change GitHub"])("%s gives a word in the list the capita
   await screen.findByRole("button", { name: "Add GitHub" });
   expect(sent).toEqual([
     { word: "GitHub", heard: ["github"], replaces: "github", was: [] },
-    { undo: [{ from: { word: "github", heard: [] }, to: { word: "GitHub", heard: ["github"] } }] },
+    { undo: ["GitHub, github"] },
   ]);
 });
 

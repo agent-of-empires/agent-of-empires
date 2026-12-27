@@ -5124,13 +5124,13 @@ export interface SpeechWords {
   /** How many of them go to the Speech server as hints: the ones used last. */
   hinted: number;
   /** Only in the answer to a save that changed something. */
-  changed?: WordChange;
+  saved?: SavedWord;
 }
 
-/** A word right before and after one save, as the Daemon saw it. `from` is null for a new word. */
-export interface WordChange {
-  from: SpeechWord | null;
-  to: SpeechWord;
+/** One save, to name it for Undo. `new` when it made the word. */
+export interface SavedWord {
+  id: string;
+  new: boolean;
 }
 
 async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
@@ -5227,11 +5227,11 @@ export async function addSpeechFix({ heard, wanted }: SpeechFix) {
   return { result, sent };
 }
 
-/** Takes back saves of one word, oldest first. */
-export async function undoSpeechWord(undo: WordChange[]) {
+/** Takes back saves by their ids. */
+export async function undoSpeechWord(undo: string[]) {
   const ask = (deadline?: number) => askWordsInTurn(jsonInit("DELETE", { undo }), deadline);
   const answer = await ask();
-  // Without an answer it may be done already, and then the Daemon finds nothing left to take back.
+  // Without an answer it may be done already, and then the Daemon no longer knows the saves.
   return answer.ok || answer.code !== null ? answer : ask(5_000);
 }
 

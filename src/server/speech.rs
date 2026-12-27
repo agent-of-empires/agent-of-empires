@@ -214,6 +214,15 @@ pub fn forget() -> anyhow::Result<()> {
     }
 }
 
+/// Runs `work` only while the user's own server is connected. A switch waits for it.
+pub fn while_own(work: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let _changes = CHANGES.lock();
+    if load()?.is_some_and(|connection| connection.strategy().my_words()) {
+        work()?;
+    }
+    Ok(())
+}
+
 /// Tries the connection before anyone relies on it. Returns it with the seconds the test took.
 pub async fn connect(
     request: ConnectRequest,
