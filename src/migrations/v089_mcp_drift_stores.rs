@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use tracing::{info, warn};
 
-use crate::session::mcp::mcp_model::native_config_path;
+use crate::session::mcp::mcp_model::{native_config_path, store_key};
 use crate::session::mcp::project_mcp::ProjectMcpServer;
 use crate::session::LockedDataFile;
 
@@ -80,7 +80,7 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
         stores
             .entry(agent)
             .or_default()
-            .entry(file.to_string_lossy().into_owned())
+            .entry(store_key(&file))
             .or_insert(snapshot);
     }
     state.insert("store_snapshots".into(), json!(stores));

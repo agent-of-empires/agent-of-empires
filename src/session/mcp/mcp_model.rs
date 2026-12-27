@@ -659,8 +659,20 @@ pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Res
         ),
         NativeMcpConfig::CodexToml(_) => read_codex_toml(&path),
     }?;
-    read.store = path.to_string_lossy().into_owned();
+    read.store = store_key(&path);
     Ok(read)
+}
+
+/// The drift-store identity of a native config file, lossless for any path.
+pub fn store_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(path) => path.to_owned(),
+        // Canonical paths are absolute, so no UTF-8 path can equal this form.
+        None => format!(
+            "bytes:{}",
+            super::mcp_auth::hex(path.as_os_str().as_encoded_bytes())
+        ),
+    }
 }
 
 /// The native config file an agent reads, if AoE knows one.
@@ -1268,6 +1280,23 @@ mod tests {
         std::fs::remove_file(&target).unwrap();
         assert_eq!(key(), before);
         assert_eq!(before.file_name(), target.file_name());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_targets_have_distinct_store_keys() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // APFS rejects non-UTF-8 file names, but not such a symlink target.
+        let [a, b] = [("a", &b"t\xff"[..]), ("b", &b"t\xfe"[..])].map(|(dir, target)| {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            let target = tmp.path().join(std::ffi::OsStr::from_bytes(target));
+            std::os::unix::fs::symlink(target, dir.join(".claude.json")).unwrap();
+            native_config_path("claude", tmp.path(), Some(&dir)).unwrap()
+        });
+        assert_eq!(a.to_string_lossy(), b.to_string_lossy());
+        assert_ne!(store_key(&a), store_key(&b));
     }
 
     #[test]
