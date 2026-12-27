@@ -52,7 +52,6 @@ impl HomeView {
             }
         }
         changed |= self.poll_companion_extension();
-        changed |= self.poll_unused_setting();
         changed |= self.tick_sandbox_login();
         if let Some(dialog) = &mut self.mcp_login_dialog {
             changed |= dialog.tick();

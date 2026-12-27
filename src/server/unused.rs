@@ -59,8 +59,8 @@ impl Unused {
     }
 }
 
-/// A Session is in use while the returned guard lives, and the next look restarts its count:
-/// reading does not move `last_accessed_at`.
+/// A Session is in use while the returned guard lives, and its count restarts: reading does not
+/// move `last_accessed_at`.
 pub(crate) fn open_view(state: &Arc<AppState>, id: &str) -> Arc<()> {
     let view = {
         let mut views = lock(&state.unused.views);
@@ -68,11 +68,11 @@ pub(crate) fn open_view(state: &Arc<AppState>, id: &str) -> Arc<()> {
         views.insert(id.to_owned(), Arc::downgrade(&view));
         view
     };
-    // A marked one could be archived next, so its restart doesn't wait for the minute.
-    if lock(&state.unused.found).contains_key(id) {
-        let looker = state.clone();
+    // Not left to the next look: the computer may be shut down before.
+    if !state.read_only {
+        let (writer, opened) = (state.clone(), HashSet::from([id.to_owned()]));
         state.runtime.work.spawn("server.unused_open", async move {
-            look(&looker).await;
+            restart_counts(&writer, &opened).await;
         });
     }
     view
@@ -113,15 +113,14 @@ pub(crate) async fn look(state: &Arc<AppState>) -> Option<UnusedSessions> {
     let _one = state.unused.looking.lock().await;
     let looked = async {
         let setting = tokio::task::spawn_blocking(setting).await??;
-        let (mut found, in_use) = find(state).await?;
-        restart_counts(state, &in_use).await;
         if setting == UnusedSessions::Off {
-            found.clear();
+            // First, because tmux may not answer.
+            mark(state, HashMap::new()).await?;
         }
-        let before = std::mem::replace(&mut *lock(&state.unused.found), found.clone());
-        if before != found {
-            state.runtime.bump_projection();
-            state.runtime.publish(state).await?;
+        let (found, in_use) = find(state).await?;
+        restart_counts(state, &in_use).await;
+        if setting != UnusedSessions::Off {
+            mark(state, found).await?;
         }
         anyhow::Ok(setting)
     };
@@ -129,6 +128,15 @@ pub(crate) async fn look(state: &Arc<AppState>) -> Option<UnusedSessions> {
         tracing::warn!(target: "session.unused", "looking for unused sessions failed: {error:#}");
     });
     looked.ok()
+}
+
+async fn mark(state: &Arc<AppState>, found: HashMap<String, Timestamp>) -> anyhow::Result<()> {
+    let before = std::mem::replace(&mut *lock(&state.unused.found), found.clone());
+    if before != found {
+        state.runtime.bump_projection();
+        state.runtime.publish(state).await?;
+    }
+    Ok(())
 }
 
 /// The unused Sessions with the start of their count, and those in use whose count has to restart.
@@ -147,17 +155,10 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
             .map(|row| row.id.as_str())
             .collect()
     };
-    // One that manages others stays as long as they do: archived, it takes no messages.
-    let managers: HashSet<&str> = rows
-        .iter()
-        .filter_map(|row| row.parent_session_id.as_deref())
-        .collect();
     let pinned = pinned_workspaces(&rows);
     let busy = tokio::task::spawn_blocking(crate::tmux::busy_session_names).await??;
 
-    // A count this young has just restarted, or needs no restart.
-    let counted = |row: &&Instance| now - row.unused_count_start() >= RESTART_AFTER;
-    let counted: Vec<&Instance> = rows.iter().filter(counted).collect();
+    let counted: Vec<&Instance> = rows.iter().filter(|row| old_count(row)).collect();
     lock(&state.unused.views).retain(|id, view| {
         view.strong_count() > 0 || counted.iter().any(|row| row.id == *id)
     });
@@ -166,9 +167,9 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
         let start = row.unused_count_start();
         if row.unused_since(&pinned).is_none()
             || hidden.contains(row.id.as_str())
-            || managers.contains(row.id.as_str())
+            || manages(&rows, &row.id)
             || state.unused.was_opened(&row.id)
-            || crate::tmux::any_owned_live_pane(busy.iter().map(String::as_str), &row.id, |_| false)
+            || has_terminal(&busy, &row.id)
             || row.is_structured() && has_work(state, &row.id).await
         {
             in_use.insert(row.id.clone());
@@ -179,12 +180,30 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
     Ok((found, in_use))
 }
 
+/// Whether it manages one that is still in the list. That one could no longer write to it.
+fn manages(rows: &[Instance], id: &str) -> bool {
+    rows.iter().any(|row| {
+        row.parent_session_id.as_deref() == Some(id)
+            && row.effective_bucket() == SessionBucket::Active
+    })
+}
+
+/// Whether one of the busy tmux sessions belongs to this Session.
+fn has_terminal(busy: &HashSet<String>, id: &str) -> bool {
+    crate::tmux::any_owned_live_pane(busy.iter().map(String::as_str), id, |_| false)
+}
+
+/// A younger count has just restarted, or needs no restart.
+fn old_count(row: &Instance) -> bool {
+    Timestamp::now() - row.unused_count_start() >= RESTART_AFTER
+}
+
 /// Without this, a Session kept for a week would be archived the minute it is no longer kept.
 async fn restart_counts(state: &Arc<AppState>, in_use: &HashSet<String>) {
     let _namespace = state.profile_namespace.read().await;
     let mut by_profile: HashMap<String, HashSet<String>> = HashMap::new();
     for row in state.instances.read().await.iter() {
-        if in_use.contains(&row.id) {
+        if in_use.contains(&row.id) && old_count(row) {
             let ids = by_profile.entry(row.source_profile.clone()).or_default();
             ids.insert(row.id.clone());
         }
@@ -223,20 +242,26 @@ async fn has_work(state: &AppState, id: &str) -> bool {
 /// Decides in the save that archives a Session, on the rows and Groups that save has read. The
 /// rest is as the last look saw it, and every archive starts with one.
 pub(crate) fn still_unused(
-    state: &AppState,
+    state: &Arc<AppState>,
     id: &str,
     by: ArchivedBy,
     rows: &[Instance],
     groups: &[Group],
 ) -> anyhow::Result<bool> {
+    // Not left to that look: a terminal attaches without telling the Daemon, and this save may
+    // have waited for its locks. First, because the rest takes no time.
+    if has_terminal(&crate::tmux::busy_session_names()?, id) {
+        drop(open_view(state, id));
+        return Ok(false);
+    }
     if by == ArchivedBy::Setting && setting()? != UnusedSessions::MarkAndArchive {
         return Ok(false);
     }
-    let pinned = pinned_workspaces(rows);
     let known = {
         let rows = state.instances.blocking_read();
-        let row = rows.iter().find(|row| row.id == id);
-        row.and_then(|row| state.unused.since(row, &pinned))
+        let row = rows.iter().find(|row| row.id == id && !manages(&rows, id));
+        // With the pins of other profiles, which this save has not read.
+        row.and_then(|row| state.unused.since(row, &pinned_workspaces(rows.iter())))
     };
     let stored = rows.iter().find(|row| row.id == id);
     let Some((known, stored)) = known.zip(stored) else {
@@ -245,7 +270,8 @@ pub(crate) fn still_unused(
     // Another process may have changed the file. What runs isn't in it.
     let mut stored = stored.clone();
     stored.status = Status::Stopped;
-    let unused = stored.unused_since(&pinned).is_some_and(|s| s <= known);
+    let start = stored.unused_since(&pinned_workspaces(rows));
+    let unused = start.is_some_and(|start| start <= known);
     Ok(unused && hiding_group(&stored.group_path, groups).is_none())
 }
 
@@ -311,40 +337,46 @@ mod tests {
     async fn decides_in_the_save_that_archives() -> anyhow::Result<()> {
         use super::super::api::sessions::archive_unused;
         use crate::session::{acquire_storage_flock, get_profile_dir, STORAGE_LOCK_FILENAME};
+        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
         let _home = crate::session::test_support::isolate_app_dir();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-        let rows = ["unused", "pinned", "opened"].map(|title| row(title, 10));
-        let [unused, pinned, opened] = rows.each_ref().map(|row| row.id.clone());
+        let rows = ["terminal", "opened", "pinned", "unused"].map(|title| row(title, 10));
+        let ids = rows.each_ref().map(|row| row.id.clone());
         let state = build_native_test_app_state(rows.to_vec()).await;
         look(&state).await;
-        let archive = |id: &str, by| {
-            let (state, ids) = (state.clone(), vec![id.to_owned()]);
+        let archive = |ids: &[String], by| {
+            let (state, ids) = (state.clone(), ids.to_vec());
             async move {
                 let outcome = archive_unused(&state, ids, by).await;
-                (outcome.archived, outcome.failed)
+                assert!(outcome.failed.is_empty());
+                outcome.archived
             }
         };
-        let nothing = (vec![], vec![]);
-        let by_setting = archive(&unused, ArchivedBy::Setting).await;
-        assert_eq!(by_setting, nothing, "the default setting only marks");
+        let by_setting = archive(&ids, ArchivedBy::Setting).await;
+        assert!(by_setting.is_empty(), "the default only marks");
 
         // Another process pins one in the file, which the Daemon hasn't read yet.
         crate::session::Storage::open_unwatched("test")?.update(|rows, _| {
-            rows[1].pinned_at = Some(Timestamp::now());
+            rows[2].pinned_at = Some(Timestamp::now());
             Ok(())
         })?;
-        assert_eq!(archive(&pinned, ArchivedBy::User).await, nothing);
+        assert!(archive(&ids[2..3], ArchivedBy::User).await.is_empty());
 
         let held = acquire_storage_flock(&get_profile_dir("test")?, STORAGE_LOCK_FILENAME)?;
-        let waiting = tokio::spawn(archive(&opened, ArchivedBy::User));
-        // Its save holds this lock by now and waits for the one held here.
+        let waiting = tokio::spawn(archive(&ids, ArchivedBy::User));
+        // Its first save holds this lock by now and waits for the one held here.
         until(|| state.publication.try_read().is_err()).await?;
-        drop(open_view(&state, &opened));
+        let name = format!("{}side_{}", crate::tmux::TERMINAL_PREFIX, &ids[0][..8]);
+        let shell = TmuxTestSession::from_name(name);
+        let open = ["new-session", "-d", "-s", shell.name()];
+        assert!(crate::tmux::tmux_command().args(open).status()?.success());
+        drop(open_view(&state, &ids[1]));
         drop(held);
-        assert_eq!(waiting.await?, nothing);
-
-        let archived = archive(&unused, ArchivedBy::User).await;
-        assert_eq!(archived, (vec![unused], vec![]));
+        assert_eq!(waiting.await?, ids[3..]);
         Ok(())
     }
 
@@ -365,16 +397,21 @@ mod tests {
         let url = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async move { axum::serve(listener, app).await });
         let open = || lock(&state.unused.views).get(&id).map(Weak::strong_count);
+        let restarted = || {
+            let rows = state.instances.try_read();
+            rows.is_ok_and(|rows| rows[0].unused_reset_at.is_some())
+        };
 
         // The Daemon has read the query once a connect returns with its hello.
         let endpoint = DaemonEndpoint::new(url, None, Source::Env);
         let preview = ws_connect_with(&endpoint, &id, 0, false).await?;
         assert_eq!(open(), None);
+        assert!(!restarted());
         // Opened and left at once is still a use, also when the preview goes with it.
         preview.set_opened(true);
         preview.set_opened(false);
         drop(preview);
-        until(|| open() == Some(0)).await?;
+        until(|| open() == Some(0) && restarted()).await?;
         let preview = ws_connect_with(&endpoint, &id, 0, false).await?;
         preview.set_opened(true);
         until(|| open() == Some(1)).await?;

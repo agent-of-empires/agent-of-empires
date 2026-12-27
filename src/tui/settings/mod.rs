@@ -6,7 +6,6 @@ mod render;
 
 use tui_input::Input;
 
-use crate::session::config::UnusedSessions;
 use crate::session::{
     list_profiles_for_display, load_profile_config, load_repo_config, merge_configs,
     profile_to_repo_config, repo_config_to_profile, save_repo_config, sort_profiles_for_display,
@@ -24,6 +23,44 @@ const SUCCESS_MESSAGE_TTL: std::time::Duration = std::time::Duration::from_secs(
 /// needs `PartialEq`. A failure degrades to `Null` so two failures compare equal.
 fn config_to_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+}
+
+/// Why a change of Unused Sessions isn't saved, in words for the user.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::tui) enum UnusedNotSaved {
+    #[error("This Daemon doesn't let Unused Sessions be changed.")]
+    Refused,
+    #[error("AoE didn't confirm the change to Unused Sessions. Try again.")]
+    Unconfirmed,
+}
+
+/// Saves this setting through the Daemon, which reads it. Waits for the answer, so that none is
+/// still on its way when the user goes on or quits.
+pub(in crate::tui) fn save_unused_sessions(
+    setting: crate::session::config::UnusedSessions,
+) -> Result<(), UnusedNotSaved> {
+    use crate::daemon::{ApiErrorCode, DaemonClientError};
+    let save = async {
+        let daemon = crate::acp::client::locate_daemon().await?;
+        let patch = serde_json::json!({ "session": { "unused_sessions": setting } });
+        daemon.daemon_client()?.patch_settings(&patch).await?;
+        anyhow::Ok(())
+    };
+    let save = tokio::time::timeout(std::time::Duration::from_secs(5), save);
+    let runtime = tokio::runtime::Handle::current();
+    let saved = tokio::task::block_in_place(|| runtime.block_on(save));
+    let Err(error) = saved.unwrap_or_else(|late| Err(late.into())) else {
+        return Ok(());
+    };
+    tracing::warn!(target: "tui.settings", "unused sessions setting: {error:#}");
+    let code = match error.downcast_ref() {
+        Some(DaemonClientError::Status { code, .. }) => *code,
+        _ => None,
+    };
+    Err(match code {
+        Some(ApiErrorCode::ReadOnly | ApiErrorCode::CityhallMode) => UnusedNotSaved::Refused,
+        _ => UnusedNotSaved::Unconfirmed,
+    })
 }
 
 /// Bonus for matching a hit's title rather than only its description, sized to
@@ -194,10 +231,6 @@ pub struct SettingsView {
     pub(super) baseline_profile: serde_json::Value,
     pub(super) baseline_repo: serde_json::Value,
 
-    /// A saved change to Unused Sessions, for Home to send to the Daemon. Until the Daemon has
-    /// confirmed it, it counts as an unsaved edit.
-    pub(super) unused_sessions_edit: Option<UnusedSessions>,
-
     pub(super) show_help: bool,
 
     pub(super) error_message: Option<String>,
@@ -313,7 +346,6 @@ impl SettingsView {
             baseline_global,
             baseline_profile,
             baseline_repo,
-            unused_sessions_edit: None,
             show_help: false,
             error_message: None,
             success_message: None,
@@ -906,26 +938,11 @@ impl SettingsView {
         self.recompute_dirty();
         self.success_message = None;
         self.success_message_expires_at = None;
-        self.error_message = Some(message);
-    }
-
-    /// The Daemon has saved this. A view without an edit of its own adopts it.
-    pub(in crate::tui) fn unused_sessions_saved(&mut self, setting: UnusedSessions) {
-        let shown = serde_json::json!(self.global_config.session.unused_sessions);
-        if self.baseline_global.pointer("/session/unused_sessions") == Some(&shown) {
-            self.global_config.session.unused_sessions = setting;
-            self.rebuild_fields();
-        }
-        self.set_saved_unused_sessions(setting);
-        self.success_message = Some("Settings saved".to_string());
-        self.success_message_expires_at = Some(std::time::Instant::now() + SUCCESS_MESSAGE_TTL);
-    }
-
-    fn set_saved_unused_sessions(&mut self, saved: UnusedSessions) {
-        if let Some(slot) = self.baseline_global.pointer_mut("/session/unused_sessions") {
-            *slot = serde_json::json!(saved);
-        }
-        self.recompute_dirty();
+        // Unused Sessions, sent in the same save, may have failed too, and one row shows both.
+        self.error_message = Some(match self.error_message {
+            Some(_) => "Saving Unused Sessions and telemetry failed. Try again.".to_string(),
+            None => message,
+        });
     }
 
     /// Adopt the live configs as the new baseline and mark the view clean.
@@ -952,7 +969,7 @@ impl SettingsView {
 
         let mut accepted_toggles = Vec::new();
         let mut consent_pending = false;
-        let mut saved_unused = None;
+        let mut unused_change = None;
         match self.scope {
             SettingsScope::Global => {
                 // Saving the Telemetry page counts as answering the opt-in
@@ -1005,7 +1022,7 @@ impl SettingsView {
                 } else {
                     None
                 };
-                self.global_config = update_config(|c| -> anyhow::Result<Config> {
+                let saved = update_config(|c| -> anyhow::Result<Config> {
                     let before = serde_json::to_value(&c.plugins)?;
                     let plugins =
                         merge_staged_plugins(&baseline_plugins, &staged_plugins, c.plugins.clone());
@@ -1039,15 +1056,16 @@ impl SettingsView {
                         state.has_responded_to_telemetry = true;
                     })?;
                 }
+                // Only now, so that a write that fails keeps what the user staged.
+                self.global_config = saved;
                 if consent_changed {
                     self.global_config.telemetry.enabled = consent;
                     crate::tui::telemetry::set_consent(consent);
                     consent_pending = true;
                 }
                 if unused_changed {
-                    let shown = &mut self.global_config.session.unused_sessions;
-                    saved_unused = Some(std::mem::replace(shown, unused));
-                    self.unused_sessions_edit = Some(unused);
+                    self.global_config.session.unused_sessions = unused;
+                    unused_change = Some(unused);
                 }
                 self.resolved_base =
                     merge_configs(self.global_config.clone(), &self.profile_config);
@@ -1110,22 +1128,28 @@ impl SettingsView {
             }
         }
 
+        // Last, so that whatever becomes of it the rest is saved.
+        let unused_error = unused_change.and_then(|setting| save_unused_sessions(setting).err());
+        let unused_before = self.baseline_global["session"]["unused_sessions"].take();
         // The just-written state is the new clean baseline.
         self.snapshot_baseline();
-        if let Some(saved) = saved_unused {
-            self.set_saved_unused_sessions(saved);
-        }
         if consent_pending || crate::tui::telemetry::consent_in_flight() {
             // Held until the Daemon answers; see `consent_saved` and `consent_not_saved`.
             self.success_message = Some("Saving telemetry setting…".to_string());
-            self.success_message_expires_at = None;
-        } else if saved_unused.is_some() {
-            self.success_message = Some("Saving Unused Sessions…".to_string());
             self.success_message_expires_at = None;
         } else {
             self.consent_saved();
         }
         self.error_message = None;
+        if let Some(error) = unused_error {
+            // Unconfirmed, it may be saved all the same, so the next save sends it again.
+            self.baseline_global["session"]["unused_sessions"] = match error {
+                UnusedNotSaved::Refused => unused_before,
+                UnusedNotSaved::Unconfirmed => serde_json::Value::Null,
+            };
+            self.has_changes = true;
+            self.error_message = Some(error.to_string());
+        }
         Ok(())
     }
 
@@ -1395,7 +1419,8 @@ mod dirty_tracking_tests {
         SettingsView,
     ) {
         let temp = TempDir::new().unwrap();
-        let home = crate::session::test_support::isolate_home(temp.path());
+        let home = crate::session::test_support::isolate_home(temp.path())
+            .and_unset(&["AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]);
         let _ = Storage::new_unwatched("test").unwrap();
         let view = SettingsView::new("test", None).unwrap();
         (home, temp, view)
@@ -1442,24 +1467,24 @@ mod dirty_tracking_tests {
         assert!(view.has_changes, "an unrelated edit stays unsaved");
     }
 
-    /// The Daemon writes this setting, so a save here leaves the file alone.
-    #[test]
+    #[tokio::test(flavor = "multi_thread")]
     #[serial]
-    fn unused_sessions_stays_an_edit_until_the_daemon_has_saved_it() {
+    async fn unused_sessions_is_sent_until_the_daemon_confirms_it() {
         let (_home, _temp, mut view) = fresh_view();
-        view.global_config.session.unused_sessions = UnusedSessions::Off;
+        let before = view.global_config.session.unused_sessions;
+        view.global_config.session.unused_sessions = crate::session::config::UnusedSessions::Off;
+        view.global_config.session.confirm_delete = false;
+        // No Daemon runs here.
         view.save().unwrap();
-        let on_disk = crate::session::Config::load().unwrap().session;
-        assert_eq!(on_disk.unused_sessions, UnusedSessions::Mark);
-        assert_eq!(view.unused_sessions_edit, Some(UnusedSessions::Off));
-        assert!(view.has_changes);
+        let file = crate::session::Config::load().unwrap().session;
+        assert!(!file.confirm_delete, "the rest is saved");
+        assert_eq!(file.unused_sessions, before, "left to the Daemon");
+        assert!(view.has_changes && view.error_message.is_some());
 
-        // The second one was changed elsewhere, so the view adopts it.
-        for saved in [UnusedSessions::Off, UnusedSessions::MarkAndArchive] {
-            view.unused_sessions_saved(saved);
-            assert_eq!(view.global_config.session.unused_sessions, saved);
-            assert!(!view.has_changes);
-        }
+        // The Daemon may have saved it all the same, so going back is sent too.
+        view.global_config.session.unused_sessions = before;
+        view.save().unwrap();
+        assert!(view.has_changes && view.error_message.is_some());
     }
 
     /// Cycling to another profile adopts that profile as the baseline, so

@@ -1488,8 +1488,11 @@ impl HomeView {
             }
             "archive_unused" => {
                 if let Err(e) = self.archive_unused() {
-                    self.info_dialog =
-                        Some(InfoDialog::new("Could Not Archive Sessions", &e.to_string()));
+                    tracing::warn!(target: "tui.input", "unused sessions not archived: {e:#}");
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Could Not Archive Sessions",
+                        "Nothing was archived, because AoE is reconnecting or still working on another change. Wait a moment, then try again.",
+                    ));
                 }
                 None
             }
@@ -2645,11 +2648,7 @@ impl HomeView {
 
         // Handle settings view (full-screen takeover)
         if let Some(ref mut settings) = self.settings_view {
-            let action = settings.handle_key(key);
-            if let Some(setting) = settings.unused_sessions_edit.take() {
-                self.save_unused_setting(setting);
-            }
-            match action {
+            match settings.handle_key(key) {
                 SettingsAction::Continue => {
                     return None;
                 }

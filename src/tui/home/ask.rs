@@ -44,9 +44,12 @@ impl HomeAsk {
                 remark: "archiving deletes nothing",
             },
             Self::ArchiveAutomatically(count) => AskText {
-                question: format!("Archived {}.", count_sessions(*count)),
-                short: "Archived.".into(),
-                yes: "archive automatically",
+                question: format!(
+                    "Archived {}. Archive automatically?",
+                    count_sessions(*count)
+                ),
+                short: "Auto-archive?".into(),
+                yes: "yes",
                 no: "no",
                 remark: "each one after 7 unused days",
             },
@@ -79,9 +82,8 @@ impl HomeView {
             Some(HomeAsk::ShareUsageCounts) => self.answer_telemetry_ask(yes),
             Some(HomeAsk::ArchiveUnused(ids)) => self.confirm_unused(ids, yes),
             Some(HomeAsk::ArchiveAutomatically(_)) => {
-                self.archived_unused = None;
-                if yes {
-                    self.save_unused_setting(UnusedSessions::MarkAndArchive);
+                if !yes || self.save_unused_setting(UnusedSessions::MarkAndArchive) {
+                    self.archived_unused = None;
                 }
             }
             None => {}
@@ -154,52 +156,18 @@ impl HomeView {
         }
     }
 
-    /// The Daemon reads this setting, so the change goes through it.
-    pub(super) fn save_unused_setting(&mut self, setting: UnusedSessions) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let saved = async {
-                let daemon = crate::acp::client::locate_daemon().await?;
-                let patch = serde_json::json!({ "session": { "unused_sessions": setting } });
-                daemon.daemon_client()?.patch_settings(&patch).await?;
-                anyhow::Ok(setting)
-            };
-            let _ = tx.send(saved.await);
-        });
-        self.unused_setting_save = Some(rx);
-    }
-
-    pub(super) fn poll_unused_setting(&mut self) -> bool {
-        let Some(Ok(saved)) = self.unused_setting_save.as_mut().map(|rx| rx.try_recv()) else {
-            return false;
-        };
-        self.unused_setting_save = None;
-        match saved {
-            Ok(setting) => {
-                if let Some(view) = &mut self.settings_view {
-                    view.unused_sessions_saved(setting);
-                }
-                self.flash_status(match setting {
-                    UnusedSessions::Mark => "Unused Sessions are marked after 3 days",
-                    UnusedSessions::MarkAndArchive => "Unused Sessions are archived after 7 days",
-                    UnusedSessions::Off => "Unused Sessions are no longer marked",
-                });
-            }
+    pub(super) fn save_unused_setting(&mut self, setting: UnusedSessions) -> bool {
+        let saved = crate::tui::settings::save_unused_sessions(setting);
+        match &saved {
+            Ok(()) => self.flash_status(match setting {
+                UnusedSessions::Off => "Unused Sessions are no longer marked",
+                _ => "Unused Sessions are archived after 7 days",
+            }),
             Err(error) => {
-                tracing::warn!(target: "tui.runtime_outcome", "unused sessions setting: {error:#}");
-                let message = "AoE didn't confirm the change to Unused Sessions. Try again.";
-                match &mut self.settings_view {
-                    Some(view) => {
-                        view.success_message = None;
-                        view.error_message = Some(message.into());
-                    }
-                    None => {
-                        self.info_dialog =
-                            Some(InfoDialog::new("Setting May Not Be Saved", message));
-                    }
-                }
+                let message = error.to_string();
+                self.info_dialog = Some(InfoDialog::new("Setting May Not Be Saved", &message));
             }
         }
-        true
+        saved.is_ok()
     }
 }

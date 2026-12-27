@@ -919,8 +919,10 @@ pub async fn update_settings(
     )
     .await;
     if unused_sessions {
-        // So the list a Client reads next has the marks this setting gives.
-        crate::server::unused::look(&state).await;
+        // So the list a Client reads next has the marks this setting gives. A tmux that hangs
+        // doesn't hold up the answer.
+        let look = crate::server::unused::look(&state);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
     }
     response
 }
