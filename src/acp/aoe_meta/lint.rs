@@ -26,7 +26,8 @@ pub struct LintOptions {
 struct Seen {
     line: usize,
     update_kind: String,
-    tool_call_id: Option<String>,
+    /// `(sessionId, toolCallId)`: ids are unique within a session only.
+    tool_call: Option<(String, String)>,
     envelope: Option<Envelope>,
 }
 
@@ -48,7 +49,9 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     let mut leases: HashSet<String> = HashSet::new();
     // Open background tasks and workflow runs, by primitive and id.
     let mut runs: HashSet<(&'static str, String)> = HashSet::new();
-    let mut started: HashSet<String> = HashSet::new();
+    let mut started: HashSet<(String, String)> = HashSet::new();
+    // Held back: the first result can show a session the runtime drops.
+    let mut replays: Vec<(String, Finding)> = Vec::new();
     // Subagent sessions the runtime admits next to the current one.
     let mut children: HashSet<String> = HashSet::new();
     // Every `(parent, child)` announcement: a result can admit earlier ones.
@@ -84,7 +87,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 keys.clear();
                 leases.clear();
                 runs.clear();
-                started.clear();
+                // Before the first result nothing is replaced.
+                if session.is_some() {
+                    started.clear();
+                }
                 order.session_reset();
             }
             if session.as_deref() != Some(id) {
@@ -93,6 +99,9 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     if parent == id || children.contains(parent) {
                         children.insert(child.clone());
                     }
+                }
+                if session.is_none() {
+                    replays.retain(|(of, _)| of == id || children.contains(of));
                 }
             }
             session = Some(id.to_string());
@@ -215,11 +224,16 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         let seen = Seen {
             line: n,
             update_kind,
-            tool_call_id: update
+            tool_call: update
                 .get("toolCallId")
                 .and_then(|id| id.as_str())
                 .filter(|_| !foreign)
-                .map(str::to_string),
+                .map(|id| {
+                    (
+                        frame_session.unwrap_or_default().to_string(),
+                        id.to_string(),
+                    )
+                }),
             envelope: envelope.clone(),
         };
         let delivered = match order.arrive(arrival, seen) {
@@ -232,13 +246,14 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         for seen in delivered {
             // An ephemeral frame never reaches the reducer, so it starts nothing.
             let ephemeral = seen.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true);
-            if let Some(call) = &seen.tool_call_id {
+            if let Some(call) = &seen.tool_call {
                 if seen.update_kind == "tool_call" && !ephemeral && !started.insert(call.clone()) {
-                    add(
-                        seen.line,
-                        "tool_call_replayed",
-                        format!("tool_call {call:?} was already started"),
-                    );
+                    let finding = Finding {
+                        line: seen.line,
+                        code: "tool_call_replayed",
+                        message: format!("tool_call {:?} was already started", call.1),
+                    };
+                    replays.push((call.0.clone(), finding));
                 }
             }
             let Some(env) = seen.envelope else { continue };
@@ -256,7 +271,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 );
             }
             // A `background_task` `ended` naming its call ends a monitor.
-            if let (Some(_), Some(call)) = (&env.monitor, seen.tool_call_id) {
+            if let (Some(_), Some((_, call))) = (&env.monitor, seen.tool_call) {
                 runs.insert(("background_task", call));
             }
             let tracked = [
@@ -318,6 +333,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             "no _meta.aoe.proxy hello on an initialize response".into(),
         );
     }
+    findings.extend(replays.into_iter().map(|(_, finding)| finding));
     findings.sort_by_key(|f| f.line);
     findings
 }
@@ -433,6 +449,7 @@ mod tests {
             update("child", "c", None),
             update("child", "c", None),
             update("grandchild", "c", None),
+            update("grandchild", "c", None),
             // Announced by no admitted session, so still foreign.
             announce("other", "stray"),
             update("stray", "a", None),
@@ -453,8 +470,23 @@ mod tests {
             .collect();
         assert_eq!(
             found,
-            [3, 11, 12, 21].map(|line| (line, "tool_call_replayed"))
+            [3, 11, 13, 22].map(|line| (line, "tool_call_replayed"))
         );
+
+        // Before the first result: ids are per session, and only the selected one counts.
+        let stream = [
+            update("other", "a", None),
+            update("other", "a", None),
+            update("s", "a", None),
+            new_session("s"),
+            update("s", "a", None),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(found, [5]);
     }
 
     #[test]
