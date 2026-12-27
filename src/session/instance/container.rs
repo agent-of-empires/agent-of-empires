@@ -38,7 +38,7 @@
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
 use super::*;
-use crate::containers::aside::Aside;
+use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -898,7 +898,7 @@ impl Instance {
         // Before the config below seeds credentials that the old container could still rotate,
         // and because it holds the published ports.
         if replace == Some(true) && container.is_running()? {
-            container.stop()?;
+            container.stop().map_err(plainly(NOT_STOPPED))?;
         }
         // Record what the container actually runs.
         if used_image != image {
@@ -1065,6 +1065,16 @@ impl Instance {
             &self.source_profile,
         )
         .context("cannot resolve the session's agent to check its sandbox container")
+    }
+
+    /// Refuses a switch to this row's agent, before anything is stopped, when the runtime
+    /// cannot keep the container of the agent the session has now.
+    pub fn ensure_agent_can_change(&self) -> Result<()> {
+        if self.is_sandboxed() {
+            DockerContainer::from_session_id(&self.id)
+                .ensure_agent_can_change(&self.container_agent_identity()?)?;
+        }
+        Ok(())
     }
 
     /// Whether the session's container was created before its agent shared a

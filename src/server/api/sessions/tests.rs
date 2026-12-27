@@ -13027,6 +13027,93 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
     Ok(())
 }
 
+/// A switch that cannot keep the old container leaves the session on its agent, in both views:
+/// on Apple Container before anything stops, on Docker when an earlier container is still aside.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Result<()> {
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    for (runtime, structured) in [
+        (AppleContainer, false),
+        (AppleContainer, true),
+        (Docker, false),
+        (Docker, true),
+    ] {
+        let case = format!("{runtime:?} structured={structured}");
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })?;
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = runtime;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (_path, containers) =
+            crate::session::test_support::container_files_runtime(root.path(), ":");
+        let mut row = Instance::new("switch", root.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "codex".into();
+        row.status = Status::Stopped;
+        if structured {
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("codex".into());
+            row.mark_idle_dormant();
+        }
+        let name = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "ubuntu:latest".to_string(),
+            container_name: name.clone(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        std::fs::write(containers.join(&name), "true")?;
+        if runtime == Docker {
+            std::fs::write(containers.join(format!("old-{name}")), "false")?;
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("claude".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            HeaderMap::new(),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let answer = String::from_utf8_lossy(&answer);
+        let says = match runtime {
+            AppleContainer => "stays on its current agent",
+            _ => "more than one sandbox container",
+        };
+        assert!(answer.contains(says), "{case}: {answer}");
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.tool, "codex", "{case}");
+        let untouched = stored.lifecycle_generation == row.lifecycle_generation;
+        assert_eq!(untouched, runtime == AppleContainer, "{case}: refused late");
+        assert_eq!(
+            std::fs::read_to_string(containers.join(&name))?,
+            "true",
+            "{case}: the container was stopped"
+        );
+    }
+    Ok(())
+}
+
 /// One request purges the requested profile's trash, skips a busy row, and leaves
 /// other profiles and live rows alone.
 #[tokio::test]

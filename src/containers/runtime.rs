@@ -863,6 +863,14 @@ impl ContainerRuntime {
         )
     }
 
+    pub(super) fn agent_tool(&self, name: &str) -> Result<Option<String>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let key = crate::containers::container_interface::AGENT_TOOL_LABEL;
+        self.inspect_container_label(name, key)
+    }
+
     /// `ContainerConfig::provider_inputs_match` for the container `name`, whose replacement
     /// would be created from `image`. A container without the label predates it: it is
     /// compared on what the bundled agent it was created for declares, if anything.

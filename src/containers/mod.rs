@@ -269,6 +269,11 @@ impl DockerContainer {
         self.runtime.agent_tool_matches(&self.name, identity)
     }
 
+    /// The agent identity the container was built for, `None` when no label says it.
+    pub(crate) fn agent_tool(&self) -> Result<Option<String>> {
+        self.runtime.agent_tool(&self.name)
+    }
+
     pub fn provider_inputs_match(&self, config: &ContainerConfig) -> Result<bool> {
         self.runtime
             .provider_inputs_match(&self.name, &self.image, config)

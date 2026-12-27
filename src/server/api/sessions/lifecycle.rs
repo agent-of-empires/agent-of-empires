@@ -2,6 +2,7 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::containers::error::DockerError;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 
 pub async fn update_session_pin(
@@ -3541,6 +3542,11 @@ fn admit_restart(
     Ok(())
 }
 
+/// Whether the restart changes the agent and keeps the old container until the new one runs.
+fn switches_agent(row: &Instance, body: &crate::daemon::RestartSessionBody) -> bool {
+    !body.discard_sandbox_container && body.tool.as_ref().is_some_and(|tool| *tool != row.tool)
+}
+
 fn restore_refused_restart(
     store: &dyn crate::session::SessionStore,
     before: &Instance,
@@ -3601,11 +3607,21 @@ pub(super) fn apply_restart_settings(
     }
 }
 
+fn container_kept(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(DockerError::ContainerKept(_)))
+}
+
 fn launch_rejection(
     state: &AppState,
     error: &anyhow::Error,
     report_terminal: bool,
 ) -> Option<axum::response::Response> {
+    if let Some(DockerError::ContainerKept(reason)) = error.downcast_ref() {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::StartFailed,
+            reason.clone(),
+        ));
+    }
     let mut response = lifecycle_rejection(state, error)?;
     if report_terminal {
         let code = if error.is::<crate::session::SandboxLoginRequired>() {
@@ -3812,6 +3828,9 @@ fn reserve_structured_restart(
                 .as_ref()
                 .map_or(&native as &dyn SessionStore, |target| target),
         )?;
+        if switches_agent(instance, body) {
+            gated.ensure_agent_can_change()?;
+        }
     }
     if let Some(target) = body
         .profile
@@ -4774,7 +4793,7 @@ async fn prepare_agent_session_inner(
         let (native, reserved) = match reserved {
             Ok(Ok(reserved)) => reserved,
             Ok(Err(error)) => {
-                return lifecycle_rejection(&state, &error)
+                return launch_rejection(&state, &error, false)
                     .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -5035,6 +5054,9 @@ async fn prepare_agent_session_inner(
                             target
                         }),
                 )?;
+                if switches_agent(&instance, body) {
+                    probe.ensure_agent_can_change()?;
+                }
             }
             if let Some(target_native) = &target_native {
                 let rows = target_native.storage().load()?;
@@ -5068,8 +5090,7 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
-                    restart_before =
-                        (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
+                    restart_before = Some(Box::new(candidate.clone()));
                     admit_restart(candidate, body, account_swap, launched, false)?;
                     moved = Some(candidate.clone());
                     Ok(())
@@ -5208,7 +5229,7 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
-                    restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
+                    restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(
                         row,
@@ -5305,16 +5326,9 @@ async fn prepare_agent_session_inner(
         use crate::session::OldContainer;
         let old_container = match worker_restart.as_ref() {
             Some(body) if body.discard_sandbox_container => OldContainer::Discard,
-            Some(body)
-                if body
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| *tool != instance.tool) =>
-            {
-                OldContainer::Replace {
-                    built_for: instance.container_agent_identity().ok(),
-                }
-            }
+            Some(body) if switches_agent(&instance, body) => OldContainer::Replace {
+                built_for: instance.container_agent_identity().ok(),
+            },
             _ => OldContainer::Keep,
         };
         if old_container != OldContainer::Keep && started.is_structured() {
@@ -5323,6 +5337,11 @@ async fn prepare_agent_session_inner(
                 reservation_generation,
                 old_container.clone(),
             ) {
+                if let (true, Some((before, admitted))) =
+                    (container_kept(&error), &restart_admission)
+                {
+                    restore_refused_restart(store, before, admitted, Status::Error)?;
+                }
                 restore_replaced_arguments(&mut started, reservation_generation, store);
                 return Err(error);
             }
@@ -5348,7 +5367,8 @@ async fn prepare_agent_session_inner(
         ) {
             Ok(reservation) => reservation,
             Err(error) => {
-                if error.is::<crate::session::LaunchIndeterminateCause>() {
+                if error.is::<crate::session::LaunchIndeterminateCause>() || container_kept(&error)
+                {
                     if let Some((before, admitted)) = &restart_admission {
                         let _title = crate::session::acquire_session_title_lock(&started.id)?;
                         let _lifecycle = native

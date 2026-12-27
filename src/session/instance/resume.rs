@@ -2,7 +2,7 @@
 //! and start fresh on the next attempt after a failed resume.
 
 use super::*;
-use crate::containers::aside::Aside;
+use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 
 pub use aoe_daemon_client::ManagedResumeCause;
 
@@ -1467,10 +1467,8 @@ impl Instance {
         old_container: OldContainer,
     ) -> Result<Option<PrimeRootPublication>> {
         if matches!(old_container, OldContainer::Replace { .. }) {
-            let container = DockerContainer::from_session_id(&self.id);
-            if container.exists()? {
-                container.ensure_replaceable()?;
-            }
+            DockerContainer::from_session_id(&self.id)
+                .yields_to_agent(&self.container_agent_identity()?)?;
         }
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
@@ -1491,20 +1489,19 @@ impl Instance {
                 .as_ref()
                 .and_then(|sandbox| sandbox.container_id.as_deref());
             container.recover_aside(recorded)?;
-            if !container.exists()? {
+            // One already built for this agent stays: an earlier switch away from it failed.
+            if !container.yields_to_agent(&self.container_agent_identity()?)? {
                 return Ok(());
             }
-            container.ensure_replaceable()?;
             // The launch tells a labelled container's tool itself. It takes an unlabelled one for
             // the session's, so that one comes back only for the tool it was built for.
-            let labelled = container.agent_tool_matches(&self.container_agent_identity()?)?;
-            let aside = match (labelled, built_for) {
-                (Some(false), _) => Aside::Replaced,
-                (_, Some(identity)) => Aside::BuiltFor(identity),
-                (_, None) => Aside::Retired,
+            let aside = match (container.agent_tool()?, built_for) {
+                (Some(_), _) => Aside::Replaced,
+                (None, Some(identity)) => Aside::BuiltFor(identity),
+                (None, None) => Aside::Retired,
             };
             if container.is_running()? {
-                container.stop()?;
+                container.stop().map_err(plainly(NOT_STOPPED))?;
             }
             return Ok(container.set_aside(&aside)?);
         }

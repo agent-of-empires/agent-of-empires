@@ -1385,6 +1385,12 @@ mod tests {
             assert_eq!(pull, fails == "pull", "{case}: {error:#}");
             assert!(old.join("layer").exists(), "{case}");
             let ran = !matches!(fails, "pull" | "hook");
+            let says = error.to_string();
+            let plain = says.contains("AoE kept the old container and its files")
+                && !["invalid argument", "already allocated"]
+                    .iter()
+                    .any(|raw| says.contains(raw));
+            assert_eq!(plain, ran, "{case}: {says}");
             assert_eq!(
                 std::fs::read_to_string(old.join("running")).unwrap(),
                 (running && !ran).to_string(),
@@ -1525,7 +1531,10 @@ mod tests {
             built_for: built_for.map(str::to_owned),
         };
         // (runtime, asked for, the tool label, the old container's new name; `None`: removed).
+        // `own`: built for the tool the session switches to, after a switch away from it failed.
         let rows = [
+            ("docker", switch(Some("fish")), "own", Some("")),
+            ("container", switch(Some("fish")), "own", Some("")),
             ("docker", switch(Some("fish")), "another-tool", Some("old-")),
             ("docker", switch(None), "", Some("moved-")),
             ("docker", OldContainer::Discard, "another-tool", None),
@@ -1558,7 +1567,9 @@ mod tests {
                 .clone();
             seed_running_resource(runtime.path(), "old", name);
             let old = runtime.path().join("resources/old");
-            std::fs::write(old.join("agent"), label).unwrap();
+            let own = instance.container_agent_identity().unwrap();
+            let built_for = if label == "own" { &own } else { label };
+            std::fs::write(old.join("agent"), built_for).unwrap();
             let (_state, store) = native(&instance).await;
             let cleared = tokio::task::spawn_blocking(move || {
                 let generation = instance.lifecycle_generation;
@@ -1566,7 +1577,8 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(cleared.is_err(), prefix == Some(""), "{case}: {cleared:?}");
+            let refused = prefix == Some("") && label != "own";
+            assert_eq!(cleared.is_err(), refused, "{case}: {cleared:?}");
             let left = std::fs::read_to_string(old.join("name")).ok();
             assert_eq!(
                 left,
