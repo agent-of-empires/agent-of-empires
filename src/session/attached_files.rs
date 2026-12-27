@@ -96,8 +96,8 @@ impl AttachmentRoot {
         if let Some(admin) = &self.admin {
             let dir = AnchoredDir::open_traversal(admin)?;
             dir.create_new_regular(&mark_name(session_id))?;
-            let marked = marked(admin, session_id)?;
-            anyhow::ensure!(marked.is_some(), "something else has the mark's name");
+            let mark = dir.open_regular(&mark_name(session_id), 0)?;
+            anyhow::ensure!(mark.is_some(), "something else has the mark's name");
         }
         Ok(())
     }
@@ -112,18 +112,17 @@ impl AttachmentRoot {
         let Some(admin) = &self.admin else {
             return clean(&self.checkout);
         };
-        let recorded = marked_checkout(admin, session_id);
-        let named = match self.named_admin() {
-            Ok(Some(admin)) => marked_checkout(&admin, session_id),
-            none => none.map_err(|error| (self.checkout.clone(), error)),
-        };
+        let recorded = marked(admin, session_id).and_then(marked_checkout);
         let old_place = self.checkout.join(&self.path);
         let files_there = || each_file(&old_place, session_id, |_, _| Ok(()));
+        let named = match self.named_mark(session_id) {
+            // It can be somebody else's now, and no file of the Session is there.
+            Err(_) if matches!(files_there(), Ok(false)) => Ok(None),
+            named => named.and_then(marked_checkout),
+        };
         match (recorded, named) {
             (Ok(Some(checkout)), _) | (_, Ok(Some(checkout))) => clean(&checkout),
-            (Err(failure), _) => Err(failure),
-            // It can be somebody else's, so it counts only with a file of the Session there.
-            (_, Err(failure)) if matches!(files_there(), Ok(true)) => Err(failure),
+            (Err(failure), _) | (_, Err(failure)) => Err(failure),
             // The worktree is gone. What is at its old place now can be a backup.
             _ => Ok(()),
         }
@@ -132,21 +131,23 @@ impl AttachmentRoot {
     /// Takes the mark away, once nothing looks for the files any more: several folders can be in
     /// one worktree.
     pub(crate) fn unmark(&self, session_id: &str) -> Result<(), Failure> {
-        let named = self.named_admin().ok().flatten();
-        for admin in self.admin.iter().cloned().chain(named) {
-            if let Ok(Some(dir)) = marked(&admin, session_id) {
-                let removed = dir.remove_file(&mark_name(session_id));
-                removed.map_err(|error| (admin, error))?;
-            }
+        let Some(admin) = &self.admin else {
+            return Ok(());
+        };
+        let dirs = [marked(admin, session_id), self.named_mark(session_id)];
+        for dir in dirs.into_iter().flatten().flatten() {
+            let removed = dir.remove_file(&mark_name(session_id));
+            removed.map_err(|error| (dir.path().to_path_buf(), error))?;
         }
         Ok(())
     }
 
-    /// The linked worktree's directory in the repository, as the worktree's old place names it now.
-    /// `git worktree repair` changes that after the repository was moved.
-    fn named_admin(&self) -> Result<Option<PathBuf>> {
-        match self.admin {
-            Some(_) => GitWorktree::admin_dir(&self.checkout),
+    /// The marked directory that the worktree's old place names now. `git worktree repair` changes
+    /// it after the repository was moved.
+    fn named_mark(&self, session_id: &str) -> Result<Option<AnchoredDir>, Failure> {
+        let admin = GitWorktree::admin_dir(&self.checkout);
+        match admin.map_err(|error| (self.checkout.clone(), error))? {
+            Some(admin) => marked(&admin, session_id),
             None => Ok(None),
         }
     }
@@ -159,29 +160,30 @@ fn mark_name(session_id: &str) -> PathBuf {
 }
 
 /// The directory `admin`, if the Session's mark is in it.
-fn marked(admin: &Path, session_id: &str) -> Result<Option<AnchoredDir>> {
-    let Some(dir) = AnchoredDir::find(admin)? else {
+fn marked(admin: &Path, session_id: &str) -> Result<Option<AnchoredDir>, Failure> {
+    let failure = |error| (admin.to_path_buf(), error);
+    let Some(dir) = AnchoredDir::find(admin).map_err(failure)? else {
         return Ok(None);
     };
-    let mark = dir.open_regular(&mark_name(session_id), 0)?;
-    Ok(mark.map(|_| dir))
+    let mark = dir.open_regular(&mark_name(session_id), 0);
+    Ok(mark.map_err(failure)?.map(|_| dir))
 }
 
-/// The linked worktree that the marked directory `admin` belongs to.
-fn marked_checkout(admin: &Path, session_id: &str) -> Result<Option<PathBuf>, Failure> {
-    let failure = |error| (admin.to_path_buf(), error);
-    let Some(dir) = marked(admin, session_id).map_err(failure)? else {
+/// The linked worktree that a marked directory belongs to.
+fn marked_checkout(admin: Option<AnchoredDir>) -> Result<Option<PathBuf>, Failure> {
+    let Some(admin) = admin else {
         return Ok(None);
     };
-    let git_file = GitWorktree::worktree_git_file(dir.path()).map_err(failure)?;
+    let git_file = GitWorktree::worktree_git_file(admin.path());
+    let git_file = git_file.map_err(|error| (admin.path().to_path_buf(), error))?;
     let Some(checkout) = git_file.as_deref().and_then(Path::parent) else {
         return Ok(None);
     };
     let named = GitWorktree::admin_dir(checkout);
     let named = named.map_err(|error| (checkout.to_path_buf(), error))?;
     // Another repository's worktree can be there now, also one that can't be read.
-    let named = named.and_then(|admin| admin.canonicalize().ok());
-    Ok((named.as_deref() == Some(dir.path())).then(|| checkout.to_path_buf()))
+    let named = named.and_then(|named| named.canonicalize().ok());
+    Ok((named.as_deref() == Some(admin.path())).then(|| checkout.to_path_buf()))
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
