@@ -266,10 +266,12 @@ impl HomeView {
                 return Some(PageOpened::Redraw);
             }
         };
-        self.note_running_view(&pending.key, &tmux_name);
         let lease = pending.preparation.lease;
         let known = input_pane.is_some() || !pending.key.is_home_terminal();
-        if pending.intent == PageIntent::Attach && known {
+        let attach = pending.intent == PageIntent::Attach && known;
+        let running = attach || input_pane.is_some();
+        self.note_view(&pending.key, running.then_some(&*tmux_name));
+        if attach {
             return Some(PageOpened::Attach {
                 tmux_name,
                 input_pane,
@@ -289,15 +291,15 @@ impl HomeView {
         Some(PageOpened::Redraw)
     }
 
-    /// Show the view at once, without waiting for the next poll to name it.
-    fn note_running_view(&mut self, key: &PageKey, tmux_name: &str) {
+    /// Show at once which view runs, or that none does, without waiting for the next poll.
+    fn note_view(&mut self, key: &PageKey, running: Option<&str>) {
         let rows = self.flat_items.iter_mut().filter_map(|item| match item {
             Item::PluginPage { page, .. } => Some(page),
             _ => None,
         });
         for page in (self.plugin_ui.snapshot.terminal_pages.iter_mut()).chain(rows) {
             if PageKey::of(page) == *key {
-                page.tmux_session = Some(tmux_name.to_owned());
+                page.tmux_session = running.map(str::to_owned);
             }
         }
     }

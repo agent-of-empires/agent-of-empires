@@ -160,6 +160,22 @@ fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestS
     });
 }
 
+#[test]
+#[serial]
+fn a_shell_that_ended_at_once_leaves_a_row_that_says_how_to_start_it() {
+    let mut env = env_with_rows();
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    let never_started = TmuxTestSession::new("plugin_page");
+    open_row(&mut env, "Terminal", PageIntent::Live, &never_started);
+    assert!(env.view.take_plugin_page().is_some());
+    assert!(env.view.info_dialog.is_some());
+    let page = env.view.plugin_page_at_cursor().unwrap();
+    let hint = env.view.plugin_view_hint(page);
+    assert!(hint.starts_with("Not running."), "{hint}");
+}
+
 /// The shell can end after the Daemon's answer, and another Client start the next one, which has
 /// the same tmux name.
 #[test]
