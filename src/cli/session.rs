@@ -869,7 +869,12 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use crate::daemon::{ApplyMaintenancePlanBody, SessionImportPlanBody, TerminalSize};
 
     let (daemon, info) =
-        super::maintenance_daemon("CLI session import", |info| info.cli_session_import).await?;
+        super::maintenance_daemon("CLI session import", |info| info.cli_session_import_receipt)
+            .await?;
+    anyhow::ensure!(
+        info.local_owner,
+        "Run session import on the Daemon host through its local Unix socket"
+    );
     let absolute = |path: std::path::PathBuf| {
         if path.is_absolute() {
             Ok(path)
@@ -889,15 +894,10 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
                 .collect::<std::io::Result<_>>()?,
         )
     };
-    let local_claude_config_dir = if info.local_owner {
-        std::env::var("CLAUDE_CONFIG_DIR")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(|path| absolute(path.into()))
-            .transpose()?
-    } else {
-        None
-    };
+    let store = absolute(
+        crate::session::claude_import::claude_config_dir()
+            .context("Cannot locate the Claude store; set CLAUDE_CONFIG_DIR")?,
+    )?;
     let size = (args.launch && !args.structured)
         .then(crate::terminal::get_size)
         .flatten()
@@ -907,24 +907,26 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
                 rows: std::num::NonZeroU16::new(rows)?,
             })
         });
+    let request = SessionImportPlanBody {
+        profile: (!profile.is_empty()).then(|| profile.into()),
+        roots,
+        claude_config_dir: store,
+        structured: args.structured,
+        group: args.group,
+        prepare_apply: !args.dry_run,
+        launch: args.launch,
+        size,
+    };
     let plan = daemon
-        .plan_session_import(
-            &SessionImportPlanBody {
-                profile: (!profile.is_empty()).then(|| profile.into()),
-                roots,
-                local_claude_config_dir,
-                structured: args.structured,
-                group: args.group,
-                prepare_apply: !args.dry_run,
-                launch: args.launch,
-                size,
-            },
-            &info.epoch,
-        )
+        .plan_session_import(&request, &info.epoch)
         .await
         .map_err(refusal)?
         .outcome;
 
+    println!(
+        "Claude store: {}",
+        terminal_text(&request.claude_config_dir.to_string_lossy())
+    );
     let count = plan.candidates.len();
     if count == 0 {
         println!("No new Claude Code sessions to import.");
@@ -991,7 +993,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
             terminal_text(&path)
         );
     }
-    println!("✓ Imported {} session(s).", outcome.created);
+    println!("✓ Imported {} session(s).", outcome.created_ids.len());
     if args.structured {
         if args.launch {
             println!("Note: --launch is ignored for structured imports.");
@@ -1000,8 +1002,20 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
             "Structured sessions replay their transcript on the next `aoe serve` \
              (auto-spawned within ~2s while serve is running)."
         );
-    } else if args.launch {
-        for launch in outcome.launches {
+    } else if args.launch && !outcome.created_ids.is_empty() {
+        use std::io::Write;
+        println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
+        std::io::stdout().flush()?;
+        let plan_id = outcome.launch_plan_id.context(
+            "Sessions were imported, but no launch plan was issued. Start them on the same Daemon.",
+        )?;
+        let launches = daemon
+            .launch_session_import(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
+            .await
+            .map_err(super::maintenance_apply_error)
+            .context("Sessions were imported. Inspect the listed Session IDs on the same Daemon before starting again.")?
+            .outcome;
+        for launch in launches {
             if launch.unconfirmed {
                 eprintln!(
                     "Warning: start unconfirmed for {} ({}); inspect this Session on the same Daemon before retrying",
@@ -1018,7 +1032,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
                 println!("✓ Started {}", terminal_text(&launch.title));
             }
         }
-    } else if outcome.created > 0 {
+    } else if !outcome.created_ids.is_empty() {
         println!("Start them with `aoe session start <id>` (or launch on import with --launch).");
     }
     Ok(())

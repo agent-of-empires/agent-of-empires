@@ -4485,6 +4485,7 @@ struct GuardedStart {
 }
 
 pub(super) struct ImportLaunchIdentity {
+    profile: Arc<super::maintenance::BoundProfile>,
     pub title: String,
     created_at: crate::time::Timestamp,
     generation: u64,
@@ -4492,9 +4493,10 @@ pub(super) struct ImportLaunchIdentity {
     conversation: crate::session::ConversationState,
 }
 
-impl From<&Instance> for ImportLaunchIdentity {
-    fn from(row: &Instance) -> Self {
+impl ImportLaunchIdentity {
+    pub(super) fn new(row: &Instance, profile: Arc<super::maintenance::BoundProfile>) -> Self {
         Self {
+            profile,
             title: row.title.clone(),
             created_at: row.created_at,
             generation: row.lifecycle_generation,
@@ -4502,11 +4504,15 @@ impl From<&Instance> for ImportLaunchIdentity {
             conversation: row.conversation_state(),
         }
     }
-}
 
-impl ImportLaunchIdentity {
-    fn check(&self, row: &Instance, generation: u64) -> Result<(), LifecycleTargetError> {
-        if row.created_at != self.created_at
+    fn check(
+        &self,
+        store: &dyn crate::session::SessionStore,
+        row: &Instance,
+        generation: u64,
+    ) -> Result<(), LifecycleTargetError> {
+        if self.profile.verify(store.storage()).is_err()
+            || row.created_at != self.created_at
             || row.lifecycle_generation != generation
             || row.title != self.title
             || row.project_path != self.project
@@ -4535,7 +4541,7 @@ pub(super) async fn start_imported_session(
         }))),
         Some(GuardedStart {
             profile,
-            local_owner: false,
+            local_owner: true,
             import: Some(Arc::new(target)),
         }),
         AgentPreparation::Start,
@@ -5157,7 +5163,7 @@ async fn prepare_agent_session_inner(
                     )?;
                 }
                 if let Some(target) = &worker_import {
-                    target.check(&snapshot, target.generation)?;
+                    target.check(store, &snapshot, target.generation)?;
                 }
                 let observed = if !snapshot.is_structured()
                     && !worker_state.cityhall_mode
@@ -5220,7 +5226,7 @@ async fn prepare_agent_session_inner(
                         )?;
                         check_preparation_observation(&current, &snapshot)?;
                         if let Some(target) = &worker_import {
-                            target.check(&current, target.generation)?;
+                            target.check(store, &current, target.generation)?;
                         }
                         anyhow::ensure!(
                             !current.is_structured(),
@@ -5275,7 +5281,7 @@ async fn prepare_agent_session_inner(
                 check_agent_preparation_row(row, now)?;
                 check_terminal_launch_target(row, &profile, expected_terminal_profile.as_deref())?;
                 if let Some(target) = &worker_import {
-                    target.check(row, target.generation)?;
+                    target.check(store, row, target.generation)?;
                 }
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
@@ -5508,7 +5514,7 @@ async fn prepare_agent_session_inner(
                         &native, size, options, reservation, hooks, &mut prior_session_id,
                         |row| {
                             if let Some(target) = &imported {
-                                target.check(row, generation)?;
+                                target.check(&native, row, generation)?;
                             }
                             Ok(())
                         },

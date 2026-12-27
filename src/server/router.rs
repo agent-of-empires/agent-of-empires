@@ -142,6 +142,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::apply_session_import).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/import/launch",
+            post(api::launch_session_import).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/worktree-cleanup/plan",
             post(api::plan_worktree_cleanup),
         )

@@ -22,7 +22,7 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         cli_terminal_start: true,
         cli_terminal_restart_all: true,
         cli_orphan_session_cleanup: true,
-        cli_session_import: true,
+        cli_session_import_receipt: true,
         cli_set_session_id: true,
         cli_worktree_cleanup: true,
         epoch: "native-epoch".into(),

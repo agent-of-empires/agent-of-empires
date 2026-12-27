@@ -481,8 +481,8 @@ pub struct SessionImportPlanBody {
     pub profile: Option<String>,
     /// Absolute roots on the Daemon host; None means all projects.
     pub roots: Option<Vec<std::path::PathBuf>>,
-    /// A caller-specific Claude store override, accepted only from a Unix peer.
-    pub local_claude_config_dir: Option<std::path::PathBuf>,
+    /// Absolute Claude store selected by the local Unix peer.
+    pub claude_config_dir: std::path::PathBuf,
     pub structured: bool,
     pub group: Option<String>,
     pub prepare_apply: bool,
@@ -514,9 +514,9 @@ pub struct ApplyMaintenancePlanBody {
 
 #[derive(Serialize, Deserialize)]
 pub struct SessionImportOutcome {
-    pub created: usize,
+    pub created_ids: Vec<String>,
     pub skipped_paths: Vec<String>,
-    pub launches: Vec<ImportedSessionLaunch>,
+    pub launch_plan_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -50,6 +50,7 @@ pub(super) async fn profile(
 #[error("The plan is no longer applicable; run a fresh preview")]
 pub(super) struct StalePlan;
 
+#[derive(Clone)]
 pub(super) struct BoundProfile {
     pub name: String,
     identity: (u64, u64),
@@ -154,7 +155,7 @@ mod tests {
                 Json(SessionImportPlanBody {
                     profile: None,
                     roots: None,
-                    local_claude_config_dir: None,
+                    claude_config_dir: std::env::temp_dir(),
                     structured: false,
                     group: None,
                     prepare_apply: false,
@@ -164,6 +165,8 @@ mod tests {
             )
             .await,
             super::super::apply_session_import(state.clone(), headers.clone(), peer(), apply())
+                .await,
+            super::super::launch_session_import(state.clone(), headers.clone(), peer(), apply())
                 .await,
             super::super::plan_worktree_cleanup(
                 state.clone(),

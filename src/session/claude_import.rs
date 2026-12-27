@@ -30,7 +30,7 @@ pub struct ClaudeSessionSummary {
 
 /// Base directory Claude Code stores config/sessions under: `$CLAUDE_CONFIG_DIR`
 /// when set, else `~/.claude`. Returns `None` when neither resolves.
-fn claude_config_dir() -> Option<PathBuf> {
+pub fn claude_config_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));

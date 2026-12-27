@@ -102,25 +102,26 @@ pub use sessions::{
     cancel_creation, create_session, create_session_entry, create_session_progress,
     creation_outcome, delete_session, delete_session_entry, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
-    get_recent_projects, kill_terminal, list_session_dir, list_sessions, move_session_entry,
-    paste_image, plan_session_import, plan_worktree_cleanup, preview_volume_ignores_globs,
-    read_output, reclaim_session_ownership, recreate_container, remove_session_link,
-    rename_session, resolve_access_request, resolve_plugin_prompt, restart_all_sessions,
-    restart_session, restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_surfaces, set_resume_target, set_session_diff_base, set_worktree_name, start_session,
-    stop_auxiliary, stop_session, stop_terminal_session, summarize_session, touch_session_access,
-    trash_session, update_session_archive, update_session_diff_base, update_session_group,
-    update_session_hidden, update_session_ignored, update_session_mcp_access,
-    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
-    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
+    get_recent_projects, kill_terminal, launch_session_import, list_session_dir, list_sessions,
+    move_session_entry, paste_image, plan_session_import, plan_worktree_cleanup,
+    preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
+    remove_session_link, rename_session, resolve_access_request, resolve_plugin_prompt,
+    restart_all_sessions, restart_session, restore_session, review_creation_trust,
+    save_session_file, search_sessions, select_session_diff_base, send_message,
+    serve_session_artifact, session_account_targets, session_diff_file, session_diff_file_raw,
+    session_diff_files, session_file, session_file_raw, session_surfaces, set_resume_target,
+    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
+    update_session_ignored, update_session_mcp_access, update_session_notifications,
+    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
+    update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub(in crate::server) use sessions::{CleanupPlan, ImportPlan};
+pub(in crate::server) use sessions::{CleanupPlan, ImportLaunchPlan, ImportPlan};
 pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
@@ -565,7 +566,7 @@ mod tests {
         (
             "sessions/import.rs",
             include_str!("sessions/import.rs"),
-            &["apply_session_import"],
+            &["apply_session_import", "launch_session_import"],
         ),
         (
             "sessions/resume_target.rs",

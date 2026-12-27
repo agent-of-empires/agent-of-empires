@@ -264,11 +264,13 @@ fn cli_import_and_resume_target_commit_through_the_running_daemon() {
     let mut h = TuiTestHarness::new_in_tmp("cli-import-resume");
     h.stop_daemon_on_drop();
     h.remove_env("AOE_CITYHALL_MODE");
+    let daemon_store = h.home_path().join("daemon-claude");
+    h.set_env("CLAUDE_CONFIG_DIR", daemon_store.to_str().unwrap());
     h.run_cli_ok(&["serve", "--core-only"]);
-    let store = h.home_path().join("custom-claude");
+    h.remove_env("CLAUDE_CONFIG_DIR");
+    let store = h.home_path().join(".claude");
     let transcripts = store.join("projects/import");
     std::fs::create_dir_all(&transcripts).unwrap();
-    h.set_env("CLAUDE_CONFIG_DIR", store.to_str().unwrap());
     let transcript = serde_json::json!({"cwd": h.home_path(), "type": "user", "message": {"content": "Import me"}});
     std::fs::write(
         transcripts.join("conversation.jsonl"),
@@ -277,7 +279,11 @@ fn cli_import_and_resume_target_commit_through_the_running_daemon() {
     .unwrap();
 
     let preview = h.run_cli_ok(&["session", "import", "--all", "--dry-run"]);
-    assert!(preview.contains("Import me") && preview.contains("Dry run"));
+    assert!(
+        preview.contains("Import me")
+            && preview.contains("Dry run")
+            && preview.contains(store.to_str().unwrap())
+    );
     let rows = h.try_read_sessions();
     assert!(rows.is_null() || rows.as_array().is_some_and(Vec::is_empty));
     h.run_cli_ok(&["session", "import", "--all", "--yes", "--group", "imports"]);

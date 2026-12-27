@@ -20,9 +20,7 @@ use crate::{
         AppState,
     },
     session::{
-        claude_import::{
-            scan_sessions, scan_sessions_in, sessions_under_paths, ClaudeSessionSummary,
-        },
+        claude_import::{scan_sessions_in, sessions_under_paths, ClaudeSessionSummary},
         import::{worktree_dir_markers, Owned, MAX_SESSIONS},
         GroupTree, Instance, ResumeIntent, SessionStore,
     },
@@ -36,10 +34,16 @@ use super::{
 pub(in crate::server) struct ImportPlan {
     profile: BoundProfile,
     candidates: Vec<ClaudeSessionSummary>,
-    config_dir: Option<PathBuf>,
+    config_dir: PathBuf,
     structured: bool,
     group: String,
     launch: bool,
+    size: Option<TerminalSize>,
+}
+
+pub(in crate::server) struct ImportLaunchPlan {
+    profile: String,
+    targets: Vec<(String, ImportLaunchIdentity)>,
     size: Option<TerminalSize>,
 }
 
@@ -63,7 +67,7 @@ pub async fn plan_session_import(
         .roots
         .iter()
         .flatten()
-        .chain(&body.local_claude_config_dir)
+        .chain(std::iter::once(&body.claude_config_dir))
         .any(|path| !path.is_absolute())
     {
         return api_error_with_code_header(
@@ -133,11 +137,9 @@ pub async fn apply_session_import(
         }
     }
     let namespace = state.profile_namespace.clone().read_owned().await;
-    let profile = plan.profile.name.clone();
-    if let Err(response) = maintenance::profile(&state, Some(profile.clone())).await {
+    if let Err(response) = maintenance::profile(&state, Some(plan.profile.name.clone())).await {
         return response;
     }
-    let size = plan.size;
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
@@ -151,11 +153,46 @@ pub async fn apply_session_import(
         Err(error) => return maintenance::apply_failed(error.into()),
     };
 
-    for (id, identity) in launch {
+    if let Some(launch) = launch {
+        outcome.launch_plan_id = state
+            .runtime
+            .session_import_launch_plans
+            .insert(caller, launch);
+    }
+    maintenance::receipt(&state, outcome).await
+}
+
+pub async fn launch_session_import(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
+    Json(body): Json<ApplyMaintenancePlanBody>,
+) -> Response {
+    if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
+        return response;
+    }
+    let caller = match maintenance::local_caller(&headers, principal) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let Some(plan) = state
+        .runtime
+        .session_import_launch_plans
+        .take(&body.plan_id, &caller)
+    else {
+        return maintenance::stale_plan();
+    };
+    let mut launches = Vec::with_capacity(plan.targets.len());
+    for (id, identity) in plan.targets {
         let title = identity.title.clone();
-        let response =
-            start_imported_session(state.clone(), id.clone(), profile.clone(), identity, size)
-                .await;
+        let response = start_imported_session(
+            state.clone(),
+            id.clone(),
+            plan.profile.clone(),
+            identity,
+            plan.size,
+        )
+        .await;
         let unconfirmed = launch_unconfirmed(&response);
         let failure = if unconfirmed {
             Some(format!(
@@ -164,7 +201,7 @@ pub async fn apply_session_import(
         } else {
             launch_failure(response).await
         };
-        outcome.launches.push(ImportedSessionLaunch {
+        launches.push(ImportedSessionLaunch {
             id,
             title,
             failure,
@@ -172,7 +209,7 @@ pub async fn apply_session_import(
         });
     }
 
-    maintenance::receipt(&state, outcome).await
+    maintenance::receipt(&state, launches).await
 }
 
 fn launch_unconfirmed(response: &Response) -> bool {
@@ -218,10 +255,6 @@ async fn launch_failure(response: Response) -> Option<String> {
     Some(code.map_or_else(|| status.to_string(), |code| code.as_str().into()))
 }
 
-fn scan(config_dir: Option<&std::path::Path>) -> Vec<ClaudeSessionSummary> {
-    config_dir.map_or_else(scan_sessions, scan_sessions_in)
-}
-
 fn preview_import(
     store: &dyn SessionStore,
     body: SessionImportPlanBody,
@@ -229,7 +262,7 @@ fn preview_import(
     let profile = BoundProfile::from_storage(store.storage())?;
     let existing = store.load()?;
     let provisioned = Owned::new(&[], worktree_dir_markers());
-    let mut discovered = scan(body.local_claude_config_dir.as_deref());
+    let mut discovered = scan_sessions_in(&body.claude_config_dir);
     discovered.retain(|row| !provisioned.excludes(&row.session_id, &row.cwd));
     if let Some(roots) = body.roots {
         let roots: Vec<_> = roots
@@ -269,7 +302,7 @@ fn preview_import(
         ImportPlan {
             profile,
             candidates,
-            config_dir: body.local_claude_config_dir,
+            config_dir: body.claude_config_dir,
             structured: body.structured,
             group: body.group.unwrap_or_default(),
             launch: body.launch && !body.structured,
@@ -282,12 +315,12 @@ fn preview_import(
 fn apply_import(
     store: &dyn SessionStore,
     plan: ImportPlan,
-) -> Result<(SessionImportOutcome, Vec<(String, ImportLaunchIdentity)>)> {
+) -> Result<(SessionImportOutcome, Option<ImportLaunchPlan>)> {
     use crate::git::GitWorktree;
     use std::path::Path;
 
     plan.profile.verify(store.storage())?;
-    let discovered = scan(plan.config_dir.as_deref());
+    let discovered = scan_sessions_in(&plan.config_dir);
     let sources: HashSet<_> = discovered
         .iter()
         .filter(|row| row.cwd_exists)
@@ -311,10 +344,11 @@ fn apply_import(
         .collect::<Vec<_>>();
 
     let mut outcome = SessionImportOutcome {
-        created: 0,
+        created_ids: Vec::new(),
         skipped_paths: Vec::new(),
-        launches: Vec::new(),
+        launch_plan_id: None,
     };
+    let launch_profile = plan.launch.then(|| Arc::new(plan.profile.clone()));
     let mut launch = Vec::new();
     let result = store.commit_metadata(&mut |rows, groups| {
         plan.profile.verify(store.storage())?;
@@ -327,13 +361,16 @@ fn apply_import(
                 outcome.skipped_paths.push(row.project_path);
                 continue;
             }
-            if plan.launch {
-                launch.push((row.id.clone(), ImportLaunchIdentity::from(&row)));
+            if let Some(profile) = &launch_profile {
+                launch.push((
+                    row.id.clone(),
+                    ImportLaunchIdentity::new(&row, profile.clone()),
+                ));
             }
+            outcome.created_ids.push(row.id.clone());
             rows.push(row);
-            outcome.created += 1;
         }
-        if outcome.created == 0 {
+        if outcome.created_ids.is_empty() {
             return Err(NoImports.into());
         }
         if !plan.group.is_empty() {
@@ -348,7 +385,12 @@ fn apply_import(
             return Err(error).context("could not commit import");
         }
     }
-    crate::tips::record_session_creations(outcome.created);
+    crate::tips::record_session_creations(outcome.created_ids.len());
+    let launch = (!launch.is_empty()).then_some(ImportLaunchPlan {
+        profile: plan.profile.name,
+        targets: launch,
+        size: plan.size,
+    });
     Ok((outcome, launch))
 }
 
@@ -457,9 +499,13 @@ mod import_tests {
     #[serial_test::serial]
     async fn import_counts_only_new_committed_sessions_across_profiles() {
         let home = crate::session::test_support::isolate_app_dir();
-        let store = home.path().join(".claude/projects/import-count");
+        let caller_store = home.path().join(".claude");
+        let store = caller_store.join("projects/import-count");
         std::fs::create_dir_all(&store).unwrap();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _env = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.path().join("daemon-store"),
+        )]);
         for id in ["import-one", "import-two"] {
             let row = serde_json::json!({
                 "cwd": home.path(), "type": "user", "message": {"content": id}
@@ -484,7 +530,7 @@ mod import_tests {
                 SessionImportPlanBody {
                     profile: None,
                     roots: None,
-                    local_claude_config_dir: None,
+                    claude_config_dir: caller_store.clone(),
                     structured: false,
                     group: None,
                     prepare_apply: !dry_run,
@@ -509,6 +555,92 @@ mod import_tests {
             count(),
             4,
             "deleting sessions does not lower the lifetime count"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_apply_acknowledges_committed_ids_without_admitting_launch() {
+        use axum::{body::to_bytes, http::StatusCode};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let store = home.path().join(".claude");
+        let project = store.join("projects/import-receipt");
+        std::fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"cwd": home.path(), "type": "user", "message": {"content": "import"}});
+        std::fs::write(project.join("import-receipt.jsonl"), row.to_string()).unwrap();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let state = crate::server::test_support::build_native_test_app_state(vec![]).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let local = || Some(Extension(Principal::LocalPeer { uid: 1000 }));
+        let preview = plan_session_import(
+            State(state.clone()),
+            headers.clone(),
+            local(),
+            Json(SessionImportPlanBody {
+                profile: Some("default".into()),
+                roots: None,
+                claude_config_dir: store,
+                structured: false,
+                group: None,
+                prepare_apply: true,
+                launch: true,
+                size: None,
+            }),
+        )
+        .await;
+        assert_eq!(preview.status(), StatusCode::OK);
+        let preview: SessionImportPlan =
+            serde_json::from_slice(&to_bytes(preview.into_body(), 8192).await.unwrap()).unwrap();
+        let applied = apply_session_import(
+            State(state.clone()),
+            headers.clone(),
+            local(),
+            Json(ApplyMaintenancePlanBody {
+                plan_id: preview.plan_id.unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(applied.status(), StatusCode::OK);
+        let receipt: SessionImportOutcome =
+            serde_json::from_slice(&to_bytes(applied.into_body(), 8192).await.unwrap()).unwrap();
+        let imported = storage.load().unwrap().pop().unwrap();
+        assert_eq!(receipt.created_ids, [imported.id.clone()]);
+        assert_eq!(
+            imported.lifecycle_generation, 0,
+            "apply must not admit a start"
+        );
+        storage
+            .update(|rows, _| {
+                rows[0].resume_intent = ResumeIntent::Cleared;
+                Ok(())
+            })
+            .unwrap();
+        let plan_id = receipt.launch_plan_id.unwrap();
+        let launch = || {
+            launch_session_import(
+                State(state.clone()),
+                headers.clone(),
+                local(),
+                Json(ApplyMaintenancePlanBody {
+                    plan_id: plan_id.clone(),
+                }),
+            )
+        };
+        let response = launch().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let launches: Vec<ImportedSessionLaunch> =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(launches[0].id, imported.id);
+        assert_eq!(
+            launches[0].failure.as_deref(),
+            Some(ApiErrorCode::StaleTarget.as_str())
+        );
+        let repeated = launch().await;
+        assert_eq!(
+            ApiErrorCode::from_headers(repeated.status(), repeated.headers(), false),
+            Some(ApiErrorCode::StaleTarget)
         );
     }
 
