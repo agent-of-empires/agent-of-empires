@@ -2755,7 +2755,7 @@ mod tests {
         }
         launch_in(&mut row, recorded.as_deref());
         let sid = row.agent_session_id.clone().unwrap();
-        if state != "unwritten" && state != "unreadable" {
+        if !["unwritten", "unreadable", "late", "observed"].contains(&state) {
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         }
         // The recorded store's project folder, to seed and read the same file elsewhere.
@@ -2784,6 +2784,16 @@ mod tests {
         let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other") else {
             panic!("{state}: the swap parks");
         };
+        // What the outgoing pane does between the plan and its retirement.
+        match state {
+            "late" => super::super::test_helpers::write_reserved_claude_transcript(&row, &sid),
+            // Its sidecar names the id before anything is written.
+            "observed" => {
+                let binding = row.agent_session_binding.as_mut().unwrap();
+                binding.provenance = ConversationProvenance::Observed;
+            }
+            _ => {}
+        }
         row.swap_account_from("other", false);
         let moved = carry.map(|mut carry| {
             if state == "required" {
@@ -2893,6 +2903,9 @@ mod tests {
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
             (away, other, "unreadable", Some(true), false, "other-account"),
+            (away, None, "late", Some(true), true, ".claude"),
+            (away, None, "unwritten", Some(false), false, ".claude"),
+            (away, None, "observed", Some(true), false, ".claude"),
         ];
         let seen = cases
             .map(|(recorded, account, state, ..)| (state, swap_reserved(recorded, account, state)));
