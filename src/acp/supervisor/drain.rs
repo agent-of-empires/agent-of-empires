@@ -309,6 +309,9 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
+                            // A respawn loads this conversation instead of forking again.
+                            spawn_config.fork_from = None;
+                            spawn_config.fork_origin = None;
                         }
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();
@@ -2365,6 +2368,39 @@ mod tests {
             .await,
             Err(super::super::SupervisorError::TeardownPending(_))
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_after_a_fork_loads_the_child() {
+        let (_home, tmp) = isolate_home();
+        let sup = Supervisor::new(VecSink::new());
+        let mut config = runner_config(tmp.path().join("fork.sock"));
+        config.fork_from = Some("parent".into());
+        let lease = sup.test_install_runner("s-fork", config, None).await;
+        let (tx, rx) = mpsc::channel(4);
+        let drain = sup.start_drain_task("s-fork".into(), lease, rx, None);
+        tx.send(Event::AcpSessionAssigned {
+            acp_session_id: "child".into(),
+        })
+        .await
+        .unwrap();
+        let fork_from = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(WorkerKind::Runner { spawn_config }) =
+                    sup.workers.lock().await.get("s-fork").map(|h| &h.kind)
+                {
+                    if spawn_config.stored_acp_session_id.as_deref() == Some("child") {
+                        return spawn_config.fork_from.clone();
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drain.abort();
+        assert_eq!(fork_from, None);
     }
 
     #[tokio::test]
