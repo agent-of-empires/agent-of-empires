@@ -45,9 +45,9 @@ pub struct LoginArgs {
     #[arg(long)]
     pub tool: Option<String>,
     /// The command the launch runs for `--tool` when a session overrides the profile's:
-    /// the login lands in the file that launch is gated on. A session that waits for the
-    /// login names it in the message it stops with; without `--command` the profile's
-    /// command for the tool is used.
+    /// the login lands in the file that launch is gated on, through the login its plugin
+    /// declares for that command, if any. A session that waits for the login names it in the
+    /// message it stops with; without `--command` the profile's command for the tool is used.
     #[arg(long, requires = "tool", value_name = "COMMAND")]
     pub command: Option<String>,
     /// Only report whether the shared credential file needs a login:

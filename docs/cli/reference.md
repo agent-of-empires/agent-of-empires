@@ -1408,7 +1408,7 @@ Log an agent's sandboxes in (sandbox.shared_credential = "separate_login"): prin
 ###### **Options:**
 
 * `--tool <TOOL>` — The agent whose sandboxes the login is for: the tool name of the sessions waiting for it. Defaults to the profile's default tool when it has a sandbox login, else the only agent that has one
-* `--command <COMMAND>` — The command the launch runs for `--tool` when a session overrides the profile's: the login lands in the file that launch is gated on. A session that waits for the login names it in the message it stops with; without `--command` the profile's command for the tool is used
+* `--command <COMMAND>` — The command the launch runs for `--tool` when a session overrides the profile's: the login lands in the file that launch is gated on, through the login its plugin declares for that command, if any. A session that waits for the login names it in the message it stops with; without `--command` the profile's command for the tool is used
 * `--check` — Only report whether the shared credential file needs a login: exit 0 when ok, 2 when needed, 3 when not applicable (`host_seed` mode, a tool without a shared credential file, or a login that is needed on Apple Container, which cannot run the login helper)
 * `--force` — Log in again even though the shared credential is usable
 
