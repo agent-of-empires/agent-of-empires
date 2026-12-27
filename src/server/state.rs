@@ -368,7 +368,7 @@ pub struct AppState {
     /// clients can filter by session. Empty when no clients are
     /// connected; senders never need to check before emitting.
     pub acp_events_tx: broadcast::Sender<AcpBroadcastFrame>,
-    /// Times the event listener skipped frames.
+    /// Updates the event listener missed; see `acp_events::listener_lags`.
     pub acp_listener_lags: std::sync::atomic::AtomicU64,
     /// Set by the event listener; see `acp_events::listener_catch_up`.
     pub acp_listener_barrier:

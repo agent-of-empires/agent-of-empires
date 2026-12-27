@@ -106,7 +106,15 @@ async fn pause_assignment_for_test(
 
 const LISTENER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How often the listener has skipped frames. Read it before the work a catch-up covers.
+/// An update that never reached the row, so a catch-up over it fails.
+fn count_missed_update(state: &AppState) {
+    state
+        .acp_listener_lags
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How often the listener has missed an update: skipped frames or an identity it could not
+/// save. Read it before the work a catch-up covers.
 pub(crate) fn listener_lags(state: &AppState) -> u64 {
     state
         .acp_listener_lags
@@ -130,7 +138,7 @@ fn request_barrier(state: &AppState) -> anyhow::Result<Option<tokio::sync::onesh
 }
 
 /// Waits until every event published before this call is stored and applied by the listener, and
-/// fails if the listener skipped any frames since `lags_before`. The caller must hold no session
+/// fails if the listener missed an update since `lags_before`. The caller must hold no session
 /// lock: applying a frame can take it.
 pub(crate) async fn listener_catch_up(state: &AppState, lags_before: u64) -> anyhow::Result<()> {
     let caught_up = async {
@@ -144,7 +152,7 @@ pub(crate) async fn listener_catch_up(state: &AppState, lags_before: u64) -> any
         applied.await?;
         anyhow::ensure!(
             listener_lags(state) == lags_before,
-            "the event listener skipped frames"
+            "the event listener missed an update"
         );
         Ok(())
     };
@@ -463,9 +471,7 @@ async fn listen_to_acp_events(
             }
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                state
-                    .acp_listener_lags
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                count_missed_update(&state);
                 waiting.clear();
                 recover_after_lag(&state, skipped).await;
                 continue;
@@ -998,6 +1004,7 @@ async fn listen_to_acp_events(
             match save_result {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
+                    count_missed_update(&state);
                     tracing::warn!(
                         target: "acp.event_listener",
                         session = %session_id_for_log,
@@ -1005,6 +1012,7 @@ async fn listen_to_acp_events(
                     );
                 }
                 Err(join_err) => {
+                    count_missed_update(&state);
                     tracing::warn!(
                         target: "acp.event_listener",
                         session = %session_id_for_log,
@@ -1348,10 +1356,21 @@ async fn persist_assigned_observation(
             .await;
         }
         Ok(Ok(None)) => {}
-        Ok(Err(error)) => tracing::warn!(target: "acp.event_listener",
-            session = %frame.session_id, "save after acp_session_id update: {error}"),
-        Err(error) => tracing::warn!(target: "acp.event_listener",
-            session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}"),
+        Ok(Err(error)) => {
+            // A superseded or removed row refuses the id on purpose.
+            if !(error.is::<crate::session::LifecycleReservationError>()
+                || error.is::<crate::session::SessionGone>())
+            {
+                count_missed_update(state);
+            }
+            tracing::warn!(target: "acp.event_listener",
+                session = %frame.session_id, "save after acp_session_id update: {error}");
+        }
+        Err(error) => {
+            count_missed_update(state);
+            tracing::warn!(target: "acp.event_listener",
+                session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}");
+        }
     }
 }
 
@@ -2950,6 +2969,41 @@ mod tests {
             .await
             .expect("no lag since");
         listener.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listener_catch_up_fails_when_an_identity_save_failed() {
+        let assigned = crate::acp::Event::AcpSessionAssigned {
+            acp_session_id: "acp-new".into(),
+        };
+        for event in [crate::acp::Event::SessionCleared, assigned] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let mut inst = Instance::new("unsaved", "/tmp/acp");
+            inst.source_profile = "default".into();
+            inst.view = crate::session::View::Structured;
+            inst.acp_session_id = Some("acp-old".into());
+            let id = inst.id.clone();
+            test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+            let state = test_support::build_test_app_state(vec![inst]);
+            test_support::refresh_canonical_metadata_for_test(&state).await;
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            let _failure = test_support::fail_session_writes_for_test("default");
+            let lags = listener_lags(&state);
+            let frame = AcpBroadcastFrame {
+                session_id: id,
+                seq: 1,
+                event: Arc::new(event.clone()),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: None,
+            };
+            state.acp_events_tx.send(frame).unwrap();
+
+            let caught_up = listener_catch_up(&state, lags).await;
+            assert!(caught_up.is_err(), "{event:?}");
+            listener.abort();
+        }
     }
 
     /// End to end over `acp_event_listener` itself, the path that actually
