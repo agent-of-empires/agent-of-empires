@@ -32,6 +32,8 @@ const SUCCESS_WITHOUT_CREDENTIAL: &str =
     "the client reported success but the shared credential holds none";
 const SUCCESS_WITHOUT_NEW_CREDENTIAL: &str =
     "the client reported success but the shared credential did not change";
+// The client's own text is not shown: it asks for input this ended login cannot take.
+const CODE_REFUSED: &str = "What you pasted was not accepted as a sign-in code, so this login has ended. Start the login again, then paste the full code from the new sign-in page.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelperTimeouts {
@@ -752,9 +754,9 @@ impl LoginHelper {
             let since = lock(&self.output).since(mark).to_string();
             if self.login.rejected(&since) {
                 self.kill_and_cleanup().await;
-                let text =
-                    (self.login.output.failure_message)(&since, &[code.as_str(), self.url()]);
-                return Err(LoginError::Failed { message: text });
+                return Err(LoginError::Failed {
+                    message: CODE_REFUSED.to_string(),
+                });
             }
             tokio::select! {
                 exited = exit.wait_for(Option::is_some) => break exited.ok().and_then(|e| *e),
@@ -1373,7 +1375,7 @@ mod tests {
         .await
         .unwrap();
         match bounded(helper.submit_code(code("wrong"))).await {
-            Err(LoginError::Failed { message }) => assert_eq!(message, "BAD CODE"),
+            Err(LoginError::Failed { message }) => assert_eq!(message, CODE_REFUSED),
             other => panic!("{other:?}"),
         }
     }
@@ -1525,8 +1527,7 @@ mod tests {
         let result = bounded(helper.submit_code(code("invalid-AAAA#BBBB"))).await;
         match result {
             Err(LoginError::Failed { message }) => {
-                assert!(message.contains("Invalid code"), "{message}");
-                assert!(!message.contains("invalid-AAAA"), "{message}");
+                assert_eq!(message, CODE_REFUSED);
             }
             other => panic!("{other:?}"),
         }

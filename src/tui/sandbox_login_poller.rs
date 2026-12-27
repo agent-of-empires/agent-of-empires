@@ -463,7 +463,7 @@ mod tests {
     #[test]
     fn sandbox_login_poller_reports_a_rejected_code_as_an_ended_login() {
         for (typed, want) in [
-            ("invalid-code", "Invalid code"),
+            ("invalid-code", "was not accepted"),
             ("wrong-code", "Login failed"),
         ] {
             let fake = Fake::new();
