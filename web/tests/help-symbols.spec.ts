@@ -99,6 +99,9 @@ test("Escape closes only the top dialog, whichever one Help is stacked with", as
   await expect(tips).toBeVisible();
   await page.keyboard.press("?");
   await expect(help).toBeVisible();
+  // Help leaves the keyboard to the dialog over it.
+  await page.keyboard.press("Shift+Tab");
+  await expect(tips.locator(":focus")).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(tips).toBeHidden();
   await expect(help).toBeVisible();

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { shownModals, useFocusTrap } from "../hooks/useFocusTrap";
 import { IS_MAC, SHORTCUTS, SHORTCUTS_BY_ID, formatHelpShortcut } from "../lib/shortcuts";
 import { CAPTION } from "../lib/surfaces";
 import { CloseButton, Dialog } from "./Dialog";
@@ -34,7 +34,10 @@ const MOBILE_GESTURES = [
 export function HelpOverlay({ onClose, opener }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  useEffect(() => contentRef.current?.focus({ preventScroll: true }), []);
+  useEffect(() => {
+    // `?` can open Help under About or Tips, which keep the focus.
+    if (shownModals().at(-1) === dialogRef.current) contentRef.current?.focus({ preventScroll: true });
+  }, []);
   useFocusTrap(() => dialogRef.current, { restoreFocus: true, opener });
 
   const shortcuts = SHORTCUTS.map((s) => ({
