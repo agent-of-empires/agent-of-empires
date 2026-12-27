@@ -151,10 +151,10 @@ pub async fn session_surfaces(
             // The refusal names the missing Session through its ApiErrorCode so a Client can
             // tell it apart from a generic 404.
             let mut response = session_not_found();
-            let (name, value) = crate::daemon::ApiErrorCode::SessionNotFound.header()[0];
-            if let Ok(value) = axum::http::HeaderValue::from_str(value) {
-                response.headers_mut().insert(name, value);
-            }
+            crate::server::api::insert_code_header(
+                &mut response,
+                crate::daemon::ApiErrorCode::SessionNotFound,
+            );
             response
         }
     }
