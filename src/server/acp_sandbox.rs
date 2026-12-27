@@ -2181,7 +2181,8 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_pending_store_move_does_not_reap_a_container_a_structured_launch_refuses() {
-        for structured in [true, false] {
+        // (structured, another worker holds the container)
+        for (structured, held) in [(true, false), (false, false), (false, true)] {
             let app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -2217,6 +2218,7 @@ mod tests {
             if !structured {
                 instance.view = crate::session::View::Terminal;
             }
+            instance.keep_container = held;
             let probe = instance.clone();
             let result = tokio::task::spawn_blocking(move || {
                 instance
@@ -2231,8 +2233,15 @@ mod tests {
             .await
             .unwrap();
             // The migration is what reaps a container, and it ends the pending state.
-            assert_eq!(probe.sandbox_store_move_pending(), structured);
-            if structured {
+            assert_eq!(probe.sandbox_store_move_pending(), structured || held);
+            if held {
+                let error = result.expect_err("refused");
+                assert!(
+                    error.is::<crate::session::ContainerHeldByWorker>(),
+                    "{error:#}"
+                );
+                assert!(old.exists(), "the held container stays");
+            } else if structured {
                 let error = result.expect_err("refused").to_string();
                 assert!(error.contains("extra_volumes"), "{error}");
                 assert!(old.exists(), "the refused launch keeps the container");

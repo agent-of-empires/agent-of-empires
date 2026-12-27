@@ -631,6 +631,7 @@ impl Instance {
         if self.sandbox_store_move_pending() {
             // Refuse a conflicting mount and get the new image before the move.
             if container.exists()? && !container.is_running()? {
+                anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
