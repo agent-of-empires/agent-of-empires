@@ -2158,6 +2158,10 @@ fn tailscale_funnel_cap_sync_with(
             .stdin(std::process::Stdio::null()),
         timeout,
         cancel,
+        [
+            crate::process::Retain::All(usize::MAX),
+            crate::process::Retain::Head(0),
+        ],
     );
     let out = match out {
         Ok(Some(out)) => out,

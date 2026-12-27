@@ -225,6 +225,10 @@ pub(super) fn run_tailscale_funnel_off(
             .stdin(Stdio::null()),
         std::time::Duration::from_secs(3),
         cancel,
+        [
+            crate::process::Retain::Head(0),
+            crate::process::Retain::Head(8192),
+        ],
     )
     .map_err(|e| format!("could not complete tailscale funnel off: {e}; Funnel state may have changed"))?
     .ok_or_else(|| {
@@ -234,8 +238,7 @@ pub(super) fn run_tailscale_funnel_off(
     if output.status.success() {
         return Ok(());
     }
-    let diagnostic = &output.stderr[..output.stderr.len().min(8192)];
-    let stderr = String::from_utf8_lossy(diagnostic).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if stderr.is_empty() {
         format!(
             "exited with status {:?}; Funnel state may have changed",

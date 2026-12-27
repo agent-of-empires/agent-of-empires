@@ -1115,7 +1115,7 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result
         false,
         false,
         None,
-        Retain::All(OUTPUT_LIMIT),
+        [Retain::All(OUTPUT_LIMIT); 2],
         None,
     )
 }
@@ -1132,7 +1132,7 @@ pub fn run_with_timeout_unlimited(
         false,
         false,
         None,
-        Retain::All(usize::MAX),
+        [Retain::All(usize::MAX); 2],
         None,
     )
 }
@@ -1143,7 +1143,7 @@ pub(crate) fn run_with_timeout_keeping_tail(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Option<Output>> {
-    run_with_timeout_inner(cmd, timeout, false, false, None, Retain::Tail, None)
+    run_with_timeout_inner(cmd, timeout, false, false, None, [Retain::Tail; 2], None)
 }
 
 /// [`run_with_timeout`] that also kills the child once `cancel` fires, returning `Ok(None)`.
@@ -1158,7 +1158,7 @@ pub fn run_until_cancelled(
         false,
         false,
         Some(cancel),
-        Retain::All(OUTPUT_LIMIT),
+        [Retain::All(OUTPUT_LIMIT); 2],
         None,
     )
 }
@@ -1179,7 +1179,7 @@ pub fn run_with_timeout_process_group(
         cfg!(any(target_os = "linux", target_os = "macos")),
         false,
         None,
-        Retain::All(OUTPUT_LIMIT),
+        [Retain::All(OUTPUT_LIMIT); 2],
         None,
     )
 }
@@ -1207,12 +1207,12 @@ pub fn run_status_with_timeout_process_group(
 }
 
 /// [`run_with_timeout_process_group`] that also kills the group once `cancel` fires, and kills
-/// the members the leader left behind when it exits. Output has no size limit, as in
-/// [`run_with_timeout_unlimited`].
+/// the members the leader left behind when it exits. `retain` says what stdout and stderr keep.
 pub fn run_owned_process_group(
     cmd: &mut Command,
     timeout: Duration,
     cancel: &CancellationToken,
+    retain: [Retain; 2],
 ) -> std::io::Result<Option<Output>> {
     platform::configure_process_group(cmd);
     run_with_timeout_inner(
@@ -1221,7 +1221,7 @@ pub fn run_owned_process_group(
         cfg!(any(target_os = "linux", target_os = "macos")),
         true,
         Some(cancel),
-        Retain::All(usize::MAX),
+        retain,
         None,
     )
 }
@@ -1239,7 +1239,7 @@ pub(crate) fn run_until_cancelled_process_group(
         cfg!(any(target_os = "linux", target_os = "macos")),
         false,
         Some(cancel),
-        Retain::All(OUTPUT_LIMIT),
+        [Retain::All(OUTPUT_LIMIT); 2],
         None,
     )
 }
@@ -1262,7 +1262,7 @@ pub(crate) fn run_until_cancelled_process_group_keeping_tail(
         cfg!(any(target_os = "linux", target_os = "macos")),
         false,
         Some(cancel),
-        Retain::Tail,
+        [Retain::Tail; 2],
         on_output,
     )
 }
@@ -1285,9 +1285,11 @@ const READ_PASS_LIMIT: usize = 64 * 1024;
 
 /// How much of a stream its caller gets.
 #[derive(Clone, Copy)]
-enum Retain {
+pub enum Retain {
     /// All of it; more bytes than this is an error.
     All(usize),
+    /// The first this many bytes; the rest is read and dropped.
+    Head(usize),
     /// The last [`OUTPUT_TAIL`] bytes.
     Tail,
 }
@@ -1353,6 +1355,7 @@ impl StreamCapture {
                     ));
                 }
                 Retain::All(_) => {}
+                Retain::Head(limit) => self.kept.truncate(limit),
                 Retain::Tail => {
                     let excess = self.kept.len().saturating_sub(OUTPUT_TAIL);
                     self.kept.drain(..excess);
@@ -1389,7 +1392,7 @@ fn run_with_timeout_inner(
     kill_process_group: bool,
     cleanup_on_exit: bool,
     cancel: Option<&CancellationToken>,
-    retain: Retain,
+    retain: [Retain; 2],
     mut on_output: Option<&mut dyn FnMut(OutputStream, &[u8])>,
 ) -> std::io::Result<Option<Output>> {
     let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
@@ -1397,7 +1400,10 @@ fn run_with_timeout_inner(
     if cancelled() {
         return Ok(None);
     }
-    let streams = [StreamCapture::new(retain)?, StreamCapture::new(retain)?];
+    let streams = [
+        StreamCapture::new(retain[0])?,
+        StreamCapture::new(retain[1])?,
+    ];
     cmd.stdout(Stdio::from(streams[0].writer.try_clone()?));
     cmd.stderr(Stdio::from(streams[1].writer.try_clone()?));
     if cancelled() {
@@ -4697,11 +4703,27 @@ mod tests {
             false,
             false,
             None,
-            Retain::All(4096),
+            [Retain::All(4096); 2],
             None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stream_keeps_only_what_its_caller_reads() {
+        // Both streams carry far more than a pipe holds, so the child needs them read.
+        let output = run_owned_process_group(
+            Command::new("sh").args(["-c", "head -c 2097152 /dev/zero | tee /dev/stderr"]),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+            [Retain::Head(0), Retain::Head(8192)],
+        )
+        .unwrap()
+        .expect("the child exits by itself");
+        assert!(output.status.success());
+        assert_eq!((output.stdout.len(), output.stderr.len()), (0, 8192));
     }
 
     #[test]
@@ -4713,10 +4735,11 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let mut cmd = Command::new("sh");
-        // The descendant holds descriptor 3 and none of the captured streams.
+        // The descendant holds descriptor 3 and none of the captured streams. The output fits the
+        // smallest pipe, so the leader can exit while the read is held.
         cmd.args([
             "-c",
-            "exec 3<&0; sleep 60 >/dev/null 2>&1 & printf '%s ' $$; head -c 8192 /dev/zero",
+            "exec 3<&0; sleep 60 >/dev/null 2>&1 & printf '%s ' $$; head -c 256 /dev/zero",
         ])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(held)));
         platform::configure_process_group(&mut cmd);
@@ -4741,7 +4764,7 @@ mod tests {
             true,
             false,
             None,
-            Retain::All(4096),
+            [Retain::All(64); 2],
             Some(&mut wait_for_exit),
         )
         .unwrap_err();
