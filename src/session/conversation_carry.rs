@@ -42,6 +42,9 @@ pub struct ConversationCarry {
     session_ids: Vec<String>,
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
+    /// Planned with one shared root and no known binding: nothing to attest or copy but a
+    /// reserved id, so it never refuses, even once the outgoing pane's report makes it known.
+    reserved_only: bool,
 }
 
 /// Whether restarting on `new_tool` changes only which account the same agent
@@ -161,23 +164,23 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
     ) else {
         return ToolSwap::Park;
     };
-    if source_root == target_root
-        && ![
-            instance.agent_session_binding.as_ref(),
-            instance.resume_binding.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|binding| {
-            binding.is_known()
-                || (instance.recorded_store_decides(binding)
-                    && binding
-                        .execution
-                        .as_ref()
-                        .and_then(|execution| execution.stores.first()?.canonicalize().ok())
-                        != target_root.canonicalize().ok())
-        })
-    {
+    let bindings = [
+        instance.agent_session_binding.as_ref(),
+        instance.resume_binding.as_ref(),
+    ];
+    let known = bindings.iter().flatten().any(|binding| binding.is_known());
+    let reserved_only = source_root == target_root && !known;
+    // The outgoing pane may still write a reserved id, so presence is not asked here.
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let reserved_elsewhere = bindings.into_iter().flatten().any(|binding| {
+        binding.provenance == ConversationProvenance::Preallocated
+            && binding
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.stores.first())
+                .is_some_and(|store| real(store) != real(&target_root))
+    });
+    if reserved_only && !reserved_elsewhere {
         return ToolSwap::KeepConversation(None);
     }
     ToolSwap::KeepConversation(Some(ConversationCarry {
@@ -185,6 +188,7 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
         target_root,
         session_ids: conversation_ids(instance),
         required: false,
+        reserved_only,
     }))
 }
 
@@ -599,11 +603,7 @@ impl ConversationCarry {
     }
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
-        let bindings = [&instance.agent_session_binding, &instance.resume_binding];
-        let known = bindings.into_iter().flatten().any(|b| b.is_known());
-        // One shared root and only a reserved id: nothing to attest or copy, so nothing refuses.
-        let shared_root = self.source_root == self.target_root && !known;
-        let destination = (!shared_root)
+        let destination = (!self.reserved_only)
             .then(|| instance.attested_carry_destination())
             .transpose()?;
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
@@ -665,7 +665,8 @@ impl ConversationCarry {
             .as_ref()
             .is_some_and(|binding| {
                 instance.resume_binding.is_none()
-                    && binding.provenance == ConversationProvenance::Preallocated
+                    && (self.reserved_only
+                        || binding.provenance == ConversationProvenance::Preallocated)
                     && instance.recorded_store_decides(binding)
             });
         let binding = instance.agent_session_binding.as_mut();
@@ -1063,6 +1064,7 @@ mod tests {
             target_root: target.to_path_buf(),
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
             required: false,
+            reserved_only: false,
         }
     }
 
