@@ -622,7 +622,7 @@ fn run_migrations_inner(
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
-        retry_v002_import(announce, transaction, serve)?;
+        retry_unfinished(announce, transaction, serve)?;
     }
     if announce {
         run_explicit_recovery(transaction, serve)?;
@@ -647,7 +647,7 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
 /// serve.lock, which also serializes its marker, and no live daemon. Ordinary
 /// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
 /// retry.
-fn retry_v002_import(
+fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
     serve: Option<&crate::daemon::serve_lock::ServeLock>,
@@ -660,6 +660,7 @@ fn retry_v002_import(
     {
         return Ok(());
     }
+    v089_push_login_ids::run()?;
     v002_seed_sandbox_from_volumes::retry(explicit)
 }
 

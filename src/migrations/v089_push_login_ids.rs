@@ -1,11 +1,15 @@
 //! Migration v089: `push.subscriptions.json` no longer holds the login id that registered each
 //! device, which is the value of its login cookie.
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use tracing::{info, warn};
 
+/// A failure is not worth blocking boot over: each Daemon start and `aoe migrate` run this again.
 pub fn run() -> Result<()> {
-    run_in(&crate::session::get_app_dir()?)
+    if let Err(error) = run_in(&crate::session::get_app_dir()?) {
+        warn!(target: "migrations.v089", "cannot erase login ids from the push subscriptions yet: {error:#}");
+    }
+    Ok(())
 }
 
 fn run_in(app_dir: &std::path::Path) -> Result<()> {
@@ -13,15 +17,10 @@ fn run_in(app_dir: &std::path::Path) -> Result<()> {
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        // Push starts empty without a readable file, which is not worth blocking boot over.
-        Err(error) => {
-            warn!(target: "migrations.v089", %error, "cannot read the push subscriptions");
-            return Ok(());
-        }
+        Err(error) => return Err(error).context("cannot read the file"),
     };
     let Ok(mut rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
-        warn!(target: "migrations.v089", "the push subscriptions file is damaged");
-        return Ok(());
+        bail!("the file is damaged");
     };
     let mut erased = 0;
     for row in rows.iter_mut().filter_map(|row| row.as_object_mut()) {
@@ -41,7 +40,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_ids_are_erased_and_a_missing_or_damaged_file_is_left_alone() {
+    fn login_ids_are_erased_and_a_damaged_file_is_left_for_a_later_run() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("push.subscriptions.json");
         run_in(dir.path()).unwrap();
@@ -49,7 +48,7 @@ mod tests {
 
         std::fs::write(&path, r#"[{"login_session": "example-id""#).unwrap();
         let damaged = std::fs::read(&path).unwrap();
-        run_in(dir.path()).unwrap();
+        run_in(dir.path()).unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
 
         let old = r#"[{"endpoint": "https://p/a", "login_session": "example-id"},
@@ -66,5 +65,30 @@ mod tests {
             assert_eq!(rows, want);
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_daemon_start_after_the_upgrade_erases_what_was_left() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let path = app.join("push.subscriptions.json");
+        crate::migrations::set_version(crate::migrations::CURRENT_VERSION).unwrap();
+        let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()
+            .unwrap()
+            .unwrap();
+        for file in ["damaged", r#"[{"login_session": "example-id"}]"#] {
+            std::fs::write(&path, file).unwrap();
+            crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &serve)
+                .unwrap();
+        }
+        let left = std::fs::read_to_string(&path).unwrap();
+        assert!(!left.contains("example-id"), "{left}");
     }
 }

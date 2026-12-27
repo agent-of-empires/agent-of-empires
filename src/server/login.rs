@@ -201,9 +201,12 @@ impl LoginManager {
         };
 
         // Rewrite the store once at startup so the passphrase hash is refreshed (rotates
-        // the salt) and any dropped/expired entries are pruned on disk.
-        let snapshot = build_persisted(&passphrase_hash, &sessions);
-        write_sessions(&sessions_path, &snapshot);
+        // the salt) and any dropped/expired entries are pruned on disk. An unread store stays
+        // until a sign-in replaces it, as a later start may read it.
+        if !store_unread {
+            let snapshot = build_persisted(&passphrase_hash, &sessions);
+            write_sessions(&sessions_path, &snapshot);
+        }
 
         Self {
             passphrase_hash,

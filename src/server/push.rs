@@ -1760,7 +1760,7 @@ pub async fn fire_sandbox_login_push(
 /// Drop subscriptions whose login is gone before any sender can use them. An unbound row is
 /// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
 /// Without a passphrase no login sessions are loaded, so bindings are ignored. When the login
-/// store could not be read at start, a bound row is skipped, and kept while this Daemon runs.
+/// store could not be read at start, a bound row is skipped, and kept until a start that can.
 pub(crate) async fn live_subscriptions(
     push: &PushState,
     login: &super::login::LoginManager,
@@ -3144,11 +3144,13 @@ mod tests {
             .await
             .unwrap();
         std::fs::write(dir.path().join("login_sessions.toml"), "not a store").unwrap();
-        let login =
-            crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
-        let subs = push.store.snapshot().await;
-        assert!(live_subscriptions(&push, &login, subs).await.is_empty());
-        assert_eq!(push.store.snapshot().await.len(), 1);
+        for _start in 0..2 {
+            let login =
+                crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
+            let subs = push.store.snapshot().await;
+            assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+            assert_eq!(push.store.snapshot().await.len(), 1);
+        }
     }
 
     #[tokio::test]
