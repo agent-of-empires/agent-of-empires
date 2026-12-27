@@ -78,7 +78,12 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
     );
     assert!(crate::agents::get_agent("claude").is_none());
 
-    for (command, opens) in [("claude", true), ("claude-next", false)] {
+    for (command, opens) in [
+        ("claude", true),
+        ("claude --verbose", true),
+        ("claude-next", false),
+        ("/opt/wrappers/claude --verbose", false),
+    ] {
         let mut env = create_test_env_empty();
         let id = add_session_with_tool(&mut env.view, "session-one", "claude");
         env.view.mutate_instance(&id, |inst| {
