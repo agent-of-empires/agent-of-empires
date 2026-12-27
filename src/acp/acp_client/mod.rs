@@ -148,6 +148,7 @@ pub struct AcpClient {
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
     /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
@@ -191,6 +192,7 @@ struct SessionState {
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
@@ -256,6 +258,7 @@ impl Default for SessionState {
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
             turns: Arc::default(),
+            claims: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
@@ -437,6 +440,7 @@ impl Launch {
             control_loss: None,
             reattach: None,
             turns: self.state.turns.clone(),
+            claims: self.state.claims.clone(),
             pre_assignment,
             carried_prompts: self.carried_prompts,
         };
@@ -465,6 +469,7 @@ impl AcpClient {
             control_loss: None,
             reattach: None,
             turns: Arc::default(),
+            claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
         };
@@ -531,6 +536,18 @@ impl AcpClient {
             .await
             .expect("recorder drain")
             .expect("recorder acknowledgement");
+    }
+
+    /// Whether the proxy owns the usage limit, so core must not read it from text.
+    pub(crate) fn handles_rate_limit(&self) -> bool {
+        self.claims
+            .handles(crate::acp::aoe_meta::Primitive::RateLimit)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn test_claim_rate_limit(&self) {
+        let claimed = [crate::acp::aoe_meta::Primitive::RateLimit];
+        self.claims.claim(claimed.into_iter().collect());
     }
 
     /// Attached and stdio clients have none.

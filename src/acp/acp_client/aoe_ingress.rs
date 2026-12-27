@@ -53,14 +53,36 @@ pub(super) enum Ingested {
     DeliverThenLost(Vec<Delivered>, IntegrationLostReason, Vec<Event>),
 }
 
+/// What the proxy owns. Held in `SessionState`, so the client can answer for it.
+#[derive(Default)]
+pub(super) struct Claims {
+    handled: AtomicU16,
+    lost: AtomicBool,
+}
+
+impl Claims {
+    fn handled(&self) -> Handled {
+        Handled::from_bits(self.handled.load(Ordering::Relaxed))
+    }
+
+    /// A lost integration claims nothing, so core's prompt-error and text reading returns.
+    pub(super) fn handles(&self, primitive: Primitive) -> bool {
+        !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn claim(&self, handled: Handled) {
+        self.handled.store(handled.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// Strictness depends on the hello: an agent that proved it is proxied is held
 /// to the contract, any other agent's malformed `_meta.aoe` is ignored.
 #[derive(Default)]
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
-    handled: AtomicU16,
-    lost: AtomicBool,
+    claims: Arc<Claims>,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
     order: Mutex<ArrivalOrder<Frame>>,
@@ -70,12 +92,21 @@ pub(super) struct AoeIngress {
 }
 
 impl AoeIngress {
+    pub(super) fn new(claims: Arc<Claims>) -> Self {
+        Self {
+            claims,
+            ..Self::default()
+        }
+    }
+
     /// Adapter frames are numbered per connection, so each starts clean.
     /// Returns the events finishing the tasks and runs the last one left open.
     pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
-        self.handled.store(handled.to_bits(), Ordering::Relaxed);
-        self.lost.store(false, Ordering::Relaxed);
+        self.claims
+            .handled
+            .store(handled.to_bits(), Ordering::Relaxed);
+        self.claims.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
         finished
@@ -88,13 +119,12 @@ impl AoeIngress {
 
     /// The primitives this connection's proxy owns; empty when unproxied.
     pub(super) fn handled(&self) -> Handled {
-        Handled::from_bits(self.handled.load(Ordering::Relaxed))
+        self.claims.handled()
     }
 
     /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
-    /// A lost integration claims nothing, so core's prompt-error and text reading returns.
     pub(super) fn handles(&self, primitive: Primitive) -> bool {
-        !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
+        self.claims.handles(primitive)
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -113,7 +143,7 @@ impl AoeIngress {
     /// Returns the events finishing the tasks and runs the old session left
     /// open.
     pub(super) fn session_reset(&self) -> Vec<Event> {
-        self.lost.store(false, Ordering::Relaxed);
+        self.claims.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         self.order
             .lock()
@@ -133,7 +163,7 @@ impl AoeIngress {
         // A tailer frame carries an anchor even when its envelope is invalid,
         // and takes no adapter frame number.
         let is_adapter_frame = !update.as_ref().is_ok_and(aoe_meta::is_anchored);
-        if self.lost.load(Ordering::Relaxed) {
+        if self.claims.lost.load(Ordering::Relaxed) {
             // Nothing is delivered, but the proxy keeps numbering adapter
             // frames, so the count must too or anchors lag after recovery.
             if is_adapter_frame {
@@ -303,7 +333,7 @@ impl AoeIngress {
         let mut order = self.order.lock().expect("aoe ordering mutex poisoned");
         let released = order.skip_frames(n);
         drop(order);
-        if self.lost.load(Ordering::Relaxed) {
+        if self.claims.lost.load(Ordering::Relaxed) {
             return Ingested::Deliver(Vec::new());
         }
         self.deliver(released, now_ms)
@@ -317,7 +347,7 @@ impl AoeIngress {
     }
 
     fn lose(&self, reason: IntegrationLostReason) -> Ingested {
-        self.lost.store(true, Ordering::Relaxed);
+        self.claims.lost.store(true, Ordering::Relaxed);
         // Later frames are swallowed, so no release can arrive.
         Ingested::Lost(reason, finish_events(self.leases.clear()))
     }

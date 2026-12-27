@@ -221,7 +221,7 @@ impl Shared {
             subagent_seen: Default::default(),
             bg_transcript_source,
             bg_tasks: Arc::default(),
-            aoe: AoeIngress::default(),
+            aoe: AoeIngress::new(state.claims.clone()),
             transport_closed: AtomicBool::new(false),
             claude_home,
             pre_assignment,
