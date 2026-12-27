@@ -80,8 +80,8 @@ impl AttachmentRoot {
         numbered(&AnchoredDir::open_traversal(&folder)?)?;
         let linked = folder.ancestors().find_map(|dir| {
             let admin = GitWorktree::linked_admin(dir)?;
-            // A submodule's leads to no worktree, but it may be in one.
-            GitWorktree::worktree_of(&admin)?;
+            // A submodule has one too, and may be in a linked worktree.
+            GitWorktree::find_main_repo_from_worktree_gitdir(&admin)?;
             Some((dir, admin))
         });
         let (checkout, admin) = linked.unzip();

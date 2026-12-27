@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::containers::DockerContainer;
 use crate::git::cleanup::{remove_managed_worktree, WorktreeCleanupOptions};
 use crate::git::GitWorktree;
-use crate::session::attached_files::AttachmentRoot;
 use crate::session::config::repo_config;
 use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
 use crate::session::storage::StorageFlock;
@@ -2795,7 +2794,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::attached_files::tests::save_in;
+    use crate::session::attached_files::{tests::save_in, AttachmentRoot};
 
     /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
     #[test]
