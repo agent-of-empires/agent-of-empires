@@ -8,7 +8,7 @@ import { emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
 
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 
-import { isNewSessionStarting } from "../startupWait";
+import { isNewSessionStarting, useNewSessionStarting } from "../startupWait";
 
 import type { AcpState, Approval, Elicitation, ReducedState } from "../../../lib/acpTypes";
 
@@ -355,7 +355,7 @@ describe("StartupWaitLine", () => {
       ),
     );
     let dispatch!: (action: Action) => void;
-    function Owner() {
+    function Owner({ worker }: { worker: "absent" | "stopping" | "running" | "resuming" }) {
       const [state, send] = useReducer(reducer, reducer(emptyAcpState(), frame(1, { UserPromptSent: { text: "hi" } })));
       dispatch = send;
       const connection = {
@@ -365,7 +365,7 @@ describe("StartupWaitLine", () => {
         retryCount: 0,
         maxRetries: 7,
       } as const;
-      const startingAgent = isNewSessionStarting(state, connection, "resuming", false) ? "Claude Code" : null;
+      const startingAgent = useNewSessionStarting("s1", state, connection, worker, false) ? "Claude Code" : null;
       const { card } = sessionState({
         agent: "Claude Code",
         incompatible: null,
@@ -393,7 +393,7 @@ describe("StartupWaitLine", () => {
             canRestart
             onRestarted={(epoch) => send({ kind: "restart_started", epoch })}
             onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
-            acpWorkerState="resuming"
+            acpWorkerState={worker}
             trashedAt={null}
             archivedAt={null}
             snoozedUntil={null}
@@ -411,22 +411,60 @@ describe("StartupWaitLine", () => {
         </>
       );
     }
-    render(<Owner />);
-    act(() => vi.advanceTimersByTime(30_000));
-    fireEvent.click(screen.getByRole("button", { name: "Restart Claude Code" }));
+    const { rerender } = render(<Owner worker="resuming" />);
     return {
+      poll: (worker: "absent" | "stopping" | "running" | "resuming") => rerender(<Owner worker={worker} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
-        act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
+        act(async () =>
+          respond({
+            ok: status < 400,
+            status,
+            text: () => Promise.resolve(body),
+          }),
+        ),
     };
   }
   const restartFailure = () => screen.queryByTestId("worker-stopped-restart-failure")?.textContent ?? null;
 
+  it("keeps the restarted startup clock through stale stopping and absent list rows", async () => {
+    const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(15_000));
+    owner.poll("absent");
+    act(() => vi.advanceTimersByTime(15_000));
+    owner.poll("running");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    fireEvent.click(screen.getByRole("button", { name: "Restart Claude Code" }));
+    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+    await owner.respond(200, "");
+    owner.poll("running");
+    act(() => vi.advanceTimersByTime(20_000));
+    const clock = screen.getByTestId("startup-wait-elapsed");
+    expect(clock.textContent).toBe("0:20");
+    owner.poll("stopping");
+    expect(screen.getByTestId("startup-wait-elapsed")).toBe(clock);
+    act(() => vi.advanceTimersByTime(5_000));
+    owner.poll("absent");
+    expect(screen.getByTestId("startup-wait-elapsed")).toBe(clock);
+    act(() => vi.advanceTimersByTime(5_000));
+    owner.poll("running");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    expect(screen.getByRole("button", { name: "Restart Claude Code" })).not.toBeNull();
+    owner.dispatch(frame(3, { AcpSessionAssigned: { acp_session_id: "acp-2" } }));
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+  });
+
   it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
     const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(30_000));
+    fireEvent.click(screen.getByRole("button", { name: "Restart Claude Code" }));
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
     owner.dispatch(
-      frame(3, { AgentStartupError: { message: 'Failed to start structured view agent "claude": boom' } }),
+      frame(3, {
+        AgentStartupError: {
+          message: 'Failed to start structured view agent "claude": boom',
+        },
+      }),
     );
     await owner.respond(500, "restart spawn failed: boom");
     expect(screen.getByTestId("startup-error-banner-sent-stopped").textContent).toContain(

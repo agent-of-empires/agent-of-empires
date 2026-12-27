@@ -12,7 +12,7 @@ import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
-import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { connectionRetriesExhausted, notRunningCopy, useNewSessionStarting } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
@@ -283,10 +283,8 @@ function AcpChrome({
   const feedOnly = !!view.feedOnly;
   const { state, status } = ctx;
   const agentName = useAgentDisplayNames();
-  const startingAgent =
-    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
-      ? agentName(state.agent ?? acpAgent)
-      : null;
+  const newSessionStarting = useNewSessionStarting(sessionId, state, ctx, acpWorkerState, !!view.startedBefore);
+  const startingAgent = !feedOnly && newSessionStarting ? agentName(state.agent ?? acpAgent) : null;
   const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;

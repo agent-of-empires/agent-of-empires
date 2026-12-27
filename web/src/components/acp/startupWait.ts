@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { AcpState } from "../../lib/acpTypes";
 import type { SessionResponse } from "../../lib/types";
 import type { AcpContext } from "./AcpRuntime";
@@ -43,6 +44,7 @@ export function isNewSessionStarting(
   connection: ConnectionRetryState & Pick<AcpContext, "hasEverOpened">,
   acpWorkerState: "absent" | "resuming" | "running" | "stopping",
   startedBefore: boolean,
+  wasStarting = false,
 ): boolean {
   if (isRetryingStart(state)) return !connectionRetriesExhausted(connection);
   if (
@@ -54,9 +56,34 @@ export function isNewSessionStarting(
     connectionRetriesExhausted(connection)
   )
     return false;
+  // A list poll can lag the event stream while a Worker is replaced, or while the
+  // first connection opens. Once starting, wait for an authoritative end above.
+  if (state.restartInFlight || wasStarting) return true;
   const { status, hasEverOpened, reconnecting } = connection;
   if (acpWorkerState === "resuming") return true;
   // A running Worker's replay says whether its session was assigned, so wait for the connection.
   if (acpWorkerState === "running") return hasEverOpened;
   return !hasEverOpened && (reconnecting || status === "connecting" || status === "error");
+}
+
+/** Keep an established startup episode across transient Worker list states. */
+export function useNewSessionStarting(
+  sessionId: string,
+  state: AcpState,
+  connection: ConnectionRetryState & Pick<AcpContext, "hasEverOpened">,
+  acpWorkerState: "absent" | "resuming" | "running" | "stopping",
+  startedBefore: boolean,
+): boolean {
+  const [previous, setPrevious] = useState({ sessionId, starting: false });
+  const starting = isNewSessionStarting(
+    state,
+    connection,
+    acpWorkerState,
+    startedBefore,
+    previous.sessionId === sessionId && previous.starting,
+  );
+  if (previous.sessionId !== sessionId || starting !== previous.starting) {
+    setPrevious({ sessionId, starting });
+  }
+  return starting;
 }
