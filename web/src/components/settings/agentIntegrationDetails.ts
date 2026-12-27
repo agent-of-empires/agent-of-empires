@@ -100,7 +100,11 @@ function profileDetails(profile: PluginAgentProfile): string[] {
 /** Disclosure lines for one declaration. `sandboxReportDir` is the container
  *  path the daemon reads a sandboxed provider's reports from, so the text here
  *  cannot drift from where the host actually looks. */
-export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxReportDir: string): string[] {
+export function agentIntegrationDetails(
+  agent: PluginAgentIntegration,
+  sandboxReportDir = "",
+  reportEligibility?: boolean,
+): string[] {
   const details: string[] = [];
   const launch = agent.launch;
   if (launch) {
@@ -176,7 +180,11 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
   }
   // A host-only declaration has no sandbox to report from.
-  if (sandboxReportDir && !launch?.host_only) details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
+  if (sandboxReportDir && reportEligibility === true) {
+    details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
+  } else if (sandboxReportDir && reportEligibility === undefined && !launch?.host_only) {
+    details.push("sandbox report mount eligibility unavailable");
+  }
   if (agent.provider_versions?.length) details.push(`provider versions: ${agent.provider_versions.join(", ")}`);
   if (agent.profile) details.push(...profileDetails(agent.profile));
   details.push(`native replies: ${agent.replies ? "yes" : "no"}`);

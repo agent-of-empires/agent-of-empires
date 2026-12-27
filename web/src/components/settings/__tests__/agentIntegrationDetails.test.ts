@@ -170,7 +170,7 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "launch flags: yolo --yes",
       "resume: flag --resume",
-      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "sandbox report mount eligibility unavailable",
       "native replies: no",
     ]);
     expect(
@@ -185,7 +185,7 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "launch flags: yolo always",
       "resume: subcommand resume",
-      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "sandbox report mount eligibility unavailable",
       "native replies: yes",
     ]);
   });

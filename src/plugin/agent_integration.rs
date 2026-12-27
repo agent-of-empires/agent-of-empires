@@ -597,8 +597,7 @@ impl DeclaredAgent {
         let data = super::agent_definition::DefinitionData::new(entry);
         let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
-        definition.mounts_hook_dir =
-            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
+        definition.mounts_hook_dir = mounts_session_hook_dir(status, entry, &definition);
         // A manifest declares no fork mechanism or argv grammar, so a declaration
         // that takes over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
@@ -1344,8 +1343,51 @@ pub fn host_terminal_consent_line(
     })
 }
 
-/// Display every declaration without interpreting its contents as terminal control sequences.
+fn mounts_session_hook_dir(
+    reports_status: bool,
+    entry: &AgentIntegrationContribution,
+    definition: &crate::agents::AgentDef,
+) -> bool {
+    reports_status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar()
+}
+
+/// Use the same mount decision as a declared agent launch, before display escaping.
+pub(crate) fn sandbox_report_tools(
+    plugin_id: &str,
+    integrations: &[AgentIntegrationContribution],
+    capabilities: &[String],
+) -> Vec<String> {
+    let reports_status = capabilities.iter().any(|cap| cap == "session.integration");
+    integrations
+        .iter()
+        .filter(|entry| {
+            if claims_host_terminal(plugin_id, entry) {
+                return false;
+            }
+            let data = super::agent_definition::DefinitionData::new(entry);
+            data.definition(entry, reports_status)
+                .is_some_and(|definition| {
+                    !definition.host_only
+                        && mounts_session_hook_dir(reports_status, entry, &definition)
+                })
+        })
+        .map(|entry| entry.tool.clone())
+        .collect()
+}
+
+#[cfg(test)]
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
+    let reports = sandbox_report_tools(plugin_id, std::slice::from_ref(integration), &[]);
+    consent_lines_with_report_eligibility(plugin_id, integration, Some(!reports.is_empty()))
+}
+
+/// Display every declaration without interpreting its contents as terminal control sequences.
+/// Eligibility comes from the unescaped manifest and requested capabilities.
+pub fn consent_lines_with_report_eligibility(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+    report_eligibility: Option<bool>,
+) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: {}",
         display_command(&integration.tool),
@@ -1514,16 +1556,18 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
     }
-    // A host-only declaration has no sandbox to report from.
-    if !integration
-        .launch
-        .as_ref()
-        .is_some_and(|launch| launch.host_only)
-    {
+    if report_eligibility == Some(true) {
         lines.push(format!(
             "  sandbox reports: {}/<session id>",
             crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
         ));
+    } else if report_eligibility.is_none()
+        && !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.host_only)
+    {
+        lines.push("  sandbox report mount eligibility unavailable".into());
     }
     if !integration.provider_versions.is_empty() {
         lines.push(format!(
@@ -3453,6 +3497,84 @@ provider_versions = [">=1.0.0"]
                  so it has no reason to mount"
             );
         }
+    }
+
+    #[test]
+    fn consent_matches_sandbox_capture_report_mount() {
+        for sandbox in ["pane_scoped", "unsupported"] {
+            let agent = declared_extension_sidecar("pane_scoped", sandbox);
+            let reports = consent_lines(agent.plugin_id(), agent.contribution())
+                .iter()
+                .any(|line| line.starts_with("  sandbox reports:"));
+            assert_eq!(reports, agent.writes_session_hook_dir(), "{sandbox}");
+        }
+    }
+
+    #[test]
+    fn sandbox_report_disclosure_accounts_for_other_mount_reasons() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.report"
+name = "Report"
+version = "1.0.0"
+api_version = 74
+[[agent_integrations]]
+tool = "launch-only"
+command = "launch-only"
+[[agent_integrations]]
+tool = "with-hooks"
+command = "with-hooks"
+[agent_integrations.hooks]
+settings_rel_path = ".with-hooks/settings.json"
+format = "json_settings"
+[[agent_integrations.hooks.events]]
+event = "Stop"
+status = "idle"
+[[agent_integrations]]
+tool = "host-only"
+command = "host-only"
+[agent_integrations.launch]
+host_only = true
+[[agent_integrations]]
+tool = "no-launch"
+"#,
+        )
+        .unwrap();
+        let tools = |capabilities: &[String]| {
+            sandbox_report_tools("acme.report", &manifest.agent_integrations, capabilities)
+        };
+        assert_eq!(tools(&[]), ["with-hooks"]);
+        assert_eq!(
+            tools(&["session.integration".into()]),
+            ["launch-only", "with-hooks"]
+        );
+        let host_terminal = AgentIntegrationContribution {
+            tool: "prime-agent".into(),
+            command: Some("prime-agent".into()),
+            launch: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(claims_host_terminal(
+            "agent-of-empires.prime-agent",
+            &host_terminal
+        ));
+        assert!(sandbox_report_tools(
+            "agent-of-empires.prime-agent",
+            &[host_terminal],
+            &["session.integration".into()]
+        )
+        .is_empty());
+        let legacy = consent_lines_with_report_eligibility(
+            "acme.report",
+            &manifest.agent_integrations[0],
+            None,
+        );
+        assert!(legacy
+            .iter()
+            .any(|line| line.contains("eligibility unavailable")));
+        assert!(!legacy
+            .iter()
+            .any(|line| line.starts_with("  sandbox reports:")));
     }
 
     #[test]

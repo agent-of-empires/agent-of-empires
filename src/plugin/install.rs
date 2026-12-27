@@ -902,6 +902,9 @@ pub struct UpdateConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
@@ -992,6 +995,9 @@ pub struct InstallConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub fingerprint: String,
@@ -1400,6 +1406,11 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
 pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let operation = begin_operation()?;
     let p = prepare_install(input, dev, Some(operation)).await?;
+    let sandbox_report_tools = super::agent_integration::sandbox_report_tools(
+        &p.id,
+        &p.fetched.manifest.agent_integrations,
+        &p.capabilities,
+    );
     let consent = InstallConsent {
         id: p.id.clone(),
         version: p.fetched.manifest.version.clone(),
@@ -1414,6 +1425,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        sandbox_report_tools: Some(sandbox_report_tools),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -2080,6 +2092,11 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
+            &p.id,
+            &p.fetched.manifest.agent_integrations,
+            &p.capabilities,
+        )),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2197,6 +2214,9 @@ pub struct ReapproveConsent {
     pub capabilities: Vec<String>,
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     pub fingerprint: String,
     /// The adapter input digests this approval grants.
     pub adapter_digests: BTreeMap<String, String>,
@@ -2262,6 +2282,11 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
+        sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
+            id,
+            &plugin.manifest.agent_integrations,
+            &grant.capabilities,
+        )),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -2788,8 +2813,14 @@ fn confirm_capabilities(
     }
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
+        let report_tools =
+            super::agent_integration::sandbox_report_tools(id, integrations, capabilities);
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(id, integration) {
+            for line in super::agent_integration::consent_lines_with_report_eligibility(
+                id,
+                integration,
+                Some(report_tools.contains(&integration.tool)),
+            ) {
                 println!("  {line}");
             }
         }
@@ -5088,6 +5119,43 @@ mod tests {
         assert!(err.contains("plugin requires aoe"), "{err}");
 
         assert!(reject_incompatible_host(&manifest_with_aoe_version(None)).is_ok());
+    }
+
+    #[test]
+    fn sandbox_report_consent_is_optional_on_older_daemons() {
+        let install = serde_json::json!({
+            "id": "acme.example", "version": "1.0", "source": "local",
+            "notice": "", "unverified": false, "validation": "local",
+            "capabilities": [], "ui": [], "build_steps": [], "agent_integrations": [],
+            "sandbox_report_dir": "/tmp/aoe-hooks", "fingerprint": "reviewed"
+        });
+        let mut consent: InstallConsent = serde_json::from_value(install).unwrap();
+        assert_eq!(consent.sandbox_report_tools, None);
+        let old = serde_json::to_value(&consent).unwrap();
+        assert!(old.get("sandbox_report_tools").is_none());
+        for tools in [vec![], vec!["helper".into()]] {
+            consent.sandbox_report_tools = Some(tools.clone());
+            let decoded: InstallConsent =
+                serde_json::from_value(serde_json::to_value(&consent).unwrap()).unwrap();
+            assert_eq!(decoded.sandbox_report_tools, Some(tools));
+        }
+
+        let update = serde_json::json!({
+            "id": "acme.example", "from_version": "1.0", "to_version": "2.0",
+            "prior_capabilities": [], "new_capabilities": [], "added_capabilities": [],
+            "removed_capabilities": [], "ui": [], "build_steps": [], "agent_integrations": [],
+            "sandbox_report_dir": "/tmp/aoe-hooks", "runtime_change": null,
+            "trust_downgrade": false, "fingerprint": "reviewed", "stays_active_if_declined": true,
+            "changelog": UpdateChangelog::unavailable("No changelog")
+        });
+        let mut consent: UpdateConsent = serde_json::from_value(update).unwrap();
+        assert_eq!(consent.sandbox_report_tools, None);
+        let old = serde_json::to_value(&consent).unwrap();
+        assert!(old.get("sandbox_report_tools").is_none());
+        consent.sandbox_report_tools = Some(vec![]);
+        let decoded: UpdateConsent =
+            serde_json::from_value(serde_json::to_value(&consent).unwrap()).unwrap();
+        assert_eq!(decoded.sandbox_report_tools, Some(vec![]));
     }
 
     #[test]

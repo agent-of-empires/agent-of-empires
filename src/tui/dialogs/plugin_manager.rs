@@ -1604,7 +1604,14 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
+                for line in crate::plugin::agent_integration::consent_lines_with_report_eligibility(
+                    &consent.id,
+                    agent,
+                    consent
+                        .sandbox_report_tools
+                        .as_ref()
+                        .map(|tools| tools.contains(&agent.tool)),
+                ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1692,7 +1699,14 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
+                for line in crate::plugin::agent_integration::consent_lines_with_report_eligibility(
+                    &consent.id,
+                    agent,
+                    consent
+                        .sandbox_report_tools
+                        .as_ref()
+                        .map(|tools| tools.contains(&agent.tool)),
+                ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1770,7 +1784,14 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
+                for line in crate::plugin::agent_integration::consent_lines_with_report_eligibility(
+                    &consent.id,
+                    agent,
+                    consent
+                        .sandbox_report_tools
+                        .as_ref()
+                        .map(|tools| tools.contains(&agent.tool)),
+                ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -2469,6 +2490,7 @@ mod mouse_tests {
                         ui: vec![],
                         build_steps: vec![],
                         agent_integrations: vec![],
+                        sandbox_report_tools: Some(vec![]),
                         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                         runtime_change: None,
                         replaced_files: Vec::new(),
@@ -2529,12 +2551,14 @@ mod mouse_tests {
                         ..Default::default()
                     },
                 ],
+                sandbox_report_tools: Some(vec![]),
                 sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                 fingerprint: "fingerprint".into(),
             },
         )));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
         let _ = find(&buffer, "session-helper: TOKEN=local session-helper --flag");
+        assert!(!crate::tui::dialogs::test_render::text(&buffer).contains("sandbox reports:"));
     }
 
     #[test]
@@ -2556,11 +2580,13 @@ mod mouse_tests {
                     ..Default::default()
                 },
             ],
+            sandbox_report_tools: Some(vec!["session-helper".into()]),
             fingerprint: "sha256:hash".into(),
             adapter_digests: Default::default(),
             changed_files: vec!["bin/worker".into()],
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
+        let _ = find(&buffer, "sandbox reports: /tmp/aoe-hooks/<session id>");
         // The command renders with visible escapes and its plain text intact,
         // not with a raw escape sequence the manifest could hide text behind.
         let _ = find(&buffer, "session-helper: x\\u{1b}[2Jtail");

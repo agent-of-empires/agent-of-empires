@@ -51,6 +51,42 @@ const update: PluginUpdateConsent = {
 const noop = () => {};
 
 describe("plugin agent consent", () => {
+  it.each(["install", "update"] as const)("discloses only the actual sandbox report tools in %s", (mode) => {
+    const agents: PluginAgentIntegration[] = [
+      { tool: "host-capture", command: "host-capture" },
+      { tool: "sandbox-capture", command: "sandbox-capture" },
+    ];
+    const eligibility = { agent_integrations: agents, sandbox_report_tools: ["sandbox-capture"] };
+    const view =
+      mode === "install"
+        ? render(
+            <PluginInstallConsentModal
+              consent={{ ...install, ...eligibility }}
+              busy={false}
+              error={null}
+              onApprove={noop}
+              onClose={noop}
+            />,
+          )
+        : render(
+            <PluginUpdateConsentModal
+              consent={{ ...update, ...eligibility }}
+              name="Acme"
+              fromVersion="0.9.0"
+              toVersion="1.0.0"
+              changelog={update.changelog}
+              busy={false}
+              error={null}
+              onApprove={noop}
+              onClose={noop}
+            />,
+          );
+    const rows = view.getByTestId(`plugin-${mode}-agent-integrations`).querySelectorAll("li");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).not.toContain("sandbox reports:");
+    expect(rows[1].textContent).toContain("sandbox reports: /tmp/aoe-hooks/<session id>");
+  });
+
   it.each(["install", "update"] as const)("renders safe declaration details for %s", (mode) => {
     const view =
       mode === "install"
@@ -74,6 +110,8 @@ describe("plugin agent consent", () => {
     expect(text).toContain("acme\\u{202e}helper: agent --run");
     expect(text).toContain("sandbox environment: ACME_HOME=/state\\u{1b}[2J");
     expect(text).toContain("detection: native_only");
+    expect(text).toContain("sandbox report mount eligibility unavailable");
+    expect(text).not.toContain("sandbox reports:");
     expect(text).toContain("profile: todos");
     expect(text).toContain("profile mcp prefixes: mcp__acme__");
     expect(text).toContain("profile memory path regex (runs in the browser): memory/\\u{202e}[a-z]+\\.md$");
