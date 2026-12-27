@@ -979,7 +979,7 @@ export function SettingsView({
               description="What sends a push notification, for every browser."
               section="web"
               values={web}
-              hideFields={[...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")]}
+              onlyFields={fieldsOnTab(schema, "web", "notifications")}
               loaded={!!settings}
             />
             <SchemaSection
@@ -1011,7 +1011,21 @@ export function SettingsView({
           </div>
         );
       case "security":
-        return <SecuritySettings />;
+        return (
+          <>
+            <SecuritySettings />
+            <SchemaSection
+              {...common}
+              title="Servers"
+              description="Other computers where you run AoE."
+              section="web"
+              values={web}
+              onlyFields={fieldsOnTab(schema, "web", "security")}
+              loaded={!!settings}
+              guard={schemaGuard()}
+            />
+          </>
+        );
       case "devices":
         return (
           <>

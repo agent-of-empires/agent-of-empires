@@ -124,6 +124,9 @@ pub fn validate_value(kind: &ValidationKind, value: &Value) -> Result<(), Valida
         ValidationKind::PortMappingList => {
             validate_string_list(value, crate::session::validate_port_mapping_format)
         }
+        ValidationKind::ServerList => {
+            validate_string_list(value, crate::session::validate_server_format)
+        }
         ValidationKind::VolumeIgnoreList => {
             validate_string_list(value, crate::session::validate_volume_ignore_format)
         }
@@ -470,6 +473,23 @@ mod tests {
             (&K::MemoryLimit, json!("512mb"), false),
             (&K::VolumeList, json!(["/h:/c"]), true),
             (&K::VolumeList, json!(["bad"]), false),
+            (
+                &K::ServerList,
+                json!(["a=b=https://m.example.com:8443"]),
+                true,
+            ),
+            (&K::ServerList, json!(["=https://m.example.com"]), false),
+            (&K::ServerList, json!(["m=javascript:alert(1)"]), false),
+            (
+                &K::ServerList,
+                json!(["m=https://u:p@m.example.com"]),
+                false,
+            ),
+            (
+                &K::ServerList,
+                json!(["m=https://m.example.com/?token=t"]),
+                false,
+            ),
             (
                 &K::EnvList,
                 json!(["KEY", "KEY=value", "_K=v", "A1=b"]),

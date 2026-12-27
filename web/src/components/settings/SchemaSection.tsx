@@ -85,6 +85,7 @@ const WIDE_CUSTOM_WIDGETS = new Set([
   "acp-defaults",
   "theme-name",
   "plugin-notifications",
+  "servers",
 ]);
 
 /** Composites the row names as a group: they have no single control for the label to focus. */

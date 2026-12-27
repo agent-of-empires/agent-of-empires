@@ -2839,6 +2839,21 @@ pub struct WebConfig {
         summary = "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays."
     )]
     pub mobile_key_bar: MobileKeyBar,
+
+    /// Other Daemons, as `Name=https://host`. The dashboard's server switcher opens each one's own
+    /// dashboard. An address holds no token, and nothing is sent there.
+    #[serde(default)]
+    #[setting(
+        label = "Other servers",
+        widget = "custom:servers",
+        validate = "server_list",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:chooses where the dashboard's server switcher sends you to sign in",
+        summary = "Listed in the switcher at the bottom of the session list. Each one opens its own dashboard, with its own sign-in."
+    )]
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2866,6 +2881,7 @@ impl Default for WebConfig {
             auto_open_plugin_panes: false,
             show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
+            servers: Vec::new(),
         }
     }
 }
