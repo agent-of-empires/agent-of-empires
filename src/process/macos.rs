@@ -3084,12 +3084,31 @@ fn keychain_miss(code: i32) -> KeychainMiss {
 /// Read a credential from the macOS Keychain, `None` when there is no usable
 /// entry or it exceeds `max` bytes.
 pub(super) fn read_keychain_credential(service: &str, max: u64) -> anyhow::Result<Option<String>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
     let user = std::env::var("USER").unwrap_or_default();
-    let output = Command::new("security")
+    let mut child = Command::new("security")
         .args(["find-generic-password", "-a"])
         .arg(&user)
         .args(["-w", "-s", service])
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = Vec::new();
+    let pipe = child.stdout.take().context("security has no stdout")?;
+    let read = pipe.take(max + 1).read_to_end(&mut stdout);
+    let oversized = stdout.len() as u64 > max;
+    if oversized || read.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output()?;
+    read?;
+    if oversized {
+        tracing::warn!(target: "session.profile", service = %service,
+            max = max, "Keychain entry is larger than the cap");
+        return Ok(None);
+    }
 
     if !output.status.success() {
         let code = output.status.code().unwrap_or(-1);
@@ -3122,12 +3141,7 @@ pub(super) fn read_keychain_credential(service: &str, max: u64) -> anyhow::Resul
         return Ok(None);
     }
 
-    if output.stdout.len() as u64 > max {
-        tracing::warn!(target: "session.profile", service = %service,
-            max = max, "Keychain entry is larger than the cap");
-        return Ok(None);
-    }
-    let content = String::from_utf8_lossy(&output.stdout);
+    let content = String::from_utf8_lossy(&stdout);
     let trimmed = content.trim();
     if trimmed.is_empty() {
         tracing::warn!(target: "session.profile",
