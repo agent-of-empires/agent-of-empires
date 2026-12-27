@@ -308,9 +308,6 @@ pub(super) async fn daemon_startup_recovery_cascade(
     // Captured up front for the completion sweep below; the worker loop
     // consumes `candidates`.
     let all_ids: Vec<String> = candidates.iter().map(|i| i.id.clone()).collect();
-    // Before any worker runs `tmux new-session`, so a mid-pass crash fails toward "already
-    // attempted". Not earlier, or a start that a signal ends would use up the attempt.
-    crate::session::recovery::mark_recovery_attempted(&all_ids);
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     for inst in candidates {
@@ -368,7 +365,7 @@ pub(super) async fn daemon_startup_recovery_cascade(
             };
             // #2994.
             let generation = match recheck_inst {
-                Some(inst) => {
+                Some(inst) if !inst_state.shutdown.is_cancelled() => {
                     let generation = inst.lifecycle_generation;
                     let alive = tokio::task::spawn_blocking(move || {
                         crate::session::recovery::orphaned_agent_process_alive(&inst)
@@ -377,7 +374,7 @@ pub(super) async fn daemon_startup_recovery_cascade(
                     .unwrap_or(true);
                     (!alive).then_some(generation)
                 }
-                None => None,
+                _ => None,
             };
             let Some(generation) = generation else {
                 crate::session::recovery::drain_recovery_pending(
@@ -393,6 +390,9 @@ pub(super) async fn daemon_startup_recovery_cascade(
             // point rather than from the (possibly older) Phase A snapshot.
             crate::session::recovery::mark_recently_restarted(&inst_state.recently_restarted, &id);
 
+            // Before the launch, so a crash fails toward "already attempted". Not earlier, or a
+            // shutdown would use up the attempt of a session that still waits for its turn.
+            crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(&id));
             drop(_guard);
             let response = crate::server::api::sessions::recovery_restart(
                 inst_state.clone(),
@@ -847,13 +847,14 @@ mod tests {
         // Pass 1: no orphan, id_a unattempted -> included, and still unattempted until it launches.
         {
             let state = test_support::build_test_app_state(vec![inst_a.clone()]);
-            let picked =
-                daemon_startup_recovery_mark(state, &std::collections::HashSet::new()).await;
-            let candidates = picked.map(|(_lock, c)| c).unwrap_or_default();
-            assert!(
-                candidates.iter().any(|c| c.id == id_a),
-                "an unattempted, non-orphaned missing session must be a candidate",
-            );
+            let (lock, candidates) =
+                daemon_startup_recovery_mark(state.clone(), &std::collections::HashSet::new())
+                    .await
+                    .expect("an unattempted, non-orphaned missing session must be a candidate");
+            assert!(candidates.iter().any(|c| c.id == id_a));
+            // A shutdown before its turn leaves the attempt to the next Daemon.
+            state.shutdown.cancel();
+            daemon_startup_recovery_cascade(state, lock, candidates).await;
         }
 
         assert!(!crate::session::recovery::recovery_attempted_this_boot().contains(&id_a));
