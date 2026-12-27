@@ -82,6 +82,8 @@ export function useTranscriptScroll({
     setAtBottom(false);
     // Not scrollIntoView, which moves the page around the viewport as well.
     vp.scrollTop += message.getBoundingClientRect().top - vp.getBoundingClientRect().top - 8;
+    // Or its scroll event would pass for the reader coming back to the end.
+    lastScrollTopRef.current = vp.scrollTop;
   }, []);
 
   // A new prompt re-engages stick-to-bottom, as the CLI does: on a fine pointer

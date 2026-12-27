@@ -35,7 +35,9 @@ function messageAt(edge: number, viewport: HTMLElement): TopMessage | null {
 
 /** Whether the agent works on a message: not on one that was never sent, nor on an answer to its own question. */
 function isPrompt(message: ThreadMessage | undefined): boolean {
-  return message?.role === "user" && !message.metadata.custom.notSent && !message.metadata.custom.elicitationAnswers;
+  if (message?.role !== "user") return false;
+  const { notSent, neverSent, elicitationAnswers } = message.metadata.custom;
+  return !notSent && !neverSent && !elicitationAnswers;
 }
 
 function promptText({ content, metadata }: ThreadMessage): string {
