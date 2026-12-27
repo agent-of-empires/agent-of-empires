@@ -4954,6 +4954,7 @@
         "src/components/acp/UsageLimitBanner.test.tsx",
         "src/components/acp/SwitchAgentModal.test.tsx",
         "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
         "tests/acp-usage-limit.spec.ts"
       ],
       "components": [
