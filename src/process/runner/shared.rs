@@ -94,7 +94,7 @@ pub(super) enum QueuedKind {
     ReplayedCompletion,
 }
 
-/// Turn-signal frames a prompt keeps for an adopting daemon; past this the oldest goes.
+/// Entries a prompt keeps for an adopting daemon: one per window, one for `turn_error`.
 const MAX_KEPT_TURN_SIGNALS: usize = 8;
 
 /// A turn primitive a daemon adopting the turn needs to classify its completion.
@@ -237,6 +237,49 @@ pub(super) struct KeptTurn {
     /// The prompt's session: a subagent's frames are not kept.
     session: Option<String>,
     frames: Vec<QueuedControl>,
+}
+
+/// A kept frame's window, and whether it carries a `turn_error`.
+fn kept_entries(frame: &QueuedControl) -> (Option<&str>, bool) {
+    let mut entries = (None, false);
+    for signal in frame.turn_signals.iter().flat_map(|t| &t.signals) {
+        match signal {
+            TurnSignal::TurnError => entries.1 = true,
+            TurnSignal::RateLimit { window, .. } => entries.0 = Some(window.as_str()),
+        }
+    }
+    entries
+}
+
+impl KeptTurn {
+    /// Past the bound the stalest window goes with all its frames, but not the one
+    /// beside the latest `turn_error`.
+    fn evict(&mut self) {
+        loop {
+            // Stalest first.
+            let mut windows = Vec::new();
+            let mut error = None;
+            for (window, failed) in self.frames.iter().map(kept_entries) {
+                if let Some(window) = window {
+                    windows.retain(|kept| *kept != window);
+                    windows.push(window);
+                }
+                if failed {
+                    error = Some(window);
+                }
+            }
+            if windows.len() + usize::from(error.is_some()) <= MAX_KEPT_TURN_SIGNALS {
+                return;
+            }
+            let beside = error.flatten();
+            let Some(stale) = windows.into_iter().find(|&window| Some(window) != beside) else {
+                return;
+            };
+            let stale = stale.to_owned();
+            self.frames
+                .retain(|frame| kept_entries(frame).0 != Some(stale.as_str()));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -436,9 +479,7 @@ impl ControlChannel {
                 .all(|old| latest.iter().any(|new| new.supersedes(old)))
         });
         kept.frames.push(frame);
-        if kept.frames.len() > MAX_KEPT_TURN_SIGNALS {
-            kept.frames.remove(0);
-        }
+        kept.evict();
     }
 
     pub(super) fn purge_attachment(&mut self, attachment_id: u64) {
@@ -1840,7 +1881,21 @@ mod tests {
         let allowed = json!({"status": "allowed"});
         let overage = json!({"status": "rejected", "overage": "allowed"});
         let failed = json!({"rate_limit": dated, "turn_error": {"kind": "other"}});
+        // Nine windows, each dated then undated: the first goes whole.
+        let windows: Vec<Value> = (0..9)
+            .flat_map(|n| {
+                [&dated, &undated].map(|report| {
+                    let mut report = report.clone();
+                    report["window"] = n.to_string().into();
+                    report
+                })
+            })
+            .collect();
         for (sent, want) in [
+            (
+                windows.iter().map(limit).collect(),
+                windows[2..].iter().collect(),
+            ),
             (
                 vec![limit(&dated), limit(&undated), limit(&undated)],
                 vec![&dated, &undated],
