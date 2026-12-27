@@ -9,6 +9,7 @@ import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
+import { isRetryingStart } from "./startupWait";
 import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
 
 /** Worker lifecycle and triage banners stacked above the transcript. */
@@ -65,26 +66,27 @@ export function SessionBanners({
   const [episode, setEpisode] = useState<{
     sessionId: string;
     epoch: number;
-    agent: string;
+    agent: string | null;
     nonStoppedSeen: boolean;
   } | null>(null);
   const previous = episode?.sessionId === sessionId && episode.epoch === state.restartEpoch ? episode : null;
   // A stale Stopped row from before a launch is not a new Stop. Once the list
   // has shown a non-stopped row, a durable Stop ends this episode.
   const nonStoppedSeen = !!previous?.nonStoppedSeen || !sessionStopped;
+  const durableStopped = sessionStopped && !!previous?.nonStoppedSeen;
   const ended =
-    state.sessionAssigned ||
-    state.startupError ||
-    state.workerStopped ||
-    state.workerRestarting ||
-    (sessionStopped && previous?.nonStoppedSeen);
-  const clockAgent = startingAgent ?? (ended ? null : (previous?.agent ?? null));
+    state.sessionAssigned || state.startupError || state.workerStopped || state.workerRestarting || durableStopped;
+  // Retry can still be marked in flight after a real Stop. Retain the retired episode's
+  // non-stopped observation until the row starts again or the lifecycle epoch changes.
+  const retiredRetry = durableStopped && isRetryingStart(state);
+  const clockAgent = retiredRetry ? null : (startingAgent ?? (ended ? null : (previous?.agent ?? null)));
+  const keepEpisode = clockAgent !== null || retiredRetry;
   if (
-    clockAgent !== (previous?.agent ?? null) ||
     (episode && !previous) ||
-    (clockAgent && nonStoppedSeen !== previous?.nonStoppedSeen)
+    keepEpisode !== !!previous ||
+    (keepEpisode && (clockAgent !== previous?.agent || nonStoppedSeen !== previous?.nonStoppedSeen))
   ) {
-    setEpisode(clockAgent ? { sessionId, epoch: state.restartEpoch, agent: clockAgent, nonStoppedSeen } : null);
+    setEpisode(keepEpisode ? { sessionId, epoch: state.restartEpoch, agent: clockAgent, nonStoppedSeen } : null);
   }
   return (
     <>

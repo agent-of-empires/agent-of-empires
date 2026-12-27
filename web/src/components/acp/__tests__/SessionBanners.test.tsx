@@ -541,12 +541,12 @@ describe("SessionBanners Retry", () => {
       vi.fn(
         (url: string) =>
           new Promise((resolve) => {
-            if (url.endsWith("/acp/restart")) respond = resolve;
+            if (url.endsWith("/acp/restart") || url.endsWith("/acp/spawn")) respond = resolve;
           }),
       ),
     );
     let dispatch!: (action: Action) => void;
-    function Owner() {
+    function Owner({ sessionStopped, worker }: { sessionStopped: boolean; worker: "running" | "absent" }) {
       const history = previouslyAssigned
         ? reducer(emptyAcpState(), frame(1, { AcpSessionAssigned: { acp_session_id: "acp-1" } }))
         : emptyAcpState();
@@ -566,11 +566,12 @@ describe("SessionBanners Retry", () => {
         <SessionBanners
           sessionId="s1"
           state={state}
-          startingAgent={isNewSessionStarting(state, connection, "running", true) ? "Claude Code" : null}
+          startingAgent={isNewSessionStarting(state, connection, worker, true) ? "Claude Code" : null}
           canRestart
           onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
           onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
-          acpWorkerState="running"
+          acpWorkerState={worker}
+          sessionStopped={sessionStopped}
           trashedAt={null}
           archivedAt={null}
           snoozedUntil={null}
@@ -578,8 +579,10 @@ describe("SessionBanners Retry", () => {
         />
       );
     }
-    render(<Owner />);
+    const { rerender } = render(<Owner sessionStopped={false} worker="running" />);
     return {
+      poll: (sessionStopped: boolean, worker: "running" | "absent" = sessionStopped ? "absent" : "running") =>
+        rerender(<Owner sessionStopped={sessionStopped} worker={worker} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
         act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
@@ -595,6 +598,33 @@ describe("SessionBanners Retry", () => {
     owner.dispatch(frame(3, { Stopped: { reason: "user_forced" } }));
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
     expect(screen.getByRole("button", { name: "Restart Claude Code" })).not.toBeNull();
+  });
+
+  it.each([false, true])("retires a Retry clock after durable Stop (new Retry: %s)", async (newRetry) => {
+    const owner = renderFailed(true);
+    owner.poll(true, "running");
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
+    await owner.respond(200, "");
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:15");
+    owner.poll(false);
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    owner.dispatch(frame(4, { Stopped: { reason: "user_stopped" } }));
+    owner.poll(true);
+    expect(line()).toBeNull();
+    act(() => vi.advanceTimersByTime(30_000));
+    owner.poll(true);
+    expect(line()).toBeNull();
+    if (newRetry) {
+      owner.dispatch(frame(5, { AgentStartupError: { message: FIRST } }));
+      fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+      await owner.respond(200, "");
+    } else {
+      owner.poll(false);
+    }
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
   });
 
   it.each<[string, (owner: ReturnType<typeof renderFailed>) => Promise<void>, string | null]>([
