@@ -119,7 +119,7 @@ test.describe("Phone session stack", () => {
     await page.setViewportSize({ width: 390, height: 500 });
     await page.setViewportSize({ width: 430, height: 844 });
     await expect(drawer).toBeVisible();
-    await page.getByTestId("sidebar-drawer-scrim").click({ position: { x: 420, y: 400 } });
+    await page.getByTestId("sidebar-drawer-scrim").click({ position: { x: 30, y: 400 } });
     await expect(drawer).toBeHidden();
 
     await page.setViewportSize(sideways);
