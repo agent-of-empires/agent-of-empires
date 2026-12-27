@@ -1365,6 +1365,17 @@ async fn persist_agent_switch(
     .await?
 }
 
+/// A switch write reached disk but the Daemon did not adopt it, so neither value is promised.
+fn unconfirmed_write_response(id: &str, error: &anyhow::Error, outcome: &str) -> Response {
+    tracing::error!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
+        "an agent switch write was not adopted");
+    super::super::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "persist_failed",
+        format!("{outcome} Check which agent the session uses before you retry."),
+    )
+}
+
 /// The launch failure's status and code, with `outcome` saying which agent the session has.
 /// The cause follows it only when it is the agent's own, without the session id.
 fn failed_launch_response(id: &str, error: &SupervisorError, outcome: String) -> Response {
@@ -1679,6 +1690,15 @@ async fn switch_acp_agent_inner(
                      agent it uses before you retry."
                 );
                 failed_launch_response(&id, &e, outcome)
+            }
+            Err(error) if error.is::<crate::session::SessionCommitApplied>() => {
+                tracing::warn!(target: "acp.switch", session = %id, error = %e,
+                    "the target did not start");
+                let outcome = format!(
+                    "{target} did not start. The old agent may have been restored, but that \
+                     could not be confirmed."
+                );
+                unconfirmed_write_response(&id, &error, &outcome)
             }
             Err(error) => {
                 tracing::error!(target: "acp.switch", session = %id, cause = %e,
