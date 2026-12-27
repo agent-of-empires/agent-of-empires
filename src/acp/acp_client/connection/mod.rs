@@ -16,7 +16,7 @@ mod tests;
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
-use crate::acp::state::{Event, IntegrationLostReason};
+use crate::acp::state::{Event, IntegrationLostReason, StartupCause};
 use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationScope, KillTerminalRequest,
@@ -710,6 +710,11 @@ async fn report_connection_error(
     let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
     let rate_limit = classify_rate_limit_error(e, captured.as_ref(), now);
     let mut pending_ready = ready_tx.lock().await.take();
+    let message = format!(
+        "Agent connection failed: {}",
+        super::errors::public_error_message(e)
+    );
+    let needs_auth = shared.connection_needs_auth(&message);
     // The hello already proved the proxy; losing it before ready is a lost
     // integration, not a launch failure the supervisor would relaunch raw.
     if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
@@ -730,10 +735,8 @@ async fn report_connection_error(
                 );
                 AcpError::RateLimited(Box::new(info))
             }
-            None => AcpError::Spawn(format!(
-                "Agent connection failed: {}",
-                super::errors::public_error_message(e)
-            )),
+            None if needs_auth => AcpError::AuthRequired(message),
+            None => AcpError::Spawn(message),
         };
         let _ = tx.send(Err(err));
     } else if control_lost {
@@ -769,10 +772,11 @@ async fn report_connection_error(
             .await;
     } else {
         let _ = event_tx
-            .send(Event::startup_error(format!(
-                "Agent connection failed: {}",
-                super::errors::public_error_message(e)
-            )))
+            .send(Event::AgentStartupError {
+                message,
+                cause: needs_auth.then_some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+            })
             .await;
     }
 }

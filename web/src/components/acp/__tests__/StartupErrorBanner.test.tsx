@@ -313,6 +313,12 @@ describe("StartupErrorBanner cause", () => {
     expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
   });
 
+  it("shows the sign-in steps for a diagnosed missing sign-in whose message says nothing of it", async () => {
+    stubApi({ info: json(claude()) });
+    const { findByText } = renderBanner({ message: "request refused", cause: { kind: "auth_required" } });
+    await findByText("claude auth login");
+  });
+
   it("doesn't read a container failure that mentions a login as a missing sign-in", () => {
     stubApi({ info: json(claude({ sandboxed: true })) });
     const message =
