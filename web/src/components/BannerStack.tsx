@@ -5,7 +5,6 @@ import { useAuthLockout } from "../lib/connectionState";
 import { useErrorLog } from "../lib/errorLog";
 import { useSandboxImage } from "../hooks/useSandboxImage";
 import { useUpdateBanner } from "../hooks/useUpdateBanner";
-import { AgentPluginBanner } from "./AgentPluginBanner";
 import { DashboardUpdateBanner } from "./DashboardUpdateBanner";
 import { AuthLockoutBanner, DisconnectBanner } from "./DisconnectBanner";
 import { ErrorLine, ErrorList } from "./ErrorBar";
@@ -20,26 +19,24 @@ import { UsageCountsBanner } from "./UsageCountsBanner";
 /**
  * The auth-lockout, connection, error and update banners, one at a time, most urgent first: Auth lockout,
  * Disconnected, the Reconnected flash, the error line, server settings unavailable, Out of date, Dashboard updated,
- * Update available, then the sandbox image. Below that one the push banner, the phone install banner, the agent
- * plugin notice and the usage-counts question may all show, except while locked out, Disconnected or under an error
- * line. The last two show only where `offerAgentPlugins` and `askUsageCounts` say the viewer may answer them.
- * `onRetryServerSettings` is set while /api/about has no answer. `onRetryConnection` is the Disconnected banner's Try
- * again. `about` comes from the page, since the layout moves this stack between slots and a remount would lose a
- * restart in progress. The sandbox banner comes from `SandboxImageProvider`, which also learns whether a higher
- * banner is covering it. `covered` says the phone's session drawer hides this slot, so the error line shows over it.
+ * Update available, then the sandbox image. Below that one the push banner, the phone install banner and the
+ * usage-counts question may all show, except while locked out, Disconnected or under an error line. The question
+ * shows only where `askUsageCounts` says the viewer may answer it. `onRetryServerSettings` is set while /api/about
+ * has no answer. `onRetryConnection` is the Disconnected banner's Try again. `about` comes from the page, since the
+ * layout moves this stack between slots and a remount would lose a restart in progress. The sandbox banner comes
+ * from `SandboxImageProvider`, which also learns whether a higher banner is covering it. `covered` says the phone's
+ * session drawer hides this slot, so the error line shows over it.
  */
 export function BannerStack({
   about,
   onRetryConnection,
   onRetryServerSettings,
-  offerAgentPlugins = false,
   askUsageCounts = false,
   covered = false,
 }: {
   about: AboutWatch;
   onRetryConnection: () => void;
   onRetryServerSettings?: () => void;
-  offerAgentPlugins?: boolean;
   askUsageCounts?: boolean;
   covered?: boolean;
 }) {
@@ -85,7 +82,6 @@ export function BannerStack({
       <ErrorList />
       <PushHealthBanner hidden={quiet} />
       <InstallBanner hidden={quiet} />
-      {offerAgentPlugins && <AgentPluginBanner hidden={quiet} />}
       {askUsageCounts && <UsageCountsBanner hidden={quiet} />}
     </>
   );

@@ -814,24 +814,9 @@ impl AgentAvailability {
     pub fn install_hint(&self) -> Option<String> {
         match self {
             Self::Available => None,
-            Self::Unavailable { source, .. } => Some(install_command(source)),
+            Self::Unavailable { source, .. } => Some(format!("aoe plugin install {source}")),
         }
     }
-}
-
-/// Whether an installed plugin declares `tool`, active or not.
-fn installed_declares(registry: &super::PluginRegistry, tool: &str) -> bool {
-    registry
-        .all()
-        .iter()
-        .chain(registry.edited())
-        .any(|plugin| {
-            plugin
-                .manifest
-                .agent_integrations
-                .iter()
-                .any(|entry| entry.tool == tool)
-        })
 }
 
 /// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
@@ -846,7 +831,13 @@ pub fn agent_availability(
     if crate::agents::native_definition(tool).is_some() {
         return AgentAvailability::Available;
     }
-    let declared = installed_declares(registry, tool);
+    let declared = registry.all().iter().any(|plugin| {
+        plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+    });
     match featured.provider_of_agent(tool) {
         Some((plugin_id, entry))
             if !declared && registry.get(plugin_id).is_none() && !installed_on_disk(plugin_id) =>
@@ -861,13 +852,10 @@ pub fn agent_availability(
 }
 
 /// An agent whose featured plugin is not installed.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub struct AgentPluginOffer {
     pub plugin_id: String,
-    /// The canonical tool id.
-    pub tool: String,
-    /// The tool id from [`missing_plugin_agents`], the display name from
-    /// [`fallback_plugin_offers`].
+    /// The tool id.
     pub agent: String,
     pub install_command: String,
 }
@@ -887,50 +875,11 @@ pub fn missing_plugin_agents(
             };
             Some(AgentPluginOffer {
                 plugin_id,
-                tool: tool.to_owned(),
                 agent: tool.to_owned(),
                 install_command,
             })
         })
         .collect()
-}
-
-/// The pinned plugins that would take over a bundled fallback in `used` and are not
-/// installed, one offer per plugin. A disabled plugin is installed. A tool an installed
-/// plugin already declares gets no offer.
-pub fn fallback_plugin_offers<'a>(
-    registry: &super::PluginRegistry,
-    featured: &super::featured::FeaturedIndex,
-    used: impl IntoIterator<Item = &'a str>,
-) -> Vec<AgentPluginOffer> {
-    let mut offers: Vec<AgentPluginOffer> = Vec::new();
-    for tool in used {
-        let Some(fallback) = super::bundled_agents::definition(tool) else {
-            continue;
-        };
-        let Some((plugin_id, entry)) = featured.provider_of_agent(tool) else {
-            continue;
-        };
-        if entry.versions.is_empty()
-            || offers.iter().any(|offer| offer.plugin_id == plugin_id)
-            || registry.get(plugin_id).is_some()
-            || installed_on_disk(plugin_id)
-            || installed_declares(registry, tool)
-        {
-            continue;
-        }
-        offers.push(AgentPluginOffer {
-            plugin_id: plugin_id.to_owned(),
-            tool: tool.to_owned(),
-            agent: fallback.display_name.to_owned(),
-            install_command: install_command(&entry.source),
-        });
-    }
-    offers
-}
-
-fn install_command(source: &str) -> String {
-    format!("aoe plugin install {source}")
 }
 
 /// Why an installed plugin that declares `tool` does not offer it: it is
@@ -2253,28 +2202,16 @@ enum CustomOwnership {
 /// that cannot be read may hide such an entry, so it counts as one.
 ///
 /// Only `custom_agents` counts. An `agent_command_override` usually wraps the same
-/// agent (`nono run -- opencode`), and `custom_ownership` grants a plugin status for
+/// agent (`nono run -- opencode`), and [`custom_ownership`] grants a plugin status for
 /// that session, so withdrawing the rules for an override would leave a wrapped session
 /// with no report reading `idle` while the agent works.
-pub fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
+pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
     config_for_profile(profile).map_or(true, |config| {
         config
             .session
             .custom_agents
             .get(tool)
             .is_some_and(|command| !command.trim().is_empty())
-    })
-}
-
-/// Whether `command`, as a session stored it, is this profile's custom agent for `tool`.
-/// An unreadable configuration counts as one.
-pub fn profile_custom_agent_is(profile: &str, tool: &str, command: &str) -> bool {
-    config_for_profile(profile).map_or(true, |config| {
-        config
-            .session
-            .custom_agents
-            .get(tool)
-            .is_some_and(|custom| custom.trim() == command.trim())
     })
 }
 
@@ -6073,43 +6010,6 @@ switches = ["--verbose", "--session"]
         std::fs::write(dir.join("aoe-plugin.toml"), "").unwrap();
         let skipped = agent_availability(&test_registry(&[]), &featured, "xagent");
         assert_eq!(skipped, AgentAvailability::Available);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_used_fallback_offers_its_pinned_plugin_until_it_is_installed() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let index = |versions: &str| {
-            super::super::featured::FeaturedIndex::from_toml_str(&format!(
-                "[plugins.\"acme.x\"]\nsource = \"gh:acme/x\"\nversions = {versions}\nprovides_agents = [\"omp\", \"claude\", \"xagent\"]\n"
-            ))
-            .unwrap()
-        };
-        let pinned = index("{ \"1.0.0\" = \"sha256:x\" }");
-        let installed = bundled_manifest("acme.x", 28, "xagent", "launch command");
-        let alternate = bundled_manifest("aoe.y", 28, "claude", "launch command");
-        let acp_only = bundled_manifest("aoe.y", 49, "claude", "")
-            + "[agent_integrations.acp]\nid = \"claude\"\ndisplay_name = \"Claude\"\n\
-               failure_policy = \"refuse\"\n[agent_integrations.acp.proxy]\n\
-               command = \"proxy\"\nprotocol_version = 1\nprimitive_schema_version = 1\n";
-        let cases = [
-            (&pinned, vec![], vec!["claude"], vec!["Claude Code"]),
-            // One plugin is offered once, whichever of its agents run.
-            (&pinned, vec![], vec!["claude", "omp"], vec!["Claude Code"]),
-            (&pinned, vec![], vec!["xagent", "codex"], vec![]),
-            (&index("{}"), vec![], vec!["claude"], vec![]),
-            (&pinned, vec![(installed, false)], vec!["claude"], vec![]),
-            // Another plugin declares it: a second declaration would be ambiguous.
-            (&pinned, vec![(alternate, true)], vec!["claude"], vec![]),
-            (&pinned, vec![(acp_only, true)], vec!["claude"], vec![]),
-        ];
-        for (featured, plugins, used, expected) in cases {
-            let offers =
-                fallback_plugin_offers(&test_registry(&plugins), featured, used.iter().copied());
-            let agents: Vec<_> = offers.iter().map(|offer| offer.agent.as_str()).collect();
-            assert_eq!(agents, expected, "{used:?}");
-        }
     }
 
     /// One predicate gates takeover for the catalog, declaration lookup, the

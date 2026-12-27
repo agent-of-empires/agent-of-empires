@@ -50,37 +50,6 @@ impl HomeView {
         }
     }
 
-    /// Asks the Daemon once a runtime snapshot shows it answers, then every minute, so a
-    /// notice goes away after its plugin is installed. True when the notices changed.
-    pub fn poll_agent_plugin_notices(&mut self) -> bool {
-        const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
-        if self.agent_plugin_notices_rx.is_none()
-            && self.session_feed.latest_snapshot().is_some()
-            && self.sidebar_view_lock().is_none()
-            && self
-                .agent_plugin_notices_asked_at
-                .is_none_or(|at| at.elapsed() >= RECHECK)
-        {
-            self.agent_plugin_notices_asked_at = Some(std::time::Instant::now());
-            self.agent_plugin_notices_rx = crate::tui::agent_plugin_notices::fetch();
-        }
-        let Some(rx) = self.agent_plugin_notices_rx.as_mut() else {
-            return false;
-        };
-        let answer = match rx.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
-            answer => answer.ok(),
-        };
-        self.agent_plugin_notices_rx = None;
-        match answer {
-            Some(notices) if notices != self.agent_plugin_notices => {
-                self.agent_plugin_notices = notices;
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Drains the suggestions worker. True when state changed.
     pub fn apply_suggestions_results(&mut self) -> bool {
         self.suggestions_feed

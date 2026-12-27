@@ -55,39 +55,14 @@ impl HomeView {
     }
 
     pub(super) fn current_setting_notice_text(&self) -> Option<String> {
-        if let Some(notice) = self.setting_notices.first() {
-            return setting_notice_text(notice);
-        }
-        let offer = self.agent_plugin_offer()?;
-        Some(format!(
-            "{} support is moving to a plugin. Install it with: {}",
-            offer.agent, offer.install_command
-        ))
-    }
-
-    /// Hidden while the Daemon would refuse to save the dismissal, as the dashboard does.
-    fn agent_plugin_offer(&self) -> Option<&crate::plugin::agent_integration::AgentPluginOffer> {
-        self.agent_plugin_notices
-            .first()
-            .filter(|_| self.sidebar_view_lock().is_none())
+        setting_notice_text(self.setting_notices.first()?)
     }
 
     pub(super) fn dismiss_setting_notice(&mut self) {
-        self.setting_notice_dismiss = None;
         if self.setting_notices.is_empty() {
-            if self.agent_plugin_offer().is_some() {
-                let offer = self.agent_plugin_notices.remove(0);
-                // An answer on its way may still list it.
-                self.agent_plugin_notices_rx = None;
-                self.agent_plugin_notices_asked_at = Some(std::time::Instant::now());
-                self.agent_plugin_dismissals
-                    .extend(crate::tui::agent_plugin_notices::dismiss(
-                        offer.plugin_id,
-                        offer.tool,
-                    ));
-            }
             return;
         }
+        self.setting_notice_dismiss = None;
         let key = self.setting_notices.remove(0).key;
         if let Err(error) = crate::session::config::update_app_state(|state| {
             state.setting_notices.retain(|notice| notice.key != key);
@@ -367,7 +342,7 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
         descriptor, settings_page, tui_page_for_descriptor, WidgetKind,
     };
     if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
-        // Keep it to two rows of 80 columns.
+        // Two rows of 80 columns is all a notice gets.
         return Some(format!(
             "From {} Enter or a click opens live mode, Tab opens tmux, a click outside leaves. \
              Swap keys: activate, activate-alt in the global [keybinds].",

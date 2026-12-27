@@ -257,36 +257,24 @@ pub fn command_override_for_spawn(tool: &str, command: &str) -> Option<AgentComm
     })
 }
 
-/// Whether a spawn of `selected_agent` runs the stored command of `logical_tool` in place of
-/// `spec_command`: only when the spec is that tool's own built-in adapter binary.
-pub fn command_override_applies(
-    selected_agent: &str,
-    spec_from_registry: bool,
-    logical_tool: &str,
-    spec_command: &str,
-) -> bool {
-    // The tool's own contract names the adapter, so a takeover that hides it
-    // from listings must not drop a persisted command.
-    spec_from_registry
-        && selected_agent == logical_tool
-        && crate::agents::native_definition(logical_tool)
-            .is_some_and(|def| command_matches_binary(spec_command, def.binary))
-}
-
 /// Overlay an instance command override onto a registry spec, keeping the
-/// registry args after the override's own. See [`command_override_applies`].
+/// registry args after the override's own. Skipped unless the spec is the
+/// logical tool's own built-in adapter binary.
 pub fn apply_agent_command_override(
     selected_agent: &str,
     spec_from_registry: bool,
     ovr: &AgentCommandOverride,
     spec: &mut AgentSpec,
 ) -> Result<(), SupervisorError> {
-    if !command_override_applies(
-        selected_agent,
-        spec_from_registry,
-        &ovr.logical_tool,
-        &spec.command,
-    ) {
+    if !spec_from_registry || selected_agent != ovr.logical_tool {
+        return Ok(());
+    }
+    // The tool's own contract names the adapter, so a takeover that hides it
+    // from listings must not drop a persisted command.
+    let Some(agent_def) = crate::agents::native_definition(&ovr.logical_tool) else {
+        return Ok(());
+    };
+    if !command_matches_binary(&spec.command, agent_def.binary) {
         return Ok(());
     }
     let mut argv = shell_words::split(&ovr.command)

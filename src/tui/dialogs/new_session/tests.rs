@@ -1762,7 +1762,6 @@ fn a_missing_plugin_agent_shows_its_install_command_and_cannot_be_picked() {
     let mut dialog = multi_tool_dialog();
     let offer = |agent: &str| crate::plugin::agent_integration::AgentPluginOffer {
         plugin_id: "acme.zz".into(),
-        tool: agent.into(),
         agent: agent.into(),
         install_command: format!("aoe plugin install gh:acme/{agent}"),
     };

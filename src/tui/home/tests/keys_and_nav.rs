@@ -624,63 +624,6 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
 
 #[test]
 #[serial]
-fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed() {
-    let mut env = create_test_env_with_sessions(1);
-    env.view.agent_plugin_notices = vec![crate::plugin::agent_integration::AgentPluginOffer {
-        plugin_id: "acme.zz".into(),
-        tool: "zed".into(),
-        agent: "Zed Agent".into(),
-        install_command: "aoe plugin install gh:acme/zz".into(),
-    }];
-    show_pending_notices(&mut env, vec![attach_mode_notice()]);
-    assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
-
-    env.view.handle_key(key(KeyCode::Char('.')), None);
-    env.view.session_feed.set_read_only_for_test(true);
-    assert!(
-        !render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"),
-        "a read-only Daemon cannot save the dismissal"
-    );
-    env.view.session_feed.set_read_only_for_test(false);
-    let shown = render_home_to_string(&mut env.view, 200, 24);
-    assert!(
-        shown.contains("Zed Agent support is moving to a plugin. Install it with: aoe plugin install gh:acme/zz"),
-        "{shown}"
-    );
-    env.view.agent_plugin_notices[0].install_command =
-        "aoe plugin install gh:agent-of-empires/plugin-claude".into();
-    let narrow = render_home_to_string(&mut env.view, 40, 24);
-    assert!(
-        narrow.contains("gh:agent-of-empires/plugin-claude"),
-        "{narrow}"
-    );
-    let split = render_home_to_string(&mut env.view, 32, 24);
-    assert!(
-        split.contains("gh:agent-of-empires/plugin-cla")
-            && split
-                .lines()
-                .any(|row| row.contains("ude") && row.contains("dismiss")),
-        "{split}"
-    );
-
-    let offers = env.view.agent_plugin_notices.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    env.view.agent_plugin_notices_rx = Some(rx);
-    tx.send(Vec::new()).unwrap();
-    assert!(env.view.poll_agent_plugin_notices());
-    assert!(
-        !render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"),
-        "the plugin was installed"
-    );
-
-    env.view.agent_plugin_notices = offers;
-    assert!(render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
-    env.view.handle_key(key(KeyCode::Char('.')), None);
-    assert!(!render_home_to_string(&mut env.view, 200, 24).contains("Zed Agent"));
-}
-
-#[test]
-#[serial]
 fn the_no_agents_dialog_offers_the_missing_plugin_on_a_small_terminal() {
     let mut env = create_test_env_empty();
     let index = env._temp.path().join("featured.toml");
@@ -703,6 +646,7 @@ fn the_no_agents_dialog_offers_the_missing_plugin_on_a_small_terminal() {
     }
 }
 
+/// The second row is cut beside the dismiss control, so the page name must fit at 68 columns.
 #[test]
 #[serial]
 fn a_setting_notice_keeps_its_page_name_whole_at_68_columns() {
@@ -711,28 +655,6 @@ fn a_setting_notice_keeps_its_page_name_whole_at_68_columns() {
     show_pending_notices(&mut env, vec![notice]);
     let shown = render_home_to_string(&mut env.view, 68, 24);
     assert!(shown.contains("Settings > Defaults."), "{shown}");
-}
-
-#[test]
-#[serial]
-fn a_wrapped_notice_leaves_the_session_list_on_a_short_terminal() {
-    let mut env = create_test_env_with_sessions(1);
-    let title = env.view.instances().next().unwrap().title.clone();
-    show_pending_notices(
-        &mut env,
-        vec![setting_notice(
-            crate::session::config::SettingNotice::SESSION_OPENING,
-            "",
-            "",
-        )],
-    );
-    for height in [14, 18] {
-        render_home_to_string(&mut env.view, 40, height);
-        let list = crate::tui::responsive::stacked_list_height(env.view.main_area_height, None);
-        assert_eq!(list, if height == 14 { 3 } else { 5 }, "{height} rows");
-    }
-    let shown = render_home_to_string(&mut env.view, 40, 14);
-    assert!(shown.contains(&title), "{shown}");
 }
 
 #[test]

@@ -1538,7 +1538,6 @@ impl App {
 
             needs_full_refresh |= self.home.apply_restart_results();
             needs_full_refresh |= self.home.apply_suggestions_results();
-            needs_full_refresh |= self.home.poll_agent_plugin_notices();
 
             needs_full_refresh |= self.home.poll_store_move();
 
@@ -1727,12 +1726,6 @@ impl App {
         self.home.cleanup_pending_creation().await;
 
         Ok(())
-    }
-
-    /// Separate from [`Self::run`] so that its error returns cannot skip it.
-    pub(crate) async fn drain_agent_plugin_dismissals(&mut self) {
-        let pending = std::mem::take(&mut self.home.agent_plugin_dismissals);
-        crate::tui::agent_plugin_notices::drain(pending).await;
     }
 
     fn render(&mut self, frame: &mut Frame) {

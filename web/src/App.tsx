@@ -3500,7 +3500,6 @@ function AppContent({
       about={aboutWatch}
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
-      offerAgentPlugins={!caps.readOnly && !caps.cityhall}
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
       covered={drawerPushed}
     />

@@ -1742,32 +1742,6 @@ export async function setShowTips(enabled: boolean): Promise<boolean> {
   }
 }
 
-// --- Agent plugin notices ---
-
-/** A plugin that will take over an agent this user runs on AoE's built-in support. */
-export interface AgentPluginNotice {
-  plugin_id: string;
-  tool: string;
-  agent: string;
-  install_command: string;
-}
-
-export function fetchAgentPluginNotices(): Promise<AgentPluginNotice[] | null> {
-  return fetchJson<AgentPluginNotice[]>("/api/app-state/agent-plugin-notices");
-}
-
-/** Dismiss one plugin's notice for one agent on every Client. Best-effort; returns success. */
-export async function dismissAgentPluginNotice(pluginId: string, tool: string): Promise<boolean> {
-  try {
-    return await fetchOk("/api/app-state/dismiss-agent-plugin-notice", {
-      ...jsonInit("POST", { plugin_id: pluginId, tool }),
-      keepalive: true,
-    });
-  } catch {
-    return false;
-  }
-}
-
 // --- Web UI state sync (server-side mirror of synced localStorage keys) ---
 
 /** Fetch the server-side UI-state blob: a flat map of localStorage key ->

@@ -48,7 +48,6 @@ export async function installDefaultMocks(page: Page) {
     (r) => (r.request().method() === "GET" ? r.fulfill({ status: 204, body: "" }) : r.fallback()),
   );
   await inert("/api/tips", { enabled: false, tips: [] });
-  await inert("/api/app-state/agent-plugin-notices", []);
   await inert("/api/projects", []);
   await inert("/api/home-terminal", { running: [] });
   await inert("/api/suggestions/presets", { presets: [] });

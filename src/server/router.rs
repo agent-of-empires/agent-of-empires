@@ -603,14 +603,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_update).layer(read_only.clone()),
         )
         .route(
-            "/api/app-state/agent-plugin-notices",
-            get(api::get_agent_plugin_notices),
-        )
-        .route(
-            "/api/app-state/dismiss-agent-plugin-notice",
-            post(api::dismiss_agent_plugin_notice).layer(read_only.clone()),
-        )
-        .route(
             "/api/app-state/web-ui-state",
             get(api::get_web_ui_state)
                 .patch(api::patch_web_ui_state)

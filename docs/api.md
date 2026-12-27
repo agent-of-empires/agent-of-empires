@@ -915,38 +915,6 @@ An agent whose adapter a plugin declares has no `acp_install_command`: aoe
 installs that adapter itself, as it does the ones it pins, so a global copy
 would never run.
 
-## GET /api/app-state/agent-plugin-notices
-
-Lists the plugins that will take over an agent AoE still bundles, when a session
-launches that agent, the plugin is not installed, no installed plugin already
-declares that tool, and the notice for that agent is not dismissed. Trashed sessions do not count. Each row has `plugin_id`, `tool`
-(the agent's tool id), `agent` (the display name) and `install_command`.
-
-A terminal session launches its `tool`. A structured session launches its
-`agent_name`, else the agent for its `tool`, else the configured default agent
-(`claude-code` when unset, which counts as `claude`). A session that runs a
-custom agent of the same name or an `agent_acp_cmd` does not count. CityHall
-mode returns `[]`.
-
-A `500` with an empty body means the featured index or the dismissals could not
-be read, or the read task failed.
-
-## POST /api/app-state/dismiss-agent-plugin-notice
-
-`{"plugin_id": "...", "tool": "..."}` hides that plugin's notice for that agent on
-every client, from its next read, and returns `200` with `{"ok": true}`. Errors
-have an `error` code and a `message`:
-
-| Status | `error` | When |
-| --- | --- | --- |
-| 400 | `unknown_plugin` | No featured plugin of that id provides that tool. |
-| 403 | `read_only` | The server is in read-only mode. |
-| 403 | `cityhall_mode` | The server is in CityHall mode. |
-| 500 | `save_failed` | The featured index could not be read, or the dismissal not saved. |
-| 500 | `internal` | The save task failed. |
-
-A body that is not this JSON gets a plain-text `400`, `413`, `415` or `422`.
-
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
 
 For a host Session whose adapter is aoe-managed, core-pinned or declared by a
