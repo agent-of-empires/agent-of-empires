@@ -384,8 +384,11 @@ pub(crate) mod tests {
         let root = AttachmentRoot::new(repo.path()).unwrap();
         save_in(repo.path(), "session", name);
         let removed = root.remove("session");
+        // With none of its files left, the closed one may be the Session's own.
+        let unsure = root.remove("session");
         set_mode(0o700).unwrap();
         removed.unwrap();
+        assert!(unsure.is_err() || nix::unistd::geteuid().is_root());
         for (path, expected) in [
             ("1/a.csv", Some("agent")),
             ("2/a.csv", None),
