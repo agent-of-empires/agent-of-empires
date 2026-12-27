@@ -530,11 +530,7 @@ describe("ProfilesSection", () => {
 
   it("brings back a description refused as the page unmounted: the banner, a resend before Edit configuration, and Try again", async () => {
     let refuse = true;
-    const resend = Promise.withResolvers<void>();
-    patchWith(() => {
-      if (sentDescriptions().length === 2) resend.resolve();
-      return Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true }));
-    });
+    patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
     const first = await mountAndSelectWork();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
@@ -545,13 +541,15 @@ describe("ProfilesSection", () => {
     } finally {
       vi.useRealTimers();
     }
-    await waitFor(() => expect(refusedDraft("work")).not.toBeNull());
+    // Each save reads the settings schema before it sends, so it can take longer than waitFor's 1 s.
+    await waitFor(() => expect(refusedDraft("work")).not.toBeNull(), { timeout: 3000 });
     expect(sentDescriptions(), "the unmount sends the waiting text").toEqual(["client repos"]);
     const api = mount();
     await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."));
     fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
-    // The save reads the settings schema before it sends, which can take longer than waitFor allows.
-    await act(() => resend.promise);
+    await waitFor(() => expect(sentDescriptions(), "work's text is sent again first").toHaveLength(2), {
+      timeout: 3000,
+    });
     await waitFor(() => expect(description(api).disabled, "the check has settled").toBe(false));
     expect(api.getByTestId("loc").textContent).toBe("/settings/profiles");
     await selectWork(api);
@@ -559,7 +557,7 @@ describe("ProfilesSection", () => {
     expect(api.getByText("Couldn't save")).toBeTruthy();
     refuse = false;
     fireEvent.click(api.getByRole("button", { name: "Try again" }));
-    await waitFor(() => api.getByText("Saved"));
+    await waitFor(() => api.getByText("Saved"), { timeout: 3000 });
     expect(sentDescriptions()).toEqual(["client repos", "client repos", "client repos"]);
   });
 
