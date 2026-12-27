@@ -15,18 +15,19 @@ const LAB = "Lab=https://lab.example.com";
 const daemonHas = (...servers: string[]) => vi.mocked(fetchSettings).mockResolvedValue({ web: { servers } });
 beforeEach(() => void daemonHas(WORK));
 
-function mount(value: string[] = [WORK]) {
-  const save = vi.fn((_value: unknown, _field?: string) => Promise.resolve(false));
-  render(
-    <ServersWidget
-      descriptor={{} as SettingsFieldDescriptor}
-      row={{ labelId: "l", controlId: "c" }}
-      value={value}
-      save={save}
-    />,
-  );
-  return save;
-}
+const save = vi.fn((_value: unknown, _field?: string) => Promise.resolve(false));
+beforeEach(() => void save.mockClear());
+
+const widget = (value: string[], server_name = "") => (
+  <ServersWidget
+    descriptor={{} as SettingsFieldDescriptor}
+    row={{ labelId: "l", controlId: "c" }}
+    value={value}
+    values={{ server_name }}
+    save={save}
+  />
+);
+const mount = (value: string[] = [WORK]) => render(widget(value));
 
 async function add(name: string, address: string) {
   if (!screen.queryByRole("dialog")) fireEvent.click(screen.getByRole("button", { name: "Add server" }));
@@ -37,7 +38,7 @@ async function add(name: string, address: string) {
 }
 
 it("saves a pasted access link as its address alone and keeps what was typed when the save is refused", async () => {
-  const save = mount([WORK, "Broken=javascript:alert(1)"]);
+  mount([WORK, "Broken=javascript:alert(1)"]);
   expect(screen.queryByText("Broken")).toBeNull();
   expect(await add("Mac mini", "https://mini.example.com/?token=secret")).toContain("Not saved");
   expect(save).toHaveBeenCalledWith([WORK, "Mac mini=https://mini.example.com"]);
@@ -46,7 +47,7 @@ it("saves a pasted access link as its address alone and keeps what was typed whe
 
 it("refuses another port of a host name the Daemon knows by now, this page's included", async () => {
   daemonHas(WORK, LAB);
-  const save = mount([WORK]);
+  mount([WORK]);
   expect(await add("Second", "lab.example.com:8443")).toContain("Lab already uses the host name");
   expect(await add("Second", `${window.location.hostname}:9999`)).toContain("This server already uses the host name");
   expect(save).not.toHaveBeenCalled();
@@ -54,13 +55,13 @@ it("refuses another port of a host name the Daemon knows by now, this page's inc
 
 it("keeps a server another window added when one is removed", async () => {
   daemonHas(WORK, LAB, "New=https://new.example.com");
-  const save = mount([WORK, LAB]);
+  mount([WORK, LAB]);
   fireEvent.click(screen.getByRole("button", { name: "Remove Work" }));
   await waitFor(() => expect(save).toHaveBeenCalledWith([LAB, "New=https://new.example.com"]));
 });
 
 it("saves this server's name apart from the list", () => {
-  const save = mount();
+  mount();
   fireEvent.click(screen.getByRole("button", { name: "Name this server" }));
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Studio" } });
   fireEvent.submit(screen.getByLabelText("Name").closest("form")!);
@@ -73,4 +74,14 @@ it.each(["Name this server", "Add server"])("gives the focus back to %s after Ca
   fireEvent.click(button);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(document.activeElement).toBe(button);
+});
+
+it("gives the focus to Add server after Cancel when a refused name replaced the button that opened the form", () => {
+  const { rerender } = mount();
+  fireEvent.click(screen.getByRole("button", { name: "Name this server" }));
+  // The page shows the name while it is being saved, then takes it back.
+  rerender(widget([WORK], "Studio"));
+  rerender(widget([WORK]));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add server" }));
 });

@@ -334,6 +334,11 @@ export async function saveField(
   return outcome !== "rejected";
 }
 
+/** Shows the error of a rejected save, for a change that failed before it reached `saveField`. */
+export function showSaveFailed(profile: string): void {
+  publish(entry(profile), { error: REJECTED_ERROR });
+}
+
 export function resetSettingsStore(): void {
   entries.clear();
   switched.clear();

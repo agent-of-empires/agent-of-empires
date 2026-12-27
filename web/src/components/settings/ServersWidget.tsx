@@ -1,6 +1,15 @@
-import { useRef, useState } from "react";
+import { useContext, useRef, useState } from "react";
 
-import { addressLabel, addServer, readOwnName, readServers, removeServer, type SavedServer } from "../../lib/servers";
+import {
+  addressLabel,
+  addServer,
+  readOwnName,
+  readServers,
+  removeServer,
+  type SavedServer,
+  type ServerSave,
+} from "../../lib/servers";
+import { SettingsPageContext } from "../../lib/settingRow";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_SECONDARY_SM, ROWS } from "../../lib/surfaces";
 import { AddServerDialog } from "../AddServerDialog";
 import type { CustomWidgetProps } from "./customWidgets";
@@ -10,6 +19,7 @@ import { rowGroupProps } from "./rowLabel";
 export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
   const ownName = readOwnName(values?.server_name);
   const others = readServers(value);
+  const { onSaveFailed } = useContext(SettingsPageContext);
   const [dialog, setDialog] = useState<"add" | "own" | null>(null);
   const addRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
@@ -19,7 +29,7 @@ export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
     openerRef.current = button;
     setDialog(kind);
   };
-  const removable = (server: SavedServer, remove: () => Promise<unknown>) => (
+  const removable = (server: SavedServer, remove: () => Promise<ServerSave>) => (
     <li key={`${server.name}=${server.address}`} className="flex min-h-11 items-center gap-3">
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[15px] md:text-sm text-text-primary">{server.name}</span>
@@ -30,7 +40,7 @@ export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
         aria-label={`Remove ${server.name}`}
         className={BUTTON_DANGER_GHOST_SM}
         onClick={() => {
-          void remove();
+          void remove().then((saved) => saved === true || onSaveFailed?.());
           addRef.current?.focus();
         }}
       >
@@ -64,14 +74,12 @@ export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
       {dialog && (
         <AddServerDialog
           own={dialog === "own"}
-          onSave={async (server) => {
-            if (dialog === "add") return addServer(server, saveList);
-            const saved = await saveOwnName(server.name);
-            // A name takes the button that opened the form away.
-            if (saved) openerRef.current = addRef.current;
-            return saved;
+          onSave={(server) => (dialog === "own" ? saveOwnName(server.name) : addServer(server, saveList))}
+          onClose={() => {
+            // A name, saved or refused, takes the button that opened the form away.
+            if (!openerRef.current?.isConnected) openerRef.current = addRef.current;
+            setDialog(null);
           }}
-          onClose={() => setDialog(null)}
           returnFocusTo={openerRef}
         />
       )}

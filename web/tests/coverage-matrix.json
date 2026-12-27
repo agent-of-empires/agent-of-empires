@@ -7774,6 +7774,7 @@
       "specs": [
         "src/components/settings/__tests__/ServersWidget.test.tsx",
         "src/components/__tests__/ServerSwitcher.test.tsx",
+        "src/components/__tests__/SettingsView.servers.test.tsx",
         "tests/server-switcher.spec.ts"
       ],
       "components": [

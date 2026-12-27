@@ -32,7 +32,7 @@ import {
 } from "../lib/api";
 import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/themeWrites";
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
-import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
+import { loadSettings, saveField, showSaveFailed, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
 import { SchemaSection } from "./settings/SchemaSection";
 import { SettingsFolds, SettingsFoldsOutlet } from "./settings/SettingsFolds";
@@ -1021,8 +1021,11 @@ export function SettingsView({
               section="web"
               values={web}
               onlyFields={fieldsOnTab(schema, "web", "security")}
-              // Drawn by the servers row.
+              // Drawn by the servers row, so a jump to it goes there.
               hideFields={["server_name"]}
+              focusRequest={
+                focusRequest?.field === "server_name" ? { ...focusRequest, field: "servers" } : focusRequest
+              }
               loaded={!!settings}
               guard={schemaGuard()}
             />
@@ -1249,7 +1252,9 @@ export function SettingsView({
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
-              <SettingsPageContext.Provider value={{ profilePage: showProfilePicker, allWeb }}>
+              <SettingsPageContext.Provider
+                value={{ profilePage: showProfilePicker, allWeb, onSaveFailed: () => showSaveFailed(selectedProfile) }}
+              >
                 <SettingsFolds>{renderTabContent()}</SettingsFolds>
               </SettingsPageContext.Provider>
             </fieldset>
