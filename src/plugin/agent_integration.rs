@@ -3243,6 +3243,55 @@ transcript = "projects/{{cwd}}/{{id}}.jsonl"
         guard
     }
 
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_omp_pane_rules_need_the_0_9_1_floor() {
+        let omp = |version: &str| super::super::LoadedPlugin {
+            manifest: toml::from_str(&format!(
+                r#"
+id = "agent-of-empires.omp"
+name = "OMP"
+version = "{version}"
+api_version = 46
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "plugin-says-busy"
+"#
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+
+        // Older plugins' declared rules miss the OMP ask-form dialog, so the floor keeps their
+        // pane rules out and the screen stays undecided.
+        let _registry = super::super::install_test_registry(vec![omp("0.9.0")]);
+        assert!(
+            crate::tmux::detect::declared_pane_rules().is_empty(),
+            "0.9.0 OMP panel rules are below the floor"
+        );
+        drop(_registry);
+
+        let _registry = super::super::install_test_registry(vec![omp("0.9.1")]);
+        assert!(
+            !crate::tmux::detect::declared_pane_rules().is_empty(),
+            "0.9.1 OMP pane rules are installed"
+        );
+    }
+
     pub(crate) fn takeover_plugin(
         id: &str,
         tool: &str,
