@@ -2520,15 +2520,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     let state = crate::server::test_support::build_test_app_state(vec![row]);
     seed_native_row(&state).await;
     seed_capabilities(&state, id);
-    let _cmds = state
-        .acp_supervisor
-        .test_insert_worker_cmd_recording(id)
-        .await;
-    for (text, status) in [
-        ("read this", StatusCode::CONFLICT),
-        ("/clear", StatusCode::ACCEPTED),
-        ("read this", StatusCode::ACCEPTED),
-    ] {
+    let supervisor = &state.acp_supervisor;
+    let send = async |text: &str| {
         let mut request = prompt_req(text).unwrap();
         let file = crate::acp::protocol::PromptAttachmentUpload {
             kind: crate::daemon::PromptAttachmentKind::Resource,
@@ -2539,25 +2532,30 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
         request.attachments.push(file);
         let (session, headers) = (Path(id.to_string()), axum::http::HeaderMap::new());
         let response = acp_prompt(State(state.clone()), session, headers, Ok(request)).await;
-        assert_eq!(response.into_response().status(), status);
-        let sent = published(
-            &state,
-            id,
-            |e| matches!(e, Event::UserPromptSent { text: sent, .. } if sent == text),
-        );
-        assert_eq!(sent, status == StatusCode::ACCEPTED);
-        if text == "/clear" {
-            // The fake agent does not end the turn that the reset opened.
-            let supervisor = &state.acp_supervisor;
-            supervisor.publish_stopped_if_seq(id, "session_reset", 2);
-            // Deleting the Session fails when it can't read a folder that is recorded.
-            assert!(recorded().is_empty());
-            set_mode(0o700);
-        }
-    }
+        response.into_response().status()
+    };
+
+    let _cmds = supervisor.test_insert_worker_cmd_recording(id).await;
+    assert_eq!(send("read this").await, StatusCode::CONFLICT);
+    let sent = published(&state, id, |e| matches!(e, Event::UserPromptSent { .. }));
+    assert!(!sent);
+    assert_eq!(send("/clear").await, StatusCode::ACCEPTED);
+    // The fake agent does not end the turn that the reset opened.
+    supervisor.publish_stopped_if_seq(id, "session_reset", 2);
+    // Deleting the Session fails when it can't read a folder that is recorded.
+    assert!(recorded().is_empty());
+    set_mode(0o700);
+    assert_eq!(send("read this").await, StatusCode::ACCEPTED);
     assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
-    let root = AttachmentRoot::new(project.path(), id).unwrap();
+    let root = AttachmentRoot::new(project.path()).unwrap();
     assert_eq!(recorded(), [root]);
+
+    // An agent that is gone gets no prompt, and sending it again saves the file again.
+    assert!(supervisor.publish_stopped_if_seq(id, "end_turn", 4));
+    supervisor.test_respawn_worker(id).await;
+    let status = send("read this").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!files.join("2").exists());
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {

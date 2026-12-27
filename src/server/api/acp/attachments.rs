@@ -13,7 +13,7 @@ use crate::session::attached_files::{self, SavedFiles};
 use crate::session::{AnchoredDir, Instance};
 
 pub(crate) const MAX_ATTACHMENTS: usize = 8;
-const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: usize = attached_files::MAX_BYTES;
 pub(crate) const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 /// MIME types per kind that go inline and a browser may show. SVG is excluded (scriptable XML).
@@ -68,7 +68,7 @@ pub(crate) fn save_attachments(
     }
     let agent_root = instance.container_workdir().into();
     let saved = attached_files::save(worktree, agent_root, &instance.id, files)?;
-    for (host, agent) in saved.places() {
+    for (_, host, agent) in saved.places() {
         let shared = sandbox.host_path(&agent, false);
         let shared = shared.and_then(|path| path.canonicalize().ok());
         let path = agent.display();
@@ -239,7 +239,7 @@ mod tests {
             INSPECT_HOOK.set(Some(Box::new(move |_| Some(container.clone()))));
             let saved = save_attachments(instance, &[file("application/zip")]);
             INSPECT_HOOK.take();
-            Some(saved.ok()?.keep()["id"].clone())
+            Some(saved.ok()?.places().next()?.2)
         };
         let mut made_with = |folder: &tempfile::TempDir| {
             let folder = AnchoredDir::open(&folder.path().canonicalize().unwrap()).unwrap();

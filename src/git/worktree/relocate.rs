@@ -726,15 +726,14 @@ fn attachment_pointer(dir: &crate::session::AnchoredDir, leaf: &str) -> anyhow::
 }
 
 fn points_to_attachment_admin(pointer: &[u8], worktree: &Path, admin: &Path) -> bool {
-    let target = pointer_target(pointer, worktree).and_then(|path| path.canonicalize().ok());
-    target.as_deref() == Some(admin)
-}
-
-/// The directory that the content of `<worktree>/.git` names.
-pub(super) fn pointer_target(pointer: &[u8], worktree: &Path) -> Option<PathBuf> {
-    let path = pointer.strip_prefix(b"gitdir:")?.trim_ascii();
-    let path = path_from_git_bytes(path, "worktree gitdir").ok()?;
-    Some(worktree.join(path))
+    pointer
+        .strip_prefix(b"gitdir:")
+        .and_then(|path| {
+            let path = path_from_git_bytes(path.trim_ascii(), "worktree gitdir").ok()?;
+            worktree.join(path).canonicalize().ok()
+        })
+        .as_deref()
+        == Some(admin)
 }
 
 fn sync_attachment_pointer(dir: &crate::session::AnchoredDir, leaf: &str) -> anyhow::Result<()> {

@@ -1719,10 +1719,8 @@ fn perform_deletion_core(
 
     stage_cleanup_scratch(request, protection, &mut errors, &mut messages);
     // Late, because a refused purge can leave the Session in use.
-    for step in [AttachmentRoot::remove, AttachmentRoot::unmark] {
-        if errors.is_empty() {
-            each_attachment_root(request, step, &mut errors);
-        }
+    if errors.is_empty() {
+        remove_attached_files(request, &mut errors);
     }
     if container_gone && errors.is_empty() {
         stage_remove_agent_stores(request, config, &mut messages);
@@ -1741,15 +1739,11 @@ fn perform_deletion_core(
     }
 }
 
-/// Runs `step` where files sent with the Session's prompts were saved, also in a checkout that
-/// stays, like the user's own.
-fn each_attachment_root(
-    request: &DeletionRequest,
-    step: fn(&AttachmentRoot, &str) -> Result<(), (PathBuf, anyhow::Error)>,
-    errors: &mut Vec<String>,
-) {
+/// Removes the files sent with the Session's prompts, also from a checkout that stays, like the
+/// user's own.
+fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
     for root in &request.instance.attachment_roots {
-        let Err((path, error)) = step(root, &request.instance.id) else {
+        let Err((path, error)) = root.remove(&request.instance.id) else {
             continue;
         };
         let path = path.display();
@@ -2395,7 +2389,7 @@ fn stage_remove_worktrees_and_branches(
                     ));
                 } else if ws_path.exists() {
                     if errors.is_empty() {
-                        each_attachment_root(request, AttachmentRoot::remove, errors);
+                        remove_attached_files(request, errors);
                     }
                     match std::fs::remove_dir(&ws_path) {
                         // Reached when files were attached here. prune_empty_parent_dirs, run after
@@ -2801,7 +2795,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::attached_files::{tests::save_in, DIR};
+    use crate::session::attached_files::tests::save_in;
 
     /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
     #[test]
@@ -4346,45 +4340,36 @@ mod tests {
     #[test]
     fn attached_files_are_found_after_a_move() {
         let (tmp, main_repo, worktree, mut owner) = test_worktree_fixture("feature/moves");
-        let id = owner.id.clone();
-        let folders = [worktree.join("packages/app"), worktree.clone()];
-        std::fs::create_dir_all(&folders[0]).unwrap();
-        let attach = |row: &mut Instance| {
-            let root = |folder: &PathBuf| AttachmentRoot::new(folder, &id).unwrap();
-            row.attachment_roots = folders.each_ref().map(root).into();
-            let save = |folder: &PathBuf| save_in(folder, &id, None).keep()["id"].clone();
-            folders.each_ref().map(save)
+        let moved = tmp.path().join("moved");
+        let (from, to) = (worktree.to_str().unwrap(), moved.to_str().unwrap());
+        let mut attach = |checkout: &Path| {
+            let folders = [checkout.join("packages/app"), checkout.to_path_buf()];
+            std::fs::create_dir_all(&folders[0]).unwrap();
+            let root = |folder: &PathBuf| AttachmentRoot::new(folder).unwrap();
+            owner.attachment_roots = folders.each_ref().map(root).into();
+            let files = folders.map(|folder| save_in(&folder, &owner.id, None));
+            (test_request(owner.clone()), files)
         };
-        let purge = |row: &Instance| {
-            let (request, mut errors) = (test_request(row.clone()), Vec::new());
-            for step in [AttachmentRoot::remove, AttachmentRoot::unmark] {
-                each_attachment_root(&request, step, &mut errors);
-            }
+        let purge = |request: DeletionRequest| {
+            let mut errors = Vec::new();
+            remove_attached_files(&request, &mut errors);
             assert!(errors.is_empty(), "{errors:?}");
         };
-        let files = attach(&mut owner);
-        let repo = tmp.path().join("moved-repo");
-        std::fs::rename(main_repo, &repo).unwrap();
-        let (to, from) = (tmp.path().join("moved"), worktree.to_str().unwrap());
-        test_git_in(&repo, &["worktree", "repair", from]);
-        purge(&owner);
-        assert!(files.iter().all(|file| !file.exists()));
 
-        let files = attach(&mut owner).map(|file| to.join(file.strip_prefix(from).unwrap()));
-        let to = to.to_str().unwrap();
-        test_git_in(&repo, &["worktree", "move", from, to]);
+        let (request, files) = attach(&worktree);
+        let files = files.map(|file| moved.join(file.strip_prefix(&worktree).unwrap()));
+        test_git_in(&main_repo, &["worktree", "move", from, to]);
+        // What is at the old place now can't be read.
+        std::os::unix::fs::symlink(&worktree, &worktree).unwrap();
         assert!(files.iter().all(|file| file.exists()));
-        purge(&owner);
+        purge(request);
         assert!(files.iter().all(|file| !file.exists()));
 
-        // The next worktree of that name, with a backup in it.
-        test_git_in(&repo, &["worktree", "remove", to]);
-        test_git_in(&repo, &["worktree", "add", "--detach", from]);
-        let backup = tempfile::tempdir().unwrap();
-        save_in(backup.path(), &id, None).keep();
-        std::fs::rename(backup.path().join(DIR), worktree.join(DIR)).unwrap();
-        purge(&owner);
-        assert!(worktree.join(DIR).join("1/file").exists());
+        // Git no longer knows where the worktree is, until `git worktree repair`.
+        let (request, files) = attach(&moved);
+        std::fs::rename(main_repo, tmp.path().join("moved-repo")).unwrap();
+        purge(request);
+        assert!(files.iter().all(|file| !file.exists()));
     }
 
     #[test]
@@ -4443,9 +4428,9 @@ mod tests {
                 .unwrap()
                 .join(format!(".aoe-purge-{}", owner.id));
             let attached = kept_aside.then(|| {
-                owner.attachment_roots = vec![AttachmentRoot::new(&worktree, &owner.id).unwrap()];
-                let saved = save_in(&worktree, &owner.id, None).keep();
-                aside.join(saved["id"].strip_prefix(&worktree).unwrap())
+                owner.attachment_roots = vec![AttachmentRoot::new(&worktree).unwrap()];
+                let saved = save_in(&worktree, &owner.id, None);
+                aside.join(saved.strip_prefix(&worktree).unwrap())
             });
             let mut rows = vec![owner.clone()];
             if case == Case::Resumed || kept_aside {
@@ -5572,9 +5557,8 @@ mod tests {
                     let left = &repos[0].main_repo_path;
                     let checkouts =
                         [&row.project_path, left, &repos[0].worktree_path].map(Path::new);
-                    let attached = checkouts
-                        .map(|checkout| save_in(checkout, &row.id, None).keep()["id"].clone());
-                    let root = |dir| AttachmentRoot::new(dir, &row.id).unwrap();
+                    let attached = checkouts.map(|checkout| save_in(checkout, &row.id, None));
+                    let root = |dir| AttachmentRoot::new(dir).unwrap();
                     row.attachment_roots = checkouts.map(root).into();
                     row.workspace_info = Some(crate::session::WorkspaceInfo {
                         branch: "work".into(),
@@ -6264,9 +6248,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 cleanup_on_delete: true,
             });
-            instance.attachment_roots =
-                vec![AttachmentRoot::new(&workspace, &instance.id).unwrap()];
-            let attached = save_in(&workspace, &instance.id, None).keep()["id"].clone();
+            instance.attachment_roots = vec![AttachmentRoot::new(&workspace).unwrap()];
+            let attached = save_in(&workspace, &instance.id, None);
             let request = DeletionRequest {
                 session_id: instance.id.clone(),
                 instance,

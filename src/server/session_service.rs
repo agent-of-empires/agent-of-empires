@@ -1938,8 +1938,9 @@ impl SessionService {
             .await;
         // Where the agent finds each file. One that could not be saved has no path.
         let mut paths: HashMap<_, _> = files.iter().map(|file| (file.id.clone(), None)).collect();
-        let saved = saved.into_iter().flat_map(SavedFiles::keep);
-        paths.extend(saved.map(|(id, path)| (id, Some(path))));
+        for (id, _, path) in saved.iter().flat_map(SavedFiles::places) {
+            paths.insert(id.to_string(), Some(path));
+        }
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
@@ -2022,6 +2023,10 @@ impl SessionService {
                 },
             }
         };
+        // Sending the prompt again saves its files again.
+        if let Some(saved) = saved.filter(|_| outcome.is_ok()) {
+            saved.keep();
+        }
         if !journaled && outcome.is_ok() {
             self.consume_default_instructions_after_acceptance(id, submission)
                 .await;
@@ -2137,8 +2142,8 @@ impl SessionService {
         instance: Instance,
         files: Arc<[AttachmentBlob]>,
     ) -> anyhow::Result<SavedFiles> {
-        let (project, id) = (instance.project_path.clone(), instance.id.clone());
-        let root = move || AttachmentRoot::new(project.as_ref(), &id);
+        let project = instance.project_path.clone();
+        let root = move || AttachmentRoot::new(project.as_ref());
         let root = tokio::task::spawn_blocking(root).await??;
         if !instance.attachment_roots.contains(&root) {
             // Before the first file is there, so that deleting the Session always finds it.
