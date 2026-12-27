@@ -1723,9 +1723,7 @@ fn owed_changes(
 /// conversation a switch back carried in, which is not logged until a worker loads it. A tool
 /// swap settled what was logged up to the conversation it parked. Later changes are owed unless
 /// the row shows them: a held id shows its last assignment, and without one the first clear or
-/// reset replaced it. Another id assigned before any clear or reset is another tool's, and so is
-/// what follows: a swap back restored the held id, and parked nothing if that tool had cleared
-/// its own. An undecodable assignment may be the held id's. An empty row shows none. A
+/// reset replaced it. An undecodable assignment may be the held id's. An empty row shows none. A
 /// waiting fork owes its whole log, which its launch emptied.
 ///
 /// [`Dropped`]: AcpSessionChange::Dropped
@@ -1761,22 +1759,12 @@ fn owed_since_older_build(
             };
             let shown =
                 last(&|change| matches!(change, AcpSessionChange::Assigned(id) if id == held))
-                    .map(|at| at + 1)
-                    .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)));
-            // With neither, nothing tells whether the id came before or after what is logged.
-            let placed = shown.is_some() || start > 0 || row.capture_started_at.is_some();
-            let from = start + shown.unwrap_or(0);
-            let after = &changes[from..read];
-            let next = after
+                    .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)))
+                    .unwrap_or(0);
+            since[shown..]
                 .iter()
-                .find(|(_, change)| !matches!(change, AcpSessionChange::Dropped));
-            match next {
-                Some((_, AcpSessionChange::Assigned(_))) if placed => read,
-                _ => after
-                    .iter()
-                    .position(|(_, change)| ends_conversation(change))
-                    .map_or(read, |at| from + at),
-            }
+                .position(|(_, change)| ends_conversation(change))
+                .map_or(read, |at| start + shown + at)
         }
     };
     let mut owed = changes.split_off(owed);
@@ -6244,15 +6232,12 @@ mod tests {
             // A tool swap brought the held id back, or left the new tool without one.
             (old, "old other clear parked", old),
             (old, "old reset parked", old),
-            // The other tool had cleared its conversation, so the swap parked none.
-            (old, "old other clear", old),
-            (old, "old other clear next clear", old),
-            (old, "old terminal other clear", old),
-            (old, "old parked other clear", old),
             (None, "parked", None),
             (old, "old clear", None),
             (old, "old clear new", new),
             (new, "old clear new", new),
+            // The other tool parked nothing, and the held id then failed to load.
+            (old, "old other clear reset new", new),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut row = Instance::new("legacy", "/tmp");
