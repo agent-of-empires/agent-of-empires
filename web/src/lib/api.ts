@@ -2329,8 +2329,9 @@ export interface SwitchAgentResponse {
 /** Hand off an acp session from its current ACP backend to
  *  `target` (registry key, e.g. "codex"). Backend stops the old
  *  worker, spawns the new one, persists the agent change, and emits
- *  an AgentSwitched event. On failure (unknown target, spawn error)
- *  the instance is left untouched. `reason` is recorded on the event
+ *  an AgentSwitched event. On failure it throws with the
+ *  server's reason; if the old agent cannot be restored the session stays
+ *  on `target`. `reason` is recorded on the event
  *  and shown in the transcript divider: "rate_limited" for the
  *  recovery flow, "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
