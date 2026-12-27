@@ -44,7 +44,7 @@ export function useTranscriptScroll({
   // Last time we sampled at the bottom. iOS fires an interim scroll during a
   // keyboard resize that clears `wasAtBottomRef` but cannot clear this.
   const lastAtBottomAtRef = useRef(0);
-  // Where `scrollToMessage` went. Its scroll event is not the reader coming back to the end, however near that is.
+  // Where the reader went with `scrollToMessage`, until they move: not the end, however near that is.
   const wentToRef = useRef<number | null>(null);
   const toolAnchorsRef = useRef<readonly ToolAnchor[]>([]);
   // A fold can remove a card before React remounts its replacement.
@@ -64,6 +64,7 @@ export function useTranscriptScroll({
   const pinToBottom = useCallback((behavior: ScrollBehavior) => {
     const vp = viewportRef.current;
     if (!vp) return;
+    wentToRef.current = null;
     wasAtBottomRef.current = true;
     anchorIntentRef.current = true;
     lastAtBottomAtRef.current = performance.now();
@@ -180,7 +181,7 @@ export function useTranscriptScroll({
     };
     const sample = (force = false, updatePinned = true) => {
       if (force || !isCoarse || gestureActive) {
-        const pinned = isPinnedToBottom(vp.scrollTop, vp.clientHeight, vp.scrollHeight);
+        const pinned = wentToRef.current === null && isPinnedToBottom(vp.scrollTop, vp.clientHeight, vp.scrollHeight);
         if (updatePinned) {
           const prevStuck = wasAtBottomRef.current;
           wasAtBottomRef.current = pinned;
@@ -213,8 +214,6 @@ export function useTranscriptScroll({
       const viewportResized = vp.clientHeight !== lastClientHeightRef.current;
       const layoutChanged = vp.scrollHeight !== lastScrollHeightRef.current || viewportResized;
       const scrollChanged = vp.scrollTop !== lastScrollTopRef.current;
-      const went = vp.scrollTop === wentToRef.current;
-      wentToRef.current = null;
       let readerMoved = false;
       if (scrollChanged) {
         const maxScrollTop = vp.scrollHeight - vp.clientHeight;
@@ -234,10 +233,9 @@ export function useTranscriptScroll({
         }
       }
       // A coarse viewport resize can move the scroll position without reader input; folds still preserve reader deltas.
-      sample(
-        readerMoved && (!isCoarse || gestureActive || !viewportResized),
-        !went && (!layoutChanged || readerMoved || gestureActive),
-      );
+      const byReader = readerMoved && (!isCoarse || gestureActive || !viewportResized);
+      if (byReader && vp.scrollTop !== wentToRef.current) wentToRef.current = null;
+      sample(byReader, !layoutChanged || readerMoved || gestureActive);
       if (!folding) {
         toolAnchorsRef.current = resampleToolAnchors(vp, previous);
       }

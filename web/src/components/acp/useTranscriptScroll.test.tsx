@@ -203,13 +203,13 @@ it("keeps a phone's reader at a message they went to that is close to the end", 
   const viewport = view.getByTestId("viewport") as HTMLDivElement;
   const scrolled = () => act(() => viewport.dispatchEvent(new Event("scroll")));
   scrolled();
-  // Their last swipe still counts.
+  // Their last swipe still counts as one.
   act(() => viewport.dispatchEvent(new Event("touchmove")));
   act(() => view.getByRole("button", { name: "Go" }).click());
   scrolled();
-  expect(viewport.scrollTop).toBe(1090);
-
-  metrics.scrollHeight = 1400;
-  act(() => contentObserver(view.getByTestId("content")).fire());
-  expect(viewport.scrollTop).toBe(1090);
+  for (const grown of [1205, 1400]) {
+    metrics.scrollHeight = grown;
+    act(() => contentObserver(view.getByTestId("content")).fire());
+    expect(viewport.scrollTop).toBe(1090);
+  }
 });
