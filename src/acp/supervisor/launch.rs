@@ -740,7 +740,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 },
             );
 
-        let store_agent = native_store_agent(&resolved_cfg, &req.tool, target, native).to_owned();
+        let store_agent =
+            conversation_store_agent(&resolved_cfg, &req.tool, target, native).to_owned();
 
         let mut provider_env = req.provider_env.clone();
         if let Some(model) = model.clone() {
@@ -2232,6 +2233,20 @@ pub(super) fn native_store_agent<'a>(
         .agent_execution_as
         .get(declared_config_key(&cfg.session, tool, target, native))
         .map_or(native, String::as_str)
+}
+
+/// The agent whose store holds the conversation. A wrapper replaced by its base never runs, so
+/// what it declares to execute does not apply.
+pub(super) fn conversation_store_agent<'a>(
+    cfg: &'a crate::session::Config,
+    tool: &str,
+    target: &str,
+    native: &'a str,
+) -> &'a str {
+    if target != native {
+        return native;
+    }
+    native_store_agent(cfg, tool, target, native)
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the

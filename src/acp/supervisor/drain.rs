@@ -12,8 +12,8 @@ use tracing::{debug, info, warn};
 use super::agents::{launch_keys, log_wrapper_substitution};
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
-    await_resume_to_completion, before_session_env, discovery_key, fall_back_after_failure,
-    native_store_agent, overlay_env, proxy_degraded_notice, publish_rejection,
+    await_resume_to_completion, before_session_env, conversation_store_agent, discovery_key,
+    fall_back_after_failure, overlay_env, proxy_degraded_notice, publish_rejection,
     refresh_spawn_model_effort, resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent,
     McpHostEnv, McpPaths, McpSandboxScope, Readmission,
 };
@@ -54,6 +54,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             incompatible_binaries: Arc::clone(&self.incompatible_binaries),
             lifecycle: Arc::clone(&self.lifecycle),
             orphan_stops: Arc::clone(&self.orphan_stops),
+            assigned_origins: Arc::clone(&self.assigned_origins),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
             adapter_installer: self.adapter_installer.clone(),
@@ -87,6 +88,7 @@ pub(super) struct Drain<S> {
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     orphan_stops: Arc<OrphanStops>,
+    assigned_origins: super::AssignedOrigins,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
     adapter_installer: Option<super::AdapterInstaller>,
@@ -302,10 +304,17 @@ impl<S: BroadcastSink> Drain<S> {
         event: &mut Event,
     ) -> Result<Option<Persisted>, ()> {
         self.with_drain_writes(lease, 1, true, |workers, enqueue| {
+            if matches!(event, Event::AcpSessionAssigned { .. }) {
+                lock_recover(&self.assigned_origins).remove(&self.session_id);
+            }
             if let Some(handle) = workers.get_mut(&self.session_id) {
                 match event {
                     Event::AcpSessionAssigned { acp_session_id } => {
                         handle.native_session_id = Some(acp_session_id.clone());
+                        lock_recover(&self.assigned_origins).insert(
+                            self.session_id.clone(),
+                            handle.client.origin_of(acp_session_id),
+                        );
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
@@ -1620,7 +1629,7 @@ impl<S: BroadcastSink> Drain<S> {
         let store_agent = resolved
             .as_ref()
             .ok()
-            .map(|cfg| native_store_agent(cfg, &config.tool, target, native).to_owned());
+            .map(|cfg| conversation_store_agent(cfg, &config.tool, target, native).to_owned());
 
         let resolved_mcp = resolve_mcp_servers(
             McpAgent {
@@ -2401,6 +2410,9 @@ mod tests {
         .unwrap();
         drain.abort();
         assert_eq!(fork_from, None);
+        // The record outlives the worker, which can park before the listener reads it.
+        sup.workers.lock().await.remove("s-fork");
+        assert!(sup.conversation_origin("s-fork", "child").is_some());
     }
 
     #[tokio::test]
@@ -4827,6 +4839,7 @@ exit 0
             incompatible_binaries: Arc::clone(&supervisor.incompatible_binaries),
             lifecycle: Arc::clone(&supervisor.lifecycle),
             orphan_stops: Arc::clone(&supervisor.orphan_stops),
+            assigned_origins: Arc::clone(&supervisor.assigned_origins),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),
             adapter_installer: supervisor.adapter_installer.clone(),

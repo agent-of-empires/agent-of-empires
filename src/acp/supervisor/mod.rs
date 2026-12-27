@@ -302,6 +302,8 @@ pub enum ResumeReservationOutcome {
     AlreadyPresent,
 }
 
+type AssignedOrigins = Arc<std::sync::Mutex<HashMap<String, crate::session::AcpOrigin>>>;
+
 pub struct Supervisor<S: BroadcastSink> {
     sink: Arc<S>,
     workers: Workers,
@@ -319,6 +321,9 @@ pub struct Supervisor<S: BroadcastSink> {
     /// settle in flight, so one consumer owns each. Never held across another
     /// lock.
     orphan_stops: Arc<OrphanStops>,
+    /// What the worker that last assigned each session's conversation made it with. Outlives the
+    /// worker, which can be gone before the listener stores the assignment.
+    assigned_origins: AssignedOrigins,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,
@@ -664,6 +669,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             restart_requests: Arc::default(),
             next_restart_request_id: AtomicU64::new(1),
             orphan_stops: Arc::default(),
+            assigned_origins: Arc::default(),
             spawn_requests: Arc::default(),
             next_spawn_request_id: AtomicU64::new(1),
             next_stop_request_id: AtomicU64::new(1),
@@ -1020,17 +1026,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         handle.client.native_store.clone()
     }
 
-    /// What the current worker made `acp_session_id` with, only while it still owns that id.
-    pub async fn conversation_origin(
+    /// What the worker that assigned `acp_session_id` made it with.
+    pub fn conversation_origin(
         &self,
         session_id: &str,
         acp_session_id: &str,
     ) -> Option<crate::session::AcpOrigin> {
-        let workers = self.workers.lock().await;
-        let handle = workers.get(session_id)?;
-        (lock_recover(&self.lifecycle).is_running(session_id)
-            && handle.native_session_id.as_deref() == Some(acp_session_id))
-        .then(|| handle.client.origin_of(acp_session_id))
+        lock_recover(&self.assigned_origins)
+            .get(session_id)
+            .filter(|origin| origin.session_id == acp_session_id)
+            .cloned()
     }
 
     /// Whether this daemon holds the session's lease in any phase, including stopping.

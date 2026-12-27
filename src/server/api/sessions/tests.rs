@@ -5748,6 +5748,31 @@ fn fork_from_rows_carrying_one_id_resolves_the_qualified_row_in_either_order() {
     }
 }
 
+#[test]
+fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
+    let row = |id: &str, store: Option<&str>| {
+        let mut row = parent_row(id, None);
+        row.acp_session_id = Some("parent-uuid".into());
+        row.acp_origin = store.map(|store| crate::session::AcpOrigin {
+            session_id: "parent-uuid".into(),
+            adapter: None,
+            store: Some(store.into()),
+        });
+        row
+    };
+    for (rows, expected) in [
+        ([row("a", None), row("b", Some("/x"))], Some("/x")),
+        ([row("a", Some("/x")), row("b", Some("/y"))], None),
+    ] {
+        match resolve_create_fork_seed("parent-uuid", true, &rows).unwrap() {
+            crate::session::ForkSeed::Structured { origin, .. } => {
+                assert_eq!(origin.and_then(|o| o.store), expected.map(Into::into));
+            }
+            crate::session::ForkSeed::Terminal { .. } => panic!("expected Structured seed"),
+        }
+    }
+}
+
 /// The disagreement scan is a qualified-row question, and it reads the rows
 /// before the tie-break elects between them: two qualified rows naming
 /// different conversations refuse whichever row the tie-break elects, even

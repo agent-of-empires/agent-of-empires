@@ -197,6 +197,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         let (mut client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
         client.conversation_store = store.as_ref().map(|store| store.stores[0].clone());
         client.native_store = store;
+        lock_recover(&self.assigned_origins)
+            .insert(session_id.to_string(), client.origin_of(acp_session_id));
         let lease = self
             .test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await;
@@ -206,6 +208,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             .expect("test worker")
             .native_session_id = Some(acp_session_id.to_string());
         lease.epoch()
+    }
+
+    /// Drop a running fixture's worker and release its lease, as a rate-limit park does.
+    pub async fn test_park_worker(&self, session_id: &str) {
+        let handle = self.workers.lock().await.remove(session_id);
+        let lease = handle.expect("test worker").lease;
+        assert!(lock_recover(&self.lifecycle).release_running(&lease));
     }
 
     /// Replace a fixture's client under a fresh respawn epoch, as a respawn does.

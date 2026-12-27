@@ -81,9 +81,7 @@ pub(super) fn resolve_create_fork_seed(
     if structured {
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
-            origin: fork_parent(parent_id, true, parents)
-                .and_then(|row| row.acp_origin_of(parent_id))
-                .cloned(),
+            origin: agreed_origin(parent_id, parents),
         });
     }
     let (index, parent) = elect_fork_parent(parent_id, parents)?;
@@ -93,6 +91,19 @@ pub(super) fn resolve_create_fork_seed(
         parents[index].is_sandboxed(),
     )
     .map_err(|denied| (denied, Some(index)))
+}
+
+/// The origin of `parent_id` that every row recording one agrees on. A row without a record says
+/// nothing; two that differ leave no way to tell which one the user forked.
+fn agreed_origin(
+    parent_id: &str,
+    parents: &[crate::session::Instance],
+) -> Option<crate::session::AcpOrigin> {
+    let mut origins = parents
+        .iter()
+        .filter_map(|row| row.acp_origin_of(parent_id));
+    let first = origins.next()?;
+    origins.all(|other| other == first).then(|| first.clone())
 }
 
 pub(super) fn fork_parent<'a>(

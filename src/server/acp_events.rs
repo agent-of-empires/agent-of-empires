@@ -1095,8 +1095,7 @@ async fn persist_assigned_observation(
         .await;
     let origin = state
         .acp_supervisor
-        .conversation_origin(&frame.session_id, &assigned_id)
-        .await;
+        .conversation_origin(&frame.session_id, &assigned_id);
     let projected = if matches!(cached_status, Status::Error | Status::Starting) {
         match frame.sidebar_status {
             Some(projected) => Some(projected),
@@ -1210,9 +1209,16 @@ async fn persist_assigned_observation(
                     if let AcpSessionChange::Assigned(assigned) = &change {
                         row.record_observed_acp_store(assigned, observed.as_ref());
                     }
-                    if origin.is_some() {
-                        row.acp_origin.clone_from(&origin);
-                    }
+                }
+                // A parked worker released its lease before this ran; its record still holds.
+                let parked =
+                    issuing_epoch.is_some() && owner.acp_supervisor.current_lease(&id).is_none();
+                if let Some(origin) = origin
+                    .as_ref()
+                    .filter(|origin| row.acp_session_id.as_deref() == Some(&origin.session_id))
+                    .filter(|_| correlated || parked)
+                {
+                    row.acp_origin = Some(origin.clone());
                 }
                 Ok(())
             })?;
@@ -3956,6 +3962,7 @@ mod tests {
             LaggedFailedPromptRecovery,
             Lagged,
             Reconciled,
+            Parked,
         }
         use Delivery::*;
         for (tagged, cached_status, stale, pinned, renamed, delivery) in [
@@ -4003,6 +4010,7 @@ mod tests {
             (true, Status::Starting, false, false, false, Lagged),
             (true, Status::Starting, true, false, false, Lagged),
             (true, Status::Starting, false, false, false, Reconciled),
+            (true, Status::Error, false, false, false, Parked),
         ] {
             let case = (tagged, cached_status, stale, pinned, renamed, delivery);
             let replayed = matches!(delivery, Lagged | LaggedFailedPromptRecovery | Reconciled);
@@ -4178,6 +4186,9 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
+                if delivery == Parked {
+                    state.acp_supervisor.test_park_worker(&id).await;
+                }
                 if renamed {
                     let generation = state.instances.read().await[0].lifecycle_generation;
                     let response = axum::response::IntoResponse::into_response(
@@ -4275,7 +4286,7 @@ mod tests {
             }
             assert_eq!(
                 attested_marker(&durable),
-                tagged && !stale,
+                tagged && !stale && delivery != Parked,
                 "{case:?}: only a scoped current observation may attest the store"
             );
             for candidate in [&row, &durable] {
