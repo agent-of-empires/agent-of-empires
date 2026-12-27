@@ -18,6 +18,8 @@ export interface OverflowItem {
   checked?: boolean;
   /** The menu stays open after a tap, and a change to `detail` after one is announced. */
   keepOpen?: boolean;
+  /** It opens a dialog that gives the focus back. The menu's button takes the focus first, since the item is gone by then. */
+  opensDialog?: boolean;
   /** Announced when a tap's item loses its detail, which would otherwise go silently. */
   detailClearedText?: string;
   /** What a change of `detail` after a tap announces, when not the detail itself; null announces nothing. */
@@ -68,6 +70,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
     });
   const announcement = tapped?.hold ? "" : (tapped?.note ?? tapped?.said ?? "");
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!openOn) return;
@@ -96,6 +99,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   return (
     <div ref={ref} className="relative">
       <button
+        ref={triggerRef}
         onClick={() => setOpen((o) => !o)}
         className={`w-8 h-8 flex items-center justify-center rounded-md cursor-pointer text-text-muted hover:text-text-secondary hover:bg-surface-700/50 transition-colors ${
           phoneFloating
@@ -131,31 +135,35 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
               : ""
           }`}
         >
-          {items.map(({ label, id = label, onClick, detail, icon: Icon, separated, checked, keepOpen }) => (
-            <Fragment key={id}>
-              {separated && <MenuSeparator />}
-              <MenuItem
-                role={checked === undefined ? "menuitem" : "menuitemradio"}
-                checked={checked}
-                icon={Icon && <Icon strokeWidth={1.6} />}
-                detail={(tapped?.id === id && tapped.note) || detail}
-                onClick={() => {
-                  const note = onClick();
-                  if (!keepOpen) return setOpen(false);
-                  clearTimeout(repeatTimer.current);
-                  const repeat = !!note && note === announcement;
-                  setTapped({ id, detail, said: "", note: note || undefined, hold: repeat });
-                  if (repeat)
-                    repeatTimer.current = setTimeout(
-                      () => setTapped((t) => t && { ...t, hold: false }),
-                      REPEAT_ANNOUNCE_GAP_MS,
-                    );
-                }}
-              >
-                {label}
-              </MenuItem>
-            </Fragment>
-          ))}
+          {items.map(
+            ({ label, id = label, onClick, detail, icon: Icon, separated, checked, keepOpen, opensDialog }) => (
+              <Fragment key={id}>
+                {separated && <MenuSeparator />}
+                <MenuItem
+                  role={checked === undefined ? "menuitem" : "menuitemradio"}
+                  checked={checked}
+                  icon={Icon && <Icon strokeWidth={1.6} />}
+                  detail={(tapped?.id === id && tapped.note) || detail}
+                  onClick={() => {
+                    // Safari focuses no clicked item: then the focus stays with whatever has it.
+                    if (opensDialog && ref.current?.contains(document.activeElement)) triggerRef.current?.focus();
+                    const note = onClick();
+                    if (!keepOpen) return setOpen(false);
+                    clearTimeout(repeatTimer.current);
+                    const repeat = !!note && note === announcement;
+                    setTapped({ id, detail, said: "", note: note || undefined, hold: repeat });
+                    if (repeat)
+                      repeatTimer.current = setTimeout(
+                        () => setTapped((t) => t && { ...t, hold: false }),
+                        REPEAT_ANNOUNCE_GAP_MS,
+                      );
+                  }}
+                >
+                  {label}
+                </MenuItem>
+              </Fragment>
+            ),
+          )}
         </DropdownMenu>
       )}
       <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid="overflow-menu-live-region">

@@ -1,4 +1,11 @@
 import { test, expect } from "./helpers/mockedTest";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
 import { iPhone13 } from "./helpers/viewports";
 
 test("? opens Help with the symbols beside the keys, scrolls by keyboard and gives the focus back", async ({
@@ -28,6 +35,28 @@ test("? opens Help with the symbols beside the keys, scrolls by keyboard and giv
   await page.keyboard.press("Escape");
   await expect(help).toBeHidden();
   await expect(more).toBeFocused();
+});
+
+test("Escape closes Help from ⋯ alone: the file behind it stays and ⋯ has the focus", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const file = { path: "src/example.ts" };
+  await setupDiffSession(page, {
+    files: diffFilesResponse([file]),
+    contents: diffFileResponse(file, "const x = 42;\n", "const y = 43;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const code = page.getByText("const y = 43;").first();
+  await expect(code).toBeVisible({ timeout: 15000 });
+
+  const more = page.getByRole("button", { name: "More options" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Help" }).click();
+  await expect(page.getByTestId("help-symbols")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("help-overlay")).toBeHidden();
+  await expect(more).toBeFocused();
+  await expect(code).toBeVisible();
 });
 
 test.describe("on a phone", () => {

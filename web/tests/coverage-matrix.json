@@ -3393,22 +3393,22 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/help-symbols.spec.ts"],
-      "components": ["web/src/components/HelpOverlay.tsx", "web/src/components/HelpSymbols.tsx"],
-      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back."
+      "components": [
+        "web/src/components/HelpOverlay.tsx",
+        "web/src/components/HelpSymbols.tsx",
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/lib/statusLegend.ts",
+        "web/src/lib/sidebarMarks.ts"
+      ],
+      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back, to ⋯ when opened from there. Escape closes Help alone."
     },
     {
       "id": "help.symbols-unit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": [
-        "web/src/lib/statusLegend.ts",
-        "web/src/lib/sidebarMarks.ts",
-        "web/src/components/StatusGlyph.tsx",
-        "web/src/components/Tooltip.tsx",
-        "web/src/components/HelpSymbols.tsx"
-      ],
-      "reason": "Every SessionStatus has a row in Help; animated glyphs hold still under reduced motion; Tooltip describes its trigger; row marks carry no title."
+      "specs": ["src/components/__tests__/StatusGlyph.test.tsx"],
+      "components": ["web/src/components/StatusGlyph.tsx"],
+      "reason": "Animated glyphs hold still under reduced motion."
     },
     {
       "id": "sidebar.row-tag",

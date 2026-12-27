@@ -11,10 +11,10 @@ export function appMenuItems(h: {
   loginRequired: boolean;
 }): OverflowItem[] {
   const items: OverflowItem[] = [
-    { label: "Help", onClick: h.onOpenHelp },
+    { label: "Help", onClick: h.onOpenHelp, opensDialog: true },
     { label: "Docs", onClick: () => void window.open(DOCS_URL, "_blank", "noopener,noreferrer") },
     { label: "Tips", onClick: h.onOpenTips },
-    { label: "About", onClick: h.onOpenAbout },
+    { label: "About", onClick: h.onOpenAbout, opensDialog: true },
   ];
   if (h.loginRequired) items.push({ label: "Sign out", onClick: h.onLogout });
   return items;

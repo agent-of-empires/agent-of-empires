@@ -2518,7 +2518,10 @@ function AppContent({
             return;
           }
           setShowSessionWizard(false);
-          setShowHelp(false);
+          if (showHelp) {
+            setShowHelp(false);
+            return;
+          }
           // Settings dialogs handle Escape after this capture-phase shortcut.
           if (showSettings && shownModals().length === 0) handleCloseSettings();
           setShowAbout(false);
