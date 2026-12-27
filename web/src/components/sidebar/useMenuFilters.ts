@@ -1,10 +1,18 @@
 import { useCallback, useMemo, useState } from "react";
-import type { ProjectInfo, SessionStatus } from "../../lib/types";
+import type { ProjectInfo } from "../../lib/types";
 import type { SidebarGroup } from "../../lib/sidebarGroups";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { normalizeProjectPathKey } from "../../lib/registeredProjects";
 import { toneTextClass } from "../../lib/pluginUi";
-import { MENU_STATUSES, menuOptionCounts, menuTests, shownSessions, type MenuSelection } from "./filterGroups";
+import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
+import {
+  MENU_STATUSES,
+  menuOptionCounts,
+  menuTests,
+  shownSessions,
+  type MenuSelection,
+  type MenuStatus,
+} from "./filterGroups";
 import type { useFacetFilter } from "./useFacetFilter";
 
 export interface MenuOption {
@@ -16,7 +24,7 @@ export interface MenuOption {
   chipLabel?: string;
   count: number;
   checked: boolean;
-  status?: SessionStatus;
+  status?: MenuStatus;
   className?: string;
   testId: string;
 }
@@ -34,7 +42,7 @@ export interface FilterChip {
   key: string;
   label: string;
   removeLabel: string;
-  status?: SessionStatus;
+  status?: MenuStatus;
   remove: () => void;
 }
 
@@ -96,8 +104,9 @@ export function useMenuFilters(
     [],
   );
   const clear = useCallback(() => setSelection(EMPTY), []);
-  const tests = useMemo(() => menuTests(selection), [selection]);
-  const counts = useMemo(() => menuOptionCounts(groups), [groups]);
+  const unreadOn = useUnreadIndicatorEnabled();
+  const tests = useMemo(() => menuTests(selection, unreadOn), [selection, unreadOn]);
+  const counts = useMemo(() => menuOptionCounts(groups, unreadOn), [groups, unreadOn]);
   const sessions = useMemo(() => shownSessions(groups).map((l) => l.session), [groups]);
   // Recomputed only when the plugin entries, facets or Sessions change, not on every sidebar render.
   const { facetSpecs, tally } = facets;
@@ -123,6 +132,7 @@ export function useMenuFilters(
     values.sort((a, b) => compareLabels(label(a), label(b)) || a.localeCompare(b));
 
   const statuses = new Set(present("status"));
+  if (!unreadOn) statuses.delete("Unread");
   const sections: MenuSection[] = [
     {
       id: "status",
