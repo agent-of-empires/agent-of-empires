@@ -3973,25 +3973,30 @@ impl App {
     }
 }
 
-/// Give the terminal to `tmux_name`. With `pane`, only while that is its pane, not one of a later
-/// session with the same name.
+/// Give the terminal to `tmux_name`. With `pane`, not to a later session with the same name. The
+/// home terminal also refuses when tmux can't tell, or its shell ended.
 pub(in crate::tui) fn hand_over(
     tmux_name: &str,
     pane: Option<&crate::session::LegacyToolObservation>,
     lease: &crate::tui::session_feed::NativeLease,
 ) -> Result<()> {
     anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
-    let target = match pane {
-        Some(pane) => {
-            anyhow::ensure!(
-                crate::tmux::utils::is_input_pane(tmux_name, pane)?,
-                "its program ended or was started again"
-            );
+    let mut target = tmux_name;
+    if let Some(pane) = pane {
+        let same = if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) {
+            crate::tmux::utils::input_pane(tmux_name).map(|current| current == *pane)
+        } else {
+            Some(crate::tmux::utils::is_input_pane(tmux_name, pane)?)
+        };
+        anyhow::ensure!(
+            same != Some(false),
+            "its program ended or was started again"
+        );
+        if same.is_some() {
             // No later session on this tmux server gets this ID.
-            pane.identity.session_id.as_str()
+            target = &pane.identity.session_id;
         }
-        None => tmux_name,
-    };
+    }
     let target = crate::tmux::Session::from_name(target);
     target.reset_size_to_latest_client();
     target.attach()

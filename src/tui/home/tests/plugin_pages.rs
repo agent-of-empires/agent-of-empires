@@ -210,6 +210,49 @@ fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
     assert_eq!(sizing, "manual", "the next shell's size was touched");
 }
 
+/// Only the home terminal needs tmux to confirm its pane; another program refuses both.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn tab_opens_a_plugin_page_when_tmux_cannot_tell_its_pane() {
+    require_tmux!();
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let prefixes = [crate::tmux::PAGE_PREFIX, crate::tmux::HOME_TERMINAL_PREFIX];
+    let [page, shell] = prefixes.map(|prefix| {
+        let pane = TmuxTestSession::new(&format!("{prefix}attach"));
+        let session = crate::tmux::Session::from_name(pane.name());
+        session.create("/tmp", Some("cat"), "default").unwrap();
+        let resize = ["resize-window", "-x", "90", "-y", "20", "-t", pane.name()];
+        let resized = crate::tmux::tmux_command().args(resize).status().unwrap();
+        assert!(resized.success());
+        let opened = crate::tmux::utils::input_pane(pane.name()).unwrap();
+        (pane, opened)
+    });
+    // The window's sizing changes only once the check has passed.
+    let sizing_after = |pane: &TmuxTestSession, opened: &LegacyToolObservation| {
+        let lease = NativeLease::valid_for_test();
+        crate::tui::app::hand_over(pane.name(), Some(opened), &lease).unwrap_err();
+        crate::tmux::test_helpers::pane_field(pane.name(), "#{window-size}")
+    };
+    assert_eq!(sizing_after(&page.0, &pane_running(1)), "manual");
+
+    let bin = tempfile::tempdir().unwrap();
+    let tmux = bin.path().join("tmux");
+    let script = r#"#!/bin/sh
+case " $* " in *' list-panes '*|*' attach-session '*|*' switch-client '*) exit 1;; esac
+PATH=${PATH#*:}
+exec tmux "$@"
+"#;
+    std::fs::write(&tmux, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&tmux, mode).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", bin.path().display());
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+    assert_eq!(sizing_after(&page.0, &page.1), "latest");
+    assert_eq!(sizing_after(&shell.0, &shell.1), "manual");
+}
+
 #[test]
 #[serial]
 fn a_page_takes_keys_only_while_its_row_is_selected() {
