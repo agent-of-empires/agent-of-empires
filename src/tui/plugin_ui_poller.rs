@@ -111,13 +111,13 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
 async fn fetch_snapshot(client: &HttpClient) -> Result<(UiSnapshot, bool), HttpError> {
     let mut snapshot = client.plugin_ui_state().await?;
     match client.home_terminal_page().await {
-        Err(error) if !matches!(error, HttpError::Unauthorized) => {
+        Ok(terminal) => {
+            snapshot.terminal_pages.extend(terminal);
+            Ok((snapshot, true))
+        }
+        Err(error) => {
             tracing::debug!(target: "tui.plugin_ui", error = %error, "home terminal check failed");
             Ok((snapshot, false))
-        }
-        terminal => {
-            snapshot.terminal_pages.extend(terminal?);
-            Ok((snapshot, true))
         }
     }
 }
@@ -505,16 +505,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_terminal_check_keeps_its_row_and_the_plugin_answer_unless_refused() {
+    async fn a_failed_terminal_check_keeps_its_row_and_the_plugin_answer() {
         use axum::{http::StatusCode, routing::get, Json, Router};
         let plugins = snapshot("fresh", 1);
         let row = TerminalPage::home_terminal(Some("shell".into()));
         let mut shown = snapshot("old", 0);
         shown.terminal_pages.push(row.clone());
-        for (status, kept) in [
-            (StatusCode::INTERNAL_SERVER_ERROR, true),
-            (StatusCode::UNAUTHORIZED, false),
-        ] {
+        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::UNAUTHORIZED] {
             let answer = plugins.clone();
             let app = Router::new()
                 .route("/api/plugins/ui-state", get(|| async move { Json(answer) }))
@@ -526,14 +523,11 @@ mod tests {
             let client = HttpClient::new(DaemonEndpoint::new(base, None, Source::Env)).unwrap();
             let fetched = fetch_snapshot(&client).await;
             server.abort();
-            assert_eq!(fetched.is_ok(), kept);
-            if fetched.is_ok() {
-                let update = combine_ui_fetch(fetched, Ok(Vec::new()));
-                let mut state = state(shown.clone(), update);
-                assert!(state.apply_pending());
-                assert_eq!(state.snapshot.entries, plugins.entries);
-                assert_eq!(state.snapshot.terminal_pages, std::slice::from_ref(&row));
-            }
+            let update = combine_ui_fetch(fetched, Ok(Vec::new()));
+            let mut state = state(shown.clone(), update);
+            assert!(state.apply_pending(), "{status}");
+            assert_eq!(state.snapshot.entries, plugins.entries);
+            assert_eq!(state.snapshot.terminal_pages, std::slice::from_ref(&row));
         }
     }
 

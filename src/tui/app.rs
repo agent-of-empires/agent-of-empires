@@ -3980,7 +3980,6 @@ pub(in crate::tui) fn hand_over(
     pane: Option<&crate::session::LegacyToolObservation>,
     lease: &crate::tui::session_feed::NativeLease,
 ) -> Result<()> {
-    anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
     let mut target = tmux_name;
     if let Some(pane) = pane {
         let same = if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) {
@@ -3997,6 +3996,8 @@ pub(in crate::tui) fn hand_over(
             target = &pane.identity.session_id;
         }
     }
+    // Last, as the permission can be revoked while tmux answers.
+    anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
     let target = crate::tmux::Session::from_name(target);
     target.reset_size_to_latest_client();
     target.attach()
