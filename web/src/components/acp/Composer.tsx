@@ -66,6 +66,7 @@ import {
   insertRawTextAtCaret,
   insertSlashCommand,
   IOS_ACCESSORY_BAR_PX,
+  mimeToKind,
   writeDictatedText,
 } from "./composerInput";
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
@@ -636,6 +637,9 @@ export function Composer(props: Props) {
                     .map((it) => it.getAsFile())
                     .filter((f): f is File => f != null);
                   if (files.length === 0) return;
+                  // Copied cells come with a picture of them. An agent that takes no images gets the text.
+                  const onlyImages = files.every((file) => mimeToKind(file.type) === "image");
+                  if (onlyImages && !promptCapabilities?.image && e.clipboardData.getData("text/plain")) return;
                   e.preventDefault();
                   addFiles(files);
                 }}

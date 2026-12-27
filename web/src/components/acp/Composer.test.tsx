@@ -282,7 +282,7 @@ describe("toolbar and send", () => {
 
   it("stages pasted image files and leaves text paste alone", async () => {
     const setPendingAttachments = vi.fn();
-    const { textarea } = mount({
+    const { textarea, rerender } = mount({
       promptCapabilities: { image: true, audio: false, embeddedContext: false },
       setPendingAttachments,
     });
@@ -301,6 +301,11 @@ describe("toolbar and send", () => {
       prev: PromptAttachmentInput[],
     ) => PromptAttachmentInput[];
     expect(update([])).toEqual([{ kind: "image", mimeType: "image/png", name: "shot.png", dataB64: "AQID" }]);
+
+    // Cells copied from a spreadsheet, for an agent that takes no images.
+    rerender(<Harness promptCapabilities={{ image: false, audio: false, embeddedContext: false }} />);
+    const cells = { items: [{ kind: "file", getAsFile: () => image }], getData: () => "Q3\t18.8%" };
+    expect(fireEvent.paste(textarea(), { clipboardData: cells })).toBe(true);
   });
 
   it("applies each plugin draft operation id once", async () => {
