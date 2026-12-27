@@ -1147,8 +1147,12 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+        tool.create_with_size("/tmp", "exec sleep 600", None, "default", ID, "probe")
             .unwrap();
+        // On macOS an exec changes the audit-token incarnation. Capture the fixture only
+        // after its shell has become the stable tool process.
+        let pane = crate::tmux::first_pane_id(tool.session_name()).unwrap();
+        crate::tmux::test_helpers::wait_for_pane_command(&pane, "sleep");
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let identity =
             ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
