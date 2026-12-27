@@ -43,6 +43,10 @@ pub struct ConfirmDialog {
     checkboxes: Vec<Checkbox>,
     /// Up/Down cycle through the checkboxes, then Yes, then No.
     focus: Focus,
+    message_scroll: u16,
+    message_scroll_max: u16,
+    message_page: u16,
+    message_unreadable: bool,
     /// An extra confirm key beside `y` and Enter, so the hotkey that opened
     /// the dialog also accepts it. Unset elsewhere, so no stray keystroke can
     /// fire an unrelated destructive confirm.
@@ -65,6 +69,10 @@ impl ConfirmDialog {
             tone: Tone::Destructive,
             checkboxes: Vec::new(),
             focus: Focus::No,
+            message_scroll: 0,
+            message_scroll_max: 0,
+            message_page: 1,
+            message_unreadable: false,
             confirm_char: None,
             buttons: ("Yes".to_string(), "No".to_string()),
             yes_button_area: Rect::default(),
@@ -135,7 +143,7 @@ impl ConfirmDialog {
             return Some(DialogResult::Continue);
         }
         if self.yes_button_area.contains(pos) {
-            return Some(DialogResult::Submit(()));
+            return Some(self.submit());
         }
         if self.no_button_area.contains(pos) {
             return Some(DialogResult::Cancel);
@@ -200,19 +208,38 @@ impl ConfirmDialog {
         }
     }
 
+    fn submit(&self) -> DialogResult<()> {
+        if self.message_unreadable {
+            DialogResult::Continue
+        } else {
+            DialogResult::Submit(())
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<()> {
         match key.code {
+            KeyCode::PageUp => {
+                self.message_scroll = self.message_scroll.saturating_sub(self.message_page);
+                DialogResult::Continue
+            }
+            KeyCode::PageDown => {
+                self.message_scroll = self
+                    .message_scroll
+                    .saturating_add(self.message_page)
+                    .min(self.message_scroll_max);
+                DialogResult::Continue
+            }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => DialogResult::Cancel,
             KeyCode::Enter => match self.focus {
-                Focus::Yes => DialogResult::Submit(()),
+                Focus::Yes => self.submit(),
                 Focus::No => DialogResult::Cancel,
                 Focus::Checkbox(_) => {
                     self.toggle_focused_checkbox();
                     DialogResult::Continue
                 }
             },
-            KeyCode::Char('y') | KeyCode::Char('Y') => DialogResult::Submit(()),
-            KeyCode::Char(c) if self.is_confirm_char(c) => DialogResult::Submit(()),
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.submit(),
+            KeyCode::Char(c) if self.is_confirm_char(c) => self.submit(),
             KeyCode::Char(' ') => {
                 self.toggle_focused_checkbox();
                 DialogResult::Continue
@@ -238,8 +265,7 @@ impl ConfirmDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // The height follows the wrapped message so a multi-sentence body is
-        // never clipped, with a minimum that keeps routine confirms compact.
+        // Grow with the wrapped message until the terminal is full.
         let rows = self.checkboxes.len() as u16;
         // Widen for the longest checkbox row: "[x] " + label + " (space)" + border and margin.
         let widest_checkbox = self
@@ -260,7 +286,8 @@ impl ConfirmDialog {
         // Border, margin and buttons, plus the checkbox rows and their spacers.
         let chrome: u16 = if rows > 0 { 8 + rows } else { 6 };
         let min_height: u16 = if rows > 0 { 10 + rows } else { 8 };
-        let height = (message_rows as u16)
+        let message_rows = u16::try_from(message_rows).unwrap_or(u16::MAX);
+        let height = message_rows
             .saturating_add(chrome)
             .max(min_height)
             .min(area.height);
@@ -272,10 +299,9 @@ impl ConfirmDialog {
             Tone::Destructive => theme.error,
             Tone::Neutral => theme.waiting,
         };
-        let block = super::toned_dialog_block(format!(" {} ", self.title), emphasis, emphasis);
+        let mut block = super::toned_dialog_block(format!(" {} ", self.title), emphasis, emphasis);
 
         let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
 
         let constraints: &[Constraint] = if rows > 0 {
             &[
@@ -294,6 +320,23 @@ impl ConfirmDialog {
             .constraints(constraints)
             .split(inner);
 
+        let visible_rows = chunks[0].height;
+        self.message_page = visible_rows.max(1);
+        self.message_scroll_max = message_rows.saturating_sub(visible_rows);
+        self.message_scroll = self.message_scroll.min(self.message_scroll_max);
+        self.message_unreadable = chunks[0].is_empty();
+        let hint = if self.message_unreadable {
+            Some(" Resize terminal ")
+        } else if self.message_scroll_max > 0 {
+            Some(" PgUp/PgDn: scroll ")
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            block =
+                block.title_bottom(Line::styled(hint, Style::default().fg(theme.hint)).centered());
+        }
+        frame.render_widget(block, dialog_area);
         self.render_message(frame, chunks[0], theme);
         self.checkbox_areas.clear();
         if rows > 0 {
@@ -355,7 +398,8 @@ impl ConfirmDialog {
     fn render_message(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let message = Paragraph::new(&*self.message)
             .style(Style::default().fg(theme.text))
-            .wrap(Wrap { trim: true });
+            .wrap(Wrap { trim: true })
+            .scroll((self.message_scroll, 0));
         frame.render_widget(message, area);
     }
 }
@@ -561,5 +605,80 @@ mod tests {
             yes_row > warning_row,
             "buttons must sit below the warning line, not over it"
         );
+    }
+
+    #[test]
+    fn small_confirm_pages_the_warning_without_moving_the_buttons() {
+        let body =
+            "Docker cannot keep this session's sandbox container while the session's folders \
+                    change, so AoE left the folders as they are. To go on, AoE has to stop and \
+                    remove the container. That deletes the files the session wrote outside its \
+                    mounted folders, including anything installed in the container.";
+        let mut d = ConfirmDialog::new("Remove Sandbox Container", body, "remove_container")
+            .buttons("Remove", "Keep");
+        let (first, _, _) = render_to(&mut d, 26, 18);
+        assert!(first.contains("PgUp/PgDn"), "scroll hint missing:\n{first}");
+        let buttons = (d.yes_button_area, d.no_button_area);
+        assert!(first.contains("[Remove]") && first.contains("[Keep]"));
+        assert!(!buttons.0.is_empty() && !buttons.1.is_empty());
+        assert!(matches!(
+            d.handle_key(key(KeyCode::PageDown)),
+            DialogResult::Continue
+        ));
+        let (last, _, _) = render_to(&mut d, 26, 18);
+        assert!(
+            last.contains("installed in the") && last.contains("container."),
+            "warning tail clipped:\n{last}"
+        );
+        assert_eq!((d.yes_button_area, d.no_button_area), buttons);
+        assert!(matches!(
+            d.handle_key(key(KeyCode::PageUp)),
+            DialogResult::Continue
+        ));
+        assert_eq!(render_to(&mut d, 26, 18).0, first);
+        d.handle_key(key(KeyCode::PageDown));
+        let (large, _, _) = render_to(&mut d, 80, 24);
+        assert!(!large.contains("PgUp/PgDn"));
+        assert!(large.contains("Docker cannot keep") && large.contains("in the container."));
+        assert_eq!(render_to(&mut d, 26, 18).0, first);
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Enter)),
+            DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn confirm_cannot_submit_when_no_message_row_fits() {
+        let mut d = ConfirmDialog::new("Remove", "This permanently removes files.", "remove")
+            .confirmed_by('r');
+        render_to(&mut d, 80, 24);
+        let old_yes = d.yes_button_area;
+        let (screen, _, _) = render_to(&mut d, 26, 4);
+        assert!(!screen.contains("permanently"), "{screen}");
+        d.focus = Focus::Yes;
+        for code in [KeyCode::Char('y'), KeyCode::Char('r'), KeyCode::Enter] {
+            assert!(
+                matches!(d.handle_key(key(code)), DialogResult::Continue),
+                "{code:?}"
+            );
+        }
+        assert!(screen.contains("Resize terminal"), "{screen}");
+        assert!(d.yes_button_area.is_empty());
+        assert!(d.handle_click(old_yes.x, old_yes.y).is_none());
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+        let (large, _, _) = render_to(&mut d, 80, 24);
+        assert!(large.contains("permanently removes files"), "{large}");
+        assert!(!large.contains("Resize terminal"));
+        assert!(matches!(
+            d.handle_click(d.yes_button_area.x, d.yes_button_area.y),
+            Some(DialogResult::Submit(()))
+        ));
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Char('y'))),
+            DialogResult::Submit(())
+        ));
     }
 }
