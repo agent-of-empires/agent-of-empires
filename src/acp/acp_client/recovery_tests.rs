@@ -584,81 +584,15 @@ async fn armed(state: &Arc<SessionState>) -> CancelGrace {
 #[tokio::test]
 #[serial_test::serial]
 async fn terminal_callbacks_wait_for_original_registry_authority() {
-    use super::terminal_handlers::{handle_create_terminal, handle_wait_for_terminal_exit};
-    use super::SessionResources;
-    use crate::acp::establishment::{NativeCallbackOriginal, NativeRequestContext};
-    use crate::process::worker_registry::registry_lock_until;
-
     with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
-            let client = runner.actual();
-            let projection = client.establishment_projection().unwrap();
-            let original = Arc::new(NativeCallbackOriginal {
-                attempt: projection.attempt().unwrap(),
-                owner: client.connected_runner().unwrap(),
-                store: None,
-                postimage: std::sync::OnceLock::from(projection.applied().unwrap()),
-                notification_scope: Default::default(),
-            });
-            let context = Arc::new(
-                NativeRequestContext::callback(
-                    original,
-                    None,
-                    None,
-                    Some(Arc::from(runner.sid.as_str())),
-                    Some(Arc::from(runner.sid.as_str())),
-                )
-                .unwrap(),
-            );
-            let resources = SessionResources::new(
+            bounded(runner.actual().test_terminal_registry_contention(
+                &runner.client.id,
                 runner.directory.path().to_owned(),
-                Vec::new(),
-                runner.client.id.clone(),
-                None,
-                &runner.state(),
-            );
-            let state = client.test_connection_state();
-
-            let held = registry_lock_until(&runner.client.id, Instant::now() + BOUND)
-                .await
-                .unwrap();
-            let create = handle_create_terminal(
-                serde_json::from_value(json!({
-                    "sessionId": runner.sid,
-                    "command": "echo",
-                    "args": ["terminal-contention"]
-                }))
-                .unwrap(),
-                resources.clone(),
-                Some(context.clone()),
-                state.clone(),
-            );
-            tokio::pin!(create);
-            assert!(futures_util::poll!(create.as_mut()).is_pending());
-            drop(held);
-            let created = bounded(create).await.unwrap();
-            let terminal_id = serde_json::to_value(created).unwrap()["terminalId"].clone();
-            assert!(terminal_id.is_string());
-
-            let held = registry_lock_until(&runner.client.id, Instant::now() + BOUND)
-                .await
-                .unwrap();
-            let wait = handle_wait_for_terminal_exit(
-                serde_json::from_value(json!({
-                    "sessionId": runner.sid,
-                    "terminalId": terminal_id
-                }))
-                .unwrap(),
-                resources,
-                Some(context),
-                state,
-            );
-            tokio::pin!(wait);
-            assert!(futures_util::poll!(wait.as_mut()).is_pending());
-            drop(held);
-            let exited = bounded(wait).await.unwrap();
-            assert_eq!(serde_json::to_value(exited).unwrap()["exitCode"], 0);
+                Instant::now() + BOUND,
+            ))
+            .await;
             runner.shutdown().await;
         })
     })

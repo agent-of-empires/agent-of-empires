@@ -154,11 +154,11 @@ pub struct ActiveAgents {
     #[cfg(debug_assertions)]
     pub test_recurring_read: Mutex<Option<TestTailerGate>>,
     #[cfg(debug_assertions)]
-    pub(crate) test_final_progress_read: Mutex<Option<TestTailerGate>>,
+    pub test_final_progress_read: Mutex<Option<TestTailerGate>>,
     #[cfg(debug_assertions)]
-    pub(crate) test_journal_chunk: Mutex<Option<TestTailerGate>>,
+    pub test_journal_chunk: Mutex<Option<TestTailerGate>>,
     #[cfg(debug_assertions)]
-    pub(crate) test_journal_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub test_journal_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(debug_assertions)]
     pub test_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }

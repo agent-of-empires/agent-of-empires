@@ -193,6 +193,84 @@ impl super::AcpClient {
         self.connection_state.clone()
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn test_terminal_registry_contention(
+        &self,
+        id: &str,
+        cwd: std::path::PathBuf,
+        deadline: tokio::time::Instant,
+    ) {
+        use super::terminal_handlers::{handle_create_terminal, handle_wait_for_terminal_exit};
+        use crate::acp::establishment::{NativeCallbackOriginal, NativeRequestContext};
+        use crate::process::worker_registry::registry_lock_until;
+        use serde_json::json;
+        use std::sync::{Arc, OnceLock};
+
+        let session_id = self.selected_native_session();
+        let projection = self.establishment_projection().unwrap();
+        let original = Arc::new(NativeCallbackOriginal {
+            attempt: projection.attempt().unwrap(),
+            owner: self.connected_runner().unwrap(),
+            store: None,
+            postimage: OnceLock::from(projection.applied().unwrap()),
+            notification_scope: Default::default(),
+        });
+        let context = Arc::new(
+            NativeRequestContext::callback(
+                original,
+                None,
+                None,
+                Some(Arc::from(session_id.as_str())),
+                Some(Arc::from(session_id.as_str())),
+            )
+            .unwrap(),
+        );
+        let resources = super::SessionResources::new(
+            cwd,
+            Vec::new(),
+            id.to_owned(),
+            None,
+            &self.test_session_state(),
+        );
+        let state = self.test_connection_state();
+
+        let held = registry_lock_until(id, deadline).await.unwrap();
+        let create = handle_create_terminal(
+            serde_json::from_value(json!({
+                "sessionId": session_id,
+                "command": "echo",
+                "args": ["terminal-contention"]
+            }))
+            .unwrap(),
+            resources.clone(),
+            Some(context.clone()),
+            state.clone(),
+        );
+        tokio::pin!(create);
+        assert!(futures_util::poll!(create.as_mut()).is_pending());
+        drop(held);
+        let created = create.await.unwrap();
+        let terminal_id = serde_json::to_value(created).unwrap()["terminalId"].clone();
+        assert!(terminal_id.is_string());
+
+        let held = registry_lock_until(id, deadline).await.unwrap();
+        let wait = handle_wait_for_terminal_exit(
+            serde_json::from_value(json!({
+                "sessionId": session_id,
+                "terminalId": terminal_id
+            }))
+            .unwrap(),
+            resources,
+            Some(context),
+            state,
+        );
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        drop(held);
+        let exited = wait.await.unwrap();
+        assert_eq!(serde_json::to_value(exited).unwrap()["exitCode"], 0);
+    }
+
     pub fn test_end_turn(&self, turn: crate::acp::state::TurnIdentity) {
         self.turns().end(Some(turn));
     }
