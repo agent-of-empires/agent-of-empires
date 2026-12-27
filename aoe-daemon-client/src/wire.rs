@@ -971,6 +971,47 @@ pub enum McpRedirectMode {
     Paste,
 }
 
+/// A one-time code that signs in a new device, as answered to the device that made it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewDeviceCode {
+    pub id: String,
+    pub code: String,
+    /// Where the new device can open the dashboard.
+    pub address: String,
+    /// `address` with the code after `#`.
+    pub link: String,
+    /// None from a Daemon built without the dashboard.
+    pub qr_svg: Option<String>,
+    pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for NewDeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewDeviceCode")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the device that made a code sees of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeviceCodeStatus {
+    Open {
+        expires_in_secs: u64,
+    },
+    Claimed {
+        number: u8,
+        user_agent: String,
+        ip: String,
+        expires_in_secs: u64,
+    },
+    Allowed,
+    SignedIn,
+    /// Too many wrong codes ended it.
+    TooManyGuesses,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpLoginStarted {
     pub attempt_id: String,

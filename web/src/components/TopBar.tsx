@@ -383,6 +383,7 @@ export function TopBar({
       {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
          the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
+        data-topbar-controls=""
         className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}

@@ -1034,7 +1034,7 @@ export function SettingsView({
       case "devices":
         return (
           <>
-            <ConnectedDevices />
+            <ConnectedDevices canAdd={!readOnly && !cityhall} />
             <PasskeySettings />
           </>
         );

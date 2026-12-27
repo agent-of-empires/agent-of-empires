@@ -1894,6 +1894,34 @@ describe("plugin results", () => {
   });
 });
 
+it("a device code's end is told by its header when the body can't be read", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response("cut off", { status: 404, headers: { "AoE-Error-Code": "device_code_ended" } }),
+  );
+  expect(await api.fetchDeviceCodeStatus("one")).toMatchObject({ ok: false, code: "device_code_ended" });
+});
+
+it.each([
+  ["making a device code", () => api.createDeviceCode()],
+  ["allowing a device", () => api.allowDevice("one")],
+  ["using a device code", () => api.claimDeviceCode("BCDFGHJK")],
+])("%s is given up when it hangs, so the screen can go on", { timeout: 1000 }, async (_, ask) => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = ask();
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false, error: "Network error" });
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
   const stalls = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
@@ -2183,4 +2211,39 @@ describe("closing a home tab after another page started a newer shell with its n
     expect(deletes()).toHaveLength(2);
     vi.restoreAllMocks();
   });
+});
+
+it("takes an empty answer for a removed Speech connection, in Safari too", async () => {
+  const empty = new Response(null, { status: 204 });
+  // Safari's error for a body that is not JSON.
+  empty.json = () => Promise.reject(new DOMException("", "SyntaxError"));
+  fetchSpy.mockResolvedValueOnce(empty);
+  expect(await api.forgetSpeech()).toEqual({ ok: true });
+});
+
+it("keeps the code of a Speech refusal whose body breaks off", async () => {
+  const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
+  fetchSpy.mockResolvedValueOnce(new Response(cut, { status: 409, headers: { "AoE-Error-Code": "speech_changed" } }));
+  expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
+});
+
+const speechWord = (word: string, ...heard: string[]) => ({ word, heard });
+it.each([
+  ["a rename that another word stood in for", ["beta"], "alpha", [["alpha"], ["beta"]], false],
+  ["a rename that went through", ["beta"], "alpha", [["beta"]], true],
+  ["a rename in capitals only", ["Alpha"], "alpha", [["Alpha"]], true],
+  ["texts the Daemon keeps apart", ["odos", "ΟΔΟΣ", "οδος"], undefined, [["odos", "ΟΔΟΣ", "οδος"]], true],
+  ["spaces as the Daemon counts them", ["a\u0085b", "\uFEFFc"], undefined, [["a b", "\uFEFFc"]], true],
+] as const)("judges a save of My words without an answer by the list: %s", async (_, sent, replaces, list, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  const words = list.map(([word, ...heard]) => speechWord(word, ...heard));
+  fetchSpy.mockResolvedValueOnce(json({ words, hinted: words.length }));
+  const [word, ...heard] = sent;
+  expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
+});
+
+it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
+  expect((await api.deleteSpeechWord("οδος")).ok).toBe(true);
 });

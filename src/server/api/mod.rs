@@ -1014,6 +1014,36 @@ mod tests {
         ),
         (
             "POST",
+            "/api/login/device-codes",
+            "device_code::create_handler",
+            "Refused in read-only by its route layer.",
+        ),
+        (
+            "POST",
+            "/api/login/device-codes/{id}/allow",
+            "device_code::allow_handler",
+            "Refused in read-only by its route layer.",
+        ),
+        (
+            "DELETE",
+            "/api/login/device-codes/{id}",
+            "device_code::close_handler",
+            "Only ends a code; read-only never makes one.",
+        ),
+        (
+            "POST",
+            "/api/login/device/claim",
+            "device_code::claim_handler",
+            "Needs a live code; read-only never makes one.",
+        ),
+        (
+            "POST",
+            "/api/login/device/collect",
+            "device_code::collect_handler",
+            "Needs a claimed code; read-only never makes one.",
+        ),
+        (
+            "POST",
             "/api/login/passkey/start",
             "passkeys::login_start_handler",
             "Passkey authentication remains available in read-only mode.",

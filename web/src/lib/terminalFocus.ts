@@ -35,7 +35,7 @@ export function focusIntentMatches(
 let pendingFocus: FocusTerminalDetail | null = null;
 
 function clearPendingTerminalFocus() {
-  if (pendingFocus?.target === "agent") {
+  if (pendingFocus && pendingFocus.target !== "composer") {
     document.removeEventListener("focusin", clearPendingTerminalFocus, true);
   }
   pendingFocus = null;
@@ -44,8 +44,8 @@ function clearPendingTerminalFocus() {
 export function setPendingTerminalFocus(target: TerminalFocusTarget, terminalIndex?: number, sessionId?: string) {
   clearPendingTerminalFocus();
   pendingFocus = { target, terminalIndex, sessionId };
-  // An Agent still starting must not reclaim focus after another control takes it.
-  if (target === "agent") document.addEventListener("focusin", clearPendingTerminalFocus, true);
+  // A terminal still starting must not reclaim focus after another control takes it.
+  if (target !== "composer") document.addEventListener("focusin", clearPendingTerminalFocus, true);
 }
 
 export function consumePendingTerminalFocus(
