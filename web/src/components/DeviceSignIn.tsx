@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { claimDeviceCode, collectDeviceSignIn, logout } from "../lib/api";
 import { DEVICE_CODE_HINT, parseDeviceCode } from "../lib/deviceCode";
+import { finishedSignIn } from "../lib/finishedSignIn";
 import { BUTTON_SECONDARY } from "../lib/surfaces";
 import { Spinner } from "./Dialog";
 import { LOCK_INPUT, LockScreen } from "./LockScreen";
@@ -92,10 +93,14 @@ function WaitForAllow({
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
+    const finishedBefore = finishedSignIn();
     const ask = async () => {
       const answer = await collectDeviceSignIn(code);
-      // Asked before Back and allowed since: end the login that nobody waits for.
-      if (wentBack.current && answer.ok) void logout();
+      if (wentBack.current && answer.ok) {
+        // Asked before Back and allowed since: end the login, unless a tab finished signing in meanwhile and uses it.
+        const finished = finishedSignIn();
+        if (finished === null || finished === finishedBefore) void logout();
+      }
       if (!live) return;
       if (answer.ok) done.current();
       else if (answer.waiting) timer = setTimeout(() => void ask(), POLL_MS);

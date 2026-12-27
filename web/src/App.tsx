@@ -358,6 +358,7 @@ import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/Overflow
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
 import { scannedDeviceCode } from "./lib/deviceCode";
+import { markSignInFinished } from "./lib/finishedSignIn";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
 import { SidebarLegend } from "./components/sidebar/SidebarLegend";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
@@ -519,6 +520,7 @@ export default function App() {
   };
 
   const handleLoginSuccess = () => {
+    markSignInFinished();
     // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
     clearErrors();
     setLoginAuthenticated(true);

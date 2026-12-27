@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DeviceSignIn } from "../DeviceSignIn";
 import { claimDeviceCode, collectDeviceSignIn, logout } from "../../lib/api";
+import { markSignInFinished } from "../../lib/finishedSignIn";
 
 vi.mock("../../lib/api", () => ({
   claimDeviceCode: vi.fn(),
@@ -80,6 +81,7 @@ it("offers Back while the code is checked and while the Daemon can't be reached"
 it("goes back to an empty code field while waiting, and a late Allow signs nobody in", async () => {
   const onSuccess = vi.fn();
   let answer!: (value: { ok: boolean }) => void;
+  markSignInFinished(); // An earlier sign-in, over by now.
   vi.mocked(collectDeviceSignIn).mockReturnValue(new Promise((resolve) => (answer = resolve)));
   render(<DeviceSignIn code="BCDFGHJK" onSuccess={onSuccess} onCancel={() => {}} />);
   await tick();

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import App from "../App";
 import { ToastProvider } from "../components/Toasts";
@@ -13,6 +13,7 @@ import { TOKEN_EXPIRED_EVENT, installFetchErrorToasts } from "../lib/fetchInterc
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   resetSettingsSchemaCache();
 });
 
@@ -167,4 +168,41 @@ it("a new token opens the dashboard without the errors from before it", async ()
   fireEvent.submit(screen.getByRole("textbox"));
   await screen.findAllByRole("button", { name: /^New session/i });
   expect(screen.queryByTestId(/^error-(line|count)$/)).toBeNull();
+});
+
+it("a late Allow in a tab that went back leaves the sign-in that another tab finished", async () => {
+  vi.useFakeTimers();
+  const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const paths: string[] = [];
+  let answerFirstTab!: (res: Response) => void;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    const path = String(input).split("?")[0]!;
+    const asked = paths.includes(path);
+    paths.push(path);
+    if (path === "/api/login/status") return Promise.resolve(ok({ required: true, authenticated: false }));
+    if (path === "/api/login/device/claim") return Promise.resolve(ok({ number: 47 }));
+    if (path !== "/api/login/device/collect") return Promise.resolve(bootResponse(path));
+    return asked ? Promise.resolve(ok({})) : new Promise<Response>((resolve) => (answerFirstTab = resolve));
+  });
+  const openTabAndUseCode = async () => {
+    const tab = within(renderApp().container);
+    await tick();
+    fireEvent.click(tab.getByRole("button", { name: /code/i }));
+    fireEvent.change(tab.getByRole("textbox"), { target: { value: "BCDF-GHJK" } });
+    fireEvent.click(tab.getByRole("button", { name: "Continue" }));
+    await tick();
+    tab.getByText("47");
+    await tick(1500);
+    return tab;
+  };
+
+  const first = await openTabAndUseCode();
+  fireEvent.click(first.getByRole("button", { name: "Back" }));
+  const second = await openTabAndUseCode();
+  expect(second.getAllByRole("button", { name: /^New session/i })).not.toHaveLength(0);
+
+  answerFirstTab(ok({}));
+  await tick();
+  first.getByRole("textbox");
+  expect(paths).not.toContain("/api/logout");
 });

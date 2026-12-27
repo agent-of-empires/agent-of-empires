@@ -40,6 +40,7 @@ import type { LivePaneControl } from "./liveControl";
 import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
 import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
+import { clearFinishedSignIn } from "./finishedSignIn";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
 import { notifyTelemetryConsent } from "./telemetryConsentEvents";
@@ -3522,6 +3523,7 @@ export async function logout(): Promise<void> {
   } catch {
     // Best effort
   } finally {
+    clearFinishedSignIn();
     // Drop the per-device binding secret so a future login generates
     // a fresh one alongside the new session cookie. Without this, an
     // attacker who later obtains a stale localStorage snapshot still
