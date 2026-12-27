@@ -471,7 +471,9 @@ impl RuntimeBase {
         tracing::info!(target: "containers.image", runtime = %self.name, %image, "pulling image");
         let ran = match self.pull_progress {
             // A runtime with no parser is not observed, so its output isn't split into lines.
-            None => crate::process::run_until_cancelled_process_group(&mut cmd, timeout, cancel),
+            None => crate::process::run_until_cancelled_process_group_keeping_tail(
+                &mut cmd, timeout, cancel, None,
+            ),
             Some(parse) => {
                 let (mut stdout_lines, mut stderr_lines) =
                     (LineBuffer::default(), LineBuffer::default());
@@ -486,11 +488,11 @@ impl RuntimeBase {
                         }
                     });
                 };
-                crate::process::run_until_cancelled_process_group_observed(
+                crate::process::run_until_cancelled_process_group_keeping_tail(
                     &mut cmd,
                     timeout,
                     cancel,
-                    &mut on_output,
+                    Some(&mut on_output),
                 )
             }
         };

@@ -11,6 +11,19 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+/// Gives the disk blocks of `start..end` back; the range then reads as zeros.
+pub(super) fn free_range(file: &fs::File, start: u64, end: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mode = nix::libc::FALLOC_FL_PUNCH_HOLE | nix::libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: the descriptor is open for the call, which takes no pointers.
+    let freed =
+        unsafe { nix::libc::fallocate(file.as_raw_fd(), mode, start as _, (end - start) as _) };
+    if freed < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     super::SupervisorSignals {
         container_init: std::process::id() == 1,
