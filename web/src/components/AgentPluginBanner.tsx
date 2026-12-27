@@ -4,21 +4,23 @@ import { dismissAgentPluginNotice, fetchAgentPluginNotices, type AgentPluginNoti
 import { canTakeFocusBack } from "../lib/editingFocus";
 import { CopyCommand } from "./UpdateBanner";
 
+const noticeKey = ({ plugin_id, tool }: AgentPluginNotice) => `${plugin_id}:${tool}`;
+
 /** Offers the plugin that will take over an agent the user runs, until dismissed. */
 export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
   const [notices, setNotices] = useState<AgentPluginNotice[]>([]);
-  // Kept apart, since a read already on its way may still list a dismissed one.
+  // Dismissals whose save is still on its way.
   const [dismissed, setDismissed] = useState<string[]>([]);
+  const latest = useRef(0);
 
   // Read again when the user comes back, maybe from running the install command, and every minute as the TUI does.
   useEffect(() => {
     if (hidden) return;
-    let latest = 0;
     const read = () => {
       if (document.visibilityState !== "visible") return;
-      const id = ++latest;
+      const id = ++latest.current;
       void fetchAgentPluginNotices().then((answer) => {
-        if (id === latest && answer) setNotices(answer);
+        if (id === latest.current && answer) setNotices(answer);
       });
     };
     read();
@@ -26,21 +28,24 @@ export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
     window.addEventListener("focus", read);
     document.addEventListener("visibilitychange", read);
     return () => {
-      latest = -1;
+      latest.current += 1;
       clearInterval(timer);
       window.removeEventListener("focus", read);
       document.removeEventListener("visibilitychange", read);
     };
   }, [hidden]);
 
-  const notice = notices.find(({ plugin_id }) => !dismissed.includes(plugin_id));
+  const notice = notices.find((other) => !dismissed.includes(noticeKey(other)));
   if (hidden || !notice) return null;
 
   const dismiss = async () => {
-    const id = notice.plugin_id;
-    setDismissed((prev) => [...prev, id]);
-    if (!(await dismissAgentPluginNotice(id, notice.tool)))
-      setDismissed((prev) => prev.filter((other) => other !== id));
+    const key = noticeKey(notice);
+    setDismissed((prev) => [...prev, key]);
+    const saved = await dismissAgentPluginNotice(notice.plugin_id, notice.tool);
+    // A read already on its way may still list it.
+    latest.current += 1;
+    if (saved) setNotices((prev) => prev.filter((other) => noticeKey(other) !== key));
+    setDismissed((prev) => prev.filter((other) => other !== key));
   };
   return <Notice notice={notice} onDismiss={() => void dismiss()} />;
 }

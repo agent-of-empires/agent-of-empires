@@ -62,7 +62,7 @@ it("shows the notice again when its dismissal was not saved, and returns focus w
   expect(await dismiss()).toBeTruthy();
 });
 
-it("ignores a read that a later one overtook", async () => {
+it("ignores a read that a later one or a saved dismissal overtook", async () => {
   let late = (_notices: AgentPluginNotice[]) => {};
   fetchAgentPluginNotices.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
   render(<AgentPluginBanner />);
@@ -70,4 +70,17 @@ it("ignores a read that a later one overtook", async () => {
   fireEvent.focus(window);
   await act(async () => late([one]));
   expect(screen.queryByRole("region")).toBeNull();
+
+  fetchAgentPluginNotices.mockResolvedValue([one]);
+  fireEvent.focus(window);
+  const dismiss = await screen.findByRole("button", { name: "Dismiss One plugin notice" });
+  fetchAgentPluginNotices.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
+  fireEvent.focus(window);
+  dismissAgentPluginNotice.mockResolvedValue(true);
+  await act(async () => fireEvent.click(dismiss));
+  await act(async () => late([one]));
+  expect(screen.queryByRole("region")).toBeNull();
+
+  fireEvent.focus(window);
+  expect(await screen.findByRole("region"), "the Daemon offers it again").toBeTruthy();
 });
