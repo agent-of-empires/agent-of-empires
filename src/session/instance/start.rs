@@ -2895,16 +2895,28 @@ mod tests {
         let leaf = format!("{sid}.jsonl");
         let folder = crate::session::capture::encode_claude_project_path(&row.project_path);
         let transcript = std::path::Path::new("projects").join(folder).join(leaf);
+        // The configured source holds another transcript under the same id.
+        if state.contains("stale") {
+            let stale = directory.path().join(".claude").join(&transcript);
+            std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+            std::fs::write(&stale, "stale").unwrap();
+            if state.contains("newer") {
+                let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+                let file = std::fs::File::options().write(true).open(stale).unwrap();
+                file.set_modified(later).unwrap();
+            }
+        }
+        // Past the carry cap, so the recorded store's copy fails.
+        if state.contains("oversize") {
+            let path = recorded.as_ref().unwrap().join(&transcript);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_len(3 << 30).unwrap();
+        }
         match state {
             // A required carry opens the configured source, as it always has.
             "required" => std::fs::create_dir_all(directory.path().join(".claude")).unwrap(),
-            "stale source" => {
-                let stale = directory.path().join(".claude").join(&transcript);
-                std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
-                std::fs::write(stale, "stale").unwrap();
-            }
             "unreadable" => {
-                std::fs::write(recorded.unwrap().join("projects"), "").unwrap();
+                std::fs::write(recorded.as_ref().unwrap().join("projects"), "").unwrap();
             }
             "renamed" => {
                 let renamed = directory.path().join("renamed");
@@ -2947,7 +2959,7 @@ mod tests {
         row.source_profile = profile;
         row.swap_account_from("other", false);
         let moved = carry.map(|mut carry| {
-            if state == "required" {
+            if state.contains("required") {
                 carry.require();
             }
             carry.run_for(&mut row).unwrap()
@@ -2956,11 +2968,12 @@ mod tests {
             .prepare_launch_command(row.conversation_state())
             .unwrap();
         let store = launch.execution.unwrap().binding.stores.remove(0);
-        if state == "stale source" {
-            let resumed = std::fs::read_to_string(store.join(&transcript)).unwrap();
-            assert_eq!(resumed, "{}\n", "the recorded store's copy wins");
+        let landed = state.contains("stale")
+            && std::fs::read_to_string(store.join(&transcript)).is_ok_and(|text| text == "stale");
+        let mut store = store.file_name().unwrap().to_str().unwrap().to_owned();
+        if landed {
+            store += " holding the configured copy";
         }
-        let store = store.file_name().unwrap().to_str().unwrap().to_owned();
         (moved, launch.is_existing, store)
     }
 
@@ -3049,6 +3062,10 @@ mod tests {
             (None, other, "written", Some(true), true, "other-account"),
             (away, other, "stale source", Some(true), true, "other-account"),
             (away, other, "required", Some(true), true, "other-account"),
+            (away, other, "stale newer", Some(true), true, "other-account"),
+            (away, other, "stale oversize", Some(true), false, "other-account"),
+            (away, other, "stale required oversize", Some(true), false, "other-account"),
+            (other, other, "stale newer", Some(false), true, "other-account"),
             (away, None, "written", Some(true), true, ".claude"),
             (None, None, "written", Some(false), true, ".claude"),
             (None, None, "new profile", Some(true), true, "incoming-account"),
