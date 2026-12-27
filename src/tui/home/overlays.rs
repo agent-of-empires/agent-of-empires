@@ -227,6 +227,7 @@ impl HomeView {
             || self.skills_manager_dialog.is_some()
             || self.command_palette.is_some()
             || self.tool_picker_dialog.is_some()
+            || self.plugin_link_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.permission_response_dialog.is_some()
             || self.agent_question_dialog.is_some()
@@ -351,6 +352,25 @@ impl HomeView {
     /// to the clipboard when no browser opens it.
     pub(in crate::tui) fn open_record_link(&mut self, url: &str) {
         self.open_link_with_fallback(url, false);
+    }
+
+    /// Open a plugin-provided link resolved against the dashboard origin. The
+    /// flash never names the link or copies it, since it may carry the token.
+    pub(in crate::tui) fn open_plugin_link(&mut self, href: &str) {
+        let url = match crate::tui::structured_view::dashboard_href::resolve_href(
+            self.plugin_ui.dashboard_url.as_deref(),
+            href,
+        ) {
+            Ok(url) => url,
+            Err(error) => {
+                self.flash_status(format!("Could not open the link: {error}"));
+                return;
+            }
+        };
+        match crate::util::open_url::open_url(&url) {
+            Ok(()) => self.flash_status("Opened the link in your browser"),
+            Err(error) => self.flash_status(format!("Could not open the link: {error}")),
+        }
     }
 
     fn open_link_with_fallback(&mut self, url: &str, copy_on_failure: bool) {

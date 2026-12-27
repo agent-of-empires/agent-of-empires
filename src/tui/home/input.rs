@@ -654,6 +654,7 @@ impl HomeView {
         self.pending_permission_response = None;
         self.restart_dialog = None;
         self.tool_picker_dialog = None;
+        self.plugin_link_picker_dialog = None;
         if self
             .rename_dialog
             .as_ref()
@@ -976,8 +977,8 @@ impl HomeView {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
             || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
-            || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
-                .is_some()
+            || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
+            || self.plugin_command_for_key(&key).is_some()
     }
 
     /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
@@ -2084,6 +2085,19 @@ impl HomeView {
             }
             return true;
         }
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            match picker.handle_click(col, row) {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => {
+                    self.plugin_link_picker_dialog = None;
+                }
+                DialogResult::Submit(href) => {
+                    self.plugin_link_picker_dialog = None;
+                    self.open_plugin_link(&href);
+                }
+            }
+            return true;
+        }
         if let Some(dialog) = &mut self.group_delete_options_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 match result {
@@ -2810,6 +2824,21 @@ impl HomeView {
                 DialogResult::Submit(tool_name) => {
                     self.tool_picker_dialog = None;
                     return self.activate_tool(tool_name, false);
+                }
+            }
+        }
+
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            match picker.handle_key(key) {
+                DialogResult::Continue => return None,
+                DialogResult::Cancel => {
+                    self.plugin_link_picker_dialog = None;
+                    return None;
+                }
+                DialogResult::Submit(href) => {
+                    self.plugin_link_picker_dialog = None;
+                    self.open_plugin_link(&href);
+                    return None;
                 }
             }
         }
@@ -3563,22 +3592,11 @@ impl HomeView {
 
         // Registry-driven action keys.
         let ctx = self.bindings_ctx(false);
-        match bindings::resolve_action(&key, self.strict_hotkeys, &ctx) {
-            Some(bindings::ResolvedAction::Core(id)) => return self.run_action(id, update_info),
-            Some(bindings::ResolvedAction::Plugin(action)) => {
-                // Tier 0 has no plugin executor; the binding resolves and is
-                // inspectable, but running it waits for the runtime host (#2095).
-                self.info_dialog = Some(InfoDialog::sized_to_fit(
-                    "Plugin action",
-                    &format!(
-                        "{} is a plugin action. Running plugin actions needs the plugin runtime, \
-                         which is not available yet.",
-                        action.canonical()
-                    ),
-                ));
-                return None;
-            }
-            None => {}
+        if let Some(id) = bindings::resolve(&key, self.strict_hotkeys, &ctx) {
+            return self.run_action(id, update_info);
+        }
+        if let Some(fqid) = self.plugin_command_for_key(&key) {
+            return self.run_plugin_command_from_keybind(&fqid);
         }
 
         // Navigation / structural keys: identical in both modes, never relocate.
@@ -5032,16 +5050,12 @@ impl HomeView {
             .plugin_ui
             .commands
             .iter()
-            .filter(|command| command.action.is_none())
             .fold(std::collections::HashMap::new(), |mut acc, command| {
                 *acc.entry(command.title.as_str()).or_insert(0) += 1;
                 acc
             });
 
         for command in &self.plugin_ui.commands {
-            if command.action.is_some() {
-                continue;
-            }
             let title = match (
                 command.title.is_empty(),
                 title_counts
@@ -5059,9 +5073,7 @@ impl HomeView {
                 title,
                 group: PaletteGroup::Actions,
                 keywords: vec!["plugin"],
-                // Home cannot execute plugin keybinds yet, so do not advertise
-                // them as TUI hotkeys.
-                hotkey: String::new(),
+                hotkey: command.keybinds.first().cloned().unwrap_or_default(),
                 payload: PaletteAction::PluginCommand {
                     fqid: command.fqid.clone(),
                 },
@@ -5154,12 +5166,32 @@ impl HomeView {
                 self.open_home_terminal();
                 None
             }
-            PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
+            PaletteAction::PluginCommand { fqid, .. } => {
+                self.run_plugin_command_from_palette(&fqid)
+            }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
     }
 
-    fn run_plugin_command(&mut self, fqid: &str) -> Option<Action> {
+    fn plugin_command_for_key(&self, key: &KeyEvent) -> Option<String> {
+        self.plugin_ui
+            .commands
+            .iter()
+            .find(|command| {
+                command
+                    .keybinds
+                    .iter()
+                    .any(|keybind| bindings::keybind_matches(keybind, key))
+            })
+            .map(|command| command.fqid.clone())
+    }
+
+    fn run_plugin_command_from_keybind(&mut self, fqid: &str) -> Option<Action> {
+        let session_id = self.selected_session.clone();
+        self.run_plugin_command(fqid, session_id)
+    }
+
+    fn run_plugin_command_from_palette(&mut self, fqid: &str) -> Option<Action> {
         // Preserve the session captured when the palette opened. A later feed
         // update may have moved the selection, in which case running against the
         // new row would retarget the command; refuse instead.
@@ -5170,7 +5202,12 @@ impl HomeView {
             ));
             return None;
         }
-        let Some(session_id) = self.command_palette_target_session.clone() else {
+        let session_id = self.command_palette_target_session.clone();
+        self.run_plugin_command(fqid, session_id)
+    }
+
+    fn run_plugin_command(&mut self, fqid: &str, session_id: Option<String>) -> Option<Action> {
+        let Some(session_id) = session_id else {
             self.info_dialog = Some(InfoDialog::new(
                 "Select a session first",
                 "Plugin commands run in the selected session. Select a session, then run the command again.",
@@ -5179,16 +5216,22 @@ impl HomeView {
         };
         // Reject an ambiguous or stale command id: the command must still be
         // owned by exactly one active plugin contribution.
-        let owners = self
-            .plugin_ui
-            .commands
-            .iter()
-            .filter(|command| command.fqid == fqid)
-            .count();
-        if owners != 1 {
-            self.flash_status("That plugin command is no longer available");
-            return None;
-        }
+        let command = {
+            let mut owners = self
+                .plugin_ui
+                .commands
+                .iter()
+                .filter(|command| command.fqid == fqid);
+            let Some(command) = owners.next().cloned() else {
+                self.flash_status("That plugin command is no longer available");
+                return None;
+            };
+            if owners.next().is_some() {
+                self.flash_status("That plugin command is no longer available");
+                return None;
+            }
+            command
+        };
         if self
             .get_instance(&session_id)
             .is_some_and(|inst| inst.is_trashed())
@@ -5196,14 +5239,30 @@ impl HomeView {
             self.flash_status("Plugin commands cannot run in a trashed session");
             return None;
         }
-        match self.plugin_ui.invoke_command(fqid, &session_id) {
-            Ok(()) => {}
-            Err(crate::acp::client::HttpError::PluginJobActive) => {
-                self.flash_status("A plugin command is still running");
+        match command.action {
+            Some(aoe_plugin_api::ClientAction::OpenUiLink { slot, id }) => {
+                let links =
+                    self.plugin_ui
+                        .snapshot
+                        .links_for(&command.plugin_id, slot, &id, &session_id);
+                match links.len() {
+                    0 => self.flash_status("No link for this session yet"),
+                    1 => self.open_plugin_link(&links[0].0),
+                    _ => {
+                        self.plugin_link_picker_dialog =
+                            Some(crate::tui::dialogs::PluginLinkPickerDialog::new(links));
+                    }
+                }
             }
-            Err(error) => {
-                self.flash_status(format!("command failed: {error}"));
-            }
+            None => match self.plugin_ui.invoke_command(fqid, &session_id) {
+                Ok(()) => {}
+                Err(crate::acp::client::HttpError::PluginJobActive) => {
+                    self.flash_status("A plugin command is still running");
+                }
+                Err(error) => {
+                    self.flash_status(format!("command failed: {error}"));
+                }
+            },
         }
         None
     }
@@ -7209,6 +7268,9 @@ impl HomeView {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(picker) = &mut self.tool_picker_dialog {
+            overlay_changed |= picker.handle_hover(col, row);
+        }
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
             overlay_changed |= picker.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.group_delete_options_dialog {
