@@ -729,10 +729,9 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
-/// of resuming it. Both need the row's reserved
-/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
-/// applies while a start is in progress; a report that does not fit is refused with
-/// `applied = false` and a reason.
+/// of resuming it. Both need the row to hold that id under a binding of an execution and the
+/// `launch_id` it last ran, and neither applies while a start is in progress; a report that
+/// does not fit is refused with `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
