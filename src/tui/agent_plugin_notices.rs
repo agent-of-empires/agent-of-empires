@@ -48,14 +48,16 @@ pub(crate) fn dismiss(plugin_id: String) -> Option<JoinHandle<()>> {
 }
 
 /// Lets dismissals still on their way reach the Daemon before the runtime stops.
-pub(crate) async fn drain(pending: Vec<JoinHandle<()>>) {
+/// `false` when some did not finish in time.
+pub(crate) async fn drain(pending: Vec<JoinHandle<()>>) -> bool {
     let all = futures_util::future::join_all(pending);
-    if tokio::time::timeout(Duration::from_secs(5), all)
+    let finished = tokio::time::timeout(Duration::from_secs(5), all)
         .await
-        .is_err()
-    {
+        .is_ok();
+    if !finished {
         tracing::warn!(target: "tui.home", "quit before a dismissed agent plugin notice was saved");
     }
+    finished
 }
 
 #[cfg(test)]
@@ -92,7 +94,7 @@ mod tests {
         let mut drain = std::pin::pin!(super::drain(vec![pending]));
         assert!(futures_util::poll!(drain.as_mut()).is_pending());
         release.notify_one();
-        tokio::time::timeout(wait, drain).await.unwrap();
+        assert!(tokio::time::timeout(wait, drain).await.unwrap());
         server.abort();
     }
 }
