@@ -106,3 +106,19 @@ for (const [path, back] of [
     await expect(page).toHaveURL(path);
   });
 }
+
+test("the top bar's menu takes the focus when the download ends under a more urgent banner", async ({ page }) => {
+  const pull = { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 };
+  await mockDaemon(page, pull);
+  await page.route("**/api/system/update-status", (r) =>
+    r.fulfill({
+      json: { update_check_mode: "notify", current_version: "1.0.0", latest_version: "1.1.0", update_available: true },
+    }),
+  );
+  await page.goto("/");
+  const chip = page.getByTestId("sandbox-pull-chip");
+  await chip.focus();
+  pull.state = "done";
+  await expect(chip).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "More options" })).toBeFocused();
+});

@@ -4,17 +4,19 @@ const ignoreRepeat = (e: KeyboardEvent) => {
 };
 
 /** Makes one ref for controls that replace each other: when one leaves with focus, focus moves to the one mounted
- *  instead, or to `fallback` where a hidden parent keeps that one from taking it. */
+ *  instead, or to `fallback` when nothing replaces it or a hidden parent keeps that one from taking it. */
 export function focusHandoffRef(fallback?: () => HTMLElement | null) {
   const mounted = new Set<HTMLButtonElement>();
   // One left with focus, and the one replacing it has yet to mount.
   let awaiting = false;
+  const toFallback = () => {
+    const el = fallback?.();
+    el?.addEventListener("keydown", ignoreRepeat);
+    el?.focus();
+  };
   const handTo = (el: HTMLElement) => {
     el.focus();
-    if (document.activeElement === el) return;
-    const instead = fallback?.();
-    instead?.addEventListener("keydown", ignoreRepeat);
-    instead?.focus();
+    if (document.activeElement !== el) toFallback();
   };
   return (el: HTMLButtonElement) => {
     mounted.add(el);
@@ -34,6 +36,7 @@ export function focusHandoffRef(fallback?: () => HTMLElement | null) {
       // The replacement mounts synchronously; with none by then, nothing replaces it.
       queueMicrotask(() => {
         awaiting = false;
+        if (document.activeElement === document.body) toFallback();
       });
     };
   };
