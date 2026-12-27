@@ -215,7 +215,7 @@ export function WorkspaceSidebar(props: Props) {
   const [unchecked, setUnchecked] = useState(saved !== null);
   if (unchecked && props.listsLoaded) {
     setUnchecked(false);
-    menu.dropGone();
+    if (filterOpen) menu.dropGone();
   }
   useEffect(() => {
     const bar = { text: filterQuery, needsYou, menu: menu.selection, facets: facets.selection };
