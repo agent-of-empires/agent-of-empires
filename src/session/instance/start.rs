@@ -3007,14 +3007,14 @@ mod tests {
         let cases = [
             // row state => resumes, stays in the recorded store
             ("unwritten", false, false),
+            // A store path that no longer resolves would refuse every start.
+            ("link loop", false, false),
             ("written", true, true),
             ("removed plugin", true, true),
             ("captured, found", true, true),
             ("after /cd", true, true),
             ("unreadable", true, true),
             ("captured, unreadable", true, false),
-            // A store path that no longer resolves would refuse every start.
-            ("link loop", false, false),
         ];
         for (case, resumes, kept) in cases {
             row.active_execution.as_mut().unwrap().capture_plugin = match case {
@@ -3058,6 +3058,10 @@ mod tests {
                 store,
                 row.routed_hook_root(claude),
             ));
+            if case == "link loop" {
+                std::fs::remove_file(&old).unwrap();
+                std::fs::create_dir(&old).unwrap();
+            }
             let store = if kept { &old } else { &new };
             expected.push((case, resumes, store.clone(), kept.then(|| old.clone())));
         }
