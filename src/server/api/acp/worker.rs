@@ -1535,13 +1535,7 @@ async fn switch_acp_agent_inner(
     // The old worker's last frames must reach the row before it is saved. The listener takes
     // the session lock to apply them.
     drop(exclusion);
-    let supervisor = state.acp_supervisor.clone();
-    let flushed = tokio::task::spawn_blocking(move || supervisor.flush_events()).await;
-    let caught_up = match flushed {
-        Ok(()) => crate::server::acp_events::listener_catch_up(&state, lags).await,
-        Err(error) => Err(error.into()),
-    };
-    if let Err(error) = caught_up {
+    if let Err(error) = crate::server::acp_events::listener_catch_up(&state, lags).await {
         tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
             "the old agent's events are not applied yet");
         return super::super::api_error(
@@ -4037,6 +4031,34 @@ mod tests {
             assert_eq!(stored_pick(), pick("claude", restored));
             listener.abort();
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_gives_up_on_a_stalled_event_writer_without_saving() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let launcher = crate::server::test_support::succeeding_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        state.acp_supervisor.test_run_on_writer(move || {
+            let _ = held.recv();
+        });
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), switch)
+            .await
+            .expect("the switch ends while the writer is stalled")
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        drop(
+            state
+                .acp_supervisor
+                .begin_agent_switch_request(&id)
+                .unwrap(),
+        );
+        drop(release);
     }
 
     /// The stored write fails on a valid row: the caller gets the 500, no target

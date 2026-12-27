@@ -113,22 +113,28 @@ pub(crate) fn listener_lags(state: &AppState) -> u64 {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Waits until the listener has applied every frame broadcast before this call, and fails if it
-/// skipped any since `lags_before`. The caller must hold no session lock: applying a frame can
-/// take it. Without a listener nothing applies.
+/// Waits until every event published before this call is stored and applied by the listener, and
+/// fails if the listener skipped any frames since `lags_before`. The caller must hold no session
+/// lock: applying a frame can take it.
 pub(crate) async fn listener_catch_up(state: &AppState, lags_before: u64) -> anyhow::Result<()> {
-    let Some(listener) = state.acp_listener_barrier.get() else {
-        return Ok(());
+    let caught_up = async {
+        let supervisor = state.acp_supervisor.clone();
+        tokio::task::spawn_blocking(move || supervisor.flush_events()).await?;
+        // Without a listener nothing applies.
+        let Some(listener) = state.acp_listener_barrier.get() else {
+            return Ok(());
+        };
+        let (ack, applied) = tokio::sync::oneshot::channel();
+        listener.send(ack)?;
+        // A dropped `ack` means the listener skipped frames.
+        applied.await?;
+        anyhow::ensure!(
+            listener_lags(state) == lags_before,
+            "the event listener skipped frames"
+        );
+        Ok(())
     };
-    let (ack, applied) = tokio::sync::oneshot::channel();
-    listener.send(ack)?;
-    // A dropped `ack` means the listener skipped frames.
-    tokio::time::timeout(LISTENER_CATCH_UP, applied).await??;
-    anyhow::ensure!(
-        listener_lags(state) == lags_before,
-        "the event listener skipped frames"
-    );
-    Ok(())
+    tokio::time::timeout(LISTENER_CATCH_UP, caught_up).await?
 }
 
 /// Applies live status, unread and session-id observations.
