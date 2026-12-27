@@ -2,6 +2,7 @@ name: Build Binaries
 
 # Platform binaries for release.yml and nightly.yml. Each packaged tarball is
 # smoke-run before upload, so a binary that cannot start never reaches a release.
+# Both callers publish only once this whole workflow has passed.
 
 on:
   workflow_call:
@@ -295,3 +296,43 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/release-home"
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+  # No other job runs the minified page in a browser: tests.yml builds it
+  # unminified, for coverage. Playwright cannot run in the manylinux container.
+  dashboard:
+    name: Open the packaged dashboard in a browser
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: aoe-linux-amd64
+          path: dist
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Run a few mocked specs against the packaged binary
+        working-directory: web
+        env:
+          PLAYWRIGHT_PORT: '4173'
+        run: |
+          # Old tags are rebuilt from their own tree.
+          if ! grep -q PLAYWRIGHT_SERVER playwright.config.ts; then
+            echo "::notice::This ref cannot test the packaged dashboard; skipping"
+            exit 0
+          fi
+          tar -xzf ../dist/aoe-linux-amd64.tar.gz -C "$RUNNER_TEMP" aoe-linux-amd64
+          npm ci
+          npx playwright install --with-deps chromium
+          # The specs answer every API call themselves, so the page needs no token.
+          export PLAYWRIGHT_SERVER="$RUNNER_TEMP/aoe-linux-amd64 serve --foreground --no-open --port $PLAYWRIGHT_PORT --no-auth --behind-proxy --allowed-host localhost"
+          npx playwright test --config=playwright.config.ts --project=chromium \
+            tests/dashboard.spec.ts tests/routing.spec.ts tests/diff.spec.ts
