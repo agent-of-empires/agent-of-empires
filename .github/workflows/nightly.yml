@@ -25,7 +25,7 @@ env:
 jobs:
   prepare:
     name: Prepare
-    # Every job builds the triggering commit, so binaries and images always match.
+    # Every job builds the triggering commit, so binaries and images match, unless docker.yml holds the images back.
     # Off until NIGHTLY_ENABLED is set; see "Enabling nightlies" in docs/development/releases.md.
     if: >-
       github.repository == 'agent-of-empires/agent-of-empires' &&

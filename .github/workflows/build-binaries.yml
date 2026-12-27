@@ -340,8 +340,12 @@ jobs:
           PLAYWRIGHT_PORT: '4173'
           BROWSER_CACHED: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
-          # Old tags are rebuilt from their own tree.
+          # Old tags are rebuilt from their own tree. This workflow's own commit must know the variable.
           if ! grep -q PLAYWRIGHT_SERVER playwright.config.ts; then
+            if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
+              echo "::error::web/playwright.config.ts does not read PLAYWRIGHT_SERVER"
+              exit 1
+            fi
             echo "::notice::This ref cannot test the packaged dashboard; skipping"
             exit 0
           fi
