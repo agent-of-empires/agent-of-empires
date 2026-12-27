@@ -2497,7 +2497,11 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
 /// saved is refused before that. A reset saves none, because the agent never gets it.
 #[tokio::test]
 async fn a_prompt_is_published_once_its_file_is_saved() {
+    use crate::session::attached_files::AttachmentRoot;
     use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return; // root saves in a folder without permissions
+    }
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-attached-file";
     let project = tempfile::tempdir().unwrap();
@@ -2550,7 +2554,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
         }
     }
     assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
-    assert_eq!(recorded(), [project.path().canonicalize().unwrap()]);
+    let root = AttachmentRoot::new(project.path(), id).unwrap();
+    assert_eq!(recorded(), [root]);
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {

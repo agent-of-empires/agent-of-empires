@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use super::AnchoredDir;
@@ -21,8 +22,6 @@ pub const NOT_SAVED: &str =
      cause.";
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
-/// In a linked worktree's directory in the repository: the path of the worktree's own `.git`.
-const BACKLINK: &str = "gitdir";
 
 /// The files of one prompt, deleted again unless they are kept.
 pub struct SavedFiles {
@@ -57,26 +56,42 @@ impl Drop for SavedFiles {
     }
 }
 
-/// What [`super::Instance::attachment_roots`] gets for `folder`: its path, and in a linked worktree
-/// also its place below the [`BACKLINK`], which has the worktree's path wherever that moves. Fails
-/// where a file could not be deleted again.
-pub fn roots(folder: &Path, session_id: &str) -> Result<Vec<PathBuf>> {
-    let folder = folder.canonicalize()?;
-    each_file(&folder, session_id, |_, _| Ok(()))?;
-    let linked = folder.ancestors().find_map(|dir| {
-        let git_file = read_text(dir, ".git").ok()??;
-        let mut root = GitWorktree::gitfile_target(dir, &git_file)?.join(BACKLINK);
-        let linked = root.is_file();
-        root.extend(folder.strip_prefix(dir).ok()?);
-        linked.then_some(root)
-    });
-    Ok(linked.into_iter().chain([folder]).collect())
+/// A folder where a Session's files were saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentRoot {
+    folder: PathBuf,
+    /// In a linked worktree: its directory in the repository, where `gitdir` has the worktree's
+    /// path wherever that moves, and the folder's path in the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked: Option<(PathBuf, PathBuf)>,
 }
 
-/// Bounded and without waiting, because an agent can put anything at a path in its worktree.
-fn read_text(dir: &Path, name: &str) -> Result<Option<String>> {
-    let text = AnchoredDir::open(dir)?.read_regular(Path::new(name), 8192)?;
-    Ok(text.and_then(|text| String::from_utf8(text).ok()))
+impl AttachmentRoot {
+    /// Fails where a file could not be deleted again.
+    pub fn new(folder: &Path, session_id: &str) -> Result<Self> {
+        let folder = folder.canonicalize()?;
+        each_file(&folder, session_id, |_, _| Ok(()))?;
+        let linked = folder.ancestors().find_map(|dir| {
+            let git_file = GitWorktree::read_pointer(dir, ".git")?;
+            let admin = GitWorktree::gitfile_target(dir, &git_file)?;
+            let path = folder.strip_prefix(dir).ok()?.to_path_buf();
+            admin.join("gitdir").is_file().then_some((admin, path))
+        });
+        Ok(Self { folder, linked })
+    }
+
+    /// Removes the files that the Session saved here, and nothing else that was put there. An
+    /// error comes with the folder.
+    pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
+        let moved = self.linked.as_ref().and_then(|(admin, path)| {
+            let git_file = admin.join(GitWorktree::read_pointer(admin, "gitdir")?.trim());
+            let worktree = git_file.parent()?;
+            let there = worktree.try_exists().unwrap_or(true);
+            there.then(|| worktree.join(path))
+        });
+        let folder = moved.unwrap_or_else(|| self.folder.clone());
+        each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
+    }
 }
 
 /// Saves each file in a numbered directory of its own: with an id in the path, Codex often opened
@@ -195,29 +210,6 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
     )
 }
 
-/// Removes the files that the Session saved under `root`, and nothing else that was put there. An
-/// error comes with the folder.
-pub(crate) fn remove(root: &Path, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-    let folder = folder_at(root).map_err(|error| (root.into(), error))?;
-    each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
-}
-
-/// Where `root` leads now.
-fn folder_at(root: &Path) -> Result<PathBuf> {
-    let backlink = |path: &&Path| path.ends_with(BACKLINK) && path.is_file();
-    let Some(backlink) = root.ancestors().find(backlink) else {
-        return Ok(root.into());
-    };
-    let admin = backlink.parent().unwrap_or(backlink);
-    let Some(git_file) = read_text(admin, BACKLINK)? else {
-        return Ok(root.into());
-    };
-    let mut folder = admin.join(git_file.trim());
-    folder.pop();
-    folder.extend(root.strip_prefix(backlink)?);
-    Ok(folder)
-}
-
 /// Calls `each` with every file that the Session saved in `folder`.
 fn each_file(
     folder: &Path,
@@ -230,7 +222,7 @@ fn each_file(
             return Ok(())
         }
         Ok(other) if !other.is_dir() => return Ok(()),
-        found => AnchoredDir::open(&found?)?,
+        found => AnchoredDir::open_traversal(&found?)?,
     };
     let is_dir = |path: &Path| worktree.directory_modified(path).map(|time| time.is_some());
     if !is_dir(Path::new(DIR))? {
@@ -324,7 +316,8 @@ pub(crate) mod tests {
         save_in(repo.path(), "other", name).keep();
         save_in(repo.path(), "session", name).keep();
 
-        remove(repo.path(), "session").unwrap();
+        let root = AttachmentRoot::new(repo.path(), "session").unwrap();
+        root.remove("session").unwrap();
         for (path, expected) in [
             ("1/a.csv", Some("agent")),
             ("2/a.csv", None),
@@ -345,7 +338,8 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(outside.path().join(DIR), link).unwrap();
         let worktree = AnchoredDir::open(repo.path()).unwrap();
         assert!(create(&worktree, "session", "file").is_err());
-        remove(repo.path(), "session").unwrap();
+        let root = AttachmentRoot::new(repo.path(), "session").unwrap();
+        root.remove("session").unwrap();
         assert!(outside.path().join(DIR).join("1/file").exists());
     }
 }

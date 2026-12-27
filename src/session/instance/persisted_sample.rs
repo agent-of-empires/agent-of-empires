@@ -288,7 +288,7 @@ pub(crate) fn instance() -> Value {
         "notify_on_error": true,
         "callback_url": "https://example.com/hook",
         "idempotency_key": "key",
-        "attachment_roots": ["/project"],
+        "attachment_roots": [{"folder": "/w/app", "linked": ["/repo/.git/worktrees/w", "app"]}],
         "base_branch_override": "dev",
         "diff_base_generation": 5_000_000_000_u64,
         "view": "structured",

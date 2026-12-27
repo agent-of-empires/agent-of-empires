@@ -504,7 +504,12 @@
       "agent_session_id": "string",
       "archived_at": "string",
       "attachment_roots": [
-        "string"
+        {
+          "folder": "string",
+          "linked": [
+            "string"
+          ]
+        }
       ],
       "base_branch_override": "string",
       "callback_url": "string",

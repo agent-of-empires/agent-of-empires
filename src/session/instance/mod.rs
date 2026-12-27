@@ -890,10 +890,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_trash_project_path: Option<String>,
 
-    /// Where files sent with prompts were saved, for the Session's deletion. See
-    /// [`super::attached_files::roots`].
+    /// Where files sent with prompts were saved, for the Session's deletion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachment_roots: Vec<PathBuf>,
+    pub attachment_roots: Vec<super::attached_files::AttachmentRoot>,
 
     /// Current-generation lifecycle owner. Only that generation may perform
     /// irreversible effects, commit, or release this reservation. A pending

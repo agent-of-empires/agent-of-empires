@@ -55,7 +55,7 @@ pub(crate) fn save_attachments(
     files: &[AttachmentBlob],
 ) -> anyhow::Result<SavedFiles> {
     let project = Path::new(&instance.project_path);
-    let worktree = AnchoredDir::open(&project.canonicalize()?)?;
+    let worktree = AnchoredDir::open_traversal(&project.canonicalize()?)?;
     if !instance.is_sandboxed() {
         return attached_files::save(worktree, project.into(), &instance.id, files);
     }

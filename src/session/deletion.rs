@@ -1741,8 +1741,7 @@ fn perform_deletion_core(
 /// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
 fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
     for root in &request.instance.attachment_roots {
-        let removed = super::attached_files::remove(root, &request.instance.id);
-        let Err((folder, error)) = removed else {
+        let Err((folder, error)) = root.remove(&request.instance.id) else {
             continue;
         };
         let path = folder.display();
@@ -2794,6 +2793,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::attached_files::{tests::save_in, AttachmentRoot};
 
     /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
     #[test]
@@ -4337,12 +4337,11 @@ mod tests {
     /// A worktree moves when another Session gets a project, a repository when somebody moves it.
     #[test]
     fn attached_files_are_found_after_a_move() {
-        use crate::session::attached_files::{remove, roots, tests::save_in};
         for worktree_moves in [true, false] {
             let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
             let mut folder = worktree.join("packages/app");
             std::fs::create_dir_all(&folder).unwrap();
-            let roots = roots(&folder, &owner.id).unwrap();
+            let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
             save_in(&folder, &owner.id, None).keep();
             let to = tmp.path().join("moved");
             if worktree_moves {
@@ -4354,9 +4353,7 @@ mod tests {
             }
             let files = folder.join(".aoe-attachments");
             assert!(files.exists());
-            for root in &roots {
-                remove(root, &owner.id).unwrap();
-            }
+            root.remove(&owner.id).unwrap();
             assert!(!files.exists(), "worktree_moves={worktree_moves}");
         }
     }
@@ -4364,7 +4361,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn purge_removes_the_worktree_without_holding_store_locks() {
-        use crate::session::attached_files::{roots, tests::save_in};
         use std::os::unix::fs::PermissionsExt;
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Case {
@@ -4418,7 +4414,7 @@ mod tests {
                 .unwrap()
                 .join(format!(".aoe-purge-{}", owner.id));
             let attached = kept_aside.then(|| {
-                owner.attachment_roots = roots(&worktree, &owner.id).unwrap();
+                owner.attachment_roots = vec![AttachmentRoot::new(&worktree, &owner.id).unwrap()];
                 let saved = save_in(&worktree, &owner.id, None).keep();
                 aside.join(saved["id"].strip_prefix(&worktree).unwrap())
             });
@@ -5533,7 +5529,6 @@ mod tests {
         #[test]
         #[serial_test::serial]
         fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
-            use crate::session::attached_files::{roots, tests::save_in};
             let _home = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
@@ -5550,8 +5545,8 @@ mod tests {
                         [&row.project_path, left, &repos[0].worktree_path].map(Path::new);
                     let attached = checkouts
                         .map(|checkout| save_in(checkout, &row.id, None).keep()["id"].clone());
-                    row.attachment_roots =
-                        checkouts.map(|dir| roots(dir, &row.id).unwrap()).concat();
+                    let root = |dir| AttachmentRoot::new(dir, &row.id).unwrap();
+                    row.attachment_roots = checkouts.map(root).into();
                     row.workspace_info = Some(crate::session::WorkspaceInfo {
                         branch: "work".into(),
                         workspace_dir: workspace.to_string_lossy().into_owned(),
@@ -6240,10 +6235,9 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 cleanup_on_delete: true,
             });
-            instance.attachment_roots = vec![workspace.clone()];
-            let attached =
-                crate::session::attached_files::tests::save_in(&workspace, &instance.id, None);
-            let attached = attached.keep()["id"].clone();
+            instance.attachment_roots =
+                vec![AttachmentRoot::new(&workspace, &instance.id).unwrap()];
+            let attached = save_in(&workspace, &instance.id, None).keep()["id"].clone();
             let request = DeletionRequest {
                 session_id: instance.id.clone(),
                 instance,

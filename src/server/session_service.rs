@@ -19,7 +19,7 @@ use crate::acp::event_store::AttachmentBlob;
 use crate::acp::state::PromptHandoffFailure;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
-use crate::session::attached_files::SavedFiles;
+use crate::session::attached_files::{AttachmentRoot, SavedFiles};
 use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
 
 mod scheduled_prompts;
@@ -119,7 +119,7 @@ struct MirroredFields {
     idle_dormant_since: Option<crate::time::Timestamp>,
     /// Mirrored as `disk || memory`: the flag only ever turns on.
     default_instructions_sent: bool,
-    attachment_roots: Vec<std::path::PathBuf>,
+    attachment_roots: Vec<AttachmentRoot>,
     /// Mirrored as `disk = max(disk, memory)`, not copied, because the field is
     /// documented monotone non-decreasing and disk can legitimately lead memory
     /// when a peer process touched the row.
@@ -2138,15 +2138,13 @@ impl SessionService {
         files: Arc<[AttachmentBlob]>,
     ) -> anyhow::Result<SavedFiles> {
         let (project, id) = (instance.project_path.clone(), instance.id.clone());
-        let roots = move || crate::session::attached_files::roots(project.as_ref(), &id);
-        let mut roots = tokio::task::spawn_blocking(roots).await??;
-        roots.retain(|root| !instance.attachment_roots.contains(root));
-        if !roots.is_empty() {
+        let root = move || AttachmentRoot::new(project.as_ref(), &id);
+        let root = tokio::task::spawn_blocking(root).await??;
+        if !instance.attachment_roots.contains(&root) {
             // Before the first file is there, so that deleting the Session always finds it.
             let record = move |row: &mut Instance, _: &mut PendingTurnClear| {
-                let known = row.attachment_roots.len();
-                row.attachment_roots.extend(roots);
-                let undo: Undo = Box::new(move |row| row.attachment_roots.truncate(known));
+                row.attachment_roots.push(root);
+                let undo: Undo = Box::new(|row| drop(row.attachment_roots.pop()));
                 ((), Some(undo))
             };
             let stored = self.mutate_instance_persisted_with(&instance.id, record);

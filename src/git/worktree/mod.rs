@@ -186,7 +186,7 @@ impl GitWorktree {
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
     pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
-        let Ok(raw) = std::fs::read_to_string(admin.join("gitdir")) else {
+        let Some(raw) = Self::read_pointer(admin, "gitdir") else {
             return false;
         };
         let back = Path::new(raw.trim());
@@ -200,6 +200,14 @@ impl GitWorktree {
             (Self::without_final_link(&back), Self::without_final_link(&git_file)),
             (Some(a), Some(b)) if a == b
         )
+    }
+
+    /// A `.git` or `gitdir` file's text. Bounded and without waiting, because an agent can put
+    /// anything there.
+    pub(crate) fn read_pointer(dir: &Path, name: &str) -> Option<String> {
+        let dir = crate::session::AnchoredDir::open_traversal(dir).ok()?;
+        let text = dir.read_regular(Path::new(name), 8192).ok()??;
+        String::from_utf8(text).ok()
     }
 
     /// `path` with its parent canonicalized and its last component left alone, so a
