@@ -1,5 +1,6 @@
 // Per-session scroll intent persisted so a PWA reopen restores the reader's position.
 
+import type { ReadingPlace } from "./readingPlace";
 import { safeGetItem, safeSetItem } from "./safeStorage";
 
 export const SCROLL_KEY_PREFIX = "aoe:acp-scroll:v1:";
@@ -7,6 +8,8 @@ export const SCROLL_KEY_PREFIX = "aoe:acp-scroll:v1:";
 export interface AcpScrollState {
   stuck: boolean;
   top: number;
+  /** Where `top` was in the text, for a view that comes back at another width. */
+  place?: ReadingPlace | null;
 }
 
 export function restoredScrollTop(
@@ -34,7 +37,10 @@ export function loadScrollState(sessionId: string): AcpScrollState | null {
     if (typeof parsed.stuck !== "boolean" || typeof parsed.top !== "number") return null;
     // Reject NaN, Infinity, and negatives from shared, cross-version storage.
     if (!Number.isFinite(parsed.top) || parsed.top < 0) return null;
-    return { stuck: parsed.stuck, top: parsed.top };
+    const { message, block, ratio } = parsed.place ?? {};
+    const place =
+      typeof message === "string" && Number.isInteger(block) && Number.isFinite(ratio) ? parsed.place : undefined;
+    return { stuck: parsed.stuck, top: parsed.top, ...(place && { place }) };
   } catch {
     return null;
   }

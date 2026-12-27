@@ -48,3 +48,41 @@ test("a tap elsewhere closes Send options, and new text does not bring it back",
   await expect(options).toBeEnabled();
   await expect(menu).toBeHidden();
 });
+
+// The first width swaps the phone layout for the wide one, which builds the conversation anew; the second does not.
+for (const landscape of [
+  { width: 844, height: 390 },
+  { width: 667, height: 375 },
+])
+  test(`turning the phone to ${landscape.width}px keeps the message being read, or the end`, async ({ page }) => {
+    const portrait = page.viewportSize()!;
+    await openConversation(page);
+    const viewport = page.getByTestId("acp-viewport");
+    const turn = async (size: typeof portrait) => {
+      await page.setViewportSize(size);
+      await expect
+        .poll(() => viewport.evaluate((el) => el.clientWidth > 500 && el.clientHeight > 0))
+        .toBe(size.width > size.height);
+    };
+    const staysThroughTurns = async (text: string) => {
+      for (const size of [landscape, portrait]) {
+        await turn(size);
+        await expect(page.getByText(text)).toBeInViewport();
+      }
+    };
+
+    const jumpToLatest = page.getByRole("button", { name: "Jump to latest" });
+    // A conversation that just opened still settles at its end, so one early scroll may not hold.
+    await expect(async () => {
+      await page.getByText("Paragraph 29.").evaluate((el) => {
+        const view = el.closest("[data-testid=acp-viewport]")!;
+        view.dispatchEvent(new WheelEvent("wheel"));
+        view.scrollTop += el.getBoundingClientRect().top - view.getBoundingClientRect().top + 20;
+      });
+      await expect(jumpToLatest).toBeVisible({ timeout: 500 });
+    }).toPass();
+    await staysThroughTurns("Paragraph 29.");
+
+    await jumpToLatest.tap();
+    await staysThroughTurns(`Paragraph ${LAST}.`);
+  });

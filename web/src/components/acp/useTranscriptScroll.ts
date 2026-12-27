@@ -5,6 +5,7 @@ import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { loadScrollState, restoredScrollTop, saveScrollState } from "../../lib/acpScrollState";
 import { anchorIsStale, autoLoadDecision, isPinnedToBottom, scrollRestoreDelta } from "../../lib/historyScroll";
 import { promptRepinDecision } from "../../lib/promptRepin";
+import { readingPlace, readingPlaceDelta, type ReadingPlace } from "../../lib/readingPlace";
 import { repinOnResize } from "../../lib/repinOnResize";
 import { resampleToolAnchors, sampleToolAnchors, toolAnchorDelta, type ToolAnchor } from "../../lib/toolAnchor";
 
@@ -41,6 +42,9 @@ export function useTranscriptScroll({
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
   const lastClientHeightRef = useRef(0);
+  // The reader's place, sampled only at `contentWidthRef`'s width: a new width moves the text before anything can ask.
+  const placeRef = useRef<ReadingPlace | null>(null);
+  const contentWidthRef = useRef(0);
   // Last time we sampled at the bottom. iOS fires an interim scroll during a
   // keyboard resize that clears `wasAtBottomRef` but cannot clear this.
   const lastAtBottomAtRef = useRef(0);
@@ -152,6 +156,7 @@ export function useTranscriptScroll({
     lastScrollTopRef.current = vp.scrollTop;
     lastScrollHeightRef.current = vp.scrollHeight;
     lastClientHeightRef.current = vp.clientHeight;
+    contentWidthRef.current = content?.clientWidth ?? 0;
     // On coarse pointers, scroll events include programmatic changes. Only real input
     // gestures update the pinned state there.
     let gestureActive = false;
@@ -242,9 +247,17 @@ export function useTranscriptScroll({
       if (readerMoved || (scrollChanged && !layoutChanged)) {
         anchorIntentRef.current = wasAtBottomRef.current;
       }
+      if (content?.clientWidth === contentWidthRef.current) placeRef.current = readingPlace(vp);
       lastScrollTopRef.current = vp.scrollTop;
       lastScrollHeightRef.current = vp.scrollHeight;
       lastClientHeightRef.current = vp.clientHeight;
+    };
+    const toPlace = (place: ReadingPlace | null | undefined) => {
+      const delta = place && !wasAtBottomRef.current ? readingPlaceDelta(vp, place) : null;
+      if (delta === null) return false;
+      vp.scrollTop += delta;
+      lastScrollTopRef.current = vp.scrollTop;
+      return true;
     };
     sample(true);
     vp.addEventListener("scroll", onScroll, { passive: true });
@@ -272,7 +285,9 @@ export function useTranscriptScroll({
       setAtBottom(stick);
       // Later passes catch content that lays out after paint; each rechecks the
       // current stick intent so an intervening user scroll wins.
+      placeRef.current = saved?.place ?? null;
       const applyStart = () => {
+        if (toPlace(saved?.place)) return;
         const top = restoredScrollTop(saved, wasAtBottomRef.current, vp.scrollHeight, vp.clientHeight);
         if (top != null) {
           vp.scrollTop = top;
@@ -286,7 +301,7 @@ export function useTranscriptScroll({
 
     const saveScroll = () => {
       const top = vp.clientHeight === 0 ? lastScrollTopRef.current : vp.scrollTop;
-      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top });
+      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top, place: placeRef.current });
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") saveScroll();
@@ -317,6 +332,14 @@ export function useTranscriptScroll({
         pendingFoldAnchorMissRef.current = false;
         pendingFoldCorrectionStableRef.current = false;
       };
+      if (content && content.clientWidth !== contentWidthRef.current) {
+        contentWidthRef.current = content.clientWidth;
+        if (toPlace(placeRef.current)) {
+          pendingScrollAnchorRef.current = null;
+          resample();
+          return;
+        }
+      }
       const anchor = pendingScrollAnchorRef.current;
       if (anchor != null) {
         const delta = scrollRestoreDelta(anchor, vp.scrollHeight, wasAtBottomRef.current);

@@ -188,7 +188,7 @@ it("keeps the reader's place while an open file or a maximized dock hides the vi
   view.rerender(harness(true));
   act(() => observer.fire());
   act(() => window.dispatchEvent(new Event("pagehide")));
-  expect(loadScrollState(sessionId)).toEqual({ stuck: false, top: 240 });
+  expect(loadScrollState(sessionId)).toMatchObject({ stuck: false, top: 240 });
 
   Object.assign(metrics, reading);
   act(() => observer.fire());
