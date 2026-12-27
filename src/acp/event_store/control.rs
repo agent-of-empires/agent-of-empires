@@ -489,7 +489,8 @@ impl ControlProjection {
                     created_at_ms: row.created_at_ms,
                 };
                 self.last_quota = Some(quota);
-                let repaired_idle = metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark);
+                let repaired_idle = metadata.legacy_idle_quota == Some(LegacyIdleQuota::HostPark)
+                    || metadata.autonomous_rate_limit.is_some();
                 self.park = Known(Some(ParkAnchor {
                     seq: row.seq,
                     quota: Some(quota),
@@ -499,10 +500,7 @@ impl ControlProjection {
                     last_resume_attempt_ms: None,
                 }));
                 // A host repair records an agent continuation, never a user prompt replay.
-                if repaired_idle
-                    || metadata.autonomous_rate_limit.is_some()
-                    || metadata.observes_native_idle_boundary()
-                {
+                if repaired_idle || metadata.observes_native_idle_boundary() {
                     self.interrupted_prompt = Known(None);
                     self.interrupted_agent = Known(true);
                     return Ok(());

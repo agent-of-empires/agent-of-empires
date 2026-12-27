@@ -55,7 +55,10 @@ pub use worker::{
     get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
     switch_acp_agent, switch_acp_provider,
 };
-pub(in crate::server::api) use worker::{rate_limit_resume_probe, restart_purge_conflict};
+pub(in crate::server::api) use worker::{
+    rate_limit_resume_probe, restart_busy_response, restart_purge_conflict,
+    restart_supervisor_error_response,
+};
 
 /// Startup-error banner text for a failed detached structured-view spawn.
 /// `CapacityFull` is surfaced verbatim so the UI shows the capacity banner.

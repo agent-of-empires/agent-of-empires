@@ -1099,6 +1099,13 @@ mod tests {
                     assert_eq!(store.rate_limited_turn_prompt(&id).unwrap(), Known(None));
                     assert_eq!(store.has_open_agent_turn(&id).unwrap(), Known(false));
                     if autonomous {
+                        let scope = live.client.lease.native_scope().unwrap().unwrap();
+                        let generation = state.instances.read().await.iter().find(|row| row.id == id)
+                            .unwrap().lifecycle_generation;
+                        assert!(matches!(
+                            store.restart_rate_limit_interruption(&id, park.seq, scope.context, generation).unwrap(),
+                            Known((None, true)),
+                        ));
                         continue;
                     }
                     assert!(tail[quota].metadata.host_action);

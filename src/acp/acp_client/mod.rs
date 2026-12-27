@@ -1603,7 +1603,9 @@ impl AcpClient {
         let error = errors::acp_error_from_value(Arc::unwrap_or_clone(raw));
         let message = errors::public_error_message(&error);
         if errors::is_authentication_failure(&message) {
-            return Some(AcpError::Spawn(format!("ACP connection failed: {message}")));
+            return Some(AcpError::AuthRequired(format!(
+                "ACP connection failed: {message}"
+            )));
         }
         rate_limit::classify_rate_limit_error(&error, None, crate::time::Timestamp::now())
             .map(|info| AcpError::RateLimited(Box::new(info)))

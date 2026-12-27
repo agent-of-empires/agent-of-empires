@@ -148,21 +148,23 @@ impl TranscriptSource {
 pub struct ActiveAgents {
     owners: Mutex<HashMap<String, Arc<AgentOwner>>>,
     #[cfg(debug_assertions)]
-    pub test_initial_read: Mutex<Option<TestReadGate>>,
+    pub test_registration: Mutex<Option<TestTailerGate>>,
     #[cfg(debug_assertions)]
-    pub test_recurring_read: Mutex<Option<TestReadGate>>,
+    pub test_initial_read: Mutex<Option<TestTailerGate>>,
     #[cfg(debug_assertions)]
-    pub test_read_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub test_recurring_read: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub test_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[cfg(debug_assertions)]
-pub type TestReadGate = (
+pub type TestTailerGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
 
 #[cfg(debug_assertions)]
-async fn wait_for_test_read(gate: &Mutex<Option<TestReadGate>>) {
+async fn wait_for_test_phase(gate: &Mutex<Option<TestTailerGate>>) {
     let gate = gate.lock().unwrap().take();
     if let Some((ready, release)) = gate {
         let _ = ready.send(());
@@ -268,6 +270,38 @@ impl ActiveAgents {
             None => authority.admit_tracking(insert),
         }
     }
+
+    async fn allocate_with_retry(
+        self: &Arc<Self>,
+        agent_id: &str,
+        authority: Arc<NativeResourceAuthority>,
+        parent: Option<crate::acp::task_transcript::TaskReadOwner>,
+        keep_waiting: impl Fn() -> bool,
+    ) -> anyhow::Result<Option<ActiveGuard>> {
+        #[cfg(debug_assertions)]
+        wait_for_test_phase(&self.test_registration).await;
+        // A busy registry says nothing about custody. Re-enter the same
+        // admission path rather than publishing an unqualified launch.
+        loop {
+            match self.allocate(agent_id.to_owned(), Arc::clone(&authority), parent.clone()) {
+                Err(error) if self.registry_busy(&error) && keep_waiting() => {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn registry_busy(&self, error: &anyhow::Error) -> bool {
+        let busy = error.is::<RegistryBusy>();
+        #[cfg(debug_assertions)]
+        if busy {
+            if let Some(observed) = self.test_registry_busy.lock().unwrap().take() {
+                let _ = observed.send(());
+            }
+        }
+        busy
+    }
 }
 
 pub struct ActiveGuard {
@@ -276,17 +310,6 @@ pub struct ActiveGuard {
 }
 
 impl ActiveGuard {
-    fn read_busy(&self, error: &anyhow::Error) -> bool {
-        let busy = error.is::<RegistryBusy>();
-        #[cfg(debug_assertions)]
-        if busy {
-            if let Some(observed) = self.active.test_read_busy.lock().unwrap().take() {
-                let _ = observed.send(());
-            }
-        }
-        busy
-    }
-
     async fn first_exists(
         &self,
         source: &TranscriptSource,
@@ -300,10 +323,10 @@ impl ActiveGuard {
             }
             result = async {
                 #[cfg(debug_assertions)]
-                wait_for_test_read(&self.active.test_initial_read).await;
+                wait_for_test_phase(&self.active.test_initial_read).await;
                 loop {
                     match source.exists(path, &self.owner).await {
-                        Err(error) if self.read_busy(&error) && events_open() => {
+                        Err(error) if self.active.registry_busy(&error) && events_open() => {
                             tokio::time::sleep(POLL_INTERVAL).await;
                         }
                         result => return result,
@@ -396,7 +419,10 @@ pub async fn spawn_tailer(
     start_event: Option<Event>,
 ) {
     let (agent_id, output_file) = transcript;
-    let tracking = match active.allocate(agent_id.clone(), authority, None) {
+    let tracking = match active
+        .allocate_with_retry(&agent_id, authority, None, || !event_tx.is_closed())
+        .await
+    {
         Ok(Some(tracking)) => tracking,
         Ok(None) | Err(_) => {
             if let Some(event) = start_event {
@@ -445,7 +471,12 @@ pub(crate) async fn spawn_progress_tailer(
     Arc<crate::acp::establishment::NativeResourceWitness>,
 )> {
     let (agent_id, output_file) = transcript;
-    let tracking = match active.allocate(agent_id.clone(), authority, Some(parent.clone())) {
+    let tracking = match active
+        .allocate_with_retry(&agent_id, authority, Some(parent.clone()), || {
+            !stop.is_cancelled() && event_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+        })
+        .await
+    {
         Ok(Some(tracking)) => tracking,
         Ok(None) | Err(_) => {
             if let Some(event) = start_event {
@@ -501,6 +532,8 @@ async fn run_progress_tailer(
     let mut stalled_emitted = false;
     loop {
         let stopping = stop.is_cancelled();
+        #[cfg(debug_assertions)]
+        wait_for_test_phase(&tracking.active.test_recurring_read).await;
         let read = async {
             if source.exists(&output_file, &tracking.owner).await? {
                 read_new_lines(
@@ -518,7 +551,7 @@ async fn run_progress_tailer(
         };
         let grew = match read.await {
             Ok(grew) => grew,
-            Err(error) if tracking.read_busy(&error) && !stopping => {
+            Err(error) if tracking.active.registry_busy(&error) && !stopping => {
                 if event_tx.upgrade().is_none_or(|tx| tx.is_closed()) {
                     return;
                 }
@@ -652,7 +685,7 @@ async fn run_tailer(
                 waited += POLL_INTERVAL;
                 exists
             }
-            Err(error) if tracking.read_busy(&error) => continue,
+            Err(error) if tracking.active.registry_busy(&error) => continue,
             Err(_) => return,
         };
     }
@@ -666,7 +699,7 @@ async fn run_tailer(
 
     loop {
         #[cfg(debug_assertions)]
-        wait_for_test_read(&tracking.active.test_recurring_read).await;
+        wait_for_test_phase(&tracking.active.test_recurring_read).await;
         let grew = match read_new_lines(
             &source,
             &output_file,
@@ -678,7 +711,7 @@ async fn run_tailer(
         .await
         {
             Ok(grew) => grew,
-            Err(error) if tracking.read_busy(&error) => {
+            Err(error) if tracking.active.registry_busy(&error) => {
                 tokio::select! {
                     _ = tokio::time::sleep(POLL_INTERVAL) => {}
                     _ = event_tx.closed() => return,

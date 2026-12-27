@@ -16473,9 +16473,13 @@ async fn reaper_pass(state: &Arc<AppState>, id: &str) {
     .expect("the failover task must finish");
 }
 
-#[tokio::test]
+#[test]
 #[serial_test::serial]
-async fn repaired_idle_quota_continues_once_after_an_account_switch() {
+fn repaired_idle_quota_continues_once_after_an_account_switch() {
+    run_pool_lifecycle_test(check_repaired_idle_quota_continues_once_after_an_account_switch);
+}
+
+async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
     use crate::acp::Event;
     use crate::server::managed::with_managed;
 

@@ -19,12 +19,30 @@ function failureDetail(body: string): { message: string; code?: string } {
 const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
 
 function recoveryFailure(message: string, code?: string): string {
-  if (code === "restart_recovery_refused") return message;
-  if (message.startsWith("worker_not_stopped")) {
-    return "The previous agent has not finished stopping. Try again shortly.";
-  }
-  if (message.startsWith("restart_in_progress")) {
-    return "An agent restart is already in progress. Wait for it to finish.";
+  switch (code) {
+    case "restart_recovery_refused":
+    case "sandbox_required":
+    case "worker_capacity_full":
+    case "agent_not_allowed":
+    case "registry_busy":
+      return message;
+    case undefined: {
+      // These older responses carry a plain-text code, optionally followed by details.
+      const separator = message.indexOf(":");
+      switch (separator === -1 ? message : message.slice(0, separator)) {
+        case "worker_not_stopped":
+          return "The previous agent has not finished stopping. Try again shortly.";
+        case "restart_in_progress":
+          return "An agent restart is already in progress. Wait for it to finish.";
+        case "switch_in_progress":
+          return "An agent switch is already in progress. Wait for it to finish.";
+        case "purge_in_progress":
+          return "This session is being permanently deleted. The agent cannot restart.";
+        case "spawn_cancelled":
+          return "A stop request cancelled the agent restart.";
+      }
+      break;
+    }
   }
   return unconfirmedRestart;
 }

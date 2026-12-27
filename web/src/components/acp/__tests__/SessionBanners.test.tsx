@@ -641,6 +641,14 @@ describe("StartupWaitLine", () => {
   }
   const restartFailure = () => screen.queryByTestId("worker-stopped-restart-failure")?.textContent ?? null;
 
+  it("shows a replacement capacity refusal on the stopped card", async () => {
+    const owner = renderOwner();
+    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+    const message = "Too many agents are running. Stop another session, then try again.";
+    await owner.respond(503, JSON.stringify({ error: "worker_capacity_full", message }));
+    expect(restartFailure()).toContain(`Restart failed: ${message}`);
+  });
+
   it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
     const owner = renderOwner();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));

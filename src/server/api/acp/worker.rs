@@ -514,6 +514,34 @@ pub async fn restart_acp(
     }
 }
 
+pub(in crate::server::api) fn restart_busy_response() -> Response {
+    crate::server::api::api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "registry_busy",
+        SupervisorError::RegistryBusy.to_string(),
+    )
+}
+
+pub(in crate::server::api) fn restart_supervisor_error_response(
+    context: &str,
+    error: &SupervisorError,
+) -> Response {
+    match error {
+        SupervisorError::CapacityFull { .. } => crate::server::api::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worker_capacity_full",
+            "Too many agents are running. Stop another session, then try again.",
+        ),
+        SupervisorError::AgentNotAllowed(_) => crate::server::api::api_error(
+            StatusCode::FORBIDDEN,
+            "agent_not_allowed",
+            error.to_string(),
+        ),
+        error if error.is_registry_busy() => restart_busy_response(),
+        _ => supervisor_error_response(context, error),
+    }
+}
+
 pub(in crate::server::api) fn restart_purge_conflict() -> Response {
     (
         StatusCode::CONFLICT,
@@ -864,7 +892,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         {
             Ok(reservation) => reservation,
             Err(SupervisorError::PurgeInProgress(_)) => return restart_purge_conflict(),
-            Err(error) => return supervisor_error_response("restart admission failed", &error),
+            Err(error) => {
+                return restart_supervisor_error_response("restart admission failed", &error);
+            }
         },
     };
     let prepared = RetryStartingGuard::prepare(&state, &id, origin).await;
@@ -880,7 +910,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         .await
     {
         Ok(row) => row,
-        Err(error) => return supervisor_error_response("restart admission failed", &error),
+        Err(error) => return restart_supervisor_error_response("restart admission failed", &error),
     };
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
@@ -1078,7 +1108,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                     return launch_error_response("discard refused restart continuation", &error);
                 }
             }
-            supervisor_error_response("restart spawn failed", &e)
+            restart_supervisor_error_response("restart spawn failed", &e)
         }
     }
 }
@@ -1388,7 +1418,7 @@ async fn retire_restart_worker(
             terminal,
         )
         .await
-        .map_err(|error| supervisor_error_response("restart shutdown failed", &error))?;
+        .map_err(|error| restart_supervisor_error_response("restart shutdown failed", &error))?;
     let owner = state.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use crate::session::SessionStore as _;
@@ -1468,6 +1498,12 @@ fn restart_retirement_error(context: &str, error: &anyhow::Error) -> Response {
         )
             .into_response();
     }
+    if let Some(error) = error.downcast_ref::<SupervisorError>() {
+        return restart_supervisor_error_response(context, error);
+    }
+    if error.is::<crate::process::worker_registry::RegistryBusy>() {
+        return restart_busy_response();
+    }
     native_retirement_error(context, error)
 }
 
@@ -1506,11 +1542,10 @@ async fn validate_restart_agent(
             .into_response());
     }
     if !super::super::agent_policy().await.allows(agent) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            SupervisorError::AgentNotAllowed(agent.to_string()).to_string(),
-        )
-            .into_response());
+        return Err(restart_supervisor_error_response(
+            "restart refused",
+            &SupervisorError::AgentNotAllowed(agent.to_string()),
+        ));
     }
     Ok(())
 }

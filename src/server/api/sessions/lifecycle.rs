@@ -2373,6 +2373,18 @@ async fn begin_structured_resume(
             crate::acp::establishment::EstablishmentRefusal::Unresolved.into(),
         ));
     }
+    let resume_error = |error: anyhow::Error| {
+        use crate::acp::supervisor::SupervisorError;
+        if restart.is_some()
+            && (error.is::<worker_registry::RegistryBusy>()
+                || error
+                    .downcast_ref::<SupervisorError>()
+                    .is_some_and(SupervisorError::is_registry_busy))
+        {
+            return crate::server::api::acp::restart_busy_response();
+        }
+        structured_lifecycle_error(state, error)
+    };
     let stopped_or_dormant = expected.status == Status::Stopped || expected.is_idle_dormant();
     if !stopped_or_dormant && !retry_active {
         return Ok((expected, None, None));
@@ -2458,21 +2470,21 @@ async fn begin_structured_resume(
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result)
-        .map_err(|error| structured_lifecycle_error(state, error))?;
+        .map_err(resume_error)?;
     if !allow_explicit_stop && observed_stop.is_some() {
         return Ok((expected, None, None));
     }
     let target = state
         .acp_supervisor
         .capture_retirement(&expected.id)
-        .map_err(|error| structured_lifecycle_error(state, error.into()))?;
+        .map_err(|error| resume_error(error.into()))?;
     let binding = crate::server::acp_events::BindingRetirement::prepare_captured(
         state,
         target,
         &expected,
         native.storage(),
     )
-    .map_err(|error| structured_lifecycle_error(state, error))?;
+    .map_err(resume_error)?;
     let target = binding.target.clone();
     binding.activate();
     let retirement = match (observed_stop.as_ref(), stopped_record.as_ref()) {
@@ -2503,6 +2515,9 @@ async fn begin_structured_resume(
         }
     };
     retirement.map_err(|error| {
+        if restart.is_some() && error.is_registry_busy() {
+            return crate::server::api::acp::restart_busy_response();
+        }
         tracing::warn!(target: "http.api.sessions", session = %expected.id, %error, "resume requires original retirement");
         api_error(StatusCode::CONFLICT, "teardown_pending", "The original structured worker is still stopping")
     })?;
@@ -2519,11 +2534,11 @@ async fn begin_structured_resume(
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))?;
+    .map_err(resume_error)?;
     state
         .acp_supervisor
         .acknowledge_retirement(&target)
-        .map_err(|error| structured_lifecycle_error(state, error.into()))?;
+        .map_err(|error| resume_error(error.into()))?;
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
     if restart_body.is_some() {
@@ -2552,15 +2567,18 @@ async fn begin_structured_resume(
         )
         .await
         .map_err(|error| {
-            if restart.is_some()
-                && matches!(
-                    error,
-                    crate::acp::supervisor::SupervisorError::PurgeInProgress(_)
-                )
-            {
+            if restart.is_none() {
+                crate::server::api::acp::supervisor_error_response("resume failed", &error)
+            } else if matches!(
+                error,
+                crate::acp::supervisor::SupervisorError::PurgeInProgress(_)
+            ) {
                 crate::server::api::acp::restart_purge_conflict()
             } else {
-                crate::server::api::acp::supervisor_error_response("resume failed", &error)
+                crate::server::api::acp::restart_supervisor_error_response(
+                    "restart admission failed",
+                    &error,
+                )
             }
         })?;
     let supervisor = state.acp_supervisor.clone();
@@ -2633,7 +2651,7 @@ async fn begin_structured_resume(
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))
+    .map_err(resume_error)
 }
 
 /// Refuses a host-only destination before a resume changes anything.

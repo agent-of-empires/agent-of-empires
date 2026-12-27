@@ -8,6 +8,8 @@ use crate::server::managed::with_managed;
 use crate::server::task_transcript_server_tests::resource_test_support::{
     self as fixture, AgentFixture, JournalPath, WorkflowFixture, RESULT_A1, STARTED_A1,
 };
+#[cfg(debug_assertions)]
+use std::future::Future;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -19,20 +21,17 @@ async fn spawn_tailer_is_a_noop_when_the_agent_id_is_already_active() {
             let active = Arc::<ActiveAgents>::default();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<SdkEvent>(8);
             let events: EventSender = tx.clone().into();
-            let first = fixture::wait_for_tracking(async || {
-                spawn_tailer(
-                    ("dup".into(), f.path.to_str().unwrap().into()),
-                    TranscriptSource::Host,
-                    events.clone(),
-                    Arc::clone(&active),
-                    TailerStart::Live,
-                    Arc::clone(&f.authority),
-                    None,
-                )
-                .await;
-                active.owner_for_test("dup")
-            })
+            spawn_tailer(
+                ("dup".into(), f.path.to_str().unwrap().into()),
+                TranscriptSource::Host,
+                events.clone(),
+                Arc::clone(&active),
+                TailerStart::Live,
+                Arc::clone(&f.authority),
+                None,
+            )
             .await;
+            let first = active.owner_for_test("dup").expect("first owner allocated");
             spawn_tailer(
                 ("dup".into(), f.path.to_str().unwrap().into()),
                 TranscriptSource::Host,
@@ -66,14 +65,58 @@ async fn spawn_tailer_is_a_noop_when_the_agent_id_is_already_active() {
 }
 
 #[cfg(debug_assertions)]
+fn contend_at_tailer_phases<'a>(
+    active: &'a ActiveAgents,
+    session_id: &'a str,
+) -> impl Future<Output = ()> + 'a {
+    use crate::process::worker_registry::{try_registry_lock, RegistryBusy};
+    use tokio::sync::oneshot;
+
+    let gates = [
+        ("registration", &active.test_registration),
+        ("initial read", &active.test_initial_read),
+        ("recurring read", &active.test_recurring_read),
+    ]
+    .map(|(phase, hook)| {
+        let (ready, ready_wait) = oneshot::channel();
+        let (release, release_wait) = oneshot::channel();
+        *hook.lock().unwrap() = Some((ready, release_wait));
+        (phase, ready_wait, release)
+    });
+    async move {
+        for (phase, ready, release) in gates {
+            ready
+                .await
+                .unwrap_or_else(|_| panic!("tailer never reached {phase}"));
+            // Hold only the registry so the authority can reach its registry try-lock.
+            let exclusion = fixture::retry_registry_busy(async || {
+                try_registry_lock(session_id)?.ok_or_else(|| RegistryBusy.into())
+            })
+            .await;
+            let (busy, observed_busy) = oneshot::channel();
+            *active.test_registry_busy.lock().unwrap() = Some(busy);
+            release.send(()).unwrap();
+            observed_busy
+                .await
+                .unwrap_or_else(|_| panic!("{phase} never observed RegistryBusy"));
+            if phase == "registration" {
+                assert!(
+                    active.is_empty(),
+                    "busy registration cannot install an owner"
+                );
+            }
+            drop(exclusion);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[serial_test::serial]
-async fn tailer_completes_after_initial_and_recurring_registry_contention() {
+async fn tailer_completes_after_registration_and_read_registry_contention() {
     with_managed(|scope| {
         Box::pin(async move {
-            use crate::process::worker_registry::{try_registry_lock, RegistryBusy};
             use std::time::Duration;
-            use tokio::sync::oneshot;
 
             let f = AgentFixture::new(scope).await;
             let witness = f.authority.witness().unwrap();
@@ -86,68 +129,23 @@ async fn tailer_completes_after_initial_and_recurring_registry_contention() {
             )
             .unwrap();
             let active = Arc::<ActiveAgents>::default();
-            let mut gates = Vec::new();
-            for (phase, hook) in [
-                ("initial", &active.test_initial_read),
-                ("recurring", &active.test_recurring_read),
-            ] {
-                let (ready, ready_wait) = oneshot::channel();
-                let (release, release_wait) = oneshot::channel();
-                *hook.lock().unwrap() = Some((ready, release_wait));
-                gates.push((phase, ready_wait, release));
-            }
+            let contend = contend_at_tailer_phases(&active, witness.session_id.as_str());
             let (tx, mut rx) = tokio::sync::mpsc::channel::<SdkEvent>(8);
             let events: EventSender = tx.into();
-            let start_active = Arc::clone(&active);
-            let authority = Arc::clone(&f.authority);
-            let path = f.path.to_str().unwrap().to_owned();
-            let start = async move {
-                fixture::wait_for_tracking(async || {
-                    spawn_tailer(
-                        ("dup".into(), path.clone()),
-                        TranscriptSource::Host,
-                        events.clone(),
-                        Arc::clone(&start_active),
-                        TailerStart::Resumed,
-                        Arc::clone(&authority),
-                        None,
-                    )
-                    .await;
-                    let owner = start_active.owner_for_test("dup");
-                    assert!(
-                        owner.is_some() || start_active.test_initial_read.lock().unwrap().is_some(),
-                        "do not relaunch a tailer that already attempted its first read"
-                    );
-                    owner
-                })
-                .await
-            };
-            let contend = async {
-                let session_id = witness.session_id.as_str();
-                for (phase, ready, release) in gates {
-                    ready
-                        .await
-                        .unwrap_or_else(|_| panic!("tailer never reached {phase} read"));
-                    // Adopted tailers block on lifecycle first, then try the registry.
-                    // Hold only the registry or the read cannot report RegistryBusy.
-                    let exclusion = fixture::retry_registry_busy(async || {
-                        try_registry_lock(session_id)?.ok_or_else(|| RegistryBusy.into())
-                    })
-                    .await;
-                    let (busy, observed_busy) = oneshot::channel();
-                    *active.test_read_busy.lock().unwrap() = Some(busy);
-                    release.send(()).unwrap();
-                    observed_busy
-                        .await
-                        .unwrap_or_else(|_| panic!("{phase} read never observed RegistryBusy"));
-                    drop(exclusion);
-                }
-            };
+            let start = spawn_tailer(
+                ("dup".into(), f.path.to_str().unwrap().into()),
+                TranscriptSource::Host,
+                events,
+                Arc::clone(&active),
+                TailerStart::Resumed,
+                Arc::clone(&f.authority),
+                None,
+            );
             tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(start, contend);
             })
             .await
-            .expect("tailer retries both reads");
+            .expect("one tailer spawn retries registration and both reads");
             let completion = fixture::next(&mut rx).await;
             assert!(matches!(
                 completion.event.as_ref(),
@@ -252,6 +250,18 @@ async fn progress_tailer_reports_progress_but_never_completes() {
                 "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
             )).unwrap();
             f.append_journal(STARTED_A1);
+            #[cfg(debug_assertions)]
+            let task = {
+                let witness = f.authority.witness().unwrap();
+                let contend = contend_at_tailer_phases(&f.agents, witness.session_id.as_str());
+                let (task, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(f.start(), contend)
+                })
+                .await
+                .expect("one workflow child spawn retries registration and both reads");
+                task
+            };
+            #[cfg(not(debug_assertions))]
             let task = f.start().await;
             let launched = fixture::next(&mut f.rx).await;
             assert!(matches!(launched.event.as_ref(), Event::BackgroundAgentLaunched { agent_id, .. } if agent_id == "a1"));
