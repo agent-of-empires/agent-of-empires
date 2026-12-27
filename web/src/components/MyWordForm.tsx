@@ -83,7 +83,8 @@ export function MyWordForm({
     const untouched = heard === entry.heard.join(", ");
     const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).map(cleanSpeechWord);
     const wanted = cleanSpeechWord(word);
-    const sent = { word: wanted, heard: texts.filter(Boolean) };
+    // The word itself is not kept, so it must not count to the limit either.
+    const sent = { word: wanted, heard: texts.filter((text) => text && text !== wanted) };
     const result = await saveSpeechWord(sent, replaces, draft?.was ?? was);
     setBusy(false);
     if (result.ok) onSaved(result, left(), sent);

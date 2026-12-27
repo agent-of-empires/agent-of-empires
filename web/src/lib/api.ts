@@ -5156,16 +5156,15 @@ const askWordsInTurn = (init: RequestInit, deadline?: number) => inTurn(askWords
 
 export const fetchSpeechWords = () => askWordsInTurn({});
 
-/** A change that depends on the list as it is once its turn comes; null when there is nothing to change. */
-type WordsChange = (words: SpeechWord[]) => RequestInit | null;
+/** A change that depends on the list as it is once its turn comes. */
+type WordsChange = (words: SpeechWord[]) => RequestInit;
 
 /** Without an answer a change may still be saved, so `saved` looks for it in the list. */
 async function changeWords(change: RequestInit | WordsChange, saved: (words: SpeechWord[]) => boolean) {
   const answer = await (typeof change === "function"
     ? inTurn(async (init) => {
         const now = await askWords(init);
-        const next = now.ok && change(now.words);
-        return next ? askWords({ ...next, ...init }) : now;
+        return now.ok ? askWords({ ...change(now.words), ...init }) : now;
       }, {})
     : askWordsInTurn(change));
   if (answer.ok || answer.code !== null) return answer;
@@ -5175,7 +5174,7 @@ async function changeWords(change: RequestInit | WordsChange, saved: (words: Spe
 }
 
 /** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
-const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+export const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
 export const sameText = (a: string, b: string) => lower(a) === lower(b);
 /** The same for two fixes that the Daemon counts as one. */
 export const fixKey = ({ heard, wanted }: SpeechFix) => lower(`${heard}\n${wanted}`);
@@ -5228,42 +5227,12 @@ export async function addSpeechFix({ heard, wanted }: SpeechFix) {
   return { result, sent };
 }
 
-/** Takes one change back. The Daemon keeps what changed since. */
-export const undoSpeechWord = ({ from, to }: WordChange) =>
-  changeWords(
-    (words) => {
-      const now = words.find((known) => sameText(known.word, to.word))?.word;
-      if (!now) return null;
-      if (!from) return jsonInit("DELETE", to);
-      // Its capitals too, unless they changed since.
-      const word = now === to.word ? from.word : now;
-      return jsonInit("PUT", { word, heard: from.heard, replaces: now, was: to.heard });
-    },
-    (words) => {
-      const now = words.find((known) => sameText(known.word, to.word))?.heard;
-      if (!now) return true;
-      // A word added without texts goes away unless it got one since.
-      if (!from && !to.heard.length) return now.length > 0;
-      const was = from?.heard ?? [];
-      return (
-        !to.heard.some((text) => !has(was, text) && has(now, text)) &&
-        was.every((text) => has(to.heard, text) || has(now, text))
-      );
-    },
-  );
-
-/** Two changes of a word as one, without what other Clients did to it between them. */
-export function joinChanges(first: WordChange, second: WordChange): WordChange {
-  const now = second.from;
-  if (!now) return second;
-  const was = first.from?.heard ?? [];
-  const heard = [
-    ...was.filter((text) => has(now.heard, text) || !has(first.to.heard, text)),
-    ...now.heard.filter((text) => !has(first.to.heard, text) && !has(was, text)),
-  ];
-  if (!first.from && !heard.length) return { from: null, to: second.to };
-  const word = first.from && now.word === first.to.word ? first.from.word : now.word;
-  return { from: { word, heard }, to: second.to };
+/** Takes back saves of one word, oldest first. */
+export async function undoSpeechWord(undo: WordChange[]) {
+  const ask = (deadline?: number) => askWordsInTurn(jsonInit("DELETE", { undo }), deadline);
+  const answer = await ask();
+  // Without an answer it may be done already, and then the Daemon finds nothing left to take back.
+  return answer.ok || answer.code !== null ? answer : ask(5_000);
 }
 
 export interface SpeechSuggestions {

@@ -2253,51 +2253,12 @@ it.each([
   expect((await api.saveSpeechWord(speechWord("alpha", "old", "new"), "alpha", ["old", "gone"])).ok).toBe(ok);
 });
 
-it.each([
-  ["with its capitals", speechWord("GitHub", "github"), speechWord("github")],
-  ["and keeps capitals changed since", speechWord("GITHUB", "github"), speechWord("GITHUB")],
-])("undoes a fix of capitals %s", async (_, now, back) => {
-  fetchSpy.mockImplementation(async () => json({ words: [now], hinted: 1 }));
-  await api.undoSpeechWord({ from: speechWord("github"), to: speechWord("GitHub", "github") });
-  const put = fetchSpy.mock.calls.find(([, init]) => init?.method === "PUT");
-  expect(JSON.parse(String(put?.[1]?.body))).toEqual({ ...back, replaces: now.word, was: ["github"] });
-});
-
-const [kept, both] = [speechWord("GitHub", "kept"), speechWord("GitHub", "gone", "kept")];
-it.each([
-  ["an added word without texts, still there", null, speechWord("GitHub"), [speechWord("GitHub")], false],
-  ["an added word without texts, gone", null, speechWord("GitHub"), [], true],
-  ["an added word that got a text elsewhere", null, speechWord("GitHub"), [kept], true],
-  ["an added word with a text, still there", null, kept, [kept], false],
-  ["an added word whose text was taken out elsewhere", null, kept, [speechWord("GitHub")], true],
-  ["an edit that took a text out, not back", both, kept, [kept], false],
-  [
-    "an edit that took a text out, back beside changes elsewhere",
-    both,
-    kept,
-    [speechWord("GitHub", "gone", "x")],
-    true,
-  ],
-])("judges Undo, when no answer came, by the list: %s", async (_, from, to, list, ok) => {
-  fetchSpy.mockResolvedValueOnce(json({ words: [to], hinted: 1 }));
+it("asks once more for an Undo without an answer", async () => {
+  const undo = [{ from: null, to: speechWord("GitHub", "git tub") }];
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
-  fetchSpy.mockResolvedValueOnce(json({ words: list, hinted: list.length }));
-  expect((await api.undoSpeechWord({ from, to })).ok).toBe(ok);
-});
-
-it.each([
-  ["a word both edited", speechWord("odos", "a"), ["a", "x"], ["a", "x", "theirs"], ["a", "theirs"]],
-  ["a word that is new", null, ["x"], ["x"], null],
-  ["a new word with a text added elsewhere", null, ["x"], ["x", "theirs"], ["theirs"]],
-  ["a text taken out", speechWord("odos", "a", "b"), ["b"], ["b"], ["a", "b"]],
-  ["a text taken out elsewhere", speechWord("odos", "a", "b"), ["a", "b", "x"], ["b", "x"], ["b"]],
-])("joins two saves of %s, without what others did between them", (_, from, first, between, back) => {
-  const to = speechWord("odos", ...between, "y");
-  const joined = api.joinChanges(
-    { from, to: speechWord("odos", ...first) },
-    { from: speechWord("odos", ...between), to },
-  );
-  expect(joined).toEqual({ from: back && speechWord("odos", ...back), to });
+  fetchSpy.mockResolvedValueOnce(json({ words: [], hinted: 0 }));
+  expect((await api.undoSpeechWord(undo)).ok).toBe(true);
+  expect(fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ undo }, { undo }]);
 });
 
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {

@@ -5,11 +5,12 @@ import {
   explainSpeech,
   fetchSpeechSuggestions,
   fixKey,
-  joinChanges,
+  lower,
   sameText,
   type SpeechFix,
   type SpeechSuggestions,
   type SpeechWord,
+  type SpeechWords,
   type WordChange,
 } from "../lib/api";
 
@@ -17,8 +18,8 @@ export type WaitingFix = SpeechSuggestions["waiting"][number];
 /** What the user chose for a row. It stays in its place with Undo, so the next tap does not hit a row that moved. */
 export type FixChoice =
   | "dismissed"
-  /** `change` is what that did to the list. Without it there is no Undo: it did nothing, or no answer came. */
-  | { word: string; change: WordChange | undefined };
+  /** Its saves, oldest first. Without any there is no Undo: it changed nothing, or no answer came. */
+  | { word: string; changes: WordChange[] };
 
 /** As the Daemon judges it: already replaced, or another word of the list. */
 const settled = ({ heard, wanted }: SpeechFix, words: SpeechWord[]) =>
@@ -28,11 +29,15 @@ const settled = ({ heard, wanted }: SpeechFix, words: SpeechWord[]) =>
       (sameText(known.word, heard) && !sameText(known.word, wanted)),
   );
 
+const look = (words: SpeechWord[], word: string) => JSON.stringify(words.find((known) => sameText(known.word, word)));
+
 /** The fixes that wait to become one of `words`, and what was chosen for them since the page opened. */
 export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
   const [list, setList] = useState<SpeechSuggestions | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [choices, setChoices] = useState<Record<string, FixChoice | undefined>>({});
+  /** Each word as the last change from a row here left it. */
+  const [left, setLeft] = useState<Record<string, string | undefined>>({});
 
   useEffect(() => {
     let live = true;
@@ -62,16 +67,19 @@ export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
   };
   const choose = (fix: SpeechFix, choice: FixChoice | undefined) =>
     setChoices((old) => ({ ...old, [fixKey(fix)]: choice }));
-  const added = (fix: SpeechFix, word: string, change: WordChange | undefined) =>
+  const leave = (word: string, { words }: SpeechWords) =>
+    setLeft((old) => ({ ...old, [lower(word)]: look(words, word) }));
+  const added = (fix: SpeechFix, word: string, next: SpeechWords) => {
+    const { changed } = next;
+    if (changed) leave(word, next);
     setChoices((old) => {
       const known = old[fixKey(fix)];
+      const before = known && known !== "dismissed" ? known.changes : [];
       // It can be saved again from a form opened meanwhile, and Undo then takes both back.
-      const first = known === "dismissed" ? undefined : known?.change;
-      return {
-        ...old,
-        [fixKey(fix)]: { word, change: first && change ? joinChanges(first, change) : (change ?? first) },
-      };
+      const changes = changed ? [...(changed.from ? before : []), changed] : before;
+      return { ...old, [fixKey(fix)]: { word, changes } };
     });
+  };
 
   return {
     list,
@@ -80,8 +88,14 @@ export function useSuggestedWords(words: SpeechWord[], onChanged: () => void) {
     /** Null until known. */
     waiting: list && rows.filter((fix) => !choices[fixKey(fix)]).length,
     choice: (fix: SpeechFix) => choices[fixKey(fix)],
+    /** A word edited in the list since then has no Undo in its rows. */
+    undoable: (choice: FixChoice | undefined) =>
+      choice === "dismissed" || (!!choice?.changes.length && left[lower(choice.word)] === look(words, choice.word)),
     added,
-    undone: (fix: SpeechFix) => choose(fix, undefined),
+    undone: (fix: SpeechFix, word: string, next: SpeechWords) => {
+      leave(word, next);
+      choose(fix, undefined);
+    },
     turn: (on: boolean) => change({ on }),
     dismiss: async ({ heard, wanted }: SpeechFix, away: boolean) => {
       const fix = { heard, wanted };

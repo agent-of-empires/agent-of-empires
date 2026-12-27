@@ -11,7 +11,6 @@ import {
   undoSpeechWord,
   type SpeechWord,
   type SpeechWords,
-  type WordChange,
 } from "../lib/api";
 import { useBusy } from "../hooks/useBusy";
 import { type FixChoice, type useSuggestedWords, type WaitingFix } from "../hooks/useSuggestedWords";
@@ -27,14 +26,15 @@ const NOTE = "px-4 py-3 text-[15px] text-text-secondary md:text-sm";
 const COLUMNS =
   "md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_4.5rem_8.5rem] md:gap-3 items-center px-4 md:text-sm";
 
-/** For a button that takes the place of a pressed one, unless the user moved on meanwhile. */
-const takeFocus = (button: HTMLButtonElement | null) => {
-  if (document.activeElement === document.body) button?.focus();
+/** For what takes the place of a pressed button, unless the user moved on meanwhile. */
+const takeFocus = (element: HTMLElement | null) => {
+  if (document.activeElement === document.body) element?.focus();
 };
 
 function Row({
   fix,
   choice,
+  undoable,
   words,
   onChange,
   onAdded,
@@ -43,10 +43,11 @@ function Row({
 }: {
   fix: WaitingFix;
   choice: FixChoice | undefined;
+  undoable: boolean;
   words: SpeechWord[];
   onChange: (list: SpeechWords) => void;
-  onAdded: (word: string, change: WordChange | undefined) => void;
-  onUndone: () => void;
+  onAdded: (word: string, list: SpeechWords) => void;
+  onUndone: (word: string, list: SpeechWords) => void;
   /** Dismisses it or brings it back, and returns why that failed. */
   dismiss: (away: boolean) => Promise<string | null>;
 }) {
@@ -61,7 +62,7 @@ function Row({
   const word = done?.word ?? fix.wanted;
   const before = words.find((known) => sameText(known.word, word));
   /** The word as it was before this row changed it. */
-  const known = done?.change ? done.change.from : before;
+  const known = done?.changes.length ? done.changes[0]!.from : before;
   /** Another name typed in the form means another word, not a new name for this one. */
   const other = !!known && draft?.word !== undefined && !sameText(cleanSpeechWord(draft.word), known.word);
   const entry =
@@ -73,9 +74,10 @@ function Row({
       : { word: before?.word ?? word, heard: [fix.heard] };
   const added = (list: SpeechWords, left: Left, sent: SpeechWord) => {
     onChange(list);
-    onAdded(sent.word, list.changed);
+    onAdded(sent.word, list);
     // The form was closed meanwhile, and what is typed in it since is not saved.
-    if (left === "gone") return setDraft((typed) => typed && { ...typed, was: sent.heard });
+    if (left === "gone")
+      return setDraft((typed) => (typed?.heard === undefined ? typed : { ...typed, was: sent.heard }));
     setPressed("action");
     setEditing(false);
     setDraft(undefined);
@@ -96,11 +98,11 @@ function Row({
     });
   const undo = () =>
     act(async () => {
-      if (!done?.change) return dismiss(false);
-      const result = await undoSpeechWord(done.change);
+      if (!done) return dismiss(false);
+      const result = await undoSpeechWord(done.changes);
       if (!result.ok) return explainSpeech(result);
       onChange(result);
-      onUndone();
+      onUndone(done.word, result);
       return null;
     });
 
@@ -110,17 +112,16 @@ function Row({
     </p>
   );
   if (choice && !editing) {
-    const to = done?.change?.to;
-    // An edit made in the list since then is not undone with it.
-    const undoable =
-      !done ||
-      (to?.word === word &&
-        words.some((known) => known.word === word && known.heard.join("\n") === to.heard.join("\n")));
     return (
       <>
         <div className="flex min-h-10 items-center gap-2 px-4 text-[14px] text-text-secondary max-md:min-h-14 md:text-sm">
           {choice !== "dismissed" && <Check size={15} aria-hidden className="shrink-0 text-status-running" />}
-          <span role="status" className="min-w-0 flex-1 truncate">
+          <span
+            role="status"
+            tabIndex={-1}
+            ref={pressed && !undoable ? takeFocus : undefined}
+            className="min-w-0 flex-1 truncate outline-none"
+          >
             {choice === "dismissed" ? "Dismissed " : "Added "}
             <span className="text-text-primary">{word}</span>
             {choice !== "dismissed" && " to My words"}
@@ -207,7 +208,7 @@ function Row({
 
 /** What the user fixed in two messages after dictating, to add to My words. Nothing is added by itself. */
 export function SuggestedWords({
-  suggested: { list, failed, rows, choice, added, undone, turn, dismiss },
+  suggested: { list, failed, rows, choice, undoable, added, undone, turn, dismiss },
   hidden,
   typed,
   words,
@@ -248,10 +249,11 @@ export function SuggestedWords({
             <Row
               fix={fix}
               choice={choice(fix)}
+              undoable={undoable(choice(fix))}
               words={words}
               onChange={onChange}
-              onAdded={(word, change) => added(fix, word, change)}
-              onUndone={() => undone(fix)}
+              onAdded={(word, next) => added(fix, word, next)}
+              onUndone={(word, next) => undone(fix, word, next)}
               dismiss={(away) => dismiss(fix, away)}
             />
           </li>

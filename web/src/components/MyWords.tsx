@@ -90,7 +90,10 @@ function List({
   const follow = (sent: SpeechWord) => {
     const { word } = sent;
     const from = added?.word ?? editing ?? typed;
-    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft && { ...draft, was: sent.heard } }));
+    setDrafts(({ [key]: draft, ...rest }) => ({
+      ...rest,
+      [`edit ${word}`]: draft?.heard === undefined ? draft : { ...draft, was: sent.heard },
+    }));
     setOpen((now) => {
       if (now && "word" in now) return now.word === editing ? { ...now, word } : now;
       return now && (now.added ?? now.adding) === from ? { ...now, added: word } : now;

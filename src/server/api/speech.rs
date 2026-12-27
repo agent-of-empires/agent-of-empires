@@ -196,14 +196,26 @@ pub async fn put_speech_word(Json(request): Json<SaveWord>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
-pub struct DeleteWord {
-    word: String,
-    heard: Option<Vec<String>>,
+#[serde(untagged)]
+pub enum DeleteWord {
+    /// Oldest first.
+    Undo {
+        undo: Vec<words::Changed>,
+    },
+    Word {
+        word: String,
+    },
 }
 
 pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
     change_words(move |list| {
-        list.remove(&request.word, request.heard.as_deref());
+        match request {
+            DeleteWord::Undo { undo } => undo
+                .into_iter()
+                .rev()
+                .try_for_each(|changed| list.undo(changed))?,
+            DeleteWord::Word { word } => list.remove(&word),
+        }
         Ok(None)
     })
     .await

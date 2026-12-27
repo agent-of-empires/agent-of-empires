@@ -485,8 +485,12 @@ async fn an_edit_or_undo_keeps_what_another_client_saved_meanwhile() {
     // Begun before "ratty" went away and "rata tooy" came.
     let edit = json!({ "word": "ratatui", "heard": ["ratty", "rat a two E", "Rat a tooey"],
         "replaces": "Ratatui", "was": ["rat a tooey", "ratty"] });
-    let undo = json!({ "word": "ratatui", "heard": ["rat a tooey", "rat a two e"] });
-    let rest = json!({ "word": "ratatui", "heard": ["rata tooy"] });
+    let undo = json!({ "undo": [
+        { "from": null, "to": { "word": "Ratatui", "heard": ["Rat a tooey"] } },
+        { "from": { "word": "ratatui", "heard": ["rat a tooey"] },
+            "to": { "word": "ratatui", "heard": ["rat a tooey", "rat a two e"] } },
+    ] });
+    let rest = json!({ "word": "ratatui" });
     let meanwhile =
         json!({ "word": "Ratatui", "heard": ["rat a tooey", "rata tooy"], "replaces": "Ratatui" });
     for (method, change, left) in [
