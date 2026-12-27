@@ -220,7 +220,7 @@ pub enum SupervisorError {
 
 impl SupervisorError {
     /// See [`AcpError::startup_cause`].
-    pub(crate) fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
         match self {
             Self::Acp(error) => error.startup_cause(),
             _ => None,
