@@ -3,6 +3,7 @@
 
 use crate::agents::{native_definition, ForkStrategy};
 use crate::session::ConversationProvenance;
+use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,11 @@ pub enum ForkSeed {
 pub const SANDBOXED_SOURCE_STRUCTURED_FORK: &str =
     "This session runs in a sandbox, so its conversation can't be forked in Structured view yet.";
 pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork can't run in a sandbox, because the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
+
+/// Why `store`'s agent can't fork from a sandbox, if it can't.
+pub fn sandbox_fork_refusal(_store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
+    None
+}
 
 /// Why a fork was refused, for a user-facing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +549,18 @@ mod tests {
                 agent: "gemini".into()
             })
         );
+    }
+
+    #[test]
+    fn a_store_that_names_no_conversation_file_refuses_a_sandboxed_fork() {
+        let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
+        let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
+        let claude = crate::session::capture::store::declared_store("claude");
+        for (store, refused) in [(claude, false), (Some(&silent), true)] {
+            let reason = sandbox_fork_refusal(store);
+            assert_eq!(reason.is_some(), refused, "{store:?}: {reason:?}");
+            assert!(reason.is_none_or(|reason| reason.contains("conversation")));
+        }
     }
 
     #[test]

@@ -718,7 +718,7 @@ impl HomeView {
 /// Wizard output as the daemon's create request. `trust_hooks` carries the
 /// user's decision; approval is valid only with the fingerprint that the
 /// daemon recomputed for the exact configuration shown in the review.
-fn wizard_create_body(
+pub(super) fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
