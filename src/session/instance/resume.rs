@@ -2380,9 +2380,10 @@ command = "prime-agent"
         crate::session::test_support::install_login_shell_path_command(root, "claude", script)
     }
 
-    #[test]
-    #[serial]
-    fn account_restart_installs_hooks_in_a_store_only_the_command_names() {
+    /// Swaps a launched `claude` session to `b`, whose store is named by its own command or,
+    /// with `redirect`, only by a `before_session` hook added since. Returns which of that store
+    /// and `~/.claude` got hooks, and whether the publisher counts.
+    fn hooks_after_account_restart(redirect: bool) -> [bool; 3] {
         let temp = tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
         let _env = isolate_resume_environment(temp.path());
@@ -2414,6 +2415,11 @@ command = "prime-agent"
         let sid = instance.agent_session_id.clone().unwrap();
         super::super::test_helpers::write_reserved_claude_transcript(&instance, &sid);
         std::fs::remove_file(default.join("settings.json")).unwrap();
+        if redirect {
+            let hook = format!("echo CLAUDE_CONFIG_DIR={}", incoming.display());
+            let config = format!("[session.agent_detect_as]\nb = \"claude\"\n[host_hooks]\nbefore_session = [\"{hook}\"]\n");
+            std::fs::write(app.join("config.toml"), config).unwrap();
+        }
         let crate::session::conversation_carry::ToolSwap::KeepConversation(carry) =
             crate::session::conversation_carry::classify(&instance, &profile, "b")
         else {
@@ -2422,7 +2428,9 @@ command = "prime-agent"
         storage
             .update(|rows, _| {
                 rows[0].swap_account("b");
-                rows[0].command = format!("CLAUDE_CONFIG_DIR={} claude", incoming.display());
+                if !redirect {
+                    rows[0].command = format!("CLAUDE_CONFIG_DIR={} claude", incoming.display());
+                }
                 Ok(())
             })
             .unwrap();
@@ -2430,12 +2438,24 @@ command = "prime-agent"
         instance.stop_and_flush_poller();
         instance.kill_clean_in(&storage).unwrap();
         assert!(outcome.is_ok(), "{outcome:?}");
+        let [incoming, default] =
+            [incoming, default].map(|store| store.join("settings.json").exists());
+        [incoming, default, instance.identity_publisher_launched]
+    }
+
+    #[test]
+    #[serial]
+    fn account_restart_installs_hooks_only_where_the_approval_check_can_follow() {
         assert_eq!(
-            [&incoming, &default].map(|store| store.join("settings.json").exists()),
-            [true, false],
+            hooks_after_account_restart(false),
+            [true, false, true],
             "hooks landed in the environment path"
         );
-        assert!(instance.identity_publisher_launched);
+        assert_eq!(
+            hooks_after_account_restart(true),
+            [false, false, false],
+            "a before_session redirect was never disclosed"
+        );
     }
 
     #[test]
