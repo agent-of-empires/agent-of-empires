@@ -256,51 +256,56 @@ mod tests {
         use std::io::{Read, Write};
 
         // Serve the mock daemon on a dedicated OS thread instead of a tokio task.
-        // Under load the test's single-threaded runtime can starve a spawned
-        // server task, so its response never arrives within the client timeout.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = ready_tx.send(());
-            for mut stream in listener.incoming().flatten() {
-                let mut buffer = [0u8; 4096];
-                let mut request = Vec::new();
-                loop {
-                    match stream.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(read) => {
-                            request.extend_from_slice(&buffer[..read]);
-                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                                break;
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while shutdown_rx.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buffer = [0u8; 4096];
+                        let mut request = Vec::new();
+                        loop {
+                            match stream.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    request.extend_from_slice(&buffer[..read]);
+                                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
                             }
                         }
-                        Err(_) => break,
+                        let body = serde_json::json!({
+                            "cursor": {"epoch": "e", "revision": 1},
+                            "health": {"state": "healthy"},
+                            "capabilities": {"mutations": true, "native_interaction": true},
+                            "default_profile": "remote",
+                            "sessions": [],
+                            "profiles": [],
+                            "workspace_ordering": [],
+                            "global_projects": [],
+                        })
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
                     }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
-                let body = serde_json::json!({
-                    "cursor": {"epoch": "e", "revision": 1},
-                    "health": {"state": "healthy"},
-                    "capabilities": {"mutations": true, "native_interaction": true},
-                    "default_profile": "remote",
-                    "sessions": [],
-                    "profiles": [],
-                    "workspace_ordering": [],
-                    "global_projects": [],
-                })
-                .to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
             }
         });
-        ready_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("mock daemon thread did not start");
+        let _ = shutdown_tx.send(());
+        let _ = handle.join();
 
         let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
 
@@ -312,6 +317,9 @@ mod tests {
             );
         }
         let replaced = group_location(&client, "checked earlier", "", "team").await;
-        assert!(replaced.is_err(), "another Daemon's default is not used");
+        assert!(
+            replaced.is_err(),
+            "another Daemon's default is not used, got: {replaced:?}"
+        );
     }
 }
