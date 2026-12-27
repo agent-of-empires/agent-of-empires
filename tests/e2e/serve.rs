@@ -117,27 +117,11 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
         "--port",
         &pick_free_port().to_string(),
     ]);
-    wait_until(Duration::from_secs(30), Duration::from_millis(25), || {
-        if let Some(status) = failed_probe.try_wait().unwrap() {
-            use std::io::Read as _;
-            let mut error = String::new();
-            failed_probe
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut error)
-                .unwrap();
-            panic!("Successor exited before reaching Tunnel startup ({status}): {error}");
-        }
-        waiting
-            .exists()
-            .then_some(())
-            .ok_or_else(|| "Successor has not reached Tunnel startup".into())
-    });
+    wait_for_tunnel_fixture(&waiting, &mut failed_probe);
     let missing_socket = app.join("daemon/api.unready.sock");
     std::fs::rename(app.join("daemon/api.sock"), &missing_socket).unwrap();
     std::fs::remove_file(&gate).unwrap();
-    std::fs::remove_file(waiting).unwrap();
+    std::fs::remove_file(&waiting).unwrap();
     let failed = failed_probe.wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&failed.stderr);
     assert!(!failed.status.success());
@@ -148,14 +132,8 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     assert_eq!(read_launch()["port"], port_before_probe_failure);
 
     std::fs::write(&gate, "").unwrap();
-    let pending = h.spawn_cli(&["serve", "--remote", "--auth", "token"]);
-    wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
-        h.home_path()
-            .join("tunnel-waiting")
-            .exists()
-            .then_some(())
-            .ok_or_else(|| "Tunnel has not reached its startup gate".to_owned())
-    });
+    let mut pending = h.spawn_cli(&["serve", "--remote", "--auth", "token"]);
+    wait_for_tunnel_fixture(&waiting, &mut pending);
     let pending_config = std::fs::read(&config).unwrap();
     h.append_config("[serve]\nfunnel_port = \"10000\"\n");
     #[cfg(target_os = "linux")]
@@ -270,6 +248,27 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     ] {
         assert_eq!(autostart[field], predecessor[field], "{field}");
     }
+}
+
+fn wait_for_tunnel_fixture(waiting: &std::path::Path, command: &mut std::process::Child) {
+    use std::io::Read as _;
+
+    wait_until(Duration::from_secs(30), Duration::from_millis(25), || {
+        if let Some(status) = command.try_wait().unwrap() {
+            let mut error = String::new();
+            command
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut error)
+                .unwrap();
+            panic!("Successor exited before reaching Tunnel startup ({status}): {error}");
+        }
+        waiting
+            .exists()
+            .then_some(())
+            .ok_or_else(|| "Successor has not reached Tunnel startup".into())
+    });
 }
 
 #[test]
