@@ -162,12 +162,12 @@ describe("SwitchAgentModal (rate_limit)", () => {
     expect(mockSwitch).toHaveBeenCalledTimes(3);
   });
 
-  it("releases the handoff after a stalled primer without switching again", async () => {
+  it.each([false, true])("releases the handoff after a stalled primer (late response: %s)", async (late) => {
     const held = Promise.withResolvers<Awaited<ReturnType<typeof fetchContextPrimer>>>();
     const started = Promise.withResolvers<AbortSignal>();
     mockPrimer.mockImplementationOnce((_session, _seq, signal) => {
       started.resolve(signal!);
-      signal!.addEventListener("abort", () => held.resolve(null), { once: true });
+      if (!late) signal!.addEventListener("abort", () => held.resolve(null), { once: true });
       return held.promise;
     });
     const original = mount({ trigger: "manual" });
@@ -181,25 +181,29 @@ describe("SwitchAgentModal (rate_limit)", () => {
       expect((replacement.getByRole("button", { name: "Switching..." }) as HTMLButtonElement).disabled).toBe(true);
       await act(async () => vi.advanceTimersByTimeAsync(15_000));
       expect(signal.aborted).toBe(true);
+      if (late) {
+        expect(original.onPrefill).not.toHaveBeenCalled();
+        // Model a response that has already raced the abort and still fulfills.
+        await act(async () =>
+          held.resolve({
+            primer: "Late recap",
+            unprocessed_prompt: "Late prompt",
+            included_event_count: 1,
+            included_turn_count: 1,
+            truncated: false,
+            max_chars: 4000,
+          }),
+        );
+      }
       expect(reportError).toHaveBeenCalledWith(expect.stringMatching(/switched.*recap.*timed out/i));
       expect(original.onClose).toHaveBeenCalledOnce();
       expect(original.onPrefill).toHaveBeenCalledOnce();
       expect(original.onPrefill.mock.calls[0]?.[0]).toContain("CONTEXT HANDOFF");
+      expect(original.onPrefill.mock.calls[0]?.[0]).not.toContain("Late");
       expect(mockSwitch).toHaveBeenCalledOnce();
       expect((replacement.getByRole("button", { name: "Switch to Claude Code" }) as HTMLButtonElement).disabled).toBe(
         false,
       );
-      // A late underlying response cannot append another recap.
-      await act(async () =>
-        held.resolve({
-          primer: "Late",
-          included_event_count: 1,
-          included_turn_count: 1,
-          truncated: false,
-          max_chars: 4000,
-        }),
-      );
-      expect(original.onPrefill).toHaveBeenCalledOnce();
     } finally {
       await act(async () => held.resolve(null));
     }
