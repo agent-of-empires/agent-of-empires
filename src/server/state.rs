@@ -261,6 +261,11 @@ pub struct AppState {
     pub(crate) plugin_prompts: super::plugin_prompts::PluginPrompts,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
+    /// The decision each pane Session's published approval has taken, so a second
+    /// answer under the same nonce is refused instead of replacing the reply the
+    /// provider is about to read. It persists to `pane_approvals.json` so an accepted
+    /// decision survives a restart; the reply file is the primary record.
+    pub(crate) pane_approvals: super::api::PaneApprovals,
     /// Disk config resolutions performed by `list_sessions`, one per unique
     /// `(profile, project_path)` per request, accumulated monotonically.
     /// Every cache a request opens reports here, so the shared-cache
@@ -346,6 +351,9 @@ pub struct AppState {
     pub lifecycle: Arc<super::lifecycle_feed::LifecycleFeed>,
     /// Web Push state; absent when web notifications are disabled.
     pub push: Option<Arc<PushState>>,
+    /// Orders login sign-out against subscription registration, so a refresh authenticated
+    /// before logout cannot store a row after logout removes that login's subscriptions.
+    pub(crate) push_login_gate: tokio::sync::Mutex<()>,
     /// Cached value of `web.notifications_enabled` at startup. Changes
     /// to the config flag require a server restart to take effect; this
     /// is a documented limitation of the toggle for v1.

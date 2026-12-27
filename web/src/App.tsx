@@ -341,18 +341,24 @@ import { PairedShellPane, ShellModeToggle } from "./components/PairedTerminal";
 import { TerminalSwitcherButton, TerminalSwitcherOverlay } from "./components/TerminalSwitcher";
 import {
   effectiveShellMode,
+  HOME_TERMINAL,
   liveShellIndices,
   pairedShellGroups,
   shellLabel,
   type PairedShell,
+  type ShellOwner,
 } from "./lib/pairedShells";
 import { usePairedShellModes } from "./hooks/usePairedShellModes";
+import { PAGE_PANEL_ATTR, useHomeTerminal } from "./hooks/useHomeTerminal";
+import { HomeTerminalPage } from "./components/HomeTerminalPage";
 import { useOpenPairedTerminal, usePairedTerminalReveal } from "./hooks/usePairedTerminalReveal";
 import {
   BUILTIN_PANES,
   emptyPanelPane,
+  HOME_OWNER,
   parseTerminalTabId,
   TERMINAL_DOCK,
+  terminalTabId,
   type DockLocation,
   type TerminalRef,
 } from "./lib/panes";
@@ -617,6 +623,7 @@ function AppContent({
   const focusMode = focusSessionId !== null;
   useDashboardPresence(focusSessionId);
   const suggestionsMatch = useMatch("/suggestions");
+  const terminalMatch = useMatch("/terminal");
   // A plugin page's split pane shows its session, docks and all, as the routed one; `?session=` alone does not.
   const splitPaneSessionId = useSplitPaneSession();
   const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? splitPaneSessionId : null);
@@ -777,7 +784,11 @@ function AppContent({
   // Absent placement is a header page once the list has loaded.
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
   // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
-  const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
+  const fullPageView =
+    showSettings ||
+    (pluginPageMatch !== null && !sidebarPluginPage) ||
+    suggestionsMatch !== null ||
+    terminalMatch !== null;
   const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
@@ -870,15 +881,19 @@ function AppContent({
   // Host or Container per shell, so choosing one never switches another shell.
   const { modeFor: shellModeFor, setMode: setShellMode } = usePairedShellModes();
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const homeTerminalOffered = caps.canUseTerminal && !caps.readOnly;
+  const shellOwner = (id: string | undefined): ShellOwner | null =>
+    id === HOME_OWNER ? HOME_TERMINAL : (sessionById.get(id ?? "") ?? null);
   // A persisted tab is visible only if its backing pane currently exists: diff
   // always does; a terminal while its Session is listed; a plugin tab while its plugin is loaded.
   const tabAvailable = useCallback(
     (id: string) => {
       if (id.startsWith("plugin:")) return pluginPaneById.has(id);
       const shell = parseTerminalTabId(id);
+      if (shell?.sessionId === HOME_OWNER) return homeTerminalOffered;
       return !shell || sessionById.has(shell.sessionId);
     },
-    [pluginPaneById, sessionById],
+    [pluginPaneById, sessionById, homeTerminalOffered],
   );
   const {
     layout: paneLayout,
@@ -925,11 +940,17 @@ function AppContent({
         return { title: plugin.title, icon, iconAssetUrl: identity?.iconAssetUrl };
       }
       const shell = parseTerminalTabId(id);
+      if (shell?.sessionId === HOME_OWNER) {
+        const titleSuffix = shell.index === 0 ? "" : ` · ${shell.index + 1}`;
+        return { title: `${HOME_TERMINAL.title}${titleSuffix}`, titleSuffix, icon: SquareTerminal };
+      }
       if (shell) {
         const term = BUILTIN_PANES.find((p) => p.id === "terminal")!;
         const session = sessionById.get(shell.sessionId);
+        const titleSuffix = ` · ${shell.index + 1}`;
         return {
-          title: `${session?.title ?? term.title} · ${shell.index + 1}`,
+          title: `${session?.title ?? term.title}${titleSuffix}`,
+          titleSuffix,
           icon: term.icon,
           badge: session?.is_sandboxed
             ? shellModeFor(shell.sessionId, shell.index) === "container"
@@ -996,6 +1017,17 @@ function AppContent({
     },
     [paneLayout, activateTab, toggleKind, focusAgent],
   );
+  // Layout topology is width-driven so it stays aligned with the `md:`
+  // Tailwind classes the rest of the layout uses. At md and up the
+  // side-by-side ContentSplit renders; below md a single full-viewport
+  // pane shows one of agent / diff / paired, chosen via the picker (#1452).
+  const isMdUp = useIsWideViewport();
+  const singlePane = !isMdUp;
+  const homeTerminal = useHomeTerminal({
+    enabled: homeTerminalOffered,
+    onPage: isMdUp && !activeSessionId && terminalMatch === null,
+    tabAvailable,
+  });
   const closePaneAny = useCallback(
     (id: string) => {
       // Closing an extra terminal tab kills its tmux shell so it does not leak;
@@ -1030,12 +1062,6 @@ function AppContent({
     },
     [paneLayout, placeTab, tabAvailable],
   );
-  // Layout topology is width-driven so it stays aligned with the `md:`
-  // Tailwind classes the rest of the layout uses. At md and up the
-  // side-by-side ContentSplit renders; below md a single full-viewport
-  // pane shows one of agent / diff / paired, chosen via the picker (#1452).
-  const isMdUp = useIsWideViewport();
-  const singlePane = !isMdUp;
   // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
   // where a sidebar or a plugin page's split leaves the main area too narrow for both.
   const [mainCramped, setMainCramped] = useState(false);
@@ -2361,25 +2387,24 @@ function AppContent({
       return shell && tabAvailable(t.id) ? [shell] : [];
     });
   }, [singlePane, rightPanelView, mobileShellShown, paneLayout, tabAvailable]);
-  const shellGroups = useMemo(
-    () =>
-      pairedShellGroups(
-        sessions,
-        shownShells,
-        (session, index) => effectiveShellMode(session, shellModeFor(session.id, index)),
-        activeSessionId,
-      ),
-    [sessions, shownShells, shellModeFor, activeSessionId],
+  const pageShells = homeTerminal.shown ? homeTerminal.tabs.map((id) => parseTerminalTabId(id)!) : [];
+  const shellGroups = pairedShellGroups(
+    // A phone reaches the home terminal from the ⋯ itself.
+    homeTerminalOffered && !singlePane ? [HOME_TERMINAL, ...sessions] : sessions,
+    activeSessionId ? shownShells : pageShells,
+    (session, index) => effectiveShellMode(session, shellModeFor(session.id, index)),
+    activeSessionId,
+    homeTerminal.running,
   );
-  const pickShell = useCallback(
-    (shell: PairedShell) =>
-      revealShell(shell, () => {
-        const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
-        setShellMode(shell.sessionId, shell.index, shell.mode);
-        return remounts;
-      }),
-    [revealShell, shownShellMode, setShellMode],
-  );
+  const pickShell = (shell: PairedShell) => {
+    const setMode = () => {
+      const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
+      setShellMode(shell.sessionId, shell.index, shell.mode);
+      return remounts;
+    };
+    if (activeSessionId) revealShell(shell, setMode);
+    else homeTerminal.open(terminalTabId(shell.sessionId, shell.index), setMode());
+  };
   // A new shell skips the indices the Daemon sees alive, which another browser may have opened.
   const newTerminal = useCallback(
     (dock?: DockLocation) =>
@@ -2389,8 +2414,10 @@ function AppContent({
       ),
     [addTerminal, paneLayout, activeSession],
   );
-  const canOpenTerminals = caps.canUseTerminal && !!activeSession;
-  const newTerminalFor = caps.readOnly || !activeSession ? undefined : activeSession.title;
+  const pageTerminals = homeTerminalOffered && isMdUp && !activeSessionId && terminalMatch === null;
+  const canOpenTerminals = (caps.canUseTerminal && !!activeSession) || pageTerminals;
+  const newTerminalFor = pageTerminals ? HOME_TERMINAL.title : caps.readOnly ? undefined : activeSession?.title;
+  const newShell = (dock?: DockLocation) => (pageTerminals ? void homeTerminal.openNew() : newTerminal(dock));
   const toggleTerminalSwitcher = useCallback(() => {
     if (canOpenTerminals) setTerminalSwitcherOpen((o) => !o);
   }, [canOpenTerminals]);
@@ -2401,8 +2428,17 @@ function AppContent({
     setShellMode,
   );
 
+  const pageTerminalShortcut = useLatestRef(() => {
+    if (terminalMatch) handleClosePluginPage();
+    else if (!homeTerminalOffered) return;
+    else if (singlePane) requestNavigate("/terminal");
+    else homeTerminal.toggleFocus();
+  });
   const handleToggleTerminalFocus = useCallback(() => {
-    if (!activeSessionId) return;
+    if (!activeSessionId) {
+      pageTerminalShortcut.current();
+      return;
+    }
     // Probe by data-term attribute rather than a component ref: it is
     // robust against panel reorderings and against the paired terminal
     // living in either the desktop split or the mobile single pane.
@@ -2441,7 +2477,7 @@ function AppContent({
       return;
     }
     dispatchFocusTerminal(target);
-  }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
+  }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal, pageTerminalShortcut]);
 
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
@@ -2749,24 +2785,55 @@ function AppContent({
     [conversationHits, sessions, activeSessionId, handleSelectSession, focusMode],
   );
 
+  // A sandboxed Session's shell switches Host or Container from its dock's strip.
+  const shellModeActions = (id: string): ReactNode => {
+    const shell = parseTerminalTabId(id);
+    const session = shell && sessionById.get(shell.sessionId);
+    if (!shell || !session?.is_sandboxed) return null;
+    return (
+      <ShellModeToggle
+        mode={shellModeFor(shell.sessionId, shell.index)}
+        onModeChange={(mode) => setShellMode(shell.sessionId, shell.index, mode)}
+        label={`${session.title} ${shellLabel(shell.index).toLowerCase()}`}
+      />
+    );
+  };
+  const renderShell = (id: string): ReactNode => {
+    const shell = parseTerminalTabId(id);
+    return (
+      <PairedShellPane
+        readOnly={caps.readOnly}
+        session={shellOwner(shell?.sessionId)}
+        terminalIndex={shell?.index ?? 0}
+        mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
+        onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
+      />
+    );
+  };
+  // Another browser may have started or ended a shell.
+  const refreshHomeTerminals = () => {
+    if (homeTerminalOffered) void homeTerminal.refresh();
+  };
+  const terminalControls = (dock: DockLocation): DockControls => ({
+    onNewTerminal: newTerminalFor === undefined ? undefined : () => newShell(dock),
+    newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
+    tabActions: shellModeActions,
+    terminalSwitcher: canOpenTerminals ? (
+      <TerminalSwitcherButton
+        groups={shellGroups}
+        newTerminalFor={newTerminalFor}
+        onShown={refreshHomeTerminals}
+        onPick={pickShell}
+        onNew={() => newShell(dock)}
+      />
+    ) : undefined,
+  });
+
   /** The routed session with its docks: the session route, or a plugin page's split pane. */
   const renderSessionLayout = () => {
     // Render a pane body by id. Passed to the docks as a callback (rather than
     // building an array of {icon, body} objects here) so the per-session JSX is
     // constructed inside the dock, not threaded through a prop object.
-    // A sandboxed Session's shell switches Host or Container from its dock's strip.
-    const shellModeActions = (id: string): ReactNode => {
-      const shell = parseTerminalTabId(id);
-      const session = shell && sessionById.get(shell.sessionId);
-      if (!shell || !session?.is_sandboxed) return null;
-      return (
-        <ShellModeToggle
-          mode={shellModeFor(shell.sessionId, shell.index)}
-          onModeChange={(mode) => setShellMode(shell.sessionId, shell.index, mode)}
-          label={`${session.title} ${shellLabel(shell.index).toLowerCase()}`}
-        />
-      );
-    };
     const renderPaneBody = (id: string): ReactNode => {
       const plugin = pluginPaneById.get(id);
       if (plugin) return <PluginPaneBody entry={plugin.entry} />;
@@ -2814,30 +2881,8 @@ function AppContent({
           />
         );
       }
-      const shell = parseTerminalTabId(id);
-      return (
-        <PairedShellPane
-          readOnly={caps.readOnly}
-          session={(shell && sessionById.get(shell.sessionId)) ?? null}
-          terminalIndex={shell?.index ?? 0}
-          mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
-          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
-        />
-      );
+      return renderShell(id);
     };
-    const dockControls = (dock: DockLocation): DockControls => ({
-      onNewTerminal: newTerminalFor === undefined ? undefined : () => newTerminal(dock),
-      newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
-      tabActions: shellModeActions,
-      terminalSwitcher: canOpenTerminals ? (
-        <TerminalSwitcherButton
-          groups={shellGroups}
-          newTerminalFor={newTerminalFor}
-          onPick={pickShell}
-          onNew={() => newTerminal(dock)}
-        />
-      ) : undefined,
-    });
     // A maximized or sheeted dock covers the conversation, so a structured view
     // there is not on screen.
     const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
@@ -2880,6 +2925,7 @@ function AppContent({
                           active={active}
                           selected={selected}
                           feedOnly={session.view !== "structured"}
+                          paneApprovals={session.pending_approvals}
                           sessionId={session.id}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
@@ -2983,7 +3029,7 @@ function AppContent({
                   onActivate={(id) => activateTab("right", id)}
                   onMove={movePaneAny}
                   onClose={closePaneAny}
-                  {...dockControls("right")}
+                  {...terminalControls("right")}
                   maximize={
                     rightDockSheet
                       ? undefined
@@ -3001,7 +3047,7 @@ function AppContent({
               onActivate={(id) => activateTab("bottom", id)}
               onMove={movePaneAny}
               onClose={closePaneAny}
-              {...dockControls("bottom")}
+              {...terminalControls("bottom")}
             />
           )}
         </PaneDndController>
@@ -3061,6 +3107,9 @@ function AppContent({
           banner={singlePane && !sidebarPluginPage ? bannerStack : undefined}
         />
       );
+    }
+    if (terminalMatch) {
+      return <HomeTerminalPage available={homeTerminalOffered} ownHeader={singlePane} onBack={handleClosePluginPage} />;
     }
     if (suggestionsMatch) {
       return (
@@ -3249,7 +3298,7 @@ function AppContent({
           canRestartAgent={canRestartAgent}
           newSessionLike={newSessionLike}
           pairedShell={{
-            session: (mobileShellShown && sessionById.get(mobileShellShown.sessionId)) ?? null,
+            session: shellOwner(mobileShellShown?.sessionId),
             index: mobileShellShown?.index ?? 0,
           }}
           shellMode={mobileShellShown ? shellModeFor(mobileShellShown.sessionId, mobileShellShown.index) : "host"}
@@ -3351,9 +3400,20 @@ function AppContent({
   }, []);
   const closeLegend = useCallback(() => setLegend(null), []);
   const openPageSettings = openPluginPage && openPluginPage.plugin_id;
+  const openPhoneTerminal = useCallback(() => {
+    if (activeSessionId) revealShell({ sessionId: HOME_OWNER, index: 0 });
+    else requestNavigate("/terminal");
+  }, [activeSessionId, revealShell]);
   // On a plugin's page the header's ⋯ leads to that plugin's settings.
   const headerMenuItems = useMemo<OverflowItem[]>(() => {
     const items = [...(phoneSessionItems ?? [])];
+    // A Session's own Terminal is among its views, so this one names the computer there.
+    if (singlePane && homeTerminalOffered)
+      items.unshift({
+        label: activeSessionId ? HOME_TERMINAL.title : "Terminal",
+        icon: SquareTerminal,
+        onClick: openPhoneTerminal,
+      });
     if (openPageSettings)
       items.push({
         label: "Plugin settings",
@@ -3361,7 +3421,7 @@ function AppContent({
         onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
       });
     return items;
-  }, [phoneSessionItems, openPageSettings]);
+  }, [phoneSessionItems, openPageSettings, singlePane, homeTerminalOffered, activeSessionId, openPhoneTerminal]);
   const appMenu = useMemo(
     () =>
       appMenuItems({
@@ -3446,13 +3506,20 @@ function AppContent({
   if (isMdUp && showSettings) headerPage = { title: "Settings", onBack: handleCloseSettings };
   else if (isMdUp && !pluginPagesPending && pluginPageTitle !== null && !sidebarPluginPage)
     headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
+  else if (isMdUp && terminalMatch) headerPage = { title: HOME_TERMINAL.title, onBack: handleClosePluginPage };
   const topBar = (
     <TopBar
       activeWorkspace={activeWorkspace}
       activeSession={activeSession ?? null}
       onToggleSidebar={handleToggleSidebar}
       onOpenPalette={() => setShowPalette(true)}
-      terminal={caps.canUseTerminal ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") } : undefined}
+      terminal={
+        pageTerminals
+          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle(), buttonRef: homeTerminal.toggleRef }
+          : caps.canUseTerminal && activeWorkspace && activeSession
+            ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") }
+            : undefined
+      }
       phoneFloating={singlePane && !fullPageView && !focusMode}
       page={headerPage}
       pageSlot={isMdUp && sidebarPluginPage}
@@ -3530,7 +3597,8 @@ function AppContent({
                 // Hidden here, not by a media query, which would drop a focused Back's focus before it can be handed on.
                 <div
                   className={
-                    singlePane && (showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
+                    singlePane &&
+                    (showSettings || terminalMatch || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
                       ? "hidden"
                       : undefined
                   }
@@ -3660,6 +3728,18 @@ function AppContent({
                     </div>
                   )}
                   {renderContent()}
+                  {homeTerminal.shown && (
+                    <div {...{ [PAGE_PANEL_ATTR]: "" }} className="contents">
+                      <BottomDock
+                        groups={[{ group: 0, tabs: homeTerminal.tabs, active: homeTerminal.active }]}
+                        descriptorFor={dockDescriptor}
+                        renderBody={renderShell}
+                        onActivate={homeTerminal.activate}
+                        onClose={(id) => void homeTerminal.close(id)}
+                        {...terminalControls("bottom")}
+                      />
+                    </div>
+                  )}
                   {phoneDrawer && (
                     // Dims the pushed-aside Session; a tap on it closes the drawer.
                     <button
@@ -3767,8 +3847,9 @@ function AppContent({
                 <TerminalSwitcherOverlay
                   groups={shellGroups}
                   newTerminalFor={isMdUp ? newTerminalFor : undefined}
+                  onShown={refreshHomeTerminals}
                   onPick={pickShell}
-                  onNew={() => newTerminal()}
+                  onNew={() => newShell()}
                   onClose={() => setTerminalSwitcherOpen(false)}
                 />
               )}

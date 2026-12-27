@@ -347,7 +347,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
         socket.readyState = FakeWS.CLOSED;
         socket.onclose?.(new CloseEvent("close", { code: 4001 }));
       });
-      expect(await screen.findByText("Agent exited")).toBeTruthy();
+      expect(await screen.findByText(surface === "agent" ? "Agent exited" : "Shell ended")).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
       expect(ensureSession).not.toHaveBeenCalled();
       expect(ensureTerminal).not.toHaveBeenCalled();

@@ -1,6 +1,6 @@
 import { devices, type Locator } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession, stopped, toolCallStarted } from "./helpers/acpMock";
 
 test.use({ ...devices["iPhone 13"] });
 
@@ -265,10 +265,6 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   expect(pathBox.x + pathBox.width).toBeLessThanOrEqual(viewport.width);
   expect(await pathTitle.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("tool-payload-narrow.png"), fullPage: true });
-  // Tall enough that the floating title bar does not cover the cards in the element shot.
-  await page.setViewportSize({ width: viewport.width, height: 3000 });
-  await output.screenshot({ path: testInfo.outputPath("tool-payload-narrow-output.png") });
-  await page.setViewportSize(viewport);
 
   // A long text field starts wrapped like a paragraph. Its one line is a single row by count, but folds by
   // rendered height, and Show all keeps keyboard focus in the payload.
@@ -282,8 +278,95 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   const showAll = log.getByRole("button", { name: "Show all" });
   await expect(showAll).toBeVisible();
   expect((await showAll.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+  // Tall enough that the floating title bar does not cover the cards in the element shot. Taken after the scroll
+  // above: following the bottom, the page answers a resize by returning there, which can undo a scroll made meanwhile.
+  await page.setViewportSize({ width: viewport.width, height: 3000 });
+  await output.screenshot({ path: testInfo.outputPath("tool-payload-narrow-output.png") });
+  await page.setViewportSize(viewport);
+
   await showAll.focus();
   await page.keyboard.press("Enter");
   await expect(showAll).toHaveCount(0);
   expect(await output.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+});
+
+test("Tab skips the links and code a fold hides until Show all", async ({ page }) => {
+  const items = Array.from({ length: 40 }, (_, i) => `- item ${i}`).join("\n");
+  const code = `\`\`\`\n${"x".repeat(200)}\n\`\`\``;
+  const message = `[shown](https://example.com/shown)\n\n${items}\n\n[hidden](https://example.com/hidden)\n\n${code}`;
+  const mock = await mockAcpSession(page, {
+    title: "story-tool-payload-folded-links",
+    initialEvents: [
+      {
+        ToolCallStarted: {
+          tool_call: {
+            id: "payload-links",
+            name: "mcp__jobs__start_job",
+            kind: "other",
+            args_preview: JSON.stringify({ message }),
+            started_at: new Date().toISOString(),
+          },
+        },
+      },
+      { ToolCallCompleted: { tool_call_id: "payload-links", is_error: false, content: "ok" } },
+      stopped(),
+    ],
+  });
+  await openStructuredSession(page, mock);
+  await page
+    .getByRole("button")
+    .filter({ hasText: /start.job/i })
+    .first()
+    .tap();
+
+  const input = page.getByTestId("tool-input");
+  const shown = input.getByRole("link", { name: "shown" });
+  const showAll = input.getByRole("button", { name: "Show all" });
+  await expect(showAll).toBeVisible();
+  await shown.focus();
+  await page.keyboard.press("Tab");
+  await expect(showAll).toBeFocused();
+
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(shown).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(input.getByRole("link", { name: "hidden" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(input.locator("pre")).toBeFocused();
+});
+
+test("a link that comes into view inside a fold can be reached with Tab again", async ({ page }) => {
+  const link = "[moved](https://example.com/moved)";
+  const words = (n: number) => "word ".repeat(n);
+  const call = (message: string) =>
+    toolCallStarted({
+      id: "moved",
+      name: "mcp__jobs__start_job",
+      kind: "other",
+      args_preview: JSON.stringify({ message }),
+    });
+  const mock = await mockAcpSession(page, {
+    title: "story-tool-payload-moved-link",
+    initialEvents: [call(`${words(400)}${link} word`), stopped()],
+  });
+  await openStructuredSession(page, mock);
+  await page
+    .getByRole("button")
+    .filter({ hasText: /start.job/i })
+    .first()
+    .tap();
+  const moved = page.getByTestId("tool-input").getByRole("link", { name: "moved" });
+  await expect(moved).toHaveAttribute("tabindex", "-1");
+
+  // The same words around the link keep the height.
+  mock.pushEvents([call(`word ${link} ${words(400)}`)]);
+  await expect(moved).not.toHaveAttribute("tabindex");
+
+  const rows = Array.from({ length: 40 }, (_, i) => `| ${i === 20 ? link : i} |`).join("\n");
+  mock.pushEvents([call(`| a |\n|---|\n${rows}`)]);
+  await expect(moved).toHaveAttribute("tabindex", "-1");
+  await page.locator(".acp-table-wrap").evaluate((el) => el.scrollTo(0, 450));
+  await expect(moved).not.toHaveAttribute("tabindex");
 });

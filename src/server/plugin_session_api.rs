@@ -628,9 +628,8 @@ async fn admit_and_create(
         worktree_branch: None,
         create_new_branch: false,
         base_branch: None,
-        // The plugin opts into sandboxing; the host resolves the image from its
-        // own config (a plugin cannot pick an image). Sandboxing only contains
-        // the agent, so it rides on session.create.
+        // The host resolves the image (a plugin cannot pick one), and `create_structured_session`
+        // applies `sandbox.required`.
         sandbox: req.sandbox,
         sandbox_image: None,
         pull_latest_image: false,
@@ -757,6 +756,9 @@ fn map_create_error(e: anyhow::Error) -> DispatchError {
             e.to_string(),
         );
     }
+    if let Some(required) = e.downcast_ref() {
+        return sandbox_required_error(required);
+    }
     if e.downcast_ref::<crate::server::api::sessions::HooksNeedTrust>()
         .is_some()
     {
@@ -868,6 +870,12 @@ async fn sessions_turn_send(
                     blocked.code(),
                     blocked.to_string(),
                 ));
+            }
+            PromptTouch::Sandbox(refused) => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(sandbox_refusal_error(refused));
             }
             PromptTouch::Ignored => {
                 if marked_pending {
@@ -1538,6 +1546,7 @@ async fn deliver_structured(
         PromptTouch::RevivalRefused => return Err(map_send_error(SendTurnError::RevivalRefused)),
         PromptTouch::WorkerNotReady => return Err(map_send_error(SendTurnError::WorkerNotReady)),
         PromptTouch::Blocked(blocked) => return Err(blocked_error(blocked)),
+        PromptTouch::Sandbox(refused) => return Err(sandbox_refusal_error(refused)),
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1807,8 +1816,25 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
     }
 }
 
+fn sandbox_required_error(required: &crate::session::config::SandboxRequired) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        "sandbox_required",
+        required.to_string(),
+    )
+}
+
+fn sandbox_refusal_error(refused: crate::server::session_service::SandboxRefusal) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        refused.code().as_str(),
+        refused.to_string(),
+    )
+}
+
 fn map_send_error(e: SendTurnError) -> DispatchError {
     match e {
+        SendTurnError::Sandbox(refused) => sandbox_refusal_error(refused),
         SendTurnError::SessionNotFound => DispatchError::with_kind(
             codes::INVALID_PARAMS,
             "session_not_found",
@@ -2135,6 +2161,25 @@ mod tests {
         .expect_err("unattended without the grant must be refused");
         assert_eq!(err.code, codes::POLICY_DENIED);
         assert_eq!(kind(&err), "unattended_grant_required");
+    }
+
+    /// A plugin cannot ask for no sandbox, so `sandbox.required` sandboxes its session: this
+    /// one gets as far as finding no container runtime.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_sandboxes_a_plugin_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let _runtime = crate::session::test_support::unavailable_container_runtime(root.path());
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        crate::session::Storage::new_unwatched("test").unwrap();
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let create = serde_json::json!({"agent_id": "claude", "project_path": "/tmp"});
+        let ctx = ctx_with(&["session.create"]);
+        let err = dispatch(&deps, &ctx, "sessions.create", &create)
+            .await
+            .expect_err("no container runtime");
+        assert!(err.message.contains("runtime is not installed"), "{err:?}");
     }
 
     /// A payload smuggling an unknown field (a would-be bypass flag) is

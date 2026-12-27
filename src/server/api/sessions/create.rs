@@ -1360,6 +1360,7 @@ pub(super) async fn claim_suggestion_link(
             Claim::Session(id) => rows
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
+            Claim::Stale => false,
         };
         Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
@@ -1389,6 +1390,11 @@ pub(super) async fn claim_suggestion_link(
             "This suggestion is already starting",
             holder,
             visible,
+        )),
+        Ok(Ok((Claim::Stale, _, _))) => Err(api_error(
+            StatusCode::CONFLICT,
+            "stale_suggestion",
+            "Suggestion is no longer open; refresh and retry",
         )),
         Ok(Err(error)) => Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1424,7 +1430,7 @@ pub(super) async fn settle_suggestion_link(
             } else {
                 crate::plugin::suggestions::release_link
             };
-            settle(conn, &profile, &origin.provider_id, &origin.id, &session_id)
+            settle(conn, &profile, &origin.provider_id, &session_id)
         })
     })
     .await;
@@ -2015,6 +2021,9 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    if let Some(refused) = crate::server::api::refuse_host_launch(body.sandbox) {
+        return refused;
+    }
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
     // A fork or import keeps the account its conversation was recorded on.
     let derived = body.fork_from.is_some()
@@ -2575,6 +2584,9 @@ pub(crate) async fn create_session_with(
                     "The creation was cancelled; nothing was provisioned",
                 );
             }
+            if let Some(required) = sandbox_refusal(&e) {
+                return crate::server::api::sandbox_required_response(required);
+            }
             if e.is::<CreationTrustChanged>() {
                 return crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::CreationTrustChanged,
@@ -2697,8 +2709,12 @@ pub(super) fn log_create_failure(
     }
 }
 
-/// The response for a failed create; `None` for a trust refusal, which the
-/// caller resubmits with the same key.
+fn sandbox_refusal(e: &anyhow::Error) -> Option<&crate::session::config::SandboxRequired> {
+    e.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// The response for a failed create; `None` for a refusal the caller corrects and
+/// resubmits with the same key.
 pub(super) fn create_failure(
     e: &anyhow::Error,
     stage: crate::server::create_progress::CreateStage,
@@ -2743,6 +2759,7 @@ pub(super) fn create_failure(
     // the same contract, and so is each refusal this branch added.
     if e.downcast_ref::<HooksNeedTrust>().is_some()
         || e.downcast_ref::<CreationTrustChanged>().is_some()
+        || sandbox_refusal(e).is_some()
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()

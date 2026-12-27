@@ -62,6 +62,14 @@ under PID 1, each holding several GB of memory with no consumer.
   comments.
 - Keep OS-specific behavior in `src/process/{macos,linux}.rs`.
 - Breaking changes do not need compatibility shims unless explicitly requested.
+- Write an error a user sees in plain words: what happened, what became of their
+  Session or message, and what to do next. For example, "Claude Code stopped
+  responding. Your conversation is saved. Press Start fresh to continue in a new
+  one.", not "stdout eof (native; established)".
+- Name only buttons and commands that are there at that moment, and claim only what is
+  known.
+- Keep internal terms, ids and the raw cause out of the sentence. Put them in the log,
+  or in a detail below it.
 
 Settings are declared once on their `Config` field with `#[setting(...)]`.
 Read `docs/development/adding-settings.md` before adding one; do not create
@@ -75,6 +83,10 @@ through its API (#2734, terms in `CONTEXT.md`). Build toward that:
 
 - Put a new Session state change or Daemon-read config write behind a Daemon
   endpoint, and have each Client call it.
+- A user-facing feature added to the TUI or the Web dashboard belongs in the
+  other one too. Build both in the same PR, or open an issue for the missing
+  side and link it in the PR. Leave one out only when it makes no sense there
+  (a phone gesture, a tmux key), and say so in the PR.
 - In a Client, tell errors apart by status and `AoE-Error-Code`; when a Client
   needs to name a refusal, add an `ApiErrorCode` on the Daemon.
 - Read ADRs [0003](docs/adr/0003-local-transport-uds-service-and-disk-fallback.md)
