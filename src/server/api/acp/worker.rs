@@ -170,6 +170,10 @@ pub async fn spawn_acp(
         }))).into_response();
     }
 
+    // Before the Stop is consumed; this also answers while the switch's target holds the lease.
+    if state.acp_supervisor.agent_switch_refuses_launches(&id) {
+        return supervisor_error_response("spawn failed", &SupervisorError::SwitchInProgress(id));
+    }
     let origin = retry_origin(&instance);
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
@@ -3768,6 +3772,47 @@ mod tests {
         let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
         (project, state, id)
+    }
+
+    /// A launch refused by the switch fence must not consume a Stop first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_session_stays_stopped_while_an_agent_switch_refuses_launches() {
+        use crate::session::Status;
+        for target_running in [false, true] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher = crate::server::test_support::succeeding_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            for row in state.instances.write().await.iter_mut() {
+                row.status = Status::Stopped;
+            }
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                state.instances.read().await.clone(),
+            );
+            if target_running {
+                state.acp_supervisor.test_insert_worker(&id).await;
+            }
+            let claim = state
+                .acp_supervisor
+                .begin_agent_switch_request(&id)
+                .unwrap();
+            claim.refuse_other_launches();
+
+            let request = serde_json::from_value(serde_json::json!({})).unwrap();
+            let response = spawn_acp(State(state.clone()), Path(id.clone()), Ok(Json(request)))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let expected = crate::daemon::SWITCH_IN_PROGRESS_MESSAGE;
+            assert_eq!(message_of(response).await, expected);
+            state
+                .session_service
+                .touch_and_wake_on_prompt(&id, false)
+                .await;
+            let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(rows[0].status, Status::Stopped);
+        }
     }
 
     async fn switch_to_codex(state: Arc<AppState>, id: String) -> Response {

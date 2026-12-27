@@ -3265,6 +3265,44 @@ async fn hook_failure_after_a_newer_stop_refuses_the_promoted_prompt() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
+async fn a_send_runs_no_hook_while_an_agent_switch_refuses_launches() {
+    let app_dir = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _calls) =
+        crate::session::test_support::failing_container_runtime(app_dir.path());
+    let marker = app_dir.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'; exit 3", marker.display())]
+    })
+    .unwrap();
+    let id = "sess-switching".to_string();
+    let mut inst = structured_instance(&id, true);
+    inst.project_path = app_dir.path().to_string_lossy().into_owned();
+    inst.mark_idle_dormant();
+    crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
+    crate::server::test_support::seed_instances_on_disk_for_test(
+        &inst.source_profile,
+        vec![inst.clone()],
+    );
+    let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+    let claim = state
+        .acp_supervisor
+        .begin_agent_switch_request(&id)
+        .unwrap();
+    claim.refuse_other_launches();
+
+    let send = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        axum::http::HeaderMap::new(),
+        prompt_req("hello"),
+    );
+    // The send keeps waiting for the switch's target.
+    let _waiting = tokio::time::timeout(std::time::Duration::from_secs(2), send).await;
+    assert!(!marker.exists(), "the hook ran under the switch fence");
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
     let app_dir = crate::session::test_support::isolate_app_dir();
     let (_runtime, _calls) =

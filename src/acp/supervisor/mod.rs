@@ -1124,6 +1124,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
     }
 
+    /// Whether an agent switch refuses every launch but its own. Ask before a launch's
+    /// first side effect, under the launch exclusion where the caller holds it.
+    pub fn agent_switch_refuses_launches(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .launch_locks
+            .contains(session_id)
+    }
+
     pub fn agent_switch_in_progress(&self, session_id: &str) -> bool {
         lock_recover(&self.spawn_requests)
             .agent_switches

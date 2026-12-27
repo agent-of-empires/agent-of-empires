@@ -1322,6 +1322,18 @@ impl SessionService {
                 row.is_sandboxed(),
             )
         };
+        // The switch resumes the row itself, so a Stop seen under its fence is a newer one.
+        if view == crate::session::View::Structured
+            && state.acp_supervisor.agent_switch_refuses_launches(id)
+            && self
+                .instances
+                .read()
+                .await
+                .iter()
+                .any(|row| row.id == id && row.status == crate::session::Status::Stopped)
+        {
+            return PromptTouch::WorkerNotReady;
+        }
         // An unreadable global config also fails the runtime reload, so the store below can't
         // open: refuse a prompt that would start a host worker before trying.
         if !sandboxed && (needs_resume || !state.acp_supervisor.has_reachable_worker(&worker_id)) {
@@ -1784,7 +1796,9 @@ impl SessionService {
                 .await
                 .iter()
                 .find(|i| i.id == id && i.is_sandboxed())
-                .cloned();
+                .cloned()
+                // Under an agent switch's fence no hook runs here; the turn waits for the target.
+                .filter(|_| !self.acp_supervisor.agent_switch_refuses_launches(id));
             if let Some(mut row) = row {
                 // Resolves a `before_start` hook the cheap decision cannot see: once per
                 // session, whichever copy of the row asks, so the resume reuses the result.
