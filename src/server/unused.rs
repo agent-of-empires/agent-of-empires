@@ -271,7 +271,7 @@ pub(crate) fn still_unused(
     let mut stored = stored.clone();
     stored.status = Status::Stopped;
     let start = stored.unused_since(&pinned_workspaces(rows));
-    let unused = start.is_some_and(|start| start <= known);
+    let unused = start.is_some_and(|start| start <= known) && !manages(rows, id);
     Ok(unused && hiding_group(&stored.group_path, groups).is_none())
 }
 
