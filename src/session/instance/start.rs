@@ -2888,7 +2888,7 @@ mod tests {
         }
         launch_in(&mut row, recorded.as_deref());
         let sid = row.agent_session_id.clone().unwrap();
-        if !["unwritten", "unreadable", "late", "observed"].contains(&state) {
+        if !["unwritten", "unreadable", "late", "observed", "link loop"].contains(&state) {
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         }
         // The recorded store's project folder, to seed and read the same file elsewhere.
@@ -2913,6 +2913,11 @@ mod tests {
             file.set_len(3 << 30).unwrap();
         }
         match state {
+            "link loop" => {
+                let recorded = recorded.as_ref().unwrap();
+                std::fs::remove_dir_all(recorded).unwrap();
+                std::os::unix::fs::symlink(recorded, recorded).unwrap();
+            }
             "unreadable" => {
                 std::fs::write(recorded.as_ref().unwrap().join("projects"), "").unwrap();
             }
@@ -3008,6 +3013,8 @@ mod tests {
             ("after /cd", true, true),
             ("unreadable", true, true),
             ("captured, unreadable", true, false),
+            // A store path that no longer resolves would refuse every start.
+            ("link loop", false, false),
         ];
         for (case, resumes, kept) in cases {
             row.active_execution.as_mut().unwrap().capture_plugin = match case {
@@ -3033,6 +3040,10 @@ mod tests {
                 "unreadable" => {
                     std::fs::remove_dir_all(&projects).unwrap();
                     std::fs::write(&projects, "").unwrap();
+                }
+                "link loop" => {
+                    std::fs::remove_dir_all(&old).unwrap();
+                    std::os::unix::fs::symlink(&old, &old).unwrap();
                 }
                 _ => {}
             }
@@ -3077,6 +3088,7 @@ mod tests {
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
             (away, other, "unreadable", Some(true), false, "other-account"),
+            (away, other, "link loop", Some(false), false, "other-account"),
             (away, None, "late", Some(true), true, ".claude"),
             (away, None, "unwritten", Some(false), false, ".claude"),
             (away, None, "observed", Some(true), false, ".claude"),
