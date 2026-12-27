@@ -471,9 +471,8 @@ impl Session {
         let owner = shared.turns.current();
         // A kept window parks past a wakeup-only lease, or the limited turn
         // would stay open until the wake.
-        let limited =
-            captured_rate_limit_reset(&shared.rate_limit_rejections, crate::time::Timestamp::now())
-                .is_some();
+        let now = crate::time::Timestamp::now();
+        let limited = captured_rate_limit_reset(&shared.rate_limit_rejections, now).is_some();
         let leased = if limited {
             shared.aoe.leases.working_besides_wakeups(now_ms())
         } else {
@@ -500,11 +499,8 @@ impl Session {
             .expect("agent turn text mutex poisoned")
             .take_rate_limit()
             .filter(|_| !shared.aoe.handles(Primitive::RateLimit));
-        let captured = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
-            crate::time::Timestamp::now(),
-        )
-        .or(lone_text_limit);
+        let captured = take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now)
+            .or(lone_text_limit);
         if let Some(info) = captured {
             info!(
                 target: "acp.protocol",
