@@ -1243,7 +1243,7 @@ pub struct Instance {
 
     /// Event seq of the last identity change saved to this row, so a restart can tell which
     /// logged changes already landed. 0 before the first; absent in a row from an older build
-    /// until its next change, as nothing tells which logged changes it reflects.
+    /// until the Daemon first matches it to the event log, which it does before a launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_change_seq: Option<u64>,
 
