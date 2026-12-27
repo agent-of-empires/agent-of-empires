@@ -462,6 +462,26 @@ fn write_private_file(target: &Path, body: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Main builds from #7001 on stored the login's id itself, as `login_session`. Nothing reads it
+/// any more, so save the file without it.
+pub(super) fn erase_stored_login_ids(path: &Path) -> anyhow::Result<()> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !raw.contains("\"login_session\"") {
+        return Ok(());
+    }
+    // The parse error could quote the file.
+    let rows: Vec<Subscription> = serde_json::from_str(&raw)
+        .map_err(|_| anyhow::anyhow!("the push subscriptions file is damaged"))?;
+    let tmp = path.with_extension("json.tmp");
+    write_private_file(&tmp, &serde_json::to_string_pretty(&rows)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl SubscriptionStore {
     fn new(path: PathBuf, subs: HashMap<String, Subscription>) -> Self {
         let next_generation = subs
@@ -1759,8 +1779,8 @@ pub async fn fire_sandbox_login_push(
 
 /// Drop subscriptions whose login is gone before any sender can use them. An unbound row is
 /// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
-/// Without a passphrase no login sessions are loaded, so bindings are ignored. While the login
-/// store could not be read, a bound row is skipped but kept.
+/// Without a passphrase no login sessions are loaded, so bindings are ignored. When the login
+/// store could not be read at start, a bound row is skipped, and kept while this Daemon runs.
 pub(crate) async fn live_subscriptions(
     push: &PushState,
     login: &super::login::LoginManager,
@@ -2841,9 +2861,8 @@ mod tests {
         assert!(!file.contains(&id));
     }
 
-    /// Main builds before this field stored the login's id itself, as `login_session`.
     #[tokio::test]
-    async fn a_row_with_a_stored_login_id_is_removed_and_its_id_erased() {
+    async fn a_stored_login_id_is_erased_at_start_and_its_row_removed_by_the_next_push() {
         let (dir, push) = push_state();
         let login = crate::server::login::LoginManager::new(Some("pass"));
         let id = login.create_session(&[1; 32], "203.0.113.7", "UA").await;
@@ -2855,12 +2874,13 @@ mod tests {
         rows[0]["login_session"] = id.clone().into();
         std::fs::write(&path, rows.to_string()).unwrap();
 
+        erase_stored_login_ids(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&id));
         let push = PushState::init(dir.path()).unwrap();
         let subs = push.store.snapshot().await;
         assert_eq!(subs.len(), 1);
         assert!(live_subscriptions(&push, &login, subs).await.is_empty());
         assert!(push.store.snapshot().await.is_empty());
-        assert!(!std::fs::read_to_string(&path).unwrap().contains(&id));
     }
 
     #[tokio::test]

@@ -730,6 +730,12 @@ pub(crate) async fn start_server(
     }
 
     // Push notifications.
+    if let Ok(dir) = crate::session::get_app_dir() {
+        let path = dir.join(crate::server::push::SUBSCRIPTIONS_FILE);
+        if let Err(error) = crate::server::push::erase_stored_login_ids(&path) {
+            tracing::warn!(target: "push", %error, "could not erase stored login ids");
+        }
+    }
     let push_enabled = config.web.notifications_enabled;
     let push_state = if push_enabled {
         match crate::session::get_app_dir() {
