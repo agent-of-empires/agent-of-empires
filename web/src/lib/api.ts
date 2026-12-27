@@ -749,13 +749,16 @@ export function listSessionDir(id: string, path: string): Promise<DirListing | n
   return fetchJson<DirListing>(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
 }
 
-/** A project tree change; `error` carries the Daemon's refusal. */
-async function treeWrite(url: string, init: RequestInit): Promise<{ ok: boolean; error?: string }> {
+/** A project tree change; `error` carries the Daemon's refusal, and `unanswered` a request that got no reply. */
+async function treeWrite(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; error?: string; unanswered?: boolean }> {
   try {
     const response = await send(url, init);
     return { ok: response.ok, error: stringField(response.payload, "message") };
   } catch {
-    return { ok: false };
+    return { ok: false, unanswered: true };
   }
 }
 

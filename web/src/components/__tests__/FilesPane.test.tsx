@@ -387,18 +387,27 @@ describe("FilesPane", () => {
     editingOn();
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;
+    let reply = async () => new Response(JSON.stringify({ message: "Cannot change a .git folder" }), { status: 403 });
     vi.mocked(globalThis.fetch).mockImplementation(async (url) =>
-      String(url).endsWith("/acp/files")
-        ? indexResponse()
-        : new Response(JSON.stringify({ message: "Cannot change a .git folder" }), { status: 403 }),
+      String(url).endsWith("/acp/files") ? indexResponse() : reply(),
     );
     const key = draft("s5", ".env");
     render(<FilesPane sessionId="s5" onOpenFile={vi.fn()} />);
-    fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(error).toHaveBeenCalledWith("Couldn't delete .env: Cannot change a .git folder"));
+    const remove = async (toast: string) => {
+      fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+      await waitFor(() => expect(error).toHaveBeenLastCalledWith(toast));
+    };
+    await remove("Couldn't delete .env: Cannot change a .git folder");
     expect(getFileDraft(key)).toBeDefined();
+    // A refusal without a message still says it failed; only a request with no answer may have happened.
+    reply = async () => new Response("forbidden", { status: 403 });
+    await remove("Couldn't delete .env: it was refused.");
+    reply = () => Promise.reject(new TypeError("Failed to fetch"));
+    await remove(
+      "No answer came back, so .env may have been deleted. The tree was reloaded; check it before trying again.",
+    );
     setFileDraft(key, null);
   });
 

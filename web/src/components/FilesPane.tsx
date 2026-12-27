@@ -167,12 +167,12 @@ function ProjectTree({
   }, [query, loaded, listedSince, index.files, index.at]);
   const shown = query ? matches.slice(0, MAX_MATCHES) : rows;
 
-  // Without the Daemon's refusal the request got no answer, so the change may have happened.
-  const fail = (verb: string, done: string, path: string, error?: string) =>
+  // A request that got no answer may still have made the change.
+  const fail = (verb: string, done: string, path: string, result: { error?: string; unanswered?: boolean }) =>
     toastBus.handler?.error(
-      error
-        ? `Couldn't ${verb} ${path}: ${error}`
-        : `No answer came back, so ${path} may have been ${done}. The tree was reloaded; check it before trying again.`,
+      result.unanswered
+        ? `No answer came back, so ${path} may have been ${done}. The tree was reloaded; check it before trying again.`
+        : `Couldn't ${verb} ${path}: ${result.error ?? "it was refused."}`,
     );
 
   const writable = (path: string) => canEdit && !isGitPath(path);
@@ -216,7 +216,7 @@ function ProjectTree({
       // A lost response may hide a move that happened.
       refresh();
       reloadIndexes();
-      return fail("move", "moved", from, result.error);
+      return fail("move", "moved", from, result);
     }
     const discarded = settleEdits(from, consent);
     reloadIndexes();
@@ -239,7 +239,7 @@ function ProjectTree({
     const path = joinPath(edit.parent, name);
     const result = await createSessionEntry(sessionId, path, edit.kind);
     load(parentOf(path));
-    if (!result.ok) return fail("create", "created", path, result.error);
+    if (!result.ok) return fail("create", "created", path, result);
     if (edit.kind === "file") onOpenFile(path);
   };
 
@@ -260,7 +260,7 @@ function ProjectTree({
       // A folder may be partly removed before the failure.
       refresh();
       reloadIndexes();
-      return fail("delete", "deleted", row.path, result.error);
+      return fail("delete", "deleted", row.path, result);
     }
     const discarded = settleEdits(row.path, consent);
     reloadIndexes();
