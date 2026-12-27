@@ -8189,7 +8189,7 @@ impl HomeView {
             return;
         }
 
-        if let Some(agent) = inst.declared_agent() {
+        if let Some(agent) = inst.reply_declaration() {
             if let Some(dialog) = agent
                 .with_definition(|definition| {
                     definition.permission_response.map(|response| {

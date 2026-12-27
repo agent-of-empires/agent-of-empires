@@ -292,17 +292,30 @@ impl Instance {
         self.execution_agent().ok()
     }
 
-    /// The native agent whose quick permission keys fit this pane. A plugin
-    /// takeover keeps them for a direct launch of the native program, flags
-    /// included; a wrapper gets none.
+    /// The declaration whose reply keys fit this pane: the one that owns it, or
+    /// under a takeover the one whose program a flagged native command launches.
+    pub fn reply_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.declared_agent().or_else(|| {
+            let native = self.directly_launched_native_agent()?;
+            self.tool_declaration()
+                .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
+        })
+    }
+
+    /// The native agent whose quick permission keys fit this pane, when no
+    /// declaration supplies them. A takeover keeps them for a direct launch of
+    /// the native program, flags included; a wrapper gets none.
     pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
-        if self.declared_agent().is_some() {
+        if self.reply_declaration().is_some() {
             return None;
         }
-        crate::agents::execution_definition(&self.tool, &self.command).or_else(|| {
-            crate::agents::native_definition(&self.tool)
-                .filter(|agent| self.launch_invokes_resolved_agent_directly(agent))
-        })
+        crate::agents::execution_definition(&self.tool, &self.command)
+            .or_else(|| self.directly_launched_native_agent())
+    }
+
+    fn directly_launched_native_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        crate::agents::native_definition(&self.tool)
+            .filter(|agent| self.launch_invokes_resolved_agent_directly(agent))
     }
 
     /// Whether structured view can carry this terminal transcript to `acp_agent`.

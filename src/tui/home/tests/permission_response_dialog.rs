@@ -115,7 +115,7 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
     }
 }
 
-/// A plain `claude` row under a takeover answers with the plugin's keys, not the bundled ones.
+/// Under a takeover, a `claude` row answers with the plugin's keys, flags or not.
 #[test]
 #[serial]
 fn takeover_answers_with_the_declared_reply_keys() {
@@ -126,24 +126,40 @@ fn takeover_answers_with_the_declared_reply_keys() {
         "aoe.claude",
         "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n[agent_integrations.reply_fallback]\nallow = [{ kind = \"literal\", value = \"y\" }]\ndeny = [{ kind = \"literal\", value = \"n\" }]\n",
     );
-    let mut env = create_test_env_empty();
-    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
-    env.view
-        .mutate_instance(&id, |inst| inst.status = Status::Idle);
-    env.view.selected_session = Some(id);
-    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
-    let Some(PermissionResponseTarget::Declared { agent, .. }) =
-        &env.view.pending_permission_response
-    else {
-        panic!("expected the declaration's response");
-    };
-    agent
-        .with_definition(|definition| {
-            let response = definition.permission_response.unwrap();
-            assert_eq!(response.allow, [crate::agents::KeyToken::Literal("y")]);
-            assert_eq!(response.deny, [crate::agents::KeyToken::Literal("n")]);
-        })
-        .expect("declared definition");
+    for command in ["", "claude --verbose"] {
+        let mut env = create_test_env_empty();
+        let _driver = env.view.session_feed.terminal_driver_for_test();
+        let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+        env.view.mutate_instance(&id, |inst| {
+            inst.status = Status::Idle;
+            inst.command = command.to_string();
+        });
+        env.view.selected_session = Some(id.clone());
+        let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+        let Some(PermissionResponseTarget::Declared { agent, .. }) =
+            env.view.pending_permission_response.take()
+        else {
+            panic!("expected the declaration's response: {command:?}");
+        };
+        agent
+            .with_definition(|definition| {
+                let response = definition.permission_response.unwrap();
+                assert_eq!(response.allow, [crate::agents::KeyToken::Literal("y")]);
+                assert_eq!(response.deny, [crate::agents::KeyToken::Literal("n")]);
+            })
+            .expect("declared definition");
+        // There is no pane to type into; the declaration itself must not be refused.
+        env.view.execute_declared_permission_response(
+            &id,
+            crate::tui::dialogs::PermissionResponseChoice::Allow,
+            &agent,
+        );
+        assert_ne!(
+            env.view.info_dialog.as_ref().map(|dialog| dialog.title()),
+            Some("Response Not Sent"),
+            "{command:?}"
+        );
+    }
 }
 
 #[test]

@@ -436,7 +436,7 @@ impl HomeView {
         if inst.is_structured()
             || crate::plugin::agent_integration::replies_configured(inst)
             || !inst
-                .declared_agent()
+                .reply_declaration()
                 .is_some_and(|current| current.same_identity(agent))
         {
             self.info_dialog = Some(InfoDialog::new(
