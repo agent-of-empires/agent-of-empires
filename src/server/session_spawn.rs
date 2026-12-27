@@ -428,10 +428,7 @@ pub(crate) async fn spawn_structured_session(
         plan.requested = requested;
         let instance = &mut plan.result.instance;
         let inherited_workspace = match fork_workspace {
-            Some(workspace)
-                if crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
-                    == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir) =>
-            {
+            Some(workspace) if workspace.is_inherited_at(&instance.project_path) => {
                 instance.workspace_info = Some(workspace);
                 true
             }

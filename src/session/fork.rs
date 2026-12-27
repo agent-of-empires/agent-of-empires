@@ -283,12 +283,8 @@ pub fn structured_fork_profile_compatible(
         .recorded_acp_store()
         .map(crate::session::capture::store::identity)
         .or(parent_dir);
-    use crate::session::path_identity::canonicalize_or_raw;
     let child_project = match &parent.workspace_info {
-        Some(workspace)
-            if canonicalize_or_raw(child.project_path)
-                == canonicalize_or_raw(&workspace.workspace_dir) =>
-        {
+        Some(workspace) if workspace.is_inherited_at(child.project_path) => {
             parent.repo_config_path()
         }
         _ => child.project_path,
@@ -844,16 +840,12 @@ mod tests {
             assert_eq!(verdict, allowed, "parent in {project}");
         }
         parent.project_path = "/workspace".into();
-        let workspace = serde_json::json!({
-            "branch": "feature", "workspace_dir": "/workspace",
-            "created_at": crate::time::Timestamp::now(),
-            "repos": [{
-                "name": "repo", "branch": "feature", "source_path": repo.path(),
-                "worktree_path": repo.path(), "main_repo_path": repo.path(),
-                "managed_by_aoe": true,
-            }],
-        });
-        parent.workspace_info = serde_json::from_value(workspace).unwrap();
+        let mut workspace = crate::acp::mcp_rewrite::test_support::workspace_info(
+            std::path::Path::new("/workspace"),
+            &[("repo", repo.path())],
+        );
+        workspace.repos[0].worktree_path = repo.path().to_str().unwrap().into();
+        parent.workspace_info = Some(workspace);
         crate::session::config::profile_config::save_profile_config(
             "b",
             &toml::from_str(&acct("/x")).unwrap(),
