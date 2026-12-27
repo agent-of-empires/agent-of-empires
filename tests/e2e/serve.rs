@@ -2523,6 +2523,84 @@ esac
     assert!(wait_for_port(port, Duration::from_secs(10)));
 }
 
+/// A route left on :443 makes every later `--tailnet` start refuse.
+#[test]
+#[parallel]
+fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
+    use agent_of_empires::session::{Instance, WorktreeInfo};
+    let mut h = TuiTestHarness::new_in_tmp("serve_tailnet_blocked_start");
+    let bin = h.home_path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::harness::write_executable(
+        &bin.join("tailscale"),
+        r#"#!/bin/sh
+route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$1"; }
+case "$*" in
+  "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
+  "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
+  "serve --bg "*)
+    route "$4" > "$AOE_TEST_SERVE_STATE"
+    while ! test -f "$AOE_TEST_SERVE_STATE.go"; do sleep 0.05; done ;;
+  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+esac
+"#,
+    );
+    h.add_path_dir(&bin);
+    let state = h.home_path().join("serve.json");
+    h.set_env("AOE_TEST_SERVE_STATE", &state);
+    let app = app_dir_in(h.home_path());
+    // The startup repair takes the identity lock for a session whose checkout is gone.
+    let mut row = Instance::new("gone", "/nonexistent/checkout");
+    row.worktree_info = Some(WorktreeInfo {
+        branch: "gone".into(),
+        main_repo_path: h.project_path().to_string_lossy().into_owned(),
+        managed_by_aoe: true,
+        created_at: agent_of_empires::time::Timestamp::now(),
+        base_branch: None,
+    });
+    let rows = serde_json::to_vec(&[row]).unwrap();
+    std::fs::write(app.join("profiles/default/sessions.json"), rows).unwrap();
+
+    let port = pick_free_port().to_string();
+    let mut daemon = h
+        .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
+        .spawn()
+        .unwrap();
+    let wait_for_file = |path: &std::path::Path, text: &str| {
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let found = std::fs::read_to_string(path).unwrap_or_default();
+            found.contains(text).then_some(()).ok_or(found)
+        });
+    };
+    wait_for_file(&state, "Proxy");
+    let identity = std::fs::File::create(app.join(".title-mutation.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&identity).unwrap();
+    std::fs::write(h.home_path().join("serve.json.go"), "").unwrap();
+    wait_for_file(&app.join("serve.mode"), "tailnet");
+    // Reports stop once the start blocks on the lock. A signal before that must remove the
+    // route too, so a slow machine cannot fail this test.
+    let mut seen = (String::new(), std::time::Instant::now());
+    wait_until(Duration::from_secs(60), Duration::from_millis(50), || {
+        let step = std::fs::read_to_string(app.join("daemon/startup.progress")).unwrap();
+        if step != seen.0 {
+            seen = (step, std::time::Instant::now());
+        }
+        let blocked = seen.1.elapsed() > Duration::from_secs(1);
+        blocked.then_some(()).ok_or_else(|| seen.0.clone())
+    });
+    let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+        let exited = daemon.try_wait().unwrap();
+        exited.ok_or_else(|| "still starting".to_string())
+    });
+    eprintln!(
+        "W35 {}",
+        std::fs::read_to_string(app.join("daemon.log")).unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+}
+
 /// Answer one CityHall bundle request and report its head.
 fn serve_one_bundle() -> (String, std::sync::mpsc::Receiver<String>) {
     use std::io::{Read, Write};

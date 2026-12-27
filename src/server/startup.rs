@@ -274,6 +274,33 @@ where
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a start may take to notice a signal. Leaves the tunnel its cleanup time before a
+/// launcher kills this process, `UNREADY_DAEMON_GRACE` after its SIGTERM.
+const STARTUP_STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Ends a start that a signal cannot reach, because one of its steps blocks. A step that owns
+/// the tunnel holds `tunnel`, so its own cleanup finishes first.
+async fn force_startup_exit(
+    terminated: CancellationToken,
+    tunnel: Arc<tokio::sync::Mutex<Option<tunnel::TunnelHandle>>>,
+) {
+    terminated.cancelled().await;
+    tokio::time::sleep(STARTUP_STOP_GRACE).await;
+    tracing::warn!(target: "serve.shutdown", "startup did not stop within the grace window, forcing exit");
+    if let Ok(mut tunnel) =
+        tokio::time::timeout(2 * tunnel::FUNNEL_OFF_TIMEOUT, tunnel.lock()).await
+    {
+        // Its route outlives this process, and the next start refuses a port that has one.
+        if let Some(handle) = tunnel.take() {
+            handle.shutdown().await;
+        }
+    }
+    if let Ok(app_dir) = crate::session::get_app_dir() {
+        remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
+    }
+    std::process::exit(0);
+}
+
 /// Post-signal shutdown: cancel the shared token, arm the force-exit
 /// deadline, then reap plugin workers within four fifths of the window,
 /// leaving the rest for the caller's own cleanup.
@@ -628,16 +655,11 @@ pub(crate) async fn start_server(
     progress: crate::daemon::lifecycle::StartupProgress,
 ) -> anyhow::Result<()> {
     let terminated = watch_termination_signals();
-    // A startup step can block on a lock, where no check sees the signal.
-    let forced_exit = tokio::spawn({
-        let terminated = terminated.clone();
-        async move {
-            terminated.cancelled().await;
-            tokio::time::sleep(SHUTDOWN_GRACE).await;
-            tracing::warn!(target: "serve.shutdown", "startup did not stop within the grace window, forcing exit");
-            std::process::exit(0);
-        }
-    });
+    let tunnel_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let forced_exit = tokio::spawn(force_startup_exit(
+        terminated.clone(),
+        Arc::clone(&tunnel_handle),
+    ));
     progress.step();
     let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
     let ServerConfig {
@@ -975,7 +997,8 @@ pub(crate) async fn start_server(
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
-    let tunnel_handle = if remote || tailnet {
+    let mut started_tunnel = tunnel_handle.lock().await;
+    *started_tunnel = if remote || tailnet {
         // Choosing and starting the tunnel is the part that can hang, so it shares one deadline.
         let handle = until_terminated(&terminated, within_tunnel_deadline(tunnel_deadline, async {
             if tailnet {
@@ -1177,13 +1200,13 @@ pub(crate) async fn start_server(
 
     // Coarse exposure label for telemetry, read straight from the resolved transport so it
     // cannot drift from what was actually spawned.
-    let serve_mode: &'static str = tunnel_handle
+    let serve_mode: &'static str = started_tunnel
         .as_ref()
         .map(|h| h.mode_label())
         .unwrap_or("local");
 
     // DNS-rebinding gate.
-    let tunnel_host: Option<String> = tunnel_handle
+    let tunnel_host: Option<String> = started_tunnel
         .as_ref()
         .and_then(|h| authority_from_url(&h.url));
     let (allowed_hosts, allowed_origins) = resolve_access_policy(
@@ -1283,7 +1306,7 @@ pub(crate) async fn start_server(
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
         behind_tunnel: remote || tailnet || behind_proxy,
-        trust_cf_header: tunnel_handle
+        trust_cf_header: started_tunnel
             .as_ref()
             .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip),
         allow_plaintext_remote,
@@ -1337,7 +1360,7 @@ pub(crate) async fn start_server(
         plugin_host: plugin_host.clone(),
         mcp_auth,
         mcp_callback_base: mcp_callback_base(
-            tunnel_handle.as_ref().map(|handle| handle.url.as_str()),
+            started_tunnel.as_ref().map(|handle| handle.url.as_str()),
             &extra_allowed_origins,
             &extra_allowed_hosts,
             host,
@@ -1373,17 +1396,18 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
+    drop(started_tunnel);
     let Some((pending_tool_retirements, recovery_inputs)) =
         progress.rows(prepare_sessions(&state)).await
     else {
         // No worker or listener runs yet; the tunnel and the passphrase are all there is to undo.
-        if let Some(handle) = tunnel_handle {
+        if let Some(handle) = tunnel_handle.lock().await.take() {
             handle.shutdown().await;
         }
-        state.runtime.work.drain().await;
         if let Ok(app_dir) = crate::session::get_app_dir() {
             remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
         }
+        state.runtime.work.drain().await;
         tracing::info!(target: "serve.shutdown", "stopped by a signal before startup finished");
         return Ok(());
     };
@@ -1669,7 +1693,6 @@ pub(crate) async fn start_server(
         token_manager.spawn_rotation_task();
     }
 
-    let tunnel_handle = Arc::new(tokio::sync::Mutex::new(tunnel_handle));
     let signal_tunnel = Arc::clone(&tunnel_handle);
     // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
