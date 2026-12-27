@@ -225,10 +225,7 @@ pub(super) fn run_tailscale_funnel_off(
             .stdin(Stdio::null()),
         std::time::Duration::from_secs(3),
         cancel,
-        [
-            crate::process::Retain::Head(0),
-            crate::process::Retain::Head(8192),
-        ],
+        crate::server::tunnel::OFF_RETAIN,
     )
     .map_err(|e| format!("could not complete tailscale funnel off: {e}; Funnel state may have changed"))?
     .ok_or_else(|| {

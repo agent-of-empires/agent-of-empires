@@ -1120,21 +1120,13 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result
     )
 }
 
-/// [`run_with_timeout`] with no size limit, for a short `timeout` and an answer that must not be
-/// lost: without a Tailscale status, a route AoE created stays in place.
-pub fn run_with_timeout_unlimited(
+/// [`run_with_timeout`] where `retain` says what stdout and stderr keep.
+pub fn run_with_timeout_retaining(
     cmd: &mut Command,
     timeout: Duration,
+    retain: [Retain; 2],
 ) -> std::io::Result<Option<Output>> {
-    run_with_timeout_inner(
-        cmd,
-        timeout,
-        false,
-        false,
-        None,
-        [Retain::All(usize::MAX); 2],
-        None,
-    )
+    run_with_timeout_inner(cmd, timeout, false, false, None, retain, None)
 }
 
 /// [`run_with_timeout`] for output that is only shown or logged: any amount is fine, and the

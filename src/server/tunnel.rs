@@ -1094,17 +1094,21 @@ impl Drop for FunnelStartGuard {
         }
         // Cancelled mid-start: there's no task to await in, so block here, bounded and reaped
         // by the run. A detached thread could die with the Daemon before it ran.
-        let run = |args: &[String]| {
-            crate::process::run_with_timeout_unlimited(
+        let run = |args: &[String], retain| {
+            crate::process::run_with_timeout_retaining(
                 std::process::Command::new(&self.program)
                     .args(args)
                     .stdin(std::process::Stdio::null()),
                 FUNNEL_OFF_TIMEOUT,
+                retain,
             )
         };
-        let status = run(&["funnel".into(), "status".into(), "--json".into()])
-            .ok()
-            .flatten();
+        let status = run(
+            &["funnel".into(), "status".into(), "--json".into()],
+            STATUS_RETAIN,
+        )
+        .ok()
+        .flatten();
         let ownership = funnel_ownership(status.as_ref(), self.port, self.https_port);
         if ownership != FunnelOwnership::Ours {
             if let Some(why) = skip_reason(&ownership) {
@@ -1116,7 +1120,7 @@ impl Drop for FunnelStartGuard {
             }
             return;
         }
-        match run(&funnel_off_args(self.https_port)) {
+        match run(&funnel_off_args(self.https_port), OFF_RETAIN) {
             Ok(Some(out)) if out.status.success() => {
                 info!(target: "serve.tunnel", "Turned off the Tailscale Funnel a cancelled start switched on")
             }
@@ -1128,6 +1132,19 @@ impl Drop for FunnelStartGuard {
         }
     }
 }
+
+/// A Tailscale status is kept whole, with no size limit: without it, a route AoE created stays in
+/// place.
+const STATUS_RETAIN: [crate::process::Retain; 2] = [
+    crate::process::Retain::All(usize::MAX),
+    crate::process::Retain::Head(0),
+];
+
+/// Turning a route off needs only the start of its diagnostic.
+pub(crate) const OFF_RETAIN: [crate::process::Retain; 2] = [
+    crate::process::Retain::Head(0),
+    crate::process::Retain::Head(8192),
+];
 
 /// The HTTPS port `--tailnet` serves on.
 const TAILNET_HTTPS_PORT: u16 = 443;
@@ -1234,19 +1251,20 @@ fn remove_tailnet_route(
     budget: std::time::Duration,
 ) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + budget;
-    let run = |args: &[&str]| {
+    let run = |args: &[&str], retain| {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Ok(None);
         }
-        crate::process::run_with_timeout_unlimited(
+        crate::process::run_with_timeout_retaining(
             std::process::Command::new(program)
                 .args(args)
                 .stdin(std::process::Stdio::null()),
             left,
+            retain,
         )
     };
-    let status = match run(&["serve", "status", "--json"]) {
+    let status = match run(&["serve", "status", "--json"], STATUS_RETAIN) {
         Ok(Some(out)) if out.status.success() => out,
         Ok(Some(out)) => return Err(format!("serve status exited {:?}", out.status.code())),
         Ok(None) => return Err("serve status timed out".into()),
@@ -1258,7 +1276,10 @@ fn remove_tailnet_route(
     if !tailnet_route_is_ours(Some(&status), port, vhost) {
         return Ok(false);
     }
-    match run(&["serve", &format!("--https={TAILNET_HTTPS_PORT}"), "off"]) {
+    match run(
+        &["serve", &format!("--https={TAILNET_HTTPS_PORT}"), "off"],
+        OFF_RETAIN,
+    ) {
         Ok(Some(out)) if out.status.success() => Ok(true),
         Ok(Some(out)) => Err(format!(
             "exit {:?}: {}",
@@ -2158,10 +2179,7 @@ fn tailscale_funnel_cap_sync_with(
             .stdin(std::process::Stdio::null()),
         timeout,
         cancel,
-        [
-            crate::process::Retain::All(usize::MAX),
-            crate::process::Retain::Head(0),
-        ],
+        STATUS_RETAIN,
     );
     let out = match out {
         Ok(Some(out)) => out,
@@ -3536,9 +3554,9 @@ esac
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("tailscale");
-        // 65 MiB, on stderr so that the test doesn't also parse it.
+        // The route follows 65 MiB of blanks, which JSON allows.
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$2\" = status ] || exit 0\nhead -c 68157440 /dev/zero >&2\necho '{TAILNET_ROUTE}'\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$2\" = status ] || exit 0\nhead -c 68157440 /dev/zero | tr '\\0' ' '\necho '{TAILNET_ROUTE}'\n",
             dir.path().join("argv.log").display()
         );
         std::fs::write(&fake, script).unwrap();
