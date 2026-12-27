@@ -564,12 +564,14 @@ mod tests {
     #[cfg(feature = "web")]
     #[test]
     fn an_open_tunnel_view_shows_the_code_asks_and_takes_one_answer() {
-        use super::super::{tests, PendingConfirm, ServeMode, ServeView};
+        use super::super::{tests, PendingConfirm, ServeJobs, ServeMode, ServeView};
         use crossterm::event::{KeyCode, KeyEvent};
 
         let _home = crate::session::test_support::isolate_app_dir();
         let daemon = FakeDaemon::new();
-        let mut view = ServeView::for_test(tests::active_state(ServeMode::Tunnel));
+        let mut jobs = ServeJobs::default();
+        let mut view =
+            ServeView::with_state(tests::active_state(ServeMode::Tunnel), jobs.submitter());
         view.target = Some(crate::cli::serve::tui_control_target().unwrap());
         // No worker here re-reads the Daemon's addresses.
         view.access_checked_at = Some(std::time::Instant::now() + Duration::from_secs(60));
