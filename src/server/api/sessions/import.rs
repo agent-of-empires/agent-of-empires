@@ -41,10 +41,24 @@ pub(in crate::server) struct ImportPlan {
     size: Option<TerminalSize>,
 }
 
-pub(in crate::server) struct ImportLaunchPlan {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ImportLaunchSelection {
+    epoch: String,
     profile: String,
     targets: Vec<(String, ImportLaunchIdentity)>,
     size: Option<TerminalSize>,
+}
+
+#[cfg(test)]
+impl ImportLaunchSelection {
+    pub(super) fn empty_for_test() -> Self {
+        Self {
+            epoch: String::new(),
+            profile: String::new(),
+            targets: Vec::new(),
+            size: None,
+        }
+    }
 }
 
 pub async fn plan_session_import(
@@ -147,50 +161,61 @@ pub async fn apply_session_import(
         apply_import(&store, plan)
     })
     .await;
-    let (mut outcome, launch) = match result {
+    let mut outcome = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return maintenance::apply_failed(error),
         Err(error) => return maintenance::apply_failed(error.into()),
     };
 
-    if let Some(launch) = launch {
-        outcome.launch_plan_id = state
-            .runtime
-            .session_import_launch_plans
-            .insert(caller, launch);
+    if let Some(selection) = &mut outcome.launch_selection {
+        selection.epoch = selection_epoch(&headers).unwrap_or_default().into();
     }
     maintenance::receipt(&state, outcome).await
+}
+
+fn selection_epoch(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(crate::daemon::RUNTIME_EPOCH_HEADER)?
+        .to_str()
+        .ok()
 }
 
 pub async fn launch_session_import(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
-    Json(body): Json<ApplyMaintenancePlanBody>,
+    Json(selection): Json<ImportLaunchSelection>,
 ) -> Response {
     if let Some(response) = read_only_block(&state).or_else(|| cityhall_block(&state)) {
         return response;
     }
-    let caller = match maintenance::local_caller(&headers, principal) {
-        Ok(caller) => caller,
-        Err(response) => return response,
-    };
-    let Some(plan) = state
-        .runtime
-        .session_import_launch_plans
-        .take(&body.plan_id, &caller)
-    else {
+    if let Err(response) = maintenance::local_caller(&headers, principal) {
+        return response;
+    }
+    if selection_epoch(&headers) != Some(selection.epoch.as_str()) {
         return maintenance::stale_plan();
-    };
-    let mut launches = Vec::with_capacity(plan.targets.len());
-    for (id, identity) in plan.targets {
-        let title = identity.title.clone();
+    }
+    if selection.targets.is_empty() || selection.targets.len() > MAX_SESSIONS {
+        return api_error_with_code_header(
+            ApiErrorCode::ImportRefused,
+            "Invalid import launch selection",
+        );
+    }
+    let mut launches = Vec::with_capacity(selection.targets.len());
+    for (id, identity) in selection.targets {
+        let title = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .map_or_else(|| id.clone(), |row| row.title.clone());
         let response = start_imported_session(
             state.clone(),
             id.clone(),
-            plan.profile.clone(),
+            selection.profile.clone(),
             identity,
-            plan.size,
+            selection.size,
         )
         .await;
         let unconfirmed = launch_unconfirmed(&response);
@@ -315,7 +340,7 @@ fn preview_import(
 fn apply_import(
     store: &dyn SessionStore,
     plan: ImportPlan,
-) -> Result<(SessionImportOutcome, Option<ImportLaunchPlan>)> {
+) -> Result<SessionImportOutcome<ImportLaunchSelection>> {
     use crate::git::GitWorktree;
     use std::path::Path;
 
@@ -346,9 +371,8 @@ fn apply_import(
     let mut outcome = SessionImportOutcome {
         created_ids: Vec::new(),
         skipped_paths: Vec::new(),
-        launch_plan_id: None,
+        launch_selection: None,
     };
-    let launch_profile = plan.launch.then(|| Arc::new(plan.profile.clone()));
     let mut launch = Vec::new();
     let result = store.commit_metadata(&mut |rows, groups| {
         plan.profile.verify(store.storage())?;
@@ -361,10 +385,10 @@ fn apply_import(
                 outcome.skipped_paths.push(row.project_path);
                 continue;
             }
-            if let Some(profile) = &launch_profile {
+            if plan.launch {
                 launch.push((
                     row.id.clone(),
-                    ImportLaunchIdentity::new(&row, profile.clone()),
+                    ImportLaunchIdentity::new(&row, plan.profile.clone())?,
                 ));
             }
             outcome.created_ids.push(row.id.clone());
@@ -386,12 +410,13 @@ fn apply_import(
         }
     }
     crate::tips::record_session_creations(outcome.created_ids.len());
-    let launch = (!launch.is_empty()).then_some(ImportLaunchPlan {
+    outcome.launch_selection = (!launch.is_empty()).then_some(ImportLaunchSelection {
+        epoch: String::new(),
         profile: plan.profile.name,
         targets: launch,
         size: plan.size,
     });
-    Ok((outcome, launch))
+    Ok(outcome)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -606,7 +631,7 @@ mod import_tests {
         let receipt: SessionImportOutcome =
             serde_json::from_slice(&to_bytes(applied.into_body(), 8192).await.unwrap()).unwrap();
         let imported = storage.load().unwrap().pop().unwrap();
-        assert_eq!(receipt.created_ids, [imported.id.clone()]);
+        assert_eq!(receipt.created_ids, std::slice::from_ref(&imported.id));
         assert_eq!(
             imported.lifecycle_generation, 0,
             "apply must not admit a start"
@@ -617,18 +642,20 @@ mod import_tests {
                 Ok(())
             })
             .unwrap();
-        let plan_id = receipt.launch_plan_id.unwrap();
-        let launch = || {
+        let selection = receipt.launch_selection.unwrap();
+        let launch = |headers| {
             launch_session_import(
                 State(state.clone()),
-                headers.clone(),
+                headers,
                 local(),
-                Json(ApplyMaintenancePlanBody {
-                    plan_id: plan_id.clone(),
-                }),
+                Json(serde_json::from_value(selection.clone()).unwrap()),
             )
         };
-        let response = launch().await;
+        let mut new_epoch = headers.clone();
+        new_epoch.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "new".parse().unwrap());
+        let stale = launch(new_epoch).await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let response = launch(headers).await;
         assert_eq!(response.status(), StatusCode::OK);
         let launches: Vec<ImportedSessionLaunch> =
             serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
@@ -637,11 +664,33 @@ mod import_tests {
             launches[0].failure.as_deref(),
             Some(ApiErrorCode::StaleTarget.as_str())
         );
-        let repeated = launch().await;
-        assert_eq!(
-            ApiErrorCode::from_headers(repeated.status(), repeated.headers(), false),
-            Some(ApiErrorCode::StaleTarget)
-        );
+        assert_eq!(storage.load().unwrap()[0].lifecycle_generation, 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn full_launch_selection_fits_the_router_body_limit() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        Storage::new_unwatched("default").unwrap();
+        let storage = Storage::open_unwatched("default").unwrap();
+        let profile = BoundProfile::from_storage(&storage).unwrap();
+        let checkout = format!("/{}", "checkout/".repeat(400));
+        let targets = (0..MAX_SESSIONS)
+            .map(|_| {
+                let row = Instance::new(&"title".repeat(600), &checkout);
+                (
+                    row.id.clone(),
+                    ImportLaunchIdentity::new(&row, profile.clone()).unwrap(),
+                )
+            })
+            .collect();
+        let selection = ImportLaunchSelection {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            profile: profile.name,
+            targets,
+            size: None,
+        };
+        assert!(serde_json::to_vec(&selection).unwrap().len() < 1024 * 1024);
     }
 
     fn summary(id: &str, cwd: &str, title: Option<&str>) -> ClaudeSessionSummary {

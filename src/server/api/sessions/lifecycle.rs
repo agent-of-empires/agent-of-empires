@@ -4484,25 +4484,36 @@ struct GuardedStart {
     import: Option<Arc<ImportLaunchIdentity>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ImportLaunchIdentity {
-    profile: Arc<super::maintenance::BoundProfile>,
-    pub title: String,
-    created_at: crate::time::Timestamp,
+    profile: super::maintenance::BoundProfile,
     generation: u64,
-    project: String,
-    conversation: crate::session::ConversationState,
+    fingerprint: [u8; 32],
 }
 
 impl ImportLaunchIdentity {
-    pub(super) fn new(row: &Instance, profile: Arc<super::maintenance::BoundProfile>) -> Self {
-        Self {
+    pub(super) fn new(
+        row: &Instance,
+        profile: super::maintenance::BoundProfile,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
             profile,
-            title: row.title.clone(),
-            created_at: row.created_at,
             generation: row.lifecycle_generation,
-            project: row.project_path.clone(),
-            conversation: row.conversation_state(),
-        }
+            fingerprint: Self::fingerprint(row)?,
+        })
+    }
+
+    fn fingerprint(row: &Instance) -> serde_json::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        // Carry the selection without repeating potentially long paths in the request.
+        let encoded = serde_json::to_vec(&(
+            row.created_at,
+            &row.title,
+            &row.project_path,
+            row.conversation_state(),
+        ))?;
+        Ok(Sha256::digest(encoded).into())
     }
 
     fn check(
@@ -4512,12 +4523,9 @@ impl ImportLaunchIdentity {
         generation: u64,
     ) -> Result<(), LifecycleTargetError> {
         if self.profile.verify(store.storage()).is_err()
-            || row.created_at != self.created_at
             || row.lifecycle_generation != generation
-            || row.title != self.title
-            || row.project_path != self.project
             || row.is_structured()
-            || !self.conversation.matches(row)
+            || Self::fingerprint(row).ok() != Some(self.fingerprint)
         {
             return Err(LifecycleTargetError::TerminalTargetStale);
         }

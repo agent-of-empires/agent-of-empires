@@ -513,10 +513,10 @@ pub struct ApplyMaintenancePlanBody {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct SessionImportOutcome {
+pub struct SessionImportOutcome<T = serde_json::Value> {
     pub created_ids: Vec<String>,
     pub skipped_paths: Vec<String>,
-    pub launch_plan_id: Option<String>,
+    pub launch_selection: Option<T>,
 }
 
 #[derive(Serialize, Deserialize)]

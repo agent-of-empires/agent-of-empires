@@ -1367,7 +1367,7 @@ impl DaemonClient {
 
     pub async fn launch_session_import(
         &self,
-        body: &ApplyMaintenancePlanBody,
+        body: &serde_json::Value,
         epoch: &str,
     ) -> Result<MutationReceipt<Vec<ImportedSessionLaunch>>, DaemonClientError> {
         let url = format!("{}/import/launch", self.sessions_url);

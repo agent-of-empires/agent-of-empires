@@ -121,7 +121,7 @@ pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub(in crate::server) use sessions::{CleanupPlan, ImportLaunchPlan, ImportPlan};
+pub(in crate::server) use sessions::{CleanupPlan, ImportPlan};
 pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,

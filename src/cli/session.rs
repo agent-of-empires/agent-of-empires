@@ -868,9 +868,10 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use super::terminal_text;
     use crate::daemon::{ApplyMaintenancePlanBody, SessionImportPlanBody, TerminalSize};
 
-    let (daemon, info) =
-        super::maintenance_daemon("CLI session import", |info| info.cli_session_import_receipt)
-            .await?;
+    let (daemon, info) = super::maintenance_daemon("CLI session import", |info| {
+        info.cli_session_import_selection
+    })
+    .await?;
     anyhow::ensure!(
         info.local_owner,
         "Run session import on the Daemon host through its local Unix socket"
@@ -1006,11 +1007,11 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         use std::io::Write;
         println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
         std::io::stdout().flush()?;
-        let plan_id = outcome.launch_plan_id.context(
-            "Sessions were imported, but no launch plan was issued. Start them on the same Daemon.",
+        let selection = outcome.launch_selection.context(
+            "Sessions were imported, but no launch selection was returned. Start them on the same Daemon.",
         )?;
         let launches = daemon
-            .launch_session_import(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
+            .launch_session_import(&selection, &info.epoch)
             .await
             .map_err(super::maintenance_apply_error)
             .context("Sessions were imported. Inspect the listed Session IDs on the same Daemon before starting again.")?

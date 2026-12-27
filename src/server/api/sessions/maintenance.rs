@@ -50,7 +50,7 @@ pub(super) async fn profile(
 #[error("The plan is no longer applicable; run a fresh preview")]
 pub(super) struct StalePlan;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct BoundProfile {
     pub name: String,
     identity: (u64, u64),
@@ -166,8 +166,13 @@ mod tests {
             .await,
             super::super::apply_session_import(state.clone(), headers.clone(), peer(), apply())
                 .await,
-            super::super::launch_session_import(state.clone(), headers.clone(), peer(), apply())
-                .await,
+            super::super::launch_session_import(
+                state.clone(),
+                headers.clone(),
+                peer(),
+                Json(super::super::import::ImportLaunchSelection::empty_for_test()),
+            )
+            .await,
             super::super::plan_worktree_cleanup(
                 state.clone(),
                 headers.clone(),
