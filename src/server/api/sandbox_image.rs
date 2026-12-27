@@ -215,7 +215,7 @@ fn load_configured() -> anyhow::Result<Configured> {
         images,
         runtime: config.sandbox.container_runtime,
         checks_enabled: config.updates.update_check_mode.is_enabled(),
-        enabled_by_default: config.sandbox.enabled_by_default,
+        enabled_by_default: config.sandbox.on_by_default(),
         allow_image_pull: config.sandbox.allow_image_pull,
         dismissed_digest: config.app_state.dismissed_image_digest,
     })
