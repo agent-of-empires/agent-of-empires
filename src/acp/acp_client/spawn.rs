@@ -362,7 +362,7 @@ fn effective_env_value(cmd: &std::process::Command, key: &str) -> Option<String>
 
 /// `dirs` first, then `path`, dropping any already present.
 /// `dirs` first, moved ahead of any later copy, so they win the lookup.
-pub(super) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
+pub(crate) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
     let mut chain: Vec<PathBuf> = Vec::new();
     for dir in dirs.iter().cloned().chain(std::env::split_paths(path)) {
         if !chain.contains(&dir) {

@@ -65,7 +65,7 @@ pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub use spawn::{allowlisted_env_pairs_for, ProxyFailurePolicy, ProxySpec, SpawnConfig};
-pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
+pub(crate) use spawn::{host_environment_denyreason, prepend_path_dirs, provider_env_denyreason};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
 use crate::acp::agent_compat::ExpectedAgent;
