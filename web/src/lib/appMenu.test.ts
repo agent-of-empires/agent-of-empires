@@ -9,7 +9,6 @@ describe("appMenuItems", () => {
     for (const loginRequired of [false, true]) {
       const h = {
         onOpenHelp: vi.fn(),
-        onOpenLegend: vi.fn(),
         onOpenTips: vi.fn(),
         onOpenAbout: vi.fn(),
         onLogout: vi.fn(),
@@ -19,14 +18,13 @@ describe("appMenuItems", () => {
       expect(items.map((i) => i.label)).toEqual([
         "Help",
         "Docs",
-        "Symbol legend",
         "Tips",
         "About",
         ...(loginRequired ? ["Sign out"] : []),
       ]);
       for (const item of items) item.onClick();
-      const fired = [h.onOpenHelp, h.onOpenLegend, h.onOpenTips, h.onOpenAbout, h.onLogout];
-      expect(fired.map((f) => f.mock.calls.length)).toEqual([1, 1, 1, 1, loginRequired ? 1 : 0]);
+      const fired = [h.onOpenHelp, h.onOpenTips, h.onOpenAbout, h.onLogout];
+      expect(fired.map((f) => f.mock.calls.length)).toEqual([1, 1, 1, loginRequired ? 1 : 0]);
     }
     expect(open).toHaveBeenCalledWith(DOCS_URL, "_blank", "noopener,noreferrer");
     open.mockRestore();

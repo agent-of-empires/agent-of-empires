@@ -334,7 +334,6 @@ import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/Overflow
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems } from "./lib/appMenu";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
-import { SidebarLegend } from "./components/sidebar/SidebarLegend";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
 import { DiffScopeContext, loadDiffScope, saveDiffScope, type DiffScope, type DiffScopeState } from "./lib/diffScope";
 import { PairedShellPane, ShellModeToggle } from "./components/PairedTerminal";
@@ -386,14 +385,6 @@ import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
-
-/** The shown app ⋯: a phone hides one layout's while the other shows its own. */
-function findAppMenuTrigger(): HTMLElement | null {
-  for (const el of document.querySelectorAll<HTMLElement>("[data-app-menu]")) {
-    if (typeof el.checkVisibility !== "function" || el.checkVisibility({ visibilityProperty: true })) return el;
-  }
-  return null;
-}
 
 export default function App() {
   useMobileViewportLock();
@@ -3394,14 +3385,6 @@ function AppContent({
     deletingSessions.length === 0 &&
     !stoppingSessionId &&
     !snoozeTargetId;
-  // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
-  const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
-  const openLegend = useCallback(() => {
-    const opener = findAppMenuTrigger();
-    const r = opener?.getBoundingClientRect();
-    setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
-  }, []);
-  const closeLegend = useCallback(() => setLegend(null), []);
   const openPageSettings = openPluginPage && openPluginPage.plugin_id;
   const openPhoneTerminal = useCallback(() => {
     if (activeSessionId) revealShell({ sessionId: HOME_OWNER, index: 0 });
@@ -3429,13 +3412,12 @@ function AppContent({
     () =>
       appMenuItems({
         onOpenHelp: handleOpenHelp,
-        onOpenLegend: openLegend,
         onOpenTips: tips.open,
         onOpenAbout: handleOpenAbout,
         onLogout,
         loginRequired,
       }),
-    [handleOpenHelp, openLegend, tips.open, handleOpenAbout, onLogout, loginRequired],
+    [handleOpenHelp, tips.open, handleOpenAbout, onLogout, loginRequired],
   );
 
   // Auto-pop the tip-of-the-day once per load, like GIMP/DBeaver: only on a
@@ -3761,7 +3743,6 @@ function AppContent({
               </div>
 
               {titleMenu && renderSessionMenu(titleMenu)}
-              {legend && <SidebarLegend anchor={legend.anchor} onClose={closeLegend} opener={legend.opener} />}
 
               {showSessionWizard && (
                 <SessionWizard

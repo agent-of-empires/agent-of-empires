@@ -3014,12 +3014,11 @@
       "id": "sidebar.compact-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-chrome.spec.ts", "tests/sidebar-legend.spec.ts"],
+      "specs": ["tests/sidebar-chrome.spec.ts"],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/useSidebarWidth.ts",
         "web/src/components/sidebar/SidebarToolbar.tsx",
-        "web/src/components/sidebar/SidebarLegend.tsx",
         "web/src/lib/sidebarCompact.ts",
         "web/src/App.tsx"
       ],
@@ -3390,21 +3389,15 @@
       ]
     },
     {
-      "id": "sidebar.status-legend",
+      "id": "help.symbols",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-legend.spec.ts"],
-      "components": [
-        "web/src/components/sidebar/SidebarLegend.tsx",
-        "web/src/components/sidebar/SidebarToolbar.tsx",
-        "web/src/components/sidebar/SessionRow.tsx",
-        "web/src/components/sidebar/SidebarGroupHeader.tsx",
-        "web/src/components/Tooltip.tsx"
-      ],
-      "reason": "The Symbol legend opens from ⋯ as a popover on desktop, also from the compact rail, and Escape or an outside click closes it."
+      "specs": ["tests/help-symbols.spec.ts"],
+      "components": ["web/src/components/HelpOverlay.tsx", "web/src/components/HelpSymbols.tsx"],
+      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back."
     },
     {
-      "id": "sidebar.status-legend-unit",
+      "id": "help.symbols-unit",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
@@ -3413,9 +3406,9 @@
         "web/src/lib/sidebarMarks.ts",
         "web/src/components/StatusGlyph.tsx",
         "web/src/components/Tooltip.tsx",
-        "web/src/components/sidebar/SidebarLegend.tsx"
+        "web/src/components/HelpSymbols.tsx"
       ],
-      "reason": "Every SessionStatus has a legend row; animated glyphs hold still under reduced motion; Tooltip describes its trigger; row marks carry no title."
+      "reason": "Every SessionStatus has a row in Help; animated glyphs hold still under reduced motion; Tooltip describes its trigger; row marks carry no title."
     },
     {
       "id": "sidebar.row-tag",
