@@ -675,7 +675,25 @@ pub(crate) fn native_config_path(
         },
     };
     // One key per file: a symlinked config directory must not get a second snapshot.
+    let path = follow_links(&path);
     Some(crate::session::capture::canonicalize_allowing_missing_leaf(&path).unwrap_or(path))
+}
+
+/// Replaces each symlink with its target, dangling ones too, so deleting a
+/// target does not change the store key.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        resolved.push(part);
+        for _hop in 0..32 {
+            let Ok(target) = std::fs::read_link(&resolved) else {
+                break;
+            };
+            resolved.pop();
+            resolved.push(target);
+        }
+    }
+    resolved
 }
 
 /// Enabled native servers under an injected `home`.
@@ -1222,6 +1240,20 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let key = |dir: &Path| native_config_path("claude", tmp.path(), Some(dir)).unwrap();
         assert_eq!(key(&link), key(&real));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_config_symlink_keeps_its_target_store_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.json");
+        std::os::unix::fs::symlink("target.json", tmp.path().join(".claude.json")).unwrap();
+        let key = || native_config_path("claude", tmp.path(), None).unwrap();
+        std::fs::write(&target, "{}").unwrap();
+        let before = key();
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(key(), before);
+        assert_eq!(before.file_name(), target.file_name());
     }
 
     #[test]
