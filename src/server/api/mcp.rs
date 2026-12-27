@@ -103,6 +103,13 @@ pub async fn get_mcp_servers(
                     "current": c.current.redacted_summary(),
                     // Optimistic-concurrency token for the resolve endpoint.
                     "fingerprint": c.fingerprint(),
+                    // The layer Sessions take this name from instead of the native file.
+                    "shadowedBy": view
+                        .effective
+                        .iter()
+                        .find(|s| s.def.name == c.current.name)
+                        .filter(|s| !matches!(s.provenance, McpProvenance::AgentNative { .. }))
+                        .map(|s| s.provenance.label()),
                 }))
                 .collect::<Vec<_>>(),
             "driftPaused": view.drift_paused,
@@ -1001,6 +1008,13 @@ mod tests {
         assert_eq!(stored(), before);
         let reply = call(&f.app, Method::POST, uri, shown_b).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+        // "aoe" promoted `fs` to global, which now supplies the name.
+        let native = json!({"mcpServers": {"fs": {"command": "newer"}}});
+        std::fs::write(b.join(".claude.json"), native.to_string()).unwrap();
+        let uri = "/api/mcp/servers?agent=claude";
+        let view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+        assert_eq!(view["conflicts"][0]["shadowedBy"], "global", "{view}");
     }
 
     #[tokio::test]

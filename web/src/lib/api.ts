@@ -4155,6 +4155,8 @@ export interface McpConflictView {
   previous: string;
   current: string;
   fingerprint: string;
+  /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
+  shadowedBy?: string | null;
 }
 
 export interface McpServersResponse {

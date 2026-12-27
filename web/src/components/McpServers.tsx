@@ -125,6 +125,17 @@ function ServerRow({
   );
 }
 
+function shadowSentence(name: string, layer: string): string {
+  if (layer === "global") {
+    return `A global server named "${name}" also exists. Sessions keep using it, even if you choose the native version.`;
+  }
+  if (layer === "project-local") {
+    return `The project's .mcp.json also has a server named "${name}". Sessions in that project keep using it, even if you choose the native version.`;
+  }
+  const profile = layer.replace("profile:", "");
+  return `The "${profile}" profile also has a server named "${name}". Sessions under that profile keep using it, even if you choose the native version.`;
+}
+
 function ConflictModal({
   conflict,
   busy,
@@ -151,6 +162,11 @@ function ConflictModal({
           This server's definition in the agent's native config changed since AoE last saw it. Pick which side wins. AoE
           never writes back to the native config; keeping AoE's version stores it in the global mcp.json.
         </p>
+        {conflict.shadowedBy && (
+          <p className="text-[13px] md:text-body leading-normal text-text-primary mb-3">
+            {shadowSentence(conflict.name, conflict.shadowedBy)}
+          </p>
+        )}
         <div className="space-y-2 mb-4">
           <div>
             <span className="text-meta text-text-secondary">AoE (last seen):</span>

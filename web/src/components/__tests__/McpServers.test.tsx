@@ -87,6 +87,13 @@ describe("McpServers conflict resolution", () => {
     },
   );
 
+  it("says when a global server keeps supplying the name", async () => {
+    fetchMcpServers.mockResolvedValue(response({ conflicts: [{ ...CONFLICT, shadowedBy: "global" }] }));
+    render(<McpServers />);
+    fireEvent.click(await screen.findByLabelText("resolve fs"));
+    expect(await screen.findByText(/A global server named "fs" also exists/)).toBeTruthy();
+  });
+
   it.each([
     ["stale", /already resolved by another surface/],
     ["error", /Could not resolve "fs"/],
