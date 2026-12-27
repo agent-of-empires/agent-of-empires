@@ -37,9 +37,9 @@ export function loadScrollState(sessionId: string): AcpScrollState | null {
     if (typeof parsed.stuck !== "boolean" || typeof parsed.top !== "number") return null;
     // Reject NaN, Infinity, and negatives from shared, cross-version storage.
     if (!Number.isFinite(parsed.top) || parsed.top < 0) return null;
-    const { message, block, ratio } = parsed.place ?? {};
+    const { message, block, offset, ratio, width } = parsed.place ?? {};
     const place =
-      typeof message === "string" && Number.isInteger(block) && Number.isFinite(ratio) ? parsed.place : undefined;
+      typeof message === "string" && [block, offset, ratio, width].every(Number.isFinite) ? parsed.place : undefined;
     return { stuck: parsed.stuck, top: parsed.top, ...(place && { place }) };
   } catch {
     return null;

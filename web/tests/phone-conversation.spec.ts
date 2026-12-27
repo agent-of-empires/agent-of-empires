@@ -7,27 +7,53 @@ import { iPhone13 } from "./helpers/viewports";
 test.use({ ...iPhone13, serviceWorkers: "block" });
 
 const LAST = 64;
-const paragraph = (n: number) =>
-  `Paragraph ${n}. ${"The garden plan lists beds, seeds and the week to plant them in. ".repeat(4)}`;
+const LINE = "The garden plan lists beds, seeds and the week to plant them in. ";
+const paragraphs = (name: string, from: number, count: number) =>
+  Array.from({ length: count }, (_, i) => `${name} ${from + i}. ${LINE.repeat(4)}`).join("\n\n");
+const items = (from: number, count: number, text = LINE) =>
+  Array.from({ length: count }, (_, i) => `- Item ${from + i}. ${text}\n`).join("");
+const prompt = (n: number) => ({ UserPromptSent: { text: `Question ${n}`, prompt_id: `p${n}`, attachments: [] } });
 const conversation = Array.from({ length: 8 }, (_, turn) => [
-  { UserPromptSent: { text: `Question ${turn + 1}`, prompt_id: `p${turn + 1}`, attachments: [] } },
-  agentMessageChunk(Array.from({ length: 8 }, (_, i) => paragraph(turn * 8 + i + 1)).join("\n\n")),
+  prompt(turn + 1),
+  agentMessageChunk(paragraphs("Paragraph", turn * 8 + 1, 8)),
   stopped(),
 ]).flat();
 
-async function openConversation(page: Page) {
-  const mock = await mockAcpSession(page, { title: "Garden planner", initialEvents: conversation });
+async function openConversation(page: Page, more: unknown[] = [], last = `Paragraph ${LAST}.`) {
+  const mock = await mockAcpSession(page, { title: "Garden planner", initialEvents: [...conversation, ...more] });
   await openStructuredSession(page, mock);
-  await expect(page.getByText(`Paragraph ${LAST}.`)).toBeInViewport();
+  await expect(page.getByText(last)).toBeInViewport();
+  return mock;
 }
 
-test("a tap elsewhere closes Send options, and new text does not bring it back", async ({ page }) => {
-  // Safari on iPhone leaves the focus where it was when a button is tapped; the engines here move it.
-  await page.addInitScript(() =>
+/** WebKit reports a scroll a frame later; no reader turns the phone before that. */
+const nextFrame = (page: Page) =>
+  page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+
+/** Scrolls as a reader does until `text` is just above the top edge. */
+async function readAt(page: Page, text: string) {
+  // A conversation that just opened still settles at its end, so one early scroll may not hold.
+  await expect(async () => {
+    await page.getByText(text).evaluate((el) => {
+      const view = el.closest("[data-testid=acp-viewport]")!;
+      view.dispatchEvent(new WheelEvent("wheel"));
+      view.scrollTop += el.getBoundingClientRect().top - view.getBoundingClientRect().top + 5;
+    });
+    await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible({ timeout: 500 });
+  }).toPass();
+  await nextFrame(page);
+}
+
+/** Safari on iPhone leaves the focus where it was when a button is tapped; the engines here move it. */
+const keepFocusOnTap = (page: Page) =>
+  page.addInitScript(() =>
     document.addEventListener("mousedown", (e) => {
       if ((e.target as Element).closest("button")) e.preventDefault();
     }),
   );
+
+test("a tap elsewhere closes Send options, and new text does not bring it back", async ({ page }) => {
+  await keepFocusOnTap(page);
   await page.route("**/acp/scheduled-prompts", (r) => r.fulfill({ json: [] }));
   await openConversation(page);
   const options = page.getByRole("button", { name: "Send options" });
@@ -71,18 +97,86 @@ for (const landscape of [
       }
     };
 
-    const jumpToLatest = page.getByRole("button", { name: "Jump to latest" });
-    // A conversation that just opened still settles at its end, so one early scroll may not hold.
-    await expect(async () => {
-      await page.getByText("Paragraph 29.").evaluate((el) => {
-        const view = el.closest("[data-testid=acp-viewport]")!;
-        view.dispatchEvent(new WheelEvent("wheel"));
-        view.scrollTop += el.getBoundingClientRect().top - view.getBoundingClientRect().top + 20;
-      });
-      await expect(jumpToLatest).toBeVisible({ timeout: 500 });
-    }).toPass();
+    await readAt(page, "Paragraph 29.");
     await staysThroughTurns("Paragraph 29.");
 
-    await jumpToLatest.tap();
+    await page.getByRole("button", { name: "Jump to latest" }).tap();
     await staysThroughTurns(`Paragraph ${LAST}.`);
   });
+
+for (const then of ["coming back", "a turn"])
+  test(`an answer that grew keeps the text being read after ${then}`, async ({ page }) => {
+    // One paragraph, so that the block at the top edge itself grows.
+    const answer = `The answer. ${LINE.repeat(40)}`;
+    const mock = await openConversation(page, [prompt(9), agentMessageChunk(answer)], "Question 9");
+    const reading = page.getByText("The answer.");
+    const view = page.getByTestId("acp-viewport");
+    /** How much of the answer is above the top edge, as a share of it. */
+    const shareAbove = () =>
+      reading.evaluate((el) => {
+        const { top, height } = el.getBoundingClientRect();
+        return (el.closest("[data-testid=acp-viewport]")!.getBoundingClientRect().top - top) / height;
+      });
+    await readAt(page, "The answer.");
+    await view.evaluate((el) => (el.scrollTop += 300));
+    await nextFrame(page);
+    mock.pushEvents([agentMessageChunk(` ${LINE.repeat(80)}The end.`), stopped()]);
+    await expect(reading).toContainText("The end.");
+    const share = await shareAbove();
+
+    if (then === "coming back") await page.reload();
+    else await page.setViewportSize({ width: 844, height: 390 });
+    await expect(view).toHaveJSProperty("clientWidth", then === "coming back" ? 390 : 830);
+    await expect(reading).toContainText("The end.");
+    await expect.poll(async () => Math.abs((await shareAbove()) - share)).toBeLessThan(0.01);
+  });
+
+test("scrolling up right after opening is not undone", async ({ page }) => {
+  await openConversation(page);
+  await readAt(page, "Paragraph 60.");
+  await page.getByRole("button", { name: "Jump to latest" }).tap();
+  await expect(page.getByText(`Paragraph ${LAST}.`)).toBeInViewport();
+  // The first moment the reopened conversation is at its end.
+  await page.addInitScript(() => {
+    const timer = setInterval(() => {
+      const view = document.querySelector("[data-testid=acp-viewport]");
+      if (!view || view.scrollTop < 1500) return;
+      clearInterval(timer);
+      view.dispatchEvent(new WheelEvent("wheel"));
+      view.scrollTop -= 1500;
+      // Past the last pass that puts a reopened conversation at its end.
+      setTimeout(() => document.documentElement.setAttribute("data-settled", ""), 400);
+    }, 1);
+  });
+  await page.reload();
+  await page.locator("html[data-settled]").waitFor();
+  await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  await expect(page.getByText(`Paragraph ${LAST}.`)).not.toBeInViewport();
+});
+
+test("a turn keeps the list item being read, and goes to a summary that is folded again", async ({ page }) => {
+  // Long items wrap less at the new width and short ones do not, so a share of the whole list is another item.
+  const list = items(1, 14, LINE.repeat(4)) + items(15, 26, "Water.");
+  await openConversation(
+    page,
+    [
+      { ConversationCompactionSummary: { compaction_id: "c1", text: paragraphs("Summary", 1, 20) } },
+      prompt(9),
+      agentMessageChunk(`${list}\n\n${paragraphs("Step", 1, 6)}`),
+      stopped(),
+    ],
+    "Step 6.",
+  );
+  await readAt(page, "Item 20.");
+  await page.setViewportSize({ width: 667, height: 375 });
+  await expect(page.getByTestId("acp-viewport")).toHaveJSProperty("clientWidth", 667);
+  await expect(page.getByText("Item 20.")).toBeInViewport();
+
+  const summary = page.getByText("Compaction summary");
+  await summary.evaluate((el: HTMLElement) => el.click());
+  await expect(page.getByText("Summary 10.")).toBeVisible();
+  await readAt(page, "Summary 10.");
+  await page.setViewportSize({ width: 844, height: 390 });
+  await expect(page.getByText("Summary 10.")).toBeHidden();
+  await expect(summary).toBeInViewport();
+});

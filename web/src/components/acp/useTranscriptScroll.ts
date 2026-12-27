@@ -213,7 +213,12 @@ export function useTranscriptScroll({
       autoLoadArmedRef.current = decision.armed;
       if (decision.fire) requestEarlierHistory();
     };
+    const samplePlace = () => {
+      if (vp.clientHeight > 0) placeRef.current = readingPlace(vp);
+    };
     const onScroll = () => {
+      // The browser's own move to the end of a conversation that a new width made shorter. `contentRo` follows it.
+      if (content && content.clientWidth !== contentWidthRef.current) return;
       const previous = toolAnchorsRef.current;
       const folding = previous.some(({ el }) => !el.isConnected);
       const viewportResized = vp.clientHeight !== lastClientHeightRef.current;
@@ -247,7 +252,7 @@ export function useTranscriptScroll({
       if (readerMoved || (scrollChanged && !layoutChanged)) {
         anchorIntentRef.current = wasAtBottomRef.current;
       }
-      if (content?.clientWidth === contentWidthRef.current) placeRef.current = readingPlace(vp);
+      samplePlace();
       lastScrollTopRef.current = vp.scrollTop;
       lastScrollHeightRef.current = vp.scrollHeight;
       lastClientHeightRef.current = vp.clientHeight;
@@ -285,9 +290,10 @@ export function useTranscriptScroll({
       setAtBottom(stick);
       // Later passes catch content that lays out after paint; each rechecks the
       // current stick intent so an intervening user scroll wins.
-      placeRef.current = saved?.place ?? null;
+      const savedPlace = stick ? null : saved.place;
+      placeRef.current = savedPlace ?? null;
       const applyStart = () => {
-        if (toPlace(saved?.place)) return;
+        if (toPlace(savedPlace)) return;
         const top = restoredScrollTop(saved, wasAtBottomRef.current, vp.scrollHeight, vp.clientHeight);
         if (top != null) {
           vp.scrollTop = top;
@@ -416,11 +422,17 @@ export function useTranscriptScroll({
       sample();
       resample();
     });
-    if (content) contentRo.observe(content);
+    // After `contentRo`, which first puts the reader back where a new width calls for it.
+    const placeRo = new ResizeObserver(samplePlace);
+    if (content) {
+      contentRo.observe(content);
+      placeRo.observe(content);
+    }
     return () => {
       ro.disconnect();
       vpRo.disconnect();
       contentRo.disconnect();
+      placeRo.disconnect();
       vp.removeEventListener("scroll", onScroll);
       vp.removeEventListener("wheel", markGesture);
       vp.removeEventListener("touchmove", markGesture);
