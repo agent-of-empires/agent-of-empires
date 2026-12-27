@@ -308,11 +308,16 @@ impl Instance {
     /// declaration supplies them. A takeover keeps them for a direct launch of
     /// the native program, flags included; a wrapper gets none.
     pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
-        if self.reply_declaration().is_some() {
+        if self.reply_config_unreadable() || self.reply_declaration().is_some() {
             return None;
         }
         crate::agents::execution_definition(&self.tool, &self.command)
             .or_else(|| self.directly_launched_native_agent())
+    }
+
+    /// A plugin claims this tool, but the config saying who answers it cannot be read.
+    pub fn reply_config_unreadable(&self) -> bool {
+        self.may_be_declared() && self.declaration_config().is_none()
     }
 
     fn directly_launched_native_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {

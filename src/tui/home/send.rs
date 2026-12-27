@@ -25,6 +25,8 @@ pub(super) enum Dropped {
     Refused(&'static str),
 }
 
+pub(super) const UNREADABLE_REPLY_CONFIG: &str = "AoE could not read its configuration, so it does not know which keys to send. Nothing was sent. Fix the config file, then try again.";
+
 /// Map a decision to its agent-defined keystroke sequence. Pure and
 /// tmux-free so the choice-to-field mapping is unit-testable without a
 /// real pane; `execute_permission_response` is the only caller.
@@ -373,6 +375,10 @@ impl HomeView {
             return;
         };
         if inst.is_structured() {
+            return;
+        }
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", UNREADABLE_REPLY_CONFIG));
             return;
         }
         let Some(response) = inst

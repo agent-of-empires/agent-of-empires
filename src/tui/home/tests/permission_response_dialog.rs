@@ -113,6 +113,20 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
             ));
         }
     }
+    // An unreadable config hides who owns the keys, so none are offered.
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view
+        .mutate_instance(&id, |inst| inst.status = Status::Idle);
+    env.view.selected_session = Some(id);
+    let app_dir = crate::session::get_app_dir().unwrap();
+    std::fs::write(app_dir.join("config.toml"), "[session").unwrap();
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert!(env.view.permission_response_dialog.is_none());
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Respond Failed"
+    );
 }
 
 /// Under a takeover, a `claude` row answers with the plugin's keys, flags or override or not.
