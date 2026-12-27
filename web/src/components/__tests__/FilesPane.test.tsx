@@ -404,6 +404,10 @@ describe("FilesPane", () => {
     // A refusal without a message still says it failed; only a request with no answer may have happened.
     reply = async () => new Response("forbidden", { status: 403 });
     await remove("Couldn't delete .env: it was refused.");
+    reply = async () => new Response("<html>Bad gateway</html>", { status: 502 });
+    await remove(
+      "No answer came back, so .env may have been deleted. The tree was reloaded; check it before trying again.",
+    );
     reply = () => Promise.reject(new TypeError("Failed to fetch"));
     await remove(
       "No answer came back, so .env may have been deleted. The tree was reloaded; check it before trying again.",

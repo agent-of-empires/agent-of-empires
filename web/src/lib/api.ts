@@ -749,14 +749,18 @@ export function listSessionDir(id: string, path: string): Promise<DirListing | n
   return fetchJson<DirListing>(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
 }
 
-/** A project tree change; `error` carries the Daemon's refusal, and `unanswered` a request that got no reply. */
+/**
+ * A project tree change; `error` carries the Daemon's refusal. `unanswered`: no reply, or a 5xx without the
+ * Daemon's message, which a proxy sends while the request may still run.
+ */
 async function treeWrite(
   url: string,
   init: RequestInit,
 ): Promise<{ ok: boolean; error?: string; unanswered?: boolean }> {
   try {
     const response = await send(url, init);
-    return { ok: response.ok, error: stringField(response.payload, "message") };
+    const error = stringField(response.payload, "message");
+    return { ok: response.ok, error, unanswered: !error && response.status >= 500 };
   } catch {
     return { ok: false, unanswered: true };
   }
