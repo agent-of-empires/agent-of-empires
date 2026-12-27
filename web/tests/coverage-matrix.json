@@ -5063,7 +5063,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and marks the socket open only after a hello with a matching version; a mismatch closes the socket and applies nothing. Reconnect tests separately cover ordinary socket drops, backoff, the retry limit and manual reconnect. The dashboard update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
