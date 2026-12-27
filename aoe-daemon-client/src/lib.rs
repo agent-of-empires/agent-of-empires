@@ -286,6 +286,9 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::LifecycleSuperseded) => {
             "Session changed after it was selected; it may be partly processed, refresh and check before retrying".into()
         }
+        Some(ApiErrorCode::SwitchInProgress) => {
+            "An agent switch of this session is in progress; retry shortly".into()
+        }
         _ => format!("daemon returned HTTP {status}: {body}"),
     }
 }

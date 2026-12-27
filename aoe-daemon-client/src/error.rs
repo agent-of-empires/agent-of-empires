@@ -49,6 +49,8 @@ pub enum ApiErrorCode {
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
+    /// An agent switch of the Session holds it; retry once it finishes.
+    SwitchInProgress,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
@@ -237,6 +239,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
+            Self::SwitchInProgress => "switch_in_progress",
             Self::StaleTarget => "stale_target",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
@@ -374,6 +377,7 @@ impl ApiErrorCode {
             Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
+            | Self::SwitchInProgress
             | Self::StaleTarget
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
@@ -569,6 +573,7 @@ impl ApiErrorCode {
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
+            b"switch_in_progress" => Self::SwitchInProgress,
             b"stale_target" => Self::StaleTarget,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
@@ -1121,6 +1126,7 @@ mod tests {
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
+            SwitchInProgress,
             StaleTarget,
             ProfileMismatch,
             PendingTargetGone,

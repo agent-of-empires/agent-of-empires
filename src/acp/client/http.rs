@@ -1182,7 +1182,10 @@ impl HttpClient {
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(&url)).await?;
-        check_status(res, session_id)?;
+        if !res.status().is_success() {
+            let error = status_error(&res, Some(session_id), false);
+            return Err(brief_server_error(error, res).await);
+        }
         Ok(())
     }
 
@@ -2130,6 +2133,28 @@ mod tests {
                 if *status == StatusCode::BAD_GATEWAY
                     && body == "provider_worker_gone: worker exited"),
             "{error:?}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn acp_disable_keeps_the_daemons_reason() {
+        use axum::{http::StatusCode, routing::post, Router};
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/disable",
+            post(|| async { (StatusCode::CONFLICT, "switch_in_progress: retry shortly") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = client.acp_disable("s").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("switch_in_progress: retry shortly"),
+            "{error}"
         );
         server.abort();
         let _ = server.await;

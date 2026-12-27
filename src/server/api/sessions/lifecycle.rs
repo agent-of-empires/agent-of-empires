@@ -4636,10 +4636,9 @@ async fn prepare_agent_session_inner(
     }
     // A restart may stop the target's launch and rewrite the agent the switch may restore.
     if state.acp_supervisor.agent_switch_in_progress(&id) {
-        return api_error(
-            StatusCode::CONFLICT,
-            "switch_in_progress",
-            "An agent switch of this session is in progress; retry shortly".to_string(),
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::SwitchInProgress,
+            "An agent switch of this session is in progress; retry shortly",
         );
     }
     if let RestartOrigin::Failover {
