@@ -5105,7 +5105,9 @@ async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true
     });
     const payload = (body as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
-    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    // A 4xx is a refusal, whatever became of its body. A 5xx can come from a proxy after the Daemon did the work.
+    const unnamed = reply.status < 500 ? "refused" : null;
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? unnamed;
     return { ok: false, code, message: stringField(payload, "message") ?? null };
   } catch {
     return { ok: false, code: null, message: null };
