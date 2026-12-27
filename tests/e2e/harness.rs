@@ -192,21 +192,31 @@ pub fn pick_free_port() -> u16 {
     panic!("could not find an unissued ephemeral port after 64 attempts");
 }
 
-/// Binds a port accepted by `serve.last_port` and keeps it reserved in this process.
+/// Binds a port accepted by `serve.last_port` that no other test process gets, even after the
+/// listener is dropped. The range is above Linux's ephemeral ports, which the kernel hands out.
 pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
-    const MIN_PORT: u16 = 49152;
-    let mut issued = issued_ports().lock().expect("issued ports mutex");
+    const MIN_PORT: u16 = 61000;
+    static CLAIMS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+    let mut claims = CLAIMS.lock().expect("port claims mutex");
+    let dir = std::env::temp_dir().join(format!("aoe-e2e-ports-{}", nix::unistd::geteuid()));
+    std::fs::create_dir_all(&dir).expect("port claim directory");
 
     for port in MIN_PORT..=u16::MAX {
-        if issued.contains(&port) {
+        let claim = std::fs::File::create(dir.join(port.to_string())).expect("port claim file");
+        // Held until this process exits.
+        if fs2::FileExt::try_lock_exclusive(&claim).is_err() {
             continue;
         }
         if let Ok(listener) = TcpListener::bind((host, port)) {
-            issued.insert(port);
+            issued_ports()
+                .lock()
+                .expect("issued ports mutex")
+                .insert(port);
+            claims.push(claim);
             return listener;
         }
     }
-    panic!("could not bind an unissued saved port on {host}");
+    panic!("could not bind an unclaimed saved port on {host}");
 }
 
 fn issued_ports() -> &'static Mutex<HashSet<u16>> {
