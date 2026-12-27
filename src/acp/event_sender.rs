@@ -110,7 +110,7 @@ pub struct NativeAutonomousMetadata {
 /// Quota-only provenance for Claude's pre-autonomous-protocol idle output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LegacyIdleQuota {
+pub enum LegacyIdleQuota {
     ObservedOutput,
     HostPark,
 }
@@ -150,7 +150,7 @@ pub struct EventMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomous_rate_limit: Option<Arc<NativeAutonomousIdentity>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) legacy_idle_quota: Option<LegacyIdleQuota>,
+    pub legacy_idle_quota: Option<LegacyIdleQuota>,
 }
 
 impl EventMetadata {
