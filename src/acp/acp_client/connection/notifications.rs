@@ -62,6 +62,9 @@ pub(super) fn now_ms() -> i64 {
     crate::time::Timestamp::now().as_millis()
 }
 
+/// How long a rejected window with no reset, reported between turns, waits for one.
+const UNOWNED_WINDOW_MS: i64 = 60_000;
+
 pub(super) struct Shared {
     pub(super) event_tx: mpsc::Sender<Event>,
     /// Admits only the lifecycle-selected native session; everything the
@@ -107,6 +110,8 @@ pub(super) struct Shared {
     /// prompt and drained when a turn parks; a window that later reports a
     /// non-rejected status is removed (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
+    /// Deadline per window that has no reset and no turn yet.
+    unowned_windows: std::sync::Mutex<HashMap<String, i64>>,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
@@ -194,6 +199,7 @@ impl Shared {
             between_prompt: BetweenPromptTracker::default(),
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
+            unowned_windows: Default::default(),
             cancel_deadline: state.cancel_deadline.clone(),
             turn_error: Default::default(),
             #[cfg(test)]
@@ -275,6 +281,7 @@ impl Shared {
     /// Records a new turn and publishes its start, so it precedes the turn's
     /// first event.
     pub(super) async fn start_turn(&self) -> TurnIdentity {
+        self.claim_unowned_windows(now_ms());
         let identity = self.turns.begin();
         // An adopted turn inherits the cancel grace its predecessor armed.
         if self.cancel_deadline.lock().unwrap().is_some() {
@@ -874,7 +881,7 @@ impl Shared {
 
     fn capture_limits(&self, envelope: &crate::acp::aoe_meta::Envelope) {
         if let Some(report) = &envelope.rate_limit {
-            let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
+            let retained = self.record_window(report, now_ms());
             debug!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -885,6 +892,51 @@ impl Shared {
         }
         if let Some(turn_error) = &envelope.turn_error {
             *self.turn_error.lock().expect("turn error mutex poisoned") = Some(turn_error.clone());
+        }
+    }
+
+    fn record_window(&self, report: &crate::acp::aoe_meta::RateLimit, now_ms: i64) -> bool {
+        let window = report.window.clone().unwrap_or_default();
+        let mut unowned = self
+            .unowned_windows
+            .lock()
+            .expect("unowned windows mutex poisoned");
+        // A repeat between turns must not take a window back from its turn.
+        let owned = !unowned.contains_key(&window)
+            && self
+                .rate_limit_rejections
+                .lock()
+                .expect("rate-limit capture mutex poisoned")
+                .get(&window)
+                == Some(&None);
+        let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
+        if retained {
+            let open = self.between_prompt.is_active()
+                || (self.prompt_in_flight.load(Ordering::Acquire)
+                    && !self.terminal_claim.claimed());
+            if report.resets_at.is_none() && !owned && !open {
+                unowned.insert(window, now_ms + UNOWNED_WINDOW_MS);
+            } else {
+                unowned.remove(&window);
+            }
+        }
+        retained
+    }
+
+    /// The opening turn takes the windows still in time; the late ones are dropped.
+    fn claim_unowned_windows(&self, now_ms: i64) {
+        let mut unowned = self
+            .unowned_windows
+            .lock()
+            .expect("unowned windows mutex poisoned");
+        let mut captures = self
+            .rate_limit_rejections
+            .lock()
+            .expect("rate-limit capture mutex poisoned");
+        for (window, deadline) in unowned.drain() {
+            if now_ms > deadline && captures.get(&window) == Some(&None) {
+                captures.remove(&window);
+            }
         }
     }
 
@@ -1196,6 +1248,25 @@ mod tests {
                 .insert("seven_day".into(), Some(4_070_905_200));
             let got = shared.completion_rate_limit(&Err(error.clone()), cancelled);
             assert_eq!(got.is_some(), parks, "{handles:?}");
+        }
+    }
+
+    /// A window with no reset reported between turns parks only a turn that opens soon.
+    #[tokio::test]
+    async fn an_undated_window_waits_only_briefly_for_a_turn() {
+        let report: crate::acp::aoe_meta::RateLimit =
+            serde_json::from_value(serde_json::json!({"status": "rejected"})).unwrap();
+        for (open, turn_at, parks) in [
+            (false, UNOWNED_WINDOW_MS, true),
+            (false, UNOWNED_WINDOW_MS + 1, false),
+            (true, 86_400_000, true),
+        ] {
+            let (shared, _event_rx) = echo_shared(open);
+            shared.record_window(&report, 0);
+            shared.claim_unowned_windows(turn_at);
+            let ok = Ok(PromptResponse::new(StopReason::EndTurn));
+            let got = shared.completion_rate_limit(&ok, false);
+            assert_eq!(got.is_some(), parks, "open {open}, turn at {turn_at}");
         }
     }
 
