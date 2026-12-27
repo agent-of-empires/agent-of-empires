@@ -247,8 +247,7 @@ async fn run(
                     Some(answer) if answer.id != id => {}
                     // Either may get lost, or come too late to change anything: the status tells.
                     Some(Answer { allow: true, .. }) => {
-                        allowed = true;
-                        let _ = daemon.allow(&id).await;
+                        allowed |= matches!(daemon.allow(&id).await, Ok(()) | Err(Failure::Other));
                     }
                     Some(Answer { allow: false, .. }) => {
                         refused = true;
@@ -298,8 +297,9 @@ async fn run(
                 // Without an answer, what is shown stays while the code can still live.
                 Err(Failure::Refused | Failure::Other) if Instant::now() < expires_at => {}
                 Err(_) if device.is_empty() || (refused && !allowed) => break Duration::ZERO,
-                Err(failure) => {
-                    show(DeviceStep::Ended(if allowed && failure != Failure::Ended {
+                // A restarted Daemon no longer knows the code of a device it signed in.
+                Err(_) => {
+                    show(DeviceStep::Ended(if allowed {
                         "The Daemon did not answer, so that device may be signed in. See the dashboard: Settings, Devices & passkeys."
                     } else {
                         "That device did not sign in. A new code follows."
@@ -408,7 +408,11 @@ mod tests {
 
         async fn allow(&self, id: &str) -> Result<(), Failure> {
             self.log(format!("allow {id}"));
-            self.set(Ok(DeviceCodeStatus::Allowed));
+            let mut status = self.status.lock().unwrap();
+            if matches!(*status, Err(Failure::Ended)) {
+                return Err(Failure::Ended);
+            }
+            *status = Ok(DeviceCodeStatus::Allowed);
             Err(Failure::Other)
         }
 
@@ -543,6 +547,30 @@ mod tests {
         view.shows_code("3").await;
         view.daemon.set(Err(Failure::Other));
         view.shows_code("4").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_code_gone_after_allow_may_have_signed_the_device_in() {
+        let view = View::open();
+        for (id, gone_before, told) in [
+            ("1", false, "may be signed in"),
+            ("2", true, "did not sign in"),
+        ] {
+            view.asks(id).await;
+            if gone_before {
+                view.daemon.set(Err(Failure::Ended));
+            }
+            view.codes.answer(id, true);
+            if !gone_before {
+                view.until(|step| matches!(step, DeviceStep::SigningIn { .. }))
+                    .await;
+                view.daemon.set(Err(Failure::Ended));
+            }
+            view.until(|step| matches!(step, DeviceStep::Ended(_)))
+                .await;
+            assert!(matches!(view.codes.step(), DeviceStep::Ended(why) if why.contains(told)));
+        }
+        assert!(view.close().await.contains(&"allow 2".to_owned()));
     }
 
     /// Unavailable shows the access token.
