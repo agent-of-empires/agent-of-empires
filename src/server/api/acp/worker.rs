@@ -3370,7 +3370,9 @@ mod tests {
                 let restart = state.acp_supervisor.try_begin_restart_with_reason(&id).await.unwrap();
                 // This is an ordinary retained Applied restart, not a Fresh or
                 // unresolved-attempt recovery request.
-                if let Err(response) = retire_restart_worker(&state, &row, &restart, None, crate::acp::runner_lifecycle::StopTerminal::Publish).await {
+                if let Err(response) =
+                    retire_restart_worker(&state, &row, &restart, None, None, false).await
+                {
                     let status = response.status();
                     let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
                     panic!("restart retirement failed: {status}: {}", String::from_utf8_lossy(&body));

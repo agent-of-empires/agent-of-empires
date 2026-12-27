@@ -7809,7 +7809,12 @@ mod tests {
                 reason: "topic".into(),
                 initiator: None,
             };
-            state.acp_event_store.record(&row.id, 1, &stopped)?;
+            state.acp_event_store.record(
+                &row.id,
+                1,
+                &stopped,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )?;
             state.acp_supervisor.observe_stored_seq(&row.id, 1);
             crate::session::update_config(|config| config.sandbox.required = true)?;
 
