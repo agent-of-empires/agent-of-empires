@@ -8564,25 +8564,39 @@ async fn start_rechecks_the_stored_row() {
             "stopped structured, purged",
             Status::Stopped,
             true,
-            false,
+            None,
             StatusCode::NOT_FOUND,
+        ),
+        (
+            "running structured, purged",
+            Status::Running,
+            true,
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "running structured, no conversation selected",
+            Status::Running,
+            true,
+            Some(false),
+            StatusCode::CONFLICT,
         ),
         (
             "running, archived on disk",
             Status::Running,
             false,
-            true,
+            Some(true),
             StatusCode::CONFLICT,
         ),
         (
             "running, purged",
             Status::Running,
             false,
-            false,
+            None,
             StatusCode::NOT_FOUND,
         ),
     ];
-    for (label, status, structured, stored_row, want) in cases {
+    for (label, status, structured, archived_on_disk, want) in cases {
         let mut inst = Instance::new("stale-cache", "/tmp/aoe-4116-stale");
         inst.source_profile = profile.to_string();
         inst.status = status;
@@ -8590,15 +8604,26 @@ async fn start_rechecks_the_stored_row() {
             inst.view = crate::session::View::Structured;
         }
         let id = inst.id.clone();
-        let mut peer = inst.clone();
-        peer.archive();
         Storage::new_unwatched(profile)
             .unwrap()
             .update(|rows, _| {
-                *rows = if stored_row { vec![peer] } else { Vec::new() };
+                *rows = archived_on_disk
+                    .map(|archived| {
+                        let mut peer = inst.clone();
+                        if archived {
+                            peer.archive();
+                        }
+                        peer
+                    })
+                    .into_iter()
+                    .collect();
                 Ok(())
             })
             .unwrap();
+        let stored_without_selection = structured && archived_on_disk == Some(false);
+        if stored_without_selection {
+            inst.acp_session_id = Some("cached-selection".to_string());
+        }
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 
         let response = start_session(
@@ -8611,6 +8636,13 @@ async fn start_rechecks_the_stored_row() {
         .await
         .into_response();
         assert_eq!(response.status(), want, "{label}");
+        if stored_without_selection {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "conversation_establishment_refused");
+        }
         assert_eq!(state.instances.read().await[0].status, status, "{label}");
     }
 }

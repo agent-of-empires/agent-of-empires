@@ -2321,6 +2321,7 @@ async fn resume_structured_stop_inner(
             arm_selection,
             allow_explicit_stop,
             retry_active: false,
+            validate_start_selection: false,
             restart_body: None,
         },
     )
@@ -2332,6 +2333,7 @@ struct StructuredResumePolicy {
     arm_selection: bool,
     allow_explicit_stop: bool,
     retry_active: bool,
+    validate_start_selection: bool,
     restart_body: Option<Arc<crate::daemon::RestartSessionBody>>,
 }
 
@@ -2354,11 +2356,13 @@ async fn begin_structured_resume(
         arm_selection,
         allow_explicit_stop,
         retry_active,
+        validate_start_selection,
         restart_body,
     } = policy;
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
-    if establishment.is_none()
+    if !validate_start_selection
+        && establishment.is_none()
         && matches!(
             expected.require_resolved_acp_selection(),
             Err(crate::acp::establishment::EstablishmentRefusal::Unresolved)
@@ -2398,6 +2402,10 @@ async fn begin_structured_resume(
                 .find(|row| row.id == probe_id)
                 .ok_or(crate::session::SessionGone)?;
             row.ensure_startable()?;
+            // A missing or shelved row takes precedence over a conversation refusal.
+            if validate_start_selection && probe_establishment.is_none() {
+                row.require_resolved_acp_selection()?;
+            }
             crate::session::config::enforce_sandbox(row.is_sandboxed())?;
             if let Some(body) = &probe_restart {
                 resume_host_only_check(&row, body)?;
@@ -5499,10 +5507,7 @@ async fn prepare_agent_session_inner(
     let prepared_retry = accepts_prepared_retry
         .then(|| instance.prepared_acp_retry())
         .flatten();
-    if instance.is_structured()
-        && (restart.is_some() || preparation == AgentPreparation::Start)
-        && prepared_retry.is_none()
-    {
+    if instance.is_structured() && restart.is_some() && prepared_retry.is_none() {
         if let Err(error) = instance.require_resolved_acp_selection() {
             return structured_lifecycle_error(&state, error.into());
         }
@@ -5571,6 +5576,7 @@ async fn prepare_agent_session_inner(
                 arm_selection: restart.is_none(),
                 allow_explicit_stop: true,
                 retry_active,
+                validate_start_selection: preparation == AgentPreparation::Start,
                 restart_body: restart.clone(),
             },
         )
@@ -5711,6 +5717,8 @@ async fn prepare_agent_session_inner(
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
+    let check_start_selection =
+        preparation == AgentPreparation::Start && resume_reservation.is_none();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         // A dropped request must not release ownership during a shell move.
@@ -6102,6 +6110,9 @@ async fn prepare_agent_session_inner(
                         row.is_structured() == instance.is_structured(),
                         crate::session::LifecycleReservationError::Superseded
                     );
+                    if check_start_selection && row.is_structured() {
+                        row.require_resolved_acp_selection()?;
+                    }
                 }
                 if preparation == AgentPreparation::Ensure {
                     anyhow::ensure!(
@@ -6526,6 +6537,8 @@ async fn prepare_agent_session_inner(
                     crate::daemon::ApiErrorCode::RestoredShellCollision,
                     error.to_string(),
                 )
+            } else if error.is::<crate::acp::establishment::EstablishmentRefusal>() {
+                structured_lifecycle_error(&state, error)
             } else if let Some(response) =
                 launch_rejection(&state, &error, report_start || report_restart)
             {
@@ -8590,7 +8603,7 @@ pub async fn update_session_snooze(
             tracing::warn!(target: "acp.supervisor", session = %id, %error,
                 "snooze committed; native retirement or binding remains unconfirmed");
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "outcome_unconfirmed",
-                "Snooze committed, but native retirement is unconfirmed. Check canonical state before retrying.");
+                "The session is snoozed, but we could not confirm that its agent stopped. Check the session before trying again.");
         }
     }
 

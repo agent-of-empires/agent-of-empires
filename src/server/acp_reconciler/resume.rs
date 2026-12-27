@@ -2027,8 +2027,24 @@ while True:
                     Known(false)
                 );
 
-                let current = worker_registry::load_strict(&id).unwrap().unwrap();
                 let owner = live.client.actual().connected_runner().unwrap();
+                // The terminal event can reach the drain while the runner still
+                // holds the registry lock for its end-of-turn update.
+                let current = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match worker_registry::load_strict(&id) {
+                            Ok(record) => break record.expect("the live runner has a worker record"),
+                            Err(error) if error.is::<worker_registry::RegistryBusy>() => {
+                                tracing::debug!(session = %id, %error, "retrying the stale worker fixture's registry read");
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            Err(error) => panic!("read the live worker record: {error:#}"),
+                        }
+                    }
+                })
+                .await
+                .expect("RegistryBusy persisted while reading the drained worker record");
+                assert!(owner.owns_record(&current));
                 let mut stale = current.clone();
                 stale.build_version = format!("{}-stale", current.build_version);
                 worker_registry::save(&stale).unwrap();

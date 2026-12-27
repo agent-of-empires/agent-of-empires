@@ -3393,8 +3393,10 @@ fn help_hint(
     prompt_eligible: bool,
 ) -> &'static str {
     match focus {
-        Focus::Composer if !prompt_eligible => " Input retained · Ctrl+Q to exit ",
-        Focus::Composer if !native_available => " Enter to queue wake intent · Ctrl+Q to exit ",
+        Focus::Composer if !prompt_eligible => " Agent not ready, draft kept · Ctrl+Q to exit ",
+        Focus::Composer if !native_available => {
+            " Enter to wake the agent and send · Ctrl+Q to exit "
+        }
         Focus::Composer => " Enter to send · Ctrl+Q to exit ",
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.

@@ -228,6 +228,84 @@ impl EventStore {
         })
     }
 
+    /// The scoped idle observation may select a fixed continuation, but only
+    /// after the daemon independently reestablishes this exact conversation.
+    pub fn repaired_idle_quota_source(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(crate::acp::state::NativeEventOrigin, String)>> {
+        use crate::acp::event_sender::LegacyIdleQuota;
+        use ControlKnowledge::Known;
+        self.with_control_snapshot(session_id, |conn, cursor| {
+            let Known(Some(park)) = cursor.projection.park else {
+                return Ok(None);
+            };
+            let Some(quota) = park.quota else {
+                return Ok(None);
+            };
+            if !matches!(cursor.projection.stopped_through, Known(seq) if seq > quota.seq) {
+                return Ok(None);
+            }
+            let quota_seq = i64::try_from(quota.seq)?;
+            let Some((scope, qualification)) = conn
+                .query_row(
+                    "SELECT scope, qualification_json FROM acp_events
+                     WHERE session_id = ?1 AND seq = ?2 AND discriminant = 'RateLimit'",
+                    params![session_id, quota_seq],
+                    |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if EventMetadata::decode_private(scope, qualification.as_deref())?.legacy_idle_quota
+                != Some(LegacyIdleQuota::HostPark)
+            {
+                return Ok(None);
+            }
+            let Some((seq, scope, qualification)) = conn
+                .query_row(
+                    "SELECT seq, scope, qualification_json FROM acp_events
+                     WHERE session_id = ?1 AND seq < ?2 AND discriminant = 'UsageUpdated'
+                     ORDER BY seq DESC LIMIT 1",
+                    params![session_id, quota_seq],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let metadata = EventMetadata::decode_private(scope, qualification.as_deref())?;
+            if metadata.legacy_idle_quota != Some(LegacyIdleQuota::ObservedOutput) {
+                return Ok(None);
+            }
+            let (Some(origin), Some(sid)) = (metadata.native_origin, metadata.reported_session_id)
+            else {
+                return Ok(None);
+            };
+            let replaced: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM acp_events WHERE session_id = ?1 AND seq > ?2
+                   AND discriminant = 'AcpSessionAssigned' AND scope IN (?3, ?4)
+                   AND json_extract(event_json, '$.AcpSessionAssigned.acp_session_id') IS NOT ?5)",
+                params![
+                    session_id,
+                    seq,
+                    EventScope::SessionCurrent as i64,
+                    EventScope::OperationCurrent as i64,
+                    sid.as_str(),
+                ],
+                |row| row.get(0),
+            )?;
+            Ok((!replaced).then(|| (origin, sid.as_str().to_owned())))
+        })
+    }
+
     pub fn restart_rate_limit_interruption(
         &self,
         session_id: &str,

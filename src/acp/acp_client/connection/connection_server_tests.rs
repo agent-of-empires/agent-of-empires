@@ -442,6 +442,27 @@ async fn spawn_fake_connection_raw(
     mode: Option<ConnectMode>,
     close_after_prompt: bool,
     init_extra: &'static str,
+    options: (Option<&'static str>, Option<&'static str>),
+    on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
+) -> (Result<(), AcpError>, FakeConnection) {
+    spawn_fake_connection_raw_as(
+        scope,
+        session_id,
+        mode,
+        close_after_prompt,
+        ("gemini", init_extra),
+        options,
+        on_prompt,
+    )
+    .await
+}
+
+async fn spawn_fake_connection_raw_as(
+    scope: &mut ManagedScope,
+    session_id: &'static str,
+    mode: Option<ConnectMode>,
+    close_after_prompt: bool,
+    (agent, init_extra): (&'static str, &'static str),
     (default_mode, config_options): (Option<&'static str>, Option<&'static str>),
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> (Result<(), AcpError>, FakeConnection) {
@@ -454,7 +475,13 @@ async fn spawn_fake_connection_raw(
     });
     let (response_tx, responses) = mpsc::unbounded_channel();
     let temp = scope.tempdir();
-    let mut config = scope.bridge_config(temp.path().to_path_buf(), daemon_write, daemon_read);
+    let mut config = scope.bridge_config_as(
+        temp.path().to_path_buf(),
+        daemon_write,
+        daemon_read,
+        agent,
+        agent,
+    );
     config.default_mode = default_mode.map(str::to_string);
     let reply_write = agent_write.clone();
     let native_prompt_id = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -3059,30 +3086,48 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn a_native_turn_without_the_omp_extension_parks_quota_without_replaying_input() {
+async fn a_native_turn_without_the_omp_extension_parks_quota_at_the_live_idle_boundary() {
+    assert_live_idle_quota_park(true).await;
+    assert_live_idle_quota_park(false).await;
+}
+
+async fn assert_live_idle_quota_park(captured: bool) {
     use crate::acp::event_store::ControlKnowledge::Known;
-    crate::server::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(move |scope| {
         Box::pin(async move {
-            let mut fake = spawn_fake_connection(scope, "legacy-agent-quota", None, false, |id| {
-                vec![serde_json::json!({
-                    "jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}
-                }).to_string()]
-            }).await;
+            let native_store = scope.tempdir();
+            scope.save_environment(&["CLAUDE_CONFIG_DIR"]);
+            std::env::set_var("CLAUDE_CONFIG_DIR", native_store.path());
+            let sid = if captured { "legacy-captured-quota" } else { "legacy-text-quota" };
+            let (ready, mut fake) = spawn_fake_connection_raw_as(
+                scope, sid, None, false, ("claude", ""), (None, None), |id| {
+                    vec![serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}
+                    }).to_string()]
+                },
+            ).await;
+            ready.expect("the legacy Claude connection is ready");
             fake.cmd_tx.send(ClientCmd::Prompt(PromptInput::default())).await.unwrap();
             let baseline = collect_terminal(&mut fake).await;
             assert!(matches!(baseline.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"));
             let id = fake.event_rx.id.clone();
             let resets_at = crate::time::Timestamp::now().as_unix_secs() + 3600;
+            let status = "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits";
+            let mut usage = serde_json::json!({"sessionUpdate":"usage_update","used":10,"size":100,
+                "cost":{"amount":0.1,"currency":"USD"}});
+            if captured {
+                usage["_meta"] = serde_json::json!({
+                    "_claude/rateLimit":{"status":"rejected","rateLimitType":"five_hour","resetsAt":resets_at}
+                });
+            }
             for update in [
                 serde_json::json!({"sessionUpdate":"agent_message_chunk",
-                    "content":{"type":"text","text":"The scheduled turn ran out of usage."}}),
-                serde_json::json!({"sessionUpdate":"usage_update","used":10,"size":100,
-                    "cost":{"amount":0.1,"currency":"USD"},
-                    "_meta":{"_claude/rateLimit":{"status":"rejected","rateLimitType":"five_hour","resetsAt":resets_at}}}),
+                    "content":{"type":"text","text":if captured { "The scheduled turn ran out of usage." } else { status }}}),
+                usage,
             ] {
                 write_line(&fake.agent_write, &serde_json::json!({
                     "jsonrpc":"2.0","method":"session/update",
-                    "params":{"sessionId":"legacy-agent-quota","update":update}
+                    "params":{"sessionId":sid,"update":update}
                 }).to_string()).await;
             }
             let events = collect_terminal(&mut fake).await;
@@ -3091,7 +3136,11 @@ async fn a_native_turn_without_the_omp_extension_parks_quota_without_replaying_i
             let Known(Some(park)) = store.rate_limit_park(&id).unwrap() else {
                 panic!("the no-extension quota must be durable");
             };
-            assert_eq!(park.info.unwrap().resets_at.map(|reset| reset.as_unix_secs()), Some(resets_at));
+            let info = park.info.unwrap();
+            assert_eq!(info.resets_at.map(|reset| reset.as_unix_secs()), captured.then_some(resets_at));
+            if !captured {
+                assert_eq!(info.status, status);
+            }
             assert_eq!(store.rate_limit_interrupted_agent_turn(&id).unwrap(), Known(true));
             assert_eq!(store.rate_limited_turn_prompt(&id).unwrap(), Known(None));
             assert_eq!(fake.received.lock().await.iter().filter(|request| request["method"] == "session/prompt").count(), 1);

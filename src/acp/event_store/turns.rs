@@ -1250,13 +1250,29 @@ impl EventStore {
                     (run.started, Some(run.identity))
                 }
                 Known(false) => {
+                    // Attachment publishes an assignment even when the Native
+                    // conversation did not change.
                     let terminal = conn.query_row(
                         "SELECT COALESCE(MAX(seq), 0) FROM acp_events
                          WHERE session_id = ?1 AND discriminant IN (
                              'Stopped', 'AgentStartupError', 'AcpConnectionUnavailable',
-                             'AgentSwitched', 'SessionCleared', 'SessionContextReset', 'AcpSessionAssigned'
-                         )",
-                        [session_id],
+                             'AgentSwitched', 'SessionCleared', 'SessionContextReset'
+                         )
+                         UNION ALL
+                         SELECT COALESCE(MAX(seq), 0) FROM (
+                             SELECT seq, sid, LAG(sid) OVER (ORDER BY seq) AS previous
+                             FROM (
+                                 SELECT seq, json_extract(event_json, '$.AcpSessionAssigned.acp_session_id') AS sid
+                                 FROM acp_events WHERE session_id = ?1
+                                   AND discriminant = 'AcpSessionAssigned' AND scope IN (?2, ?3)
+                             )
+                         ) WHERE sid IS NOT previous
+                         ORDER BY 1 DESC LIMIT 1",
+                        params![
+                            session_id,
+                            crate::acp::event_sender::EventScope::SessionCurrent as i64,
+                            crate::acp::event_sender::EventScope::OperationCurrent as i64,
+                        ],
                         |row| row.get::<_, i64>(0),
                     )?;
                     (u64::try_from(terminal)?, None)

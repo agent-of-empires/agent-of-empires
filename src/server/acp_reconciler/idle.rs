@@ -940,8 +940,8 @@ mod tests {
         );
         live
     }
-    /// The production #5990 transcript parks even without Native autonomous
-    /// negotiation, but cannot replay input. Negotiated runs need journal ownership.
+    /// The production #5990 transcript survives a retained reattach and parks.
+    /// Only a fresh, admitted load of its exact conversation may receive continue.
     #[tokio::test]
     #[serial_test::serial]
     async fn terminal_repair_stops_the_worker_of_a_limited_agent_turn() {
@@ -949,14 +949,13 @@ mod tests {
 
         with_managed(|scope| {
             Box::pin(async move {
-                use std::collections::HashSet;
-
                 const LIMIT: &str = "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits";
                 for (label, negotiated, autonomous, admitted_unstored) in [
                     ("qualified-quota", true, true, false),
                     ("unsettled-admission", true, true, true),
                     ("negotiated-without-run", true, false, false),
                     ("legacy-quota", false, false, false),
+                    ("legacy-reattach", false, false, false),
                     ("legacy-unsettled-admission", false, false, true),
                     ("legacy-mixed-output", false, false, false),
                     ("legacy-completed-tool", false, false, false),
@@ -1007,6 +1006,29 @@ mod tests {
                     .await
                     .expect("usage reaches the durable log");
 
+                    if label == "legacy-reattach" {
+                        let before_attach = live.state.acp_event_store.highest_seq(&id).unwrap();
+                        live.client = scope.adopt(live.client, false).await;
+                        live.client.ready().await;
+                        live.state = live.client.app_state();
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                if matches!(
+                                    live.client.next_event().await.expect("retained publication"),
+                                    Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
+                                        if acp_session_id == live.sid
+                                ) {
+                                    break;
+                                }
+                            }
+                        })
+                        .await
+                        .expect("retained controller durably reassigns the original SID");
+                        assert!(live.state.acp_event_store.replay_from(&id, before_attach).unwrap()
+                            .iter().any(|row| matches!(row.event.as_ref(),
+                                Event::AcpSessionAssigned { acp_session_id, .. } if acp_session_id == &live.sid)));
+                    }
+
                     let state = &live.state;
                     let sup = &state.acp_supervisor;
                     let store = &state.acp_event_store;
@@ -1024,7 +1046,7 @@ mod tests {
                     state.instances.write().await.iter_mut().find(|row| row.id == id)
                         .unwrap().status = crate::session::Status::Running;
                     let before = store.highest_seq(&id).unwrap();
-                    let should_park = matches!(label, "qualified-quota" | "legacy-quota");
+                    let should_park = matches!(label, "qualified-quota" | "legacy-quota" | "legacy-reattach");
                     if should_park {
                         assert!(store.terminal_repair_limit(&id, before - 1).unwrap().is_none());
                     }
@@ -1084,6 +1106,19 @@ mod tests {
                     let parked_control = state.session_service.fold_control_state(&id).await.unwrap();
                     assert_eq!(parked_control.rate_limit.as_ref().unwrap().status, LIMIT);
                     assert!(!parked_control.native_autonomous_active);
+                    let before_refusal = store.highest_seq(&id).unwrap();
+                    let submission = state.session_service.prompt_submission(&id).await;
+                    let prepared = super::super::rate_limit::resolve_continuation(state, &id)
+                        .await.unwrap();
+                    assert!(matches!(
+                        super::super::rate_limit::install_prepared_continuation(
+                            state, &id, &submission, prepared,
+                            super::super::rate_limit::ContinuationOutcome::Installed,
+                        ).await,
+                        Err(crate::acp::supervisor::SupervisorError::ControlStateUnavailable),
+                    ), "the stored text cannot authorize input without a replacement");
+                    drop(submission);
+                    assert_eq!(store.highest_seq(&id).unwrap(), before_refusal);
                     let cwd = state.instances.read().await.iter().find(|row| row.id == id)
                         .unwrap().project_path.clone();
                     let sid = live.sid.clone();
@@ -1098,33 +1133,75 @@ mod tests {
                                 assert_eq!(request["params"]["sessionId"], sid);
                                 Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
                             }
+                            "session/prompt" => {
+                                assert_eq!(request["params"]["sessionId"], sid);
+                                let blocks = request["params"]["prompt"].as_array().unwrap();
+                                assert_eq!(blocks.len(), 1);
+                                assert_eq!(blocks[0]["text"], "continue");
+                                Some(serde_json::json!({
+                                    "jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"end_turn"}
+                                }))
+                            }
                             "session/cancel" => None,
-                            method => panic!("a text-only park cannot authorize Native {method}"),
+                            method => panic!("quota release must load the original SID: {method}"),
                         },
                     );
-                    let _events = scope.bind_external_launch(&id, config);
+                    let mut events = state.acp_events_tx.subscribe();
+                    let _ = scope.bind_external_launch(&id, config);
                     super::super::test_fixtures::enable_auto_resume(true);
                     live.make_quota_due();
-                    let released = super::super::rate_limit::reap_rate_limit_resumes(
-                        state, &mut HashSet::new(), &HashSet::new(),
-                    ).await;
-                    assert_eq!(released.get(&id), Some(&super::super::rate_limit::ParkRelease::QuotaTask));
-                    drop(tokio::time::timeout(
-                        Duration::from_secs(10), state.session_service.prompt_submission(&id),
-                    ).await.expect("auto-resume releases submission custody"));
+                    // A removed handle is not proof that the old runner's registry
+                    // retirement finished. Observe ownership before opening a fresh lane.
+                    {
+                        let registry = crate::process::worker_registry::registry_lock_until(
+                            &id,
+                            tokio::time::Instant::now() + Duration::from_secs(10),
+                        )
+                        .await
+                        .expect("old worker releases registry admission");
+                        assert!(registry.record().unwrap().is_none());
+                    }
+                    let submission = state.session_service.prompt_submission(&id).await;
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        super::super::rate_limit::resume_rate_limited(
+                            state,
+                            &id,
+                            submission,
+                            super::super::rate_limit::QuotaResume::Automatic { park_seq: park.seq },
+                        ),
+                    )
+                    .await
+                    .expect("automatic release settles")
+                    .expect("automatic release verifies the replacement Native owner");
                     super::super::test_fixtures::enable_auto_resume(false);
 
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            let frame = events.recv().await.expect("replacement publishes its real turn");
+                            if frame.session_id == id && matches!(frame.event.as_ref(),
+                                Event::Stopped { reason, .. } if reason == "prompt_complete")
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the replacement completes the synthesized continuation");
                     let control = state.session_service.fold_control_state(&id).await.unwrap();
                     assert!(control.connection_ready && !control.turn_active);
                     assert!(sup.is_running(&id).await);
-                    assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
+                    assert_eq!(replacement_peer.requests(), ["initialize", "session/load", "session/prompt"]);
                     let resumed = store.replay_from(&id, tail[terminal].seq).unwrap();
                     assert!(resumed.iter().any(|row| matches!(
                         row.event.as_ref(), Event::RateLimitAutoResumed { manual: false, .. }
                     )));
-                    assert!(resumed.iter().all(|row| !matches!(
-                        row.event.as_ref(), Event::UserPromptSent { .. }
-                    )));
+                    let delivered: Vec<_> = resumed.iter().filter_map(|row| match row.event.as_ref() {
+                        Event::UserPromptSent { text, synthesized, .. } => Some((text.as_str(), *synthesized)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(delivered, [("continue", true)]);
+                    sup.shutdown_and_wait(&id, Duration::from_secs(10)).await.unwrap();
                 }
             })
         })

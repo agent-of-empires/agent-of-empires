@@ -428,7 +428,9 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         await openSession(page, serve, sessionId);
         const banner = page.getByTestId("native-channel-unavailable");
         await expect(banner).toContainText("Cannot send messages to the agent");
-        await expect(banner).toContainText("Your saved messages are still available.");
+        await expect(banner).toContainText(
+          "The connection to the agent was lost. Your saved messages are still available.",
+        );
         const recovery = page.getByTestId("conversation-recovery-line");
         await expect(recovery.getByRole("button", { name: "Start fresh" })).toBeEnabled();
         await recovery.getByRole("button", { name: "Start fresh" }).click();
@@ -438,9 +440,13 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         await expect(page.getByTestId("user-message-send-failure")).toHaveText(
           "The agent may have started a new conversation. Your saved messages are still available.",
         );
-        const capture = info.outputPath("native-input-unavailable.png");
-        await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
-        await info.attach("native-input-unavailable", { path: capture, contentType: "image/png" });
+        await expect(page.getByTestId("composer-reason")).toHaveText(
+          "Messages can't be sent until the conversation is ready.",
+        );
+        await info.attach("connection-lost-saved-messages", {
+          body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+          contentType: "image/png",
+        });
         await recovery.getByRole("button", { name: "Start fresh" }).click();
         const restarted = page.waitForResponse(
           (response) => response.url().endsWith("/acp/restart") && response.request().method() === "POST",

@@ -207,6 +207,7 @@ pub(crate) struct PreparedContinuation {
     created_at: crate::time::Timestamp,
     pub(crate) prompt: Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>,
     limit_at_ms: Option<i64>,
+    repaired_idle_source: Option<(crate::acp::state::NativeEventOrigin, String)>,
 }
 
 impl PreparedContinuation {
@@ -254,6 +255,7 @@ pub(crate) async fn resolve_continuation(
         |store, id| store.rate_limited_turn_prompt(id),
     )
     .await?;
+    let mut repaired_idle_source = None;
     let prompt = match interrupted {
         Known(Some(prompt)) => Some(prompt),
         Known(None) => match query_control(
@@ -265,7 +267,18 @@ pub(crate) async fn resolve_continuation(
         .await?
         {
             Known(true) => Some((AGENT_TURN_CONTINUATION.to_owned(), Vec::new())),
-            Known(false) => None,
+            Known(false) => {
+                repaired_idle_source = query_control(
+                    &state.acp_event_store,
+                    id,
+                    "repaired idle quota source",
+                    |store, id| store.repaired_idle_quota_source(id),
+                )
+                .await?;
+                repaired_idle_source
+                    .as_ref()
+                    .map(|_| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new()))
+            }
             Indeterminate => return Err(SupervisorError::ControlStateUnavailable),
         },
         Indeterminate => return Err(SupervisorError::ControlStateUnavailable),
@@ -300,6 +313,7 @@ pub(crate) async fn resolve_continuation(
         created_at,
         prompt,
         limit_at_ms,
+        repaired_idle_source,
     })
 }
 
@@ -434,6 +448,29 @@ pub(crate) async fn install_prepared_continuation(
             state.session_service.clear_pending_initial_turn(id).await;
         }
         ContinuationOutcome::Installed => {
+            if let Some((origin, sid)) = prepared.repaired_idle_source {
+                let current = state
+                    .acp_supervisor
+                    .current_native_availability(id)
+                    .await
+                    .ok_or(SupervisorError::ControlStateUnavailable)?;
+                let applied = current
+                    .client
+                    .establishment_projection()
+                    .and_then(|projection| projection.applied())
+                    .ok_or(SupervisorError::ControlStateUnavailable)?;
+                // The old transcript selects neither an actor nor a destination.
+                // Only a freshly admitted load of its exact SID can accept continue.
+                if !current.client.connection_ready()
+                    || current.owner.is_none()
+                    || current.owner == origin.owner
+                    || applied.context != current.scope.context
+                    || applied.context != origin.context
+                    || applied.choice.acp_session_id.as_deref() != Some(sid.as_str())
+                {
+                    return Err(SupervisorError::SpawnCancelled(id.to_owned()));
+                }
+            }
             let (text, attachments) = prepared
                 .prompt
                 .ok_or(SupervisorError::ControlStateUnavailable)?;

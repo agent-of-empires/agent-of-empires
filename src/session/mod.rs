@@ -980,7 +980,7 @@ impl ProfileCatalogueTransaction {
             let rows = self.load_without_terminal_handoffs(old_name)?;
             anyhow::ensure!(
                 !rows.iter().any(|row| row.acp_establishment.as_ref().is_some_and(|authority| authority.unresolved())),
-                "Profile '{}' has an unresolved ACP establishment; resolve it before renaming the profile",
+                "A session in profile '{}' has no confirmed conversation yet. Wait until it has started, or press Start fresh in the web dashboard, then rename the profile.",
                 old_name
             );
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
@@ -2054,7 +2054,9 @@ mod tests {
             .unwrap();
 
         let error = rename_profile("source", "target").unwrap_err();
-        assert!(error.to_string().contains("unresolved ACP establishment"));
+        assert!(error
+            .to_string()
+            .contains("has no confirmed conversation yet"));
         assert!(!dir.join("profiles/target").exists());
         let (rows, _) = Storage::open_unwatched("source")
             .unwrap()

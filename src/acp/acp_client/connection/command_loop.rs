@@ -1040,17 +1040,10 @@ impl Session {
             (capture, text)
         };
         let text = text.filter(|_| !shared.aoe.handles(Primitive::RateLimit));
-        let captured = if native && shared.profile.native_config_agent == Some("claude") {
-            if capture.is_none() && cost_seen && text.is_some() {
-                // A text notice has no Native outcome authority. Leave the cost
-                // marker open for the host's sequence-fenced quota repair.
-                return false;
-            }
-            capture
-        } else {
-            capture.or(text)
-        };
-        if let Some(info) = captured {
+        // Text can confirm a quota at the live idle boundary, not a prompt
+        // outcome. Native publication still requires the current no-prompt
+        // receipt; terminal repair is the durable fallback.
+        if let Some(info) = capture.or(text) {
             if !shared.terminal_claim.claim_failed() {
                 return false;
             }

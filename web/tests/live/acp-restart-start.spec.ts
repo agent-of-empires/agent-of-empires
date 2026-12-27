@@ -1,11 +1,104 @@
-// Restarting a Structured view start that is stuck after the handshake, from the startup line.
+// Recovery for interrupted and stalled Structured view starts.
 
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordedTest, expect } from "../helpers/liveTest";
-import { appDirFor, listSessions, resolveAoeBinary, waitForSessions } from "../helpers/aoeServe";
-import { replayJson, waitForAcpReady } from "../helpers/acp";
+import {
+  appDirFor,
+  fakeAcpScriptPath,
+  listSessions,
+  resolveAoeBinary,
+  seedSessionViaAoeAdd,
+  waitForSessions,
+} from "../helpers/aoeServe";
+import { chunk, endTurn, openSession, postAcp, replayJson, sessionIdByTitle, waitForAcpReady } from "../helpers/acp";
 import { showMoreOptions } from "../helpers/wizard";
+
+recordedTest(
+  "Interrupted start shows Retry, Start fresh, and why messages cannot be sent",
+  async ({ page, spawnServe }, info) => {
+    const title = "Interrupted conversation start";
+    const nativeId = "11111111-1111-4111-8111-111111111111";
+    const reply = "The conversation is ready again.";
+    const serve = await spawnServe({
+      acp: true,
+      fakeAcpScript: { holdInitialize: true, turns: [endTurn(chunk(reply))] },
+      seedFn: (seed) => {
+        const store = join(seed.home, "claude-store");
+        seedSessionViaAoeAdd({
+          title,
+          tool: "claude",
+          prepare: (project) => {
+            const transcripts = join(store, "projects", project.replace(/[^a-zA-Z0-9-]/g, "-"));
+            mkdirSync(transcripts, { recursive: true });
+            writeFileSync(join(transcripts, `${nativeId}.jsonl`), "{}\n");
+          },
+        })(seed);
+        const pinned = spawnSync(resolveAoeBinary(), ["session", "set-session-id", title, nativeId, "--store", store], {
+          env: seed.env,
+          encoding: "utf8",
+        });
+        expect(pinned.status, pinned.stderr).toBe(0);
+      },
+    });
+    const sessionId = await sessionIdByTitle(serve.baseUrl, title);
+    const agentLog = join(serve.home, "fake-acp.log");
+    const readAgentLog = () => (existsSync(agentLog) ? readFileSync(agentLog, "utf8") : "");
+    const enabled = await postAcp(serve.baseUrl, sessionId, "/enable");
+    expect(enabled.ok, await enabled.text()).toBe(true);
+    await expect.poll(readAgentLog, { timeout: 15_000 }).toContain("initialize held");
+    // Crash before session/load is issued. Reload the real dashboard only after the Daemon is back.
+    const exited = once(serve.proc, "exit", { signal: AbortSignal.timeout(10_000) });
+    expect(serve.proc.kill("SIGKILL")).toBe(true);
+    await exited;
+    writeFileSync(`${fakeAcpScriptPath(serve.home)}.initialize-release`, "");
+    await serve.restart();
+
+    await openSession(page, serve, sessionId);
+    const recovery = page.getByTestId("conversation-recovery-line");
+    const retry = recovery.getByRole("button", { name: "Retry", exact: true });
+    const fresh = recovery.getByRole("button", { name: "Start fresh", exact: true });
+    const reason = "Messages can't be sent until the conversation is ready.";
+    await expect(recovery).toContainText(
+      "We could not confirm which conversation can receive messages. Your saved messages are still available.",
+      { timeout: 15_000 },
+    );
+    await expect(retry).toBeEnabled();
+    await expect(fresh).toBeEnabled();
+    await expect(page.getByTestId("composer-reason")).toHaveText(reason);
+    await expect(page.getByRole("button", { name: reason, exact: true })).toBeDisabled();
+    await info.attach("interrupted-start-retry-start-fresh-composer", {
+      body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+      contentType: "image/png",
+    });
+
+    await fresh.click();
+    const dialog = page.getByRole("dialog", { name: "Start fresh?" });
+    await expect(dialog).toContainText("Your saved messages stay visible");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+
+    const retried = page.waitForResponse(
+      (response) =>
+        response.url().endsWith(`/api/sessions/${sessionId}/acp/restart`) && response.request().method() === "POST",
+    );
+    await retry.click();
+    const response = await retried;
+    expect(response.status(), await response.text()).toBe(200);
+    expect(response.request().postDataJSON()).toEqual({});
+    await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+    await expect(recovery).toBeHidden();
+    await expect(page.getByTestId("composer-reason")).toHaveCount(0);
+    const composer = page.locator('textarea[name="input"]');
+    await composer.fill("Continue in the same conversation.");
+    await page.getByRole("button", { name: "Send message", exact: true }).click();
+    await expect(page.getByText(reply, { exact: true })).toBeVisible();
+    const log = readAgentLog();
+    expect(log.match(/handleRequest method=session\/load/g)).toHaveLength(1);
+    expect(log).not.toMatch(/handleRequest method=session\/new/);
+  },
+);
 
 recordedTest(
   "Restart on the startup line replaces a start stuck in session/new, again if the replacement stalls too",

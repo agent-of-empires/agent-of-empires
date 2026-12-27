@@ -208,7 +208,7 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
             ))
         }
     });
-    assert!(blocked.contains("Choose a recovery option before sending again."));
+    assert!(blocked.contains("choose Start fresh"));
     match std::fs::read_to_string(&log) {
         Ok(contents) => {
             assert!(!contents.contains("session/prompt prompt="), "{contents}");
