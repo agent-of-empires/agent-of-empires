@@ -540,15 +540,17 @@ function readStore(): LayoutStore {
   return cachedStore;
 }
 
-function updateStore(fn: (s: LayoutStore) => LayoutStore): void {
+/** Returns whether `fn` changed the store. */
+function updateStore(fn: (s: LayoutStore) => LayoutStore): boolean {
   const current = readStore();
   const next = fn(current);
-  if (next === current) return;
+  if (next === current) return false;
   // A failed write keeps the change in memory rather than re-reading the stale copy.
   safeSetItem(LAYOUT_KEY, JSON.stringify(next));
   cachedStore = next;
   cachedSource = storedSource();
   for (const l of listeners) l();
+  return true;
 }
 
 function subscribe(listener: () => void): () => void {
@@ -631,6 +633,8 @@ function withoutClosed(
   return { ...s, page: { ...page, open } };
 }
 
+const withPageHidden = (s: LayoutStore): LayoutStore => ({ ...s, page: { ...shownPage(s), open: false } });
+
 export interface PagePanelApi {
   panel: PagePanel;
   /** The panel's tabs now, also after an `await`. */
@@ -667,12 +671,8 @@ export function usePagePanel(): PagePanelApi {
       };
     });
   }, []);
-  const hide = useCallback(() => updateStore((s) => ({ ...s, page: { ...shownPage(s), open: false } })), []);
-  const hideIfUnchanged = useCallback(() => {
-    if (readStore() !== store) return false;
-    hide();
-    return true;
-  }, [store, hide]);
+  const hide = useCallback(() => void updateStore(withPageHidden), []);
+  const hideIfUnchanged = useCallback(() => updateStore((s) => (s === store ? withPageHidden(s) : s)), [store]);
   const closeTab = useCallback((tabId: TabId, available: (id: TabId) => boolean) => {
     updateStore((s) => {
       const page = withoutPageTab(shownPage(s), tabId, available);
