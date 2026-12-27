@@ -18,6 +18,7 @@ mod body_drain;
 pub mod callback;
 pub(crate) mod conversation_summary;
 pub(crate) mod create_progress;
+pub(crate) mod device_code;
 pub(crate) mod disk_watch;
 pub mod exposure_auth;
 pub(crate) mod idle_reap;

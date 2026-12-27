@@ -199,15 +199,67 @@ describe("page terminal panel", () => {
 
     act(() => page.current.show("terminal:s2:0"));
     expect(inSession()).toEqual(["terminal:s1:0", "terminal:s2:0"]);
-    act(() => page.current.closeTab("terminal:s1:0"));
+    act(() => page.current.closeTab("terminal:s1:0", () => true));
     act(() => session.current.closeTab("terminal:s2:0"));
     expect(inSession()).toEqual([]);
 
     // A swept store keeps the home tab, whose owner is no Session.
     act(() => sweepOrphanPaneLayouts(new Set(["home"])));
     expect(page.current.panel).toEqual({ open: true, tabs: ["terminal:home:0"], active: "terminal:home:0" });
-    act(() => page.current.closeTab("terminal:home:0"));
+    act(() => page.current.closeTab("terminal:home:0", () => true));
     expect(page.current.panel).toEqual({ open: false, tabs: [], active: null });
+  });
+
+  const visible = (id: string) => !id.includes("trashed");
+
+  it("shows the visible tab in the closed one's place, and closes after the last visible one", () => {
+    const page = renderHook(() => usePagePanel()).result;
+    for (const id of ["home:0", "home:1", "trashed:0", "home:2"]) act(() => page.current.show(`terminal:${id}`));
+    act(() => page.current.show("terminal:home:1"));
+    act(() => page.current.closeTab("terminal:home:1", visible));
+    expect(page.current.panel.active).toBe("terminal:home:2");
+    act(() => page.current.closeTab("terminal:home:2", visible));
+    expect(page.current.panel).toMatchObject({ open: true, active: "terminal:home:0" });
+    act(() => page.current.closeTab("terminal:home:0", visible));
+    expect(page.current.panel).toEqual({ open: false, tabs: ["terminal:trashed:0"], active: null });
+  });
+
+  it("shows the visible tab in the place of one closed in a Session's dock", () => {
+    const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS, visible)).result;
+    const page = renderHook(() => usePagePanel()).result;
+    for (const id of ["s1:1", "trashed:0", "home:0", "s1:1"]) act(() => page.current.show(`terminal:${id}`));
+    act(() => session.current.closeTab("terminal:s1:1"));
+    expect(page.current.panel.active).toBe("terminal:home:0");
+  });
+
+  it("closes with its last visible tab closed in a Session's dock, and stays closed", () => {
+    const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS, visible)).result;
+    const page = renderHook(() => usePagePanel()).result;
+    act(() => page.current.show("terminal:trashed:0"));
+    act(() => page.current.show("terminal:s1:1"));
+    // The stored panel does not hold this one yet, but shows it.
+    act(() => session.current.addTerminal("bottom", 2));
+    act(() => session.current.closeTab("terminal:s1:1"));
+    expect(page.current.panel.open).toBe(true);
+    act(() => session.current.closeTab("terminal:s1:2"));
+    act(() => session.current.addTerminal("bottom", 3));
+    expect(page.current.panel).toMatchObject({ open: false, tabs: ["terminal:trashed:0", "terminal:s1:3"] });
+  });
+
+  it.each([1, 2])("hides only the layout it checked when another browser tab writes before look %i at it", (look) => {
+    const page = renderHook(() => usePagePanel()).result;
+    act(() => page.current.show("terminal:s1:0"));
+    const newer = JSON.stringify({ ...saved(), page: { open: true, tabs: ["terminal:home:0"], active: null } });
+    const read = Storage.prototype.getItem;
+    let looks = 0;
+    const spy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+      if (++looks === look) localStorage.setItem(V4_KEY, newer);
+      return read.call(this, key);
+    });
+    act(() => void page.current.hideIfUnchanged());
+    spy.mockRestore();
+    expect(looks).toBeGreaterThanOrEqual(look);
+    expect(localStorage.getItem(V4_KEY)).toBe(newer);
   });
 
   it("closes a Session's tab there too when the layouts were saved before tabs were shared", () => {
@@ -216,7 +268,7 @@ describe("page terminal panel", () => {
     const session = renderHook(() => usePaneLayout("s1", false, CLOSED, NO_PLUGINS)).result;
     const page = renderHook(() => usePagePanel()).result;
     act(() => page.current.show("terminal:s1:1"));
-    act(() => page.current.closeTab("terminal:s1:1"));
+    act(() => page.current.closeTab("terminal:s1:1", () => true));
     expect(dockTabs(session.current.layout, "right")).toEqual(["terminal:s1:0", "terminal:s2:0"]);
   });
 });

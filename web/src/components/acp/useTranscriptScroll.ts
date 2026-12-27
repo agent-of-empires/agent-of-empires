@@ -44,6 +44,8 @@ export function useTranscriptScroll({
   // Last time we sampled at the bottom. iOS fires an interim scroll during a
   // keyboard resize that clears `wasAtBottomRef` but cannot clear this.
   const lastAtBottomAtRef = useRef(0);
+  // Where the reader went with `scrollToMessage`, until they move: not the end, however near that is.
+  const wentToRef = useRef<number | null>(null);
   const toolAnchorsRef = useRef<readonly ToolAnchor[]>([]);
   // A fold can remove a card before React remounts its replacement.
   const pendingFoldAnchorMissRef = useRef(false);
@@ -62,6 +64,7 @@ export function useTranscriptScroll({
   const pinToBottom = useCallback((behavior: ScrollBehavior) => {
     const vp = viewportRef.current;
     if (!vp) return;
+    wentToRef.current = null;
     wasAtBottomRef.current = true;
     anchorIntentRef.current = true;
     lastAtBottomAtRef.current = performance.now();
@@ -70,6 +73,20 @@ export function useTranscriptScroll({
     lastScrollTopRef.current = vp.scrollTop;
   }, []);
   const scrollToBottom = useCallback(() => pinToBottom("instant"), [pinToBottom]);
+
+  /** The opposite: the reader goes back to a message, and no transition under way may hold them at the end. */
+  const scrollToMessage = useCallback((id: string) => {
+    const vp = viewportRef.current;
+    const message = vp?.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
+    if (!vp || !message) return;
+    wasAtBottomRef.current = false;
+    anchorIntentRef.current = false;
+    lastAtBottomAtRef.current = -Infinity;
+    setAtBottom(false);
+    // Not scrollIntoView, which moves the page around the viewport as well.
+    vp.scrollTop += message.getBoundingClientRect().top - vp.getBoundingClientRect().top - 8;
+    wentToRef.current = vp.scrollTop;
+  }, []);
 
   // A new prompt re-engages stick-to-bottom, as the CLI does: on a fine pointer
   // the composer growing while typing can drop the pinned intent. See
@@ -164,7 +181,7 @@ export function useTranscriptScroll({
     };
     const sample = (force = false, updatePinned = true) => {
       if (force || !isCoarse || gestureActive) {
-        const pinned = isPinnedToBottom(vp.scrollTop, vp.clientHeight, vp.scrollHeight);
+        const pinned = wentToRef.current === null && isPinnedToBottom(vp.scrollTop, vp.clientHeight, vp.scrollHeight);
         if (updatePinned) {
           const prevStuck = wasAtBottomRef.current;
           wasAtBottomRef.current = pinned;
@@ -216,10 +233,9 @@ export function useTranscriptScroll({
         }
       }
       // A coarse viewport resize can move the scroll position without reader input; folds still preserve reader deltas.
-      sample(
-        readerMoved && (!isCoarse || gestureActive || !viewportResized),
-        !layoutChanged || readerMoved || gestureActive,
-      );
+      const byReader = readerMoved && (!isCoarse || gestureActive || !viewportResized);
+      if (byReader && vp.scrollTop !== wentToRef.current) wentToRef.current = null;
+      sample(byReader, !layoutChanged || readerMoved || gestureActive);
       if (!folding) {
         toolAnchorsRef.current = resampleToolAnchors(vp, previous);
       }
@@ -420,6 +436,8 @@ export function useTranscriptScroll({
     let raf = 0;
     const start = performance.now();
     const pin = () => {
+      // The reader went to a message meanwhile.
+      if (lastAtBottomAtRef.current < 0) return;
       pinToBottom("instant");
       if (performance.now() - start < 500) raf = requestAnimationFrame(pin);
     };
@@ -433,7 +451,9 @@ export function useTranscriptScroll({
     messagesContentRef,
     atBottom,
     isCoarse,
+    keyboardOpen,
     scrollToBottom,
+    scrollToMessage,
     requestEarlierHistory,
   };
 }

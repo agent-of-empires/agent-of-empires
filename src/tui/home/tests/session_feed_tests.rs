@@ -2357,6 +2357,90 @@ fn diff_save_uses_its_own_receipt_and_surfaces_rejection_or_unknown_in_takeover(
     }
 }
 
+/// A Daemon of `app` whose tmux server is at `tmux_socket`.
+async fn native_state_on(
+    app: &std::path::Path,
+    tmux_socket: Option<&std::path::Path>,
+) -> Arc<AppState> {
+    let mut state = Arc::try_unwrap(native_state(&["test"]).await)
+        .ok()
+        .expect("fixture has one strong state owner");
+    state.runtime = crate::server::runtime::NativeRuntime::new(
+        app.to_string_lossy().into_owned(),
+        tmux_socket
+            .and_then(std::path::Path::to_str)
+            .map(str::to_owned),
+        state.runtime.work.clone(),
+    );
+    Arc::new(state)
+}
+
+/// The Daemon and the TUI can have one app dir and different tmux servers, each with a shell of
+/// the same name.
+#[tokio::test]
+#[serial]
+async fn the_terminal_row_shows_a_shell_only_from_the_daemons_tmux_server() {
+    use axum::{extract::Extension, routing::get};
+    crate::tmux::test_helpers::require_tmux!();
+    for same_tmux in [true, false] {
+        let mut env = create_test_env_with_sessions(1);
+        let app = crate::session::get_app_dir().unwrap();
+        let app = app.canonicalize().unwrap();
+        let shell = crate::tmux::home_terminal::open(0, None, false).unwrap();
+        let shell = crate::tmux::test_helpers::TmuxTestSession::from_name(shell.tmux_session);
+        let ours = crate::tmux::native_socket_locator().unwrap();
+        let theirs = if same_tmux {
+            ours
+        } else {
+            app.join("other.sock")
+        };
+        let state = native_state_on(&app, Some(&theirs)).await;
+        let router = axum::Router::new()
+            .route("/api/runtime/ws", get(crate::server::runtime::runtime_ws))
+            .route(
+                "/api/home-terminal",
+                get(crate::server::api::list_home_terminals),
+            )
+            .layer(Extension(crate::server::principal::Principal::LocalPeer {
+                uid: nix::unistd::geteuid().as_raw(),
+            }))
+            .with_state(state);
+        let socket = app.join("daemon/api.sock");
+        let server = crate::server::test_support::serve_owner_router_for_test(&socket, router);
+        let server = server.await;
+        let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
+        let client = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
+        let row = client.home_terminal_page().await.unwrap().unwrap();
+        assert_eq!(row.tmux_session.as_deref(), Some(shell.name()));
+        let connection = crate::daemon::RuntimeConnection::connect(&endpoint, Some("test"));
+        let client = crate::daemon::local_unix_client(socket).unwrap();
+        let prepared = Some((connection.await.unwrap(), client));
+        env.view
+            .session_feed
+            .connect_prepared("test".into(), prepared);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !env.view.session_feed.current_snapshot_applied() {
+                env.view.apply_session_feed();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        env.view.plugin_ui.snapshot.terminal_pages = vec![row];
+        env.view.refresh_projection_presentation();
+        env.view.cursor = 0;
+        env.view.update_selected();
+        // The preview and the passive resize both take their target from here.
+        let shown = env.view.displayed_pane_tmux_name();
+        assert_eq!(shown.as_deref(), same_tmux.then_some(shell.name()));
+        let screen = render_home_to_string(&mut env.view, 120, 24);
+        let refused = screen.contains("Native interaction is unavailable");
+        assert_eq!(refused, !same_tmux, "{screen}");
+        server.abort();
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_held() {
@@ -2384,20 +2468,7 @@ async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_h
         false,
     )
     .unwrap();
-    let original = native_state(&["test"]).await;
-    let mut owned = Arc::try_unwrap(original)
-        .ok()
-        .expect("fixture has one strong state owner");
-    let work = owned.runtime.work.clone();
-    owned.runtime = crate::server::runtime::NativeRuntime::new(
-        app.to_string_lossy().into_owned(),
-        tmux_socket
-            .as_deref()
-            .and_then(std::path::Path::to_str)
-            .map(str::to_owned),
-        work,
-    );
-    let state = Arc::new(owned);
+    let state = native_state_on(&app, tmux_socket.as_deref()).await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));

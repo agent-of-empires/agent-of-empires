@@ -569,6 +569,11 @@ describe("a diagnosed startup cause", () => {
       ["container_missing", "removed", null, false],
     ],
     [
+      "a missing sign-in ending a Retry still compares errors",
+      [failed(1), retry, frame(2, { AgentStartupError: { message: "boom", cause: { kind: "auth_required" } } })],
+      ["auth_required", "boom", "boom", false],
+    ],
+    [
       "Recreate's hand-off to the startup line clears it",
       [gone(1), { ...retry, retriedError: "removed" }],
       [null, null, "removed", true],

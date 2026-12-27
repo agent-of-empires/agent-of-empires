@@ -1527,8 +1527,13 @@ impl App {
             }
             if let Some(opened) = self.home.take_plugin_page() {
                 use crate::tui::home::plugin_pages::PageOpened;
-                if let PageOpened::Attach { tmux_name, lease } = opened {
-                    self.attach_tmux(&tmux_name, lease, None, terminal)?;
+                if let PageOpened::Attach {
+                    tmux_name,
+                    input_pane,
+                    lease,
+                } = opened
+                {
+                    self.attach_tmux(&tmux_name, input_pane, lease, None, terminal)?;
                 }
                 needs_full_refresh = true;
             }
@@ -3864,28 +3869,24 @@ impl App {
         if !ready.lease.is_valid() {
             return Ok(());
         }
-        self.attach_tmux(&ready.tmux_name, ready.lease, Some(&ready.id), terminal)
+        let id = Some(ready.id.as_str());
+        self.attach_tmux(&ready.tmux_name, None, ready.lease, id, terminal)
     }
 
-    /// Full-screen attach, then back to `session`'s row if the pane belongs to one.
+    /// Full-screen attach, then back to `session`'s row if the pane belongs to one. See
+    /// [`hand_over`] for `pane`.
     fn attach_tmux(
         &mut self,
         tmux_name: &str,
+        pane: Option<crate::session::LegacyToolObservation>,
         lease: crate::tui::session_feed::NativeLease,
         session: Option<&str>,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
         self.home
             .clear_preview_pane_sync(session.unwrap_or(tmux_name));
-        let target = crate::tmux::Session::from_name(tmux_name);
-        let attach_result = self.with_raw_mode_disabled(
-            terminal,
-            Box::new(move || {
-                anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
-                target.reset_size_to_latest_client();
-                target.attach()
-            }),
-        )?;
+        let attach_result =
+            self.with_raw_mode_disabled(terminal, || hand_over(tmux_name, pane.as_ref(), &lease))?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
         if let Some(id) = session {
@@ -3970,6 +3971,41 @@ impl App {
 
         Ok(())
     }
+}
+
+/// Give the terminal to `tmux_name`. With `pane`, not to a later session with the same name. The
+/// home terminal also refuses when tmux can't tell, or its shell ended.
+pub(in crate::tui) fn hand_over(
+    tmux_name: &str,
+    pane: Option<&crate::session::LegacyToolObservation>,
+    lease: &crate::tui::session_feed::NativeLease,
+) -> Result<()> {
+    // Whether tmux confirmed the pane. The permission comes last, as it can be revoked while tmux
+    // answers.
+    let check = || -> Result<bool> {
+        let same = match pane {
+            None => None,
+            Some(pane) if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) => {
+                crate::tmux::utils::input_pane(tmux_name).map(|current| current == *pane)
+            }
+            Some(pane) => Some(crate::tmux::utils::is_input_pane(tmux_name, pane)?),
+        };
+        anyhow::ensure!(
+            same != Some(false),
+            "its program ended or was started again"
+        );
+        anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
+        Ok(same.is_some())
+    };
+    let confirmed = check()?;
+    let target: &str = match pane {
+        // No later session on this tmux server gets this ID.
+        Some(pane) if confirmed => &pane.identity.session_id,
+        _ => tmux_name,
+    };
+    let target = crate::tmux::Session::from_name(target);
+    target.reset_size_to_latest_client();
+    target.attach_if(|| check().map(drop))
 }
 
 fn spawn_background_tool(

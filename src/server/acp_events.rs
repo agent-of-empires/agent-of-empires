@@ -1941,6 +1941,7 @@ impl RetryStartingGuard {
             | E::TeardownPending(_)
             | E::Superseded(_)
             | E::Blocked(_)
+            | E::SandboxRequired(_)
             | E::StopSuperseded(_)
             | E::SessionGone(_)
             | E::NativeStoreUnavailable
@@ -1949,7 +1950,7 @@ impl RetryStartingGuard {
         if agent_failed {
             self.failure = Some(RetryFailure {
                 message: format!("Failed to start structured view agent {agent:?}: {error}"),
-                cause: None,
+                cause: error.startup_cause(),
                 exclusion: None,
             });
         }
