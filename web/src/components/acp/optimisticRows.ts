@@ -4,8 +4,8 @@ export function withoutDismissedLabels(rows: ActivityRow[], dismissed: readonly 
   if (dismissed.length === 0) return rows;
   return rows.map((r) => {
     if (!dismissed.includes(handoffKey(r))) return r;
-    const { notSent: _notSent, outcomeUnknown: _unknown, ...row } = r;
-    return row;
+    const { notSent, outcomeUnknown: _unknown, ...row } = r;
+    return notSent ? { ...row, neverSent: true } : row;
   });
 }
 

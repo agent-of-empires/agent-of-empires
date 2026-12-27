@@ -53,6 +53,7 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 | `AGENT_OF_EMPIRES_DEBUG` | Legacy alias for `AOE_LOG_LEVEL=debug` |
 | `AOE_DEFER_SANDBOX_MIGRATION` | Start without moving sandboxed sessions' agent stores; retried later or by `aoe migrate`. See [Per-session agent stores](sandbox.md#per-session-agent-stores) |
 | `AOE_SERVE_PORT` | Port for a newly started `aoe serve` daemon, below `--port` and above `[serve] port`. See [Serve](#serve) |
+| `AOE_TMUX_SOCKET` | Path of the tmux socket AoE uses, over `tmux.socket_name`. Use an absolute path. See [Relative tmux paths](#relative-tmux-paths) |
 
 ## Theme
 
@@ -287,25 +288,18 @@ Put specific states such as `waiting` and `error` before broad `running` matches
 
 #### OMP terminal status
 
-When no approved, enabled OMP status integration owns the session, the bundled
-OMP detector reads the visible pane and locates activity, pinned errors,
-and blocking dialogs relative to the current composer. Question dialogs remain
-waiting when paging hides the selected option; session pickers accept bracketed
-key legends. Extension status rows, including plugin badges, do not need
-agent-specific matching rules.
-Editable composer text is excluded from dialog controls, even without status segments.
-
-A recognized working terminal title supplements visible controls; it does not
-override a blocking dialog or pinned error. Visible retry and compaction controls
-can indicate activity even when the turn timer is stopped. Disabling OMP title
-updates or terminal program-status reports does not disable visible-control detection.
-
-Untimed interrupt hints must start in the native two-space key column; alignment
-padding alone does not supply activity evidence.
-Custom editors or widgets can hide or replace these controls. Without a recognizable
-turn timer or working title, passive text that exactly reproduces a loader row
-remains indistinguishable from that control. Use the explicit status rules above
-for such interfaces; they remain authoritative, including their no-match behavior.
+OMP status comes from an approved, enabled OMP status integration. The plugin's
+manifest declares pane rules for activity, pinned errors and blocking dialogs,
+including question dialogs that stay waiting while paging hides the selected
+option. Without that integration, AoE keeps OMP's launch contract but reads no
+pane-derived status for OMP, and the session shows the fallback definition's
+default status. A markerless OMP session can still launch without the plugin,
+but when the Daemon cannot obtain a detector result, an initial Prompt is
+recorded as `agent_waiting` and is not retried: submit the retained Prompt
+directly in the Terminal view once OMP is ready. Working state that appears only
+in the terminal title is not represented by declared pane rules, so it is not
+available while the plugin's report is missing or stale. Use the explicit status
+rules above when a custom OMP setup needs different matching.
 
 ### Running a custom agent in the structured view
 
@@ -321,7 +315,7 @@ Give the agent an ACP launch command; it must speak the [Agent Client Protocol](
 
 The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence.
 
-A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`). The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
+A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`) and the session isn't sandboxed. The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
 
 A wrapper around a supported agent needs no `agent_acp_cmd` at all: map it with `agent_detect_as` and it inherits the base agent's ACP adapter, which also lights up **Switch to structured view** on an existing terminal session. **The wrapper binary is never executed** in that case, so anything it does outside the CLI (selecting an account, gateway, or profile by setting env) does not apply. Inheritance works for bases with a built-in adapter (`claude`, `codex`, `opencode`, `gemini`, `vibe`, `pi`, `omp`, `kimi`, `prime-agent`) and for ACP agents an approved plugin provides, which keep their proxy, declared compatibility and failure policy.
 
@@ -500,6 +494,32 @@ Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, 
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
 | `vt_live` | `true` | Stream agent terminal output through a persistent [VT channel](live-mode.md#the-vt-live-transport). Disabling it switches rendering to `capture-pane` snapshots; it does not change managed input delivery. Applies on the next TUI capture cycle and when a web terminal reconnects. |
 
+### Relative tmux paths
+
+Use absolute paths for `AOE_TMUX_SOCKET` and `TMUX_TMPDIR` (tmux's own folder for its sockets). AoE runs tmux from its [app directory](#file-locations), so a relative path starts there. If a relative `TMUX_TMPDIR` folder doesn't exist there, tmux uses `/tmp` instead.
+
+Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. Recover them from a shell outside tmux, because inside tmux AoE can use the server it's in instead of the one in `TMUX_TMPDIR`. For an AoE that was started from `/srv/aoe`:
+
+- `TMUX_TMPDIR=sockets`: quit the TUI, run `aoe serve --stop`, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
+- `AOE_TMUX_SOCKET=aoe.sock`: the absolute path finds the sessions, but AoE can't start or stop them, because that server reports its socket as `aoe.sock`.
+  1. Finish your work with `tmux -S /srv/aoe/aoe.sock attach`.
+  2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
+  3. Quit the TUI, run `aoe serve --stop`, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
+
+If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. Export the same absolute path in every shell where you run `aoe` commands, because they don't read the service's environment.
+
+- **systemd**: a restart can stop the tmux server and its sessions, depending on `KillMode` and `survive_daemon_restart`. Check both under [systemd](#systemd), or finish your work in tmux first. After editing a user unit, run `systemctl --user daemon-reload`, then restart it.
+- **macOS LaunchAgent**: unload it with `launchctl bootout gui/$(id -u)/<label>`, where `<label>` is the `Label` in the plist you edited. Then load that file with `launchctl bootstrap gui/$(id -u) <path-to-plist>`.
+
+After the restart, check the tmux server itself, because `aoe list` shows saved sessions even when they aren't running:
+
+- `TMUX_TMPDIR`: run `TMUX_TMPDIR=/srv/aoe/sockets tmux -L <name> list-sessions`, where `<name>` is your `tmux.socket_name`, or `default` if it's unset. The sessions you expect to be running should be listed.
+- `AOE_TMUX_SOCKET`: start a new Terminal session in AoE, then run `tmux -S /srv/aoe/aoe.sock list-sessions`. The new session should be listed.
+
+If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
+
+AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
+
 ## systemd
 
 ```toml
@@ -516,7 +536,7 @@ tasks_max = 0
 | `enabled` | `true` | Start every session through `systemd-run --user --scope`, so it runs in its own transient systemd scope. Sessions start unscoped when `systemd-run` is missing or the user manager is unreachable. `false` only prevents new scopes and skips the check below; stopping, deleting and trashing sessions still stop their existing scopes. Global only. |
 | `slice` | `"background-aoe-{profile}-{session}.slice"` | Template for the slice a session's scopes live in; must end in `.slice`. `{profile}` expands to the session's profile name and `{session}` to its id, both escaped for systemd: every byte other than ASCII alphanumerics, `:` and `.` becomes `_<hex>` (so `-` and `_` are escaped too, as are spaces, `/` and non-ASCII characters). A value without a placeholder is used as is. An invalid value falls back to the default with a warning. Global only. |
 | `survive_daemon_restart` | `true` | Keep sessions running when the aoe daemon service stops: agents live in their own scopes, outside the daemon's cgroup. `false` binds the scopes the daemon creates to its service with `PartOf=`, so stopping or restarting the daemon service stops them, and systemd does not start them again; this only takes effect when the daemon itself runs as a `.service`, otherwise it is ignored with a warning. Scopes created from the CLI or TUI are never bound. Global only. |
-| `memory_max` | unset | Memory cap for each session scope, a number followed by `b`, `k`, `m`, or `g` (e.g. `4G`, `512M`, `512b`). Unset or empty means unlimited; any other value is ignored with a warning. Global only. |
+| `memory_max` | unset | Memory cap for each session scope, a number followed by `b`, `k`, `m`, or `g` (e.g. `4G`, `512M`, `512b`). Unset or empty means unlimited; any other value is ignored with a warning. When the cap cannot be met (a host with swap swaps first), the kernel kills one process (usually the largest, which can be the agent), not the whole session; sessions already running keep the old behavior until restarted. Global only. |
 | `tasks_max` | `0` | Task cap for each session scope (0 to 4194304). `0` means unlimited. Global only. |
 
 Each session start runs the agent through a fresh unit named `aoe-session-<escaped-id>-<app-namespace>-<start-ms>-<nonce>.scope`. The app-directory namespace and random per-launch nonce distinguish separate installations and repeated starts; they are ownership-consistency keys, not authentication. The scope description contains only the first eight id characters, and `aoe list` maps the id to the title. With the default `slice` template each session gets its own slice, `background.slice/background-aoe.slice/background-aoe-<profile>.slice/background-aoe-<profile>-<id>.slice`; a custom slice has its own hierarchy. Inspect them with:

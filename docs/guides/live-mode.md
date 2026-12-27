@@ -18,6 +18,8 @@ A left click in a running terminal gives that pane the keys: the agent, a tool, 
 
 Outside live mode, resting the pointer on a session's row shows its preview without selecting the session, marking it read, or starting or resizing its pane. A structured session shows a note instead of its transcript. Leaving the list or pressing a key brings the selected session back.
 
+The **Terminal** row above the sessions, also in the command palette, is the [home terminal](web/terminal.md#home-terminal): a shell on this computer that belongs to no session. `Enter` or a click starts it, or finds the one that runs, and goes live; `Tab` attaches it full screen. It is the shell the dashboard shows first under **This computer**. The row is missing while the Daemon is read-only or in CityHall mode.
+
 Control chords reach the agent: `Ctrl+C` interrupts it rather than quitting AoE, and the banner flashes a brief reminder on each press. To quit AoE, leave live mode first.
 
 Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach.
@@ -100,6 +102,14 @@ does not re-arm pane input. This also applies to output-only VT channels on
 tmux 3.4 through 3.7. After a disconnect, press `r` to reconnect. If the Daemon
 grants native access again, the TUI can arm a fresh channel. It never resumes
 a pending arm from the old connection.
+
+This restriction applies to Live Send and new native attaches. If you already
+attached with `Tab`, the native tmux client stays attached and can still send
+input when the Daemon stops or loses its connection to the TUI. A read-only
+Daemon can refuse a new attach, but it does not revoke an existing one.
+To return to the TUI, use the tmux prefix followed by `L` if you switched
+sessions inside tmux, or the prefix followed by `d` if you attached from
+outside tmux. Reconnect in the TUI with `r`.
 
 ## Configuration
 

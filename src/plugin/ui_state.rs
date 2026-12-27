@@ -340,6 +340,23 @@ pub enum TerminalPageState {
     NeedsApproval,
 }
 
+impl TerminalPage {
+    /// The row of the home terminal, which belongs to no plugin.
+    pub fn home_terminal(tmux_session: Option<String>) -> Self {
+        Self {
+            plugin_id: String::new(),
+            id: "terminal".into(),
+            title: "Terminal".into(),
+            state: TerminalPageState::Ready,
+            tmux_session,
+        }
+    }
+
+    pub fn is_home_terminal(&self) -> bool {
+        self.plugin_id.is_empty()
+    }
+}
+
 impl UiSnapshot {
     /// The count a page's pushed state carries under its reserved `aoe` key, 0 without one.
     pub fn page_count(&self, page: &TerminalPage) -> u64 {

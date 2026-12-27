@@ -441,11 +441,17 @@ pub(crate) fn write_atomic(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Res
         Mode::S_IRUSR | Mode::S_IWUSR,
     )
     .with_context(|| format!("openat tmp {tmp}"))?;
-    {
+    let written = (|| -> Result<()> {
         // Reply consumers require exactly 0o600, even under a restrictive umask.
         fchmod(&fd, Mode::S_IRUSR | Mode::S_IWUSR).with_context(|| format!("fchmod tmp {tmp}"))?;
         let mut file = std::fs::File::from(fd);
         file.write_all(bytes)?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        // Best-effort cleanup so a failed write does not leave the tmp around.
+        let _ = unlinkat(dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
+        return Err(e);
     }
     if let Err(e) = renameat(dir, tmp.as_str(), dir, name) {
         // Best-effort cleanup so a failed rename does not leave the tmp around.

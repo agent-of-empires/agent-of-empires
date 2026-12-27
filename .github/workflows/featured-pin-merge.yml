@@ -6,11 +6,10 @@ name: Featured pin merge
 # its tag, and the bot pushed its head (.github/scripts/check-pin-pr.py). Any
 # other PR is left to review.
 #
-# The PR author is the RELEASE_TOKEN user, who cannot approve their own PR, so
-# the merge uses that user's ruleset bypass, which also skips the merge queue
-# and GitHub's required-check gate. The script reads the draft state, reviews
-# and required checks just before the merge instead; what that leaves open is
-# in docs/development/releases.md.
+# The merge uses the RELEASE_TOKEN user's ruleset bypass, not the bot's token, so
+# it skips the approval, the merge queue and GitHub's required-check gate. The
+# script reads the draft state, reviews and required checks just before the merge
+# instead; what that leaves open is in docs/development/releases.md.
 # workflow_run runs from main; the PR is read through the API as data only.
 
 on:
@@ -130,13 +129,16 @@ jobs:
           MERGE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           REPO: ${{ github.repository }}
           VERIFIED: ${{ needs.verify.outputs.verified }}
+          # agent-of-empires-bot and njbrake, whose RELEASE_TOKEN featured-pins.yml
+          # falls back to. Ids, since a login can be renamed and taken by another.
+          AUTHORS: 360795709 33383515
         run: |
           set -euo pipefail
-          AUTHOR="$(GH_TOKEN="$MERGE_TOKEN" gh api user --jq .login)"
+          read -ra AUTHOR_IDS <<< "$AUTHORS"
           while read -r N SHA; do
             [[ "$N" =~ ^[0-9]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || continue
             set +e
-            python3 .github/scripts/check-pin-pr.py --pr "$N" --sha "$SHA" --repo "$REPO" --author "$AUTHOR" < /dev/null
+            python3 .github/scripts/check-pin-pr.py --pr "$N" --sha "$SHA" --repo "$REPO" --author "${AUTHOR_IDS[@]}" < /dev/null
             CODE=$?
             set -e
             [ "$CODE" = 0 ] || continue

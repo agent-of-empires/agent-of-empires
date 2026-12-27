@@ -1159,6 +1159,7 @@ pub(crate) async fn spawn_structured_session(
                         refused => refused,
                     };
                     let source_profile_for_spawn = Some(source_profile);
+                    let mut launch_cause = None;
                     let spawned = match validation {
                         Err(error) => Err(error),
                         Ok(()) => supervisor
@@ -1204,13 +1205,20 @@ pub(crate) async fn spawn_structured_session(
                             )
                             .await
                             .map_err(|error| {
+                                launch_cause = error.startup_cause();
                                 anyhow::anyhow!(crate::server::api::structured_spawn_error_message(
                                     &error, &agent
                                 ))
                             }),
                     };
                     if let Err(error) = &spawned {
-                        report_failed_auto_spawn(&service_for_check, &id, origin, error);
+                        report_failed_auto_spawn(
+                            &service_for_check,
+                            &id,
+                            origin,
+                            error,
+                            launch_cause,
+                        );
                     }
                     let settled =
                         finish_structured_launch(&spawn_state, native, &id, generation, spawned)
@@ -1253,6 +1261,7 @@ fn report_failed_auto_spawn(
     id: &str,
     origin: crate::server::sandbox_login::LaunchOrigin,
     error: &anyhow::Error,
+    cause: Option<crate::acp::state::StartupCause>,
 ) {
     if let Some(blocked) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         tracing::warn!(target: "acp.supervisor", session = %id,
@@ -1262,11 +1271,11 @@ fn report_failed_auto_spawn(
         return;
     }
     tracing::warn!(target: "acp.supervisor", session = %id,
-        "auto-spawn after create failed: {error}");
+        "auto-spawn after create failed: {error:#}");
     service.acp_supervisor.publish_startup_error_with_cause(
         id,
-        error.to_string(),
-        crate::session::SandboxLoginUnsupported::cause_of(error),
+        crate::server::acp_sandbox::launch_error_text(error),
+        cause.or_else(|| crate::acp::state::StartupCause::of_launch_error(error)),
     );
 }
 

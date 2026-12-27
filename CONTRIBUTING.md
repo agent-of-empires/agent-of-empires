@@ -143,7 +143,7 @@ Merge rules and area owners are in [MAINTAINERS.md](MAINTAINERS.md).
 
 - Fix a problem your PR creates in that PR, whatever its priority (a problem, not a nit). An issue filed for it ships the bug, and a plugin API field that ships becomes a contract plugins rely on.
 - List next steps and out-of-scope ideas in the PR description under **Not done**.
-- Open a follow-up issue only for behavior already on `main`, with a reproduction or the code path. Several follow-ups from one PR go in one issue as a checklist.
+- Open a follow-up issue only for behavior already on `main`, with a reproduction or the code path. One exception: the missing TUI or Web side of a new feature (see [AGENTS.md](AGENTS.md)). Several follow-ups from one PR go in one issue as a checklist.
 - Whoever opens a follow-up issue is assigned to it. Maintainers set priority labels.
 
 ## Review rubric
@@ -175,7 +175,8 @@ agent-specific code to core where the plan moves that behavior into a plugin
 (#5308, #5289), is a blocking finding even when it is locally correct; name the
 conflicting issue or ADR in the review. Behavior the plan keeps in core, such as
 pane fallback while a plugin can be missing or disabled (#5289), is not blocking
-under this rule.
+under this rule; after a tool's cutover lands, its pane read belongs to the
+plugin.
 
 When the findings are few, none blocks under this rubric, and each fix is small,
 the reviewer may push the fixes to the PR branch instead of waiting on the

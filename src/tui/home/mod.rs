@@ -71,8 +71,8 @@ use super::structured_view::PromptDraft;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
+    ICON_HOME_TERMINAL, ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
 use self::rows::{project_group_key, project_view_path};
@@ -569,6 +569,7 @@ pub struct HomeView {
 
     pub(super) available_tools: AvailableTools,
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
+    pub(super) command_palette_target_session: Option<String>,
     /// Daemon-resolved provider display names for sessions started from a suggestion.
     pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,
@@ -596,6 +597,9 @@ pub struct HomeView {
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Pending approvals for pane runtimes, which answer through the integration
+    /// dialog and need its `accepted_decision`/`retry` metadata.
+    pub(super) integration_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Display-only child rows under a structured session's row, with the
     /// session's total subagent count, by session id.
     pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,
