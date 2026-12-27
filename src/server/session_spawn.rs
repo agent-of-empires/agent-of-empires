@@ -1832,7 +1832,7 @@ mod tests {
             };
             let inspect_answer = match pull {
                 Some("finish") => format!(
-                    "[ -e '{}' ] || exit 0; echo $$ > '{}'; i=0; \
+                    "[ -e '{}' ] || exit 0; : > '{}'; i=0; \
                      until [ -e '{}' ] || [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done; exit 0",
                     pull_exited.display(),
                     pulling.display(),
@@ -2014,6 +2014,11 @@ mod tests {
                     .id;
                 assert!(state.session_service.cancel_creation(&id));
                 if pull == Some("finish") {
+                    // The create gives up its place in the pull before the pull may succeed.
+                    while runtime.running_pull_id("test-image").is_some() {
+                        assert!(!create.is_finished(), "the create ended before its pull");
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
                     std::fs::write(&pull_release, "").unwrap();
                 }
                 pull_pid = Some(
@@ -2088,10 +2093,6 @@ mod tests {
                         assert!(
                             error.is::<crate::server::session_service::CreationCancelled>(),
                             "{error:#}"
-                        );
-                        assert!(
-                            pull_exited.exists(),
-                            "the pull was killed, so the post-pull window went untested"
                         );
                     }
                     _ => {
