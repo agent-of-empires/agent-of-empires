@@ -101,7 +101,32 @@ const MAX_KEPT_TURN_SIGNALS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TurnSignal {
     TurnError,
-    RateLimit(Option<String>),
+    RateLimit {
+        window: Option<String>,
+        dated: bool,
+        /// A rejection with no reset, which leaves the daemon's known reset in place.
+        undated_rejection: bool,
+    },
+}
+
+impl TurnSignal {
+    fn supersedes(&self, older: &TurnSignal) -> bool {
+        match (self, older) {
+            (
+                TurnSignal::RateLimit {
+                    window,
+                    undated_rejection,
+                    ..
+                },
+                TurnSignal::RateLimit {
+                    window: older_window,
+                    dated,
+                    ..
+                },
+            ) => window == older_window && !(*undated_rejection && *dated),
+            _ => self == older,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,9 +151,16 @@ fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
     if !aoe["turn_error"].is_null() {
         signals.push(TurnSignal::TurnError);
     }
-    if !aoe["rate_limit"].is_null() {
-        let window = aoe["rate_limit"]["window"].as_str().map(str::to_owned);
-        signals.push(TurnSignal::RateLimit(window));
+    let limit = &aoe["rate_limit"];
+    if !limit.is_null() {
+        let dated = !limit["resets_at"].is_null();
+        signals.push(TurnSignal::RateLimit {
+            window: limit["window"].as_str().map(str::to_owned),
+            dated,
+            undated_rejection: !dated
+                && limit["status"] == "rejected"
+                && limit["overage"] != "allowed",
+        });
     }
     signals
 }
@@ -174,7 +206,7 @@ pub(super) struct QueuedControl {
     pub(super) turn_signals: Option<TurnSignals>,
 }
 
-/// The open prompt's delivered turn-signal frames, the latest per signal.
+/// The open prompt's delivered turn-signal frames that no newer one supersedes.
 pub(super) struct KeptTurn {
     /// The prompt's session: a subagent's frames are not kept.
     session: Option<String>,
@@ -315,17 +347,17 @@ impl ControlChannel {
             .chain(completion.map(|wire| (QueuedKind::ReplayedCompletion, wire, 0)))
     }
 
-    /// A queued signal frame a newer one replaces may be shed again, so at most one
-    /// per signal is protected.
+    /// A queued signal frame a newer one supersedes may be shed again.
     fn unprotect_superseded(&mut self, latest: &[TurnSignal]) {
         let in_flight = self.in_flight;
         for frame in &mut self.queue {
             let superseded = frame.kind == QueuedKind::TurnSignal
                 && in_flight != Some(frame.id)
-                && frame
-                    .turn_signals
-                    .as_ref()
-                    .is_some_and(|t| t.signals.iter().all(|s| latest.contains(s)));
+                && frame.turn_signals.as_ref().is_some_and(|t| {
+                    t.signals
+                        .iter()
+                        .all(|old| latest.iter().any(|new| new.supersedes(old)))
+                });
             if superseded {
                 frame.kind = QueuedKind::Notify;
             }
@@ -375,7 +407,7 @@ impl ControlChannel {
             !k.turn_signals
                 .iter()
                 .flat_map(|t| &t.signals)
-                .all(|s| latest.contains(s))
+                .all(|old| latest.iter().any(|new| new.supersedes(old)))
         });
         kept.frames.push(frame);
         if kept.frames.len() > MAX_KEPT_TURN_SIGNALS {
@@ -1763,6 +1795,56 @@ mod tests {
                 "{case:?}"
             );
             assert_eq!(shared.control.lock().await.unreplayed_adapter_frames(), 0);
+        }
+    }
+
+    /// An undated rejection does not replace the dated report of its window.
+    #[tokio::test]
+    async fn kept_rate_limits_follow_the_daemons_reset_rule() {
+        let dated = r#"{"status":"rejected","resets_at":"2100-01-01T00:00:00Z"}"#;
+        let undated = r#"{"status":"rejected"}"#;
+        let allowed = r#"{"status":"allowed"}"#;
+        let overage = r#"{"status":"rejected","overage":"allowed"}"#;
+        for (reports, kept) in [
+            (vec![dated, undated, undated], vec![dated, undated]),
+            (vec![undated, dated], vec![dated]),
+            (vec![dated, undated, allowed], vec![allowed]),
+            (vec![dated, overage], vec![overage]),
+        ] {
+            let (shared, stdin, _child) = shared_with_stdin().await;
+            let attachment = shared.begin_attachment().await;
+            shared.control.lock().await.session_announced = true;
+            shared
+                .agent_prompt(&stdin, attachment, serde_json::json!({"sessionId": "s"}))
+                .await
+                .expect("prompt written");
+            for report in &reports {
+                let line = format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":""}},"_meta":{{"aoe":{{"v":4,"ephemeral":true,"rate_limit":{report}}}}}}}}}}}"#
+                );
+                shared.deliver_line(line.as_bytes(), &stdin).await;
+            }
+            while let Some((entry, _)) = shared.next_outbound(attachment).await {
+                shared.commit_outbound(attachment, entry).await;
+            }
+            shared.disconnect_control(attachment, &stdin, "s").await;
+            shared.begin_attachment().await;
+
+            let replayed: Vec<_> = queued(&shared)
+                .await
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    ControlBody::Notify { params, .. } => {
+                        Some(params["update"]["_meta"]["aoe"]["rate_limit"].clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let kept: Vec<serde_json::Value> = kept
+                .iter()
+                .map(|report| serde_json::from_str(report).unwrap())
+                .collect();
+            assert_eq!(replayed, kept, "{reports:?}");
         }
     }
 
