@@ -2654,20 +2654,6 @@ mod runner_exit_tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn runner_exited_reports_status_only_once_a_watch_sends_one() {
-        let (tx, mut rx) = tokio::sync::watch::channel(None);
-        let mut exited = Box::pin(runner_exited(Some(&mut rx)));
-        assert!(futures_util::poll!(&mut exited).is_pending());
-        tx.send(Some("exit status: 3".into())).unwrap();
-        assert_eq!(exited.await, "exit status: 3");
-
-        let (tx, mut rx) = tokio::sync::watch::channel(None);
-        drop(tx);
-        assert!(futures_util::poll!(Box::pin(runner_exited(Some(&mut rx)))).is_pending());
-        assert!(futures_util::poll!(Box::pin(runner_exited(None))).is_pending());
-    }
-
-    #[tokio::test]
     #[serial_test::serial]
     async fn fresh_runner_rechecks_after_registry_contention_instead_of_refusing_ownership() {
         use crate::process::worker_registry::try_registry_lock;

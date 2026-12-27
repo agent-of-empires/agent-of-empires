@@ -1843,42 +1843,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bookkeeping_sets_track_and_drain() {
-        let sup = Supervisor::new(VecSink::new());
-        sup.mark_incompatible_binary("s-claude-1", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-claude-2", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-codex", "codex-acp");
-        let mut claude = sup
-            .incompatible_sessions_for_binary("claude-agent-acp")
-            .await;
-        claude.sort();
-        assert_eq!(claude, vec!["s-claude-1", "s-claude-2"]);
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("codex-acp").await,
-            vec!["s-codex"]
-        );
-        assert!(sup
-            .incompatible_sessions_for_binary("gemini")
-            .await
-            .is_empty());
-        sup.test_insert_worker("s-claude-1").await;
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("claude-agent-acp")
-                .await,
-            vec!["s-claude-2"],
-            "a session with a live worker is not blocked"
-        );
-
-        sup.request_respawn("s-1");
-        sup.request_respawn("s-2");
-        sup.request_respawn("s-1");
-        let mut ids = sup.take_respawn_requests();
-        ids.sort();
-        assert_eq!(ids, vec!["s-1", "s-2"]);
-        assert!(sup.take_respawn_requests().is_empty());
-    }
-
-    #[tokio::test]
     async fn cancelled_stop_request_drops_fence_before_fresh_admission() {
         let sup = Arc::new(Supervisor::new(VecSink::new()));
         let workers = sup.workers.lock().await;

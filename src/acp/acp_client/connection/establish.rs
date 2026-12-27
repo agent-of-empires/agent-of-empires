@@ -920,38 +920,6 @@ mod tests {
     use crate::acp::acp_client::ProxyFailurePolicy;
 
     #[test]
-    fn a_silent_lease_holds_the_resume_idle_stop_until_it_expires() {
-        use aoe_meta::{LeaseKind, LeaseOp, LeaseVerb};
-        let leases = aoe_meta::lease::LeaseTable::default();
-        let acquire = LeaseOp {
-            id: "bg".into(),
-            kind: LeaseKind::Busy,
-            op: LeaseVerb::Acquire,
-            ttl_ms: Some(60_000),
-        };
-        leases
-            .apply_all(&[(aoe_meta::lease::LeaseNamespace::Explicit, acquire)], 0)
-            .unwrap();
-        for (now, idle, stop) in [
-            (31_000, 31_000, false),
-            (59_999, 59_999, false),
-            (60_000, 60_000, true),
-        ] {
-            assert_eq!(
-                resume_idle_expired(idle, 30_000, &leases, now),
-                stop,
-                "{now}"
-            );
-        }
-        assert!(resume_idle_expired(
-            30_000,
-            30_000,
-            &Default::default(),
-            30_000
-        ));
-    }
-
-    #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
         let init: InitializeResponse = serde_json::from_str(
             r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}}"#,

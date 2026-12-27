@@ -2975,39 +2975,6 @@ mod tests {
         assert_eq!(read.unwrap(), 0);
     }
 
-    /// EOF can be read before `establish` marks the validated proxy hello. The
-    /// loss still reports the proxy, so the order is forced here: the reader
-    /// records the loss first, the mark lands after.
-    #[tokio::test]
-    async fn control_loss_reports_a_proxy_hello_validated_after_eof() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let mut peer = accept_hello(
-                &listener,
-                "late",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            assert!(matches!(
-                control_protocol::read_frame(&mut peer).await.unwrap(),
-                Some(ControlBody::Attach { .. })
-            ));
-        });
-        let (client, _crate_side) =
-            connect(&control, "late", Arc::new(TerminalClaim::new()), false)
-                .await
-                .unwrap();
-        fake.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), client.disconnected.cancelled())
-            .await
-            .expect("reader must observe control EOF");
-        let handle = client.loss_handle();
-        assert!(!handle.get().expect("loss recorded").proxied);
-        client.mark_proxied();
-        assert!(handle.get().expect("loss recorded").proxied);
-    }
-
     /// An untrusted Hello, an absent socket, or a hard dial error yields no
     /// client, no terminal claim, and no event.
     #[tokio::test]

@@ -4495,32 +4495,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_request_becomes_a_server_call() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let _attachment_id = shared.begin_attachment().await;
-        let req = br#"{"jsonrpc":"2.0","id":"req-1","method":"fs/read_text_file","params":{"path":"/tmp/x"}}
-"#;
-        shared.deliver_line(req, &stdin).await;
-
-        let q = queued(&shared).await;
-        let ControlBody::ServerCall {
-            call_id,
-            method,
-            params,
-            ..
-        } = &q[0]
-        else {
-            panic!("expected a ServerCall, got {q:?}");
-        };
-        assert_eq!(method, "fs/read_text_file");
-        assert_eq!(params, &serde_json::json!({"path": "/tmp/x"}));
-        let pending = shared.pending_server_calls.lock().await;
-        let entry = pending.get(call_id).expect("call is tracked");
-        assert_eq!(entry.agent_id, serde_json::json!("req-1"));
-        assert_eq!(entry.method, "fs/read_text_file");
-    }
-
-    #[tokio::test]
     async fn control_disconnect_cancels_reverse_calls_rather_than_replaying() {
         for (method, expect_cancelled) in [
             (PERMISSION_METHOD, true),

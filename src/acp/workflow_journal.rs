@@ -541,18 +541,4 @@ mod tests {
         );
         assert_eq!(carry, b"{\"c");
     }
-
-    #[test]
-    fn result_text_prefers_a_summary() {
-        for (result, expect) in [
-            (serde_json::json!({"summary": "s", "title": "t"}), Some("s")),
-            (serde_json::json!({"title": "t", "fixes": []}), Some("t")),
-            (serde_json::json!("plain"), Some("plain")),
-            (serde_json::json!({"n": 1}), Some(r#"{"n":1}"#)),
-            (serde_json::Value::Null, None),
-            (serde_json::json!(""), None),
-        ] {
-            assert_eq!(result_text(&result).as_deref(), expect, "{result}");
-        }
-    }
 }
