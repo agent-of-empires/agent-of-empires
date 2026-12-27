@@ -2541,7 +2541,8 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/pullLatestImage.test.ts",
         "src/components/session-wizard/createRequest.test.ts",
-        "src/components/session-wizard/wizardReducer.test.ts"
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "tests/wizard.spec.ts"
       ],
       "components": [
         "web/src/components/session-wizard/SessionWizard.tsx",
