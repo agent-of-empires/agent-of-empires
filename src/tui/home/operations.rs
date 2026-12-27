@@ -1205,7 +1205,7 @@ mod tests {
             &state,
             "PATCH",
             &format!("/api/sessions/{id}/worktree-name"),
-            serde_json::json!({"name":"new", "rename_branch":false}),
+            serde_json::json!({"name":"new", "rename_branch":false, "remove_container":sandboxed}),
         )
         .await;
         if status.blocks_worktree_edit() || (sandboxed && running) {
