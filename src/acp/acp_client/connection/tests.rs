@@ -1125,8 +1125,8 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
 }
 
 /// A prompted turn the adapter ends normally after a rejected window parks like
-/// the error path; a cancelled turn, an already-past reset, or a window extra
-/// usage covers does not.
+/// the error path, also when the silent-orphan watchdog ends it; a cancelled
+/// turn, an already-past reset, or a window extra usage covers does not.
 #[tokio::test]
 async fn prompted_turn_ending_on_a_rejected_window_parks() {
     let now = crate::time::Timestamp::now().as_unix_secs();
@@ -1146,17 +1146,19 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             r#","overageStatus":"allowed","isUsingOverage":true"#,
             false,
         ),
+        // No response: the watchdog ends it. Last, since it pauses the clock.
+        ("", now + 3600, "", true),
     ] {
         let update = format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{{"amount":0.1,"currency":"USD"}},"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
         );
         let mut fake = spawn_fake_connection("s-prompted", None, false, move |id| {
-            vec![
-                update.clone(),
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
-                ),
-            ]
+            let response = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
+            );
+            std::iter::once(update.clone())
+                .chain((!stop_reason.is_empty()).then_some(response))
+                .collect()
         })
         .await;
         fake.cmd_tx
@@ -1165,9 +1167,12 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             ])))
             .await
             .unwrap();
+        if stop_reason.is_empty() {
+            tokio::time::pause();
+        }
 
         let mut seen = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while let Some(event) = fake.event_rx.recv().await {
                 let stopped = matches!(event, Event::Stopped { .. });
                 seen.push(event);

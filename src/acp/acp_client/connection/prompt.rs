@@ -699,6 +699,14 @@ impl Session {
             if let Some(control) = self.control.as_ref() {
                 control.release_local_prompt();
             }
+            let ended = Ok(PromptResponse::new(StopReason::EndTurn));
+            if let Some(info) = self
+                .shared
+                .completion_rate_limit(&ended, turn.flags.cancelling)
+            {
+                turn.flags.rate_limit = Some(info);
+                turn.flags.shutdown = true;
+            }
             return Flow::Break;
         }
         if fire {
