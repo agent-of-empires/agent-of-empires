@@ -502,6 +502,34 @@ describe("pending queued rows", () => {
     leaveRoom(5);
     persistState("pr-tie", withRows(row("a", { text: "x".repeat(JSON.stringify(plain).length - 300) })));
     expect(loadedIds("pr-tie")).toEqual(["a"]);
+    vi.restoreAllMocks();
+    for (const id of ["b", "c"]) {
+      cacheSet("pr-tie", { ...plain, rejectedPrompts: [{ ...rejection, id }] });
+      flushPersist("pr-tie");
+    }
+    expect(loadPersistedState("pr-tie")?.rejectedPrompts).toMatchObject([{ id: "c" }]);
+  });
+
+  it("stores a removal and an edit in the room of kept copies that are gone from the state", () => {
+    const big = { ...rejection, text: "x".repeat(500) };
+    for (const [id, after] of [
+      ["pr-remove", []],
+      ["pr-edit", [row("a", { text: "edited" })]],
+    ] as const) {
+      cacheSet(id, { ...unique, rejectedPrompts: [big] });
+      flushPersist(id);
+      leaveRoom(0);
+      cacheSet(id, { ...plain, queuedPrompts: [...after] });
+      expect(loadPersistedState(id)?.queuedPrompts.map((q) => q.text)).toEqual(after.map((q) => q.text));
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("saves nothing, and throws nothing, when the browser refuses storage", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    expect(() => persistState("pr-denied", rejected)).not.toThrow();
   });
 
   it("overrides the kept copies with a newer transcript, and removes them with their Session or once expired", async () => {

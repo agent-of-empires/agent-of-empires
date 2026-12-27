@@ -29,7 +29,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeSetItem } from "../../lib/safeStorage";
+import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -74,7 +74,19 @@ function onlyCopies(sessionId: string, state: AcpState): OnlyCopies | null {
 }
 
 function keptCopies(sessionId: string) {
-  return parseEntry<{ savedAt: number; state: OnlyCopies }>(window.localStorage.getItem(keptKey(sessionId)));
+  return parseEntry<{ savedAt: number; state: OnlyCopies }>(safeGetItem(keptKey(sessionId)));
+}
+
+/** Drops kept rows and rejected prompts that `state` no longer has, for a write that found no room. */
+function trimKeptCopies(sessionId: string, state: AcpState): boolean {
+  const kept = keptCopies(sessionId);
+  if (!kept) return false;
+  const rows = new Set(state.queuedPrompts.map((q) => q.id));
+  const rejected = new Set(state.rejectedPrompts.map((r) => r.id));
+  const queuedPrompts = kept.state.queuedPrompts.filter((q) => rows.has(q.id));
+  const rejectedPrompts = kept.state.rejectedPrompts.filter((r) => rejected.has(r.id));
+  const body = JSON.stringify({ ...kept, state: { ...kept.state, queuedPrompts, rejectedPrompts } });
+  return safeSetItem(keptKey(sessionId), body);
 }
 
 /** The saved transcript, with the kept copies unless it is newer than those. */
@@ -324,11 +336,12 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
   const written = writtenPendingText.get(sessionId);
   const known = new Set(ids);
   let retired = false;
+  const store = (write: () => boolean) => write() || (trimKeptCopies(sessionId, state) && write());
   try {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
       if (ids.has(id)) continue;
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
-      if (!writeDoneMark(sessionId, id)) {
+      if (!store(() => writeDoneMark(sessionId, id))) {
         known.add(id);
         continue;
       }
@@ -343,7 +356,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      writePendingRow(sessionId, row);
+      store(() => writePendingRow(sessionId, row));
     }
   } catch {
     // Storage unavailable.
@@ -561,8 +574,9 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   const persisted = toPersistedState(state, (id) => isDurable(sessionId, id));
   const [key, kept] = [storageKey(sessionId), keptKey(sessionId)];
   const copies = onlyCopies(sessionId, persisted);
-  // Newer than the copies they replace, in case only the transcript has room for them.
-  if (copies) savedAt = Math.max(savedAt, (keptCopies(sessionId)?.savedAt ?? 0) + 1);
+  // Newer than the copies they replace, in case only the transcript has room for them. `flushPersist` ignores the
+  // fraction.
+  if (copies) savedAt = Math.max(savedAt, (keptCopies(sessionId)?.savedAt ?? 0) + 0.001);
   const body = (saved: Partial<AcpState>) => JSON.stringify({ savedAt, state: saved });
   // The copies go first, because another tab may be evicting this transcript. Without room for them the transcript
   // shrinks to them in place, so that one copy always stays. No save removes them: another tab may just have written
@@ -726,7 +740,7 @@ export function flushPersist(sessionId?: string): void {
     clearTimeout(pending.timer);
     pendingPersist.delete(id);
     // Entries carry capture time, so the newer capture wins whichever tab flushes first.
-    if (storedSavedAt(id) > pending.at) continue;
+    if (Math.floor(storedSavedAt(id)) > pending.at) continue;
     persistState(id, pending.state, pending.at);
   }
 }
