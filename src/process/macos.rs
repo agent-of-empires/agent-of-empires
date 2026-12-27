@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::process::Command;
 
 pub(super) use super::unix::{
-    close_frozen_payload, configure_process_group, exec_command, kill_process_group, output_pipe,
-    restore_environment_value, terminate_process_group, try_wait_status_hook, wait_readable,
+    close_frozen_payload, configure_process_group, exec_command, kill_process_group,
+    restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
 use super::unix::mark_close_on_exec;

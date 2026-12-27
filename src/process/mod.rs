@@ -180,14 +180,6 @@ mod platform {
 
     pub(super) fn terminate_process_group(_: &std::process::Child) {}
 
-    pub(super) fn output_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-
-    pub(super) fn wait_readable(_: [&std::io::PipeReader; 2], timeout: std::time::Duration) {
-        std::thread::sleep(timeout);
-    }
-
     pub(super) fn try_wait_status_hook(
         child: &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -1096,12 +1088,13 @@ fn wait_with_timeout_inner_with_clock(
     }
 }
 
-/// Spawn `cmd` with stdout/stderr captured in temporary regular files and wait
-/// for it to exit, killing it if it outlives `timeout`. Returns `Ok(None)` when
-/// the timeout fired and the child was killed; `Err` covers spawn/wait failures.
+/// Spawn `cmd` with stdout/stderr captured through pipes and wait for it to
+/// exit, killing it if it outlives `timeout`. Returns `Ok(None)` when the
+/// timeout fired and the child was killed; `Err` covers spawn/wait failures.
 ///
-/// Regular temporary files prevent a full pipe buffer from wedging the child
-/// before the deadline and keep capture independent of inherited writers.
+/// The pipes are read while the child runs, so a full one can't wedge it. A
+/// descendant that keeps them open doesn't delay the return, and gets a broken
+/// pipe if it writes later: nobody would read or bound that output.
 /// A stream over 64 MiB kills the child and is an `Err`, never a cut result.
 /// The caller keeps control of stdin; pipe it to null when the child might
 /// prompt (SSH passphrases, credential helpers).
@@ -1253,7 +1246,7 @@ pub(crate) enum OutputStream {
 }
 
 /// Most bytes one stream may hold for a caller that parses it, far above any real listing.
-const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
+const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Bytes kept of one stream for a caller that only needs its end.
 const OUTPUT_TAIL: usize = 1024 * 1024;
@@ -1266,74 +1259,44 @@ const READ_PASS_LIMIT: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 enum Retain {
     /// All of it; more bytes than this is an error.
-    All(u64),
+    All(usize),
     /// The last [`OUTPUT_TAIL`] bytes.
     Tail,
 }
 
-/// Both streams of a child. Neither kind waits for a descendant that keeps a stream open.
-enum Capture {
-    /// Regular files: a child that fills them never blocks, and the reader has its own offset.
-    Files {
-        streams: [CaptureFile; 2],
-        limit: u64,
-    },
-    /// Pipes, because a child can truncate a file while its old output is being dropped.
-    Pipes([TailPipe; 2]),
-}
-
-struct CaptureFile {
-    /// Opened for append, so the child goes on at the new end after a truncation.
-    file: tempfile::NamedTempFile,
-    reader: std::fs::File,
-}
-
-struct TailPipe {
+/// One stream of a child. A pipe, not a file: the child can't truncate it, and nothing can write
+/// to it once the reader is gone.
+struct StreamCapture {
     reader: std::io::PipeReader,
-    /// Held open, so the reader never sees an end of file, which would keep waking the wait loop.
+    /// Held open, so the reader never sees an end of file, which would keep waking the wait.
     writer: std::io::PipeWriter,
-    tail: VecDeque<u8>,
+    kept: VecDeque<u8>,
+    retain: Retain,
 }
 
-impl CaptureFile {
-    fn new() -> std::io::Result<Self> {
-        let file = tempfile::Builder::new().append(true).tempfile()?;
-        Ok(Self {
-            reader: file.reopen()?,
-            file,
-        })
-    }
-
-    /// Bounded, because a descendant may still be writing.
-    fn finish(self, limit: u64) -> std::io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.reader.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(over_limit(limit));
-        }
-        Ok(bytes)
-    }
-}
-
-impl TailPipe {
-    fn new() -> std::io::Result<Self> {
-        let (reader, writer) = platform::output_pipe()?;
+impl StreamCapture {
+    fn new(retain: Retain) -> std::io::Result<Self> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let (reader, writer) = std::io::pipe()?;
+        // Only this end: the child gets the other one, which has to block.
+        fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
         Ok(Self {
             reader,
             writer,
-            tail: VecDeque::new(),
+            kept: VecDeque::new(),
+            retain,
         })
     }
 
-    /// Reads what is there, up to `limit` bytes, and keeps the last [`OUTPUT_TAIL`].
+    /// Reads what is there, up to `pass_limit` bytes.
     fn read_available(
         &mut self,
-        mut limit: usize,
+        mut pass_limit: usize,
         mut on_output: impl FnMut(&[u8]),
     ) -> std::io::Result<()> {
         let mut buf = [0u8; 8192];
-        while limit > 0 {
-            let want = limit.min(buf.len());
+        while pass_limit > 0 {
+            let want = pass_limit.min(buf.len());
             let n = match self.reader.read(&mut buf[..want]) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -1342,118 +1305,41 @@ impl TailPipe {
                 Err(error) => return Err(error),
             };
             on_output(&buf[..n]);
-            self.tail.extend(&buf[..n]);
-            let excess = self.tail.len().saturating_sub(OUTPUT_TAIL);
-            self.tail.drain(..excess);
-            limit -= n;
+            self.kept.extend(&buf[..n]);
+            match self.retain {
+                Retain::All(limit) if self.kept.len() > limit => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        format!("command output exceeded {limit} bytes"),
+                    ));
+                }
+                Retain::All(_) => {}
+                Retain::Tail => {
+                    let excess = self.kept.len().saturating_sub(OUTPUT_TAIL);
+                    self.kept.drain(..excess);
+                }
+            }
+            pass_limit -= n;
         }
         Ok(())
     }
 }
 
-impl Capture {
-    fn new(retain: Retain) -> std::io::Result<Self> {
-        Ok(match retain {
-            Retain::All(limit) => Self::Files {
-                streams: [CaptureFile::new()?, CaptureFile::new()?],
-                limit,
-            },
-            Retain::Tail => Self::Pipes([TailPipe::new()?, TailPipe::new()?]),
-        })
-    }
-
-    fn stdio(&self) -> std::io::Result<[Stdio; 2]> {
-        Ok(match self {
-            Self::Files {
-                streams: [out, err],
-                ..
-            } => [
-                out.file.as_file().try_clone()?.into(),
-                err.file.as_file().try_clone()?.into(),
-            ],
-            Self::Pipes([out, err]) => [
-                out.writer.try_clone()?.into(),
-                err.writer.try_clone()?.into(),
-            ],
-        })
-    }
-
-    /// One bounded step while the child runs, which is what bounds the disk or memory it takes.
-    fn advance(
-        &mut self,
-        pass_limit: usize,
-        on_output: &mut Option<&mut dyn FnMut(OutputStream, &[u8])>,
-    ) -> std::io::Result<()> {
-        match self {
-            Self::Files { streams, limit } => {
-                for stream in streams {
-                    if stream.reader.metadata()?.len() > *limit {
-                        return Err(over_limit(*limit));
-                    }
-                }
-            }
-            Self::Pipes(pipes) => {
-                for (pipe, stream) in pipes
-                    .iter_mut()
-                    .zip([OutputStream::Stdout, OutputStream::Stderr])
-                {
-                    pipe.read_available(pass_limit, |bytes| {
-                        if let Some(on_output) = on_output.as_mut() {
-                            on_output(stream, bytes);
-                        }
-                    })?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns early when a pipe has output, so a fast writer isn't held to one pipe per poll.
-    fn pause(&self, pause: Duration) {
-        match self {
-            Self::Files { .. } => std::thread::sleep(pause),
-            Self::Pipes([out, err]) => {
-                platform::wait_readable([&out.reader, &err.reader], pause);
-            }
-        }
-    }
-
-    /// Drops the output of a child that is being killed: it may write on through its grace.
-    fn clear(&mut self) {
-        if let Self::Files { streams, .. } = self {
-            for stream in streams {
-                let _ = stream.reader.set_len(0);
-            }
-        }
-    }
-
-    fn finish(
-        mut self,
-        on_output: &mut Option<&mut dyn FnMut(OutputStream, &[u8])>,
-    ) -> std::io::Result<[Vec<u8>; 2]> {
-        // No pipe holds more than this, so all the exited child wrote is read, and a descendant
-        // that writes on can't hold up the return.
-        self.advance(OUTPUT_TAIL, on_output)?;
-        Ok(match self {
-            Self::Files {
-                streams: [out, err],
-                limit,
-            } => [out.finish(limit)?, err.finish(limit)?],
-            Self::Pipes([out, err]) => [out.tail.into(), err.tail.into()],
-        })
-    }
-}
-
-fn over_limit(limit: u64) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::FileTooLarge,
-        format!("command output exceeded {limit} bytes"),
+/// Waits until one of `streams` has output, or for `timeout`.
+fn wait_readable(streams: [&StreamCapture; 2], timeout: Duration) {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd as _;
+    let mut fds = streams.map(|stream| PollFd::new(stream.reader.as_fd(), PollFlags::POLLIN));
+    // Rounded up, so a wait under a millisecond doesn't spin.
+    let millis = timeout.as_micros().div_ceil(1000);
+    if poll(
+        &mut fds,
+        PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX),
     )
-}
-
-/// Never `NotFound`, which callers read as a missing program.
-fn setup_error(error: std::io::Error) -> std::io::Error {
-    std::io::Error::other(format!("could not capture command output: {error}"))
+    .is_err()
+    {
+        std::thread::sleep(timeout);
+    }
 }
 
 fn run_with_timeout_inner(
@@ -1470,14 +1356,24 @@ fn run_with_timeout_inner(
     if cancelled() {
         return Ok(None);
     }
-    let mut capture = Capture::new(retain).map_err(setup_error)?;
-    let [stdout, stderr] = capture.stdio().map_err(setup_error)?;
-    cmd.stdout(stdout).stderr(stderr);
+    let mut stdout = StreamCapture::new(retain)?;
+    let mut stderr = StreamCapture::new(retain)?;
+    cmd.stdout(Stdio::from(stdout.writer.try_clone()?));
+    cmd.stderr(Stdio::from(stderr.writer.try_clone()?));
     if cancelled() {
         return Ok(None);
     }
     let mut child = cmd.spawn()?;
 
+    let mut read = |stdout: &mut StreamCapture, stderr: &mut StreamCapture, pass_limit| {
+        let mut forward = |stream, bytes: &[u8]| {
+            if let Some(on_output) = on_output.as_mut() {
+                on_output(stream, bytes);
+            }
+        };
+        stdout.read_available(pass_limit, |bytes| forward(OutputStream::Stdout, bytes))?;
+        stderr.read_available(pass_limit, |bytes| forward(OutputStream::Stderr, bytes))
+    };
     // Also ends a child whose capture failed, by the same path as a cancel.
     let kill = cancel.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let mut failure = None;
@@ -1489,15 +1385,22 @@ fn run_with_timeout_inner(
         Some(&kill),
         Instant::now,
         |pause| {
-            if failure.is_none() {
-                failure = capture.advance(READ_PASS_LIMIT, &mut on_output).err();
-            }
-            if failure.is_some() {
-                kill.cancel();
-                capture.clear();
-                std::thread::sleep(pause);
-            } else {
-                capture.pause(pause);
+            // Reads for the whole pause, so output doesn't change how often the child is checked.
+            let until = Instant::now() + pause;
+            loop {
+                if failure.is_none() {
+                    failure = read(&mut stdout, &mut stderr, READ_PASS_LIMIT).err();
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if failure.is_some() {
+                    kill.cancel();
+                    std::thread::sleep(left);
+                    return;
+                }
+                if left.is_zero() {
+                    return;
+                }
+                wait_readable([&stdout, &stderr], left);
             }
         },
     )?;
@@ -1507,11 +1410,13 @@ fn run_with_timeout_inner(
     let Some(status) = waited else {
         return Ok(None);
     };
-    let [stdout, stderr] = capture.finish(&mut on_output)?;
+    // No pipe holds more than this, so all the exited child wrote is read, and a descendant that
+    // writes on can't hold up the return.
+    read(&mut stdout, &mut stderr, OUTPUT_TAIL)?;
     Ok(Some(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.kept.into(),
+        stderr: stderr.kept.into(),
     }))
 }
 
@@ -4676,7 +4581,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     fn run_with_timeout_does_not_wait_for_descendant_output_writer() {
         // `sleep 10` outlives the 4s assertion, so waiting for its inherited handles would fail.
         for run in [run_with_timeout, run_with_timeout_keeping_tail] {
@@ -4698,12 +4603,34 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    #[serial_test::serial]
-    fn a_missing_temp_dir_does_not_read_as_a_missing_program() {
-        let gone = tempfile::tempdir().unwrap().path().join("gone");
-        let _env = crate::session::test_support::EnvGuard::set(&[("TMPDIR", &gone)]);
-        let error = run_with_timeout(&mut Command::new("true"), Duration::from_secs(5));
-        assert_ne!(error.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    fn a_descendant_cannot_write_output_after_the_return() {
+        let root = tempfile::tempdir().unwrap();
+        // Ends with `root`, so a failed run leaves nothing behind.
+        let script = r#"(
+            trap '' PIPE
+            while [ -d "$1" ] && [ ! -e "$1/go" ]; do sleep 0.01; done
+            echo late
+            echo "status=$?" > "$1/status"
+        ) & echo done"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "sh"]).arg(root.path());
+        let output = run_with_timeout(&mut cmd, Duration::from_secs(30))
+            .unwrap()
+            .expect("the sh child exits by itself");
+        assert_eq!(output.stdout, b"done\n");
+
+        std::fs::write(root.path().join("go"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            let status = std::fs::read_to_string(root.path().join("status")).unwrap_or_default();
+            if status.contains("status=") && status.ends_with('\n') {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the descendant never wrote");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Some shells also flush the failed text here, so this is not an exact match.
+        assert!(!status.contains("status=0"), "the late write must fail");
     }
 
     #[test]
@@ -4724,7 +4651,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     fn a_child_that_truncates_its_output_keeps_an_intact_tail() {
         let mut cmd = Command::new("sh");
         cmd.args([

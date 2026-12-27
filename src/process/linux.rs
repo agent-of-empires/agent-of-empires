@@ -7,8 +7,8 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 pub(super) use super::unix::{
-    close_frozen_payload, configure_process_group, exec_command, kill_process_group, output_pipe,
-    restore_environment_value, terminate_process_group, try_wait_status_hook, wait_readable,
+    close_frozen_payload, configure_process_group, exec_command, kill_process_group,
+    restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
