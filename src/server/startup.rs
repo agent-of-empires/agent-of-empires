@@ -1628,6 +1628,9 @@ pub(crate) async fn start_server(
     // Launch plugin workers for every active plugin that declares a runtime.
     // Non-blocking: each worker runs in its own supervised task. A daemon with
     // no community plugin workers (the common case) does nothing here.
+    // A forced exit cannot reap plugin workers, so from here a signal waits for the normal
+    // shutdown.
+    forced_exit.abort();
     if let Some(host) = state.plugin_host.clone() {
         // Record the sessions on disk before a worker can list them, so a change made after
         // its list is reported against that baseline instead of being absorbed into it.
@@ -1764,8 +1767,6 @@ pub(crate) async fn start_server(
     super::systemd_reconcile::push_status(&state).await;
 
     drop(transaction);
-    // The shutdown sequence has its own grace window.
-    forced_exit.abort();
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
