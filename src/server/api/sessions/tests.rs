@@ -5005,6 +5005,15 @@ fn a_structured_fork_runs_the_parents_agent() {
         row("claude", Some("claude-acct"), "named-first"),
         row("claude-acct", None, "named-first"),
     ];
+    let fork = |parent: &str, profile, tool, agent_name, sandboxed| {
+        let target = crate::session::fork::ForkTarget {
+            profile,
+            project_path: std::path::Path::new("/project"),
+            tool,
+            agent_name,
+        };
+        create::structured_fork_agent_name(&rows, parent, target, sandboxed)
+    };
     let ok = |agent: Option<&str>| Ok(agent.map(str::to_string));
     for (parent, tool, agent_name, want) in [
         ("tool-only", "claude-acct", None, ok(None)),
@@ -5030,8 +5039,7 @@ fn a_structured_fork_runs_the_parents_agent() {
         ("unrecorded", "claude", Some("x"), ok(Some("x"))),
     ] {
         assert_eq!(
-            create::structured_fork_agent_name(&rows, parent, "work", tool, agent_name, false)
-                .map_err(|_| ()),
+            fork(parent, "work", tool, agent_name, false).map_err(|_| ()),
             want,
             "{parent} / {tool} / {agent_name:?}"
         );
@@ -5039,16 +5047,13 @@ fn a_structured_fork_runs_the_parents_agent() {
     // Two profiles can share a custom alias with different commands and stores,
     // so only a built-in parent forks into another profile.
     for (parent, tool) in [("tool-only", "claude-acct"), ("named", "claude")] {
-        let refused = create::structured_fork_agent_name(&rows, parent, "home", tool, None, false);
+        let refused = fork(parent, "home", tool, None, false);
         assert!(
             refused.is_err_and(|message| message.contains("profile")),
             "{parent}"
         );
     }
-    assert_eq!(
-        create::structured_fork_agent_name(&rows, "builtin", "home", "claude", None, false),
-        Ok(None)
-    );
+    assert_eq!(fork("builtin", "home", "claude", None, false), Ok(None));
     // The child's own tool can bring another Claude folder.
     let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
                    session.agent_config_dir.claude-acct = \"/acct\"";
@@ -5057,13 +5062,12 @@ fn a_structured_fork_runs_the_parents_agent() {
         &toml::from_str(wrapper).unwrap(),
     )
     .unwrap();
-    let agent = Some("claude");
-    let fork = |sandboxed| {
-        let (parent, tool) = ("builtin", "claude-acct");
-        create::structured_fork_agent_name(&rows, parent, "home", tool, agent, sandboxed)
-    };
-    assert!(fork(false).is_err_and(|message| message.contains("profile")));
-    assert!(fork(true).is_ok(), "the create refuses a sandboxed child");
+    let wrapped = |sandboxed| fork("builtin", "home", "claude-acct", Some("claude"), sandboxed);
+    assert!(wrapped(false).is_err_and(|message| message.contains("profile")));
+    assert!(
+        wrapped(true).is_ok(),
+        "the create refuses a sandboxed child"
+    );
 }
 
 /// Both fork routes hold a custom parent to its own agent and profile: two

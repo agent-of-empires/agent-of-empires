@@ -234,10 +234,11 @@ pub fn custom_structured_fork_capable(
             .is_some_and(|base| structured_fork_capable(base, None))
 }
 
-/// The profile a structured fork runs in and the agent it launches.
+/// The profile and project a structured fork runs in and the agent it launches.
 #[derive(Debug, Clone, Copy)]
 pub struct ForkTarget<'a> {
     pub profile: &'a str,
+    pub project_path: &'a std::path::Path,
     pub tool: &'a str,
     pub agent_name: Option<&'a str>,
 }
@@ -249,7 +250,9 @@ pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: ForkTarget<'_>,
 ) -> bool {
-    use crate::session::config::{effective_profile, profile_config::resolve_config_or_warn};
+    use crate::session::config::{
+        effective_profile, repo_config::resolve_config_with_repo_or_warn,
+    };
     let parent_profile = effective_profile(&parent.source_profile);
     let child_profile = effective_profile(child.profile);
     if parent_profile == child_profile {
@@ -259,16 +262,20 @@ pub fn structured_fork_profile_compatible(
         return false;
     }
     let registry = crate::acp::AgentRegistry::with_defaults();
-    let launch = |profile: &str, tool: &str, agent_name: Option<&str>| {
-        let cfg = resolve_config_or_warn(profile);
-        let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-        let row = registry.launched_row(agent, &cfg.session)?;
-        let dir = crate::acp::supervisor::host_claude_config_dir(&registry, &cfg, tool, agent);
-        Some((row.id.clone(), dir))
-    };
-    let Some((parent_row, parent_dir)) =
-        launch(&parent_profile, &parent.tool, parent.agent_name.as_deref())
-    else {
+    let launch =
+        |profile: &str, project: &std::path::Path, tool: &str, agent_name: Option<&str>| {
+            let cfg = resolve_config_with_repo_or_warn(profile, project);
+            let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+            let row = registry.launched_row(agent, &cfg.session)?;
+            let dir = crate::acp::supervisor::host_claude_config_dir(&registry, &cfg, tool, agent);
+            Some((row.id.clone(), dir))
+        };
+    let Some((parent_row, parent_dir)) = launch(
+        &parent_profile,
+        parent.repo_config_path(),
+        &parent.tool,
+        parent.agent_name.as_deref(),
+    ) else {
         return false;
     };
     let parent_dir = parent
@@ -276,7 +283,12 @@ pub fn structured_fork_profile_compatible(
         .map(crate::session::capture::store::identity)
         .or(parent_dir);
     parent_dir.is_some()
-        && launch(&child_profile, child.tool, child.agent_name) == Some((parent_row, parent_dir))
+        && launch(
+            &child_profile,
+            child.project_path,
+            child.tool,
+            child.agent_name,
+        ) == Some((parent_row, parent_dir))
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -744,6 +756,7 @@ mod tests {
     fn side<'a>(profile: &'a str, tool: &'a str, agent_name: Option<&'a str>) -> ForkTarget<'a> {
         ForkTarget {
             profile,
+            project_path: std::path::Path::new("/project"),
             tool,
             agent_name,
         }
@@ -785,6 +798,44 @@ mod tests {
             ("daemon folder", &default, "", b, false),
             ("daemon folder declared", &x, "", b, true),
         ]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_reads_the_agent_mapping_of_each_sides_repository() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let repo = tempfile::tempdir().unwrap();
+        let config = repo.path().join(".agent-of-empires/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "session.agent_detect_as.claude-acct = \"claude\"").unwrap();
+        let acct = |dir: &str| format!("session.agent_config_dir.claude-acct = \"{dir}\"");
+        let claude = "session.agent_config_dir.claude = \"/x\"";
+        let mapped = ForkTarget {
+            project_path: repo.path(),
+            ..side("b", "claude-acct", Some("claude"))
+        };
+        assert_forks_from_profile_a(&[
+            (
+                "mapped onto the parent's folder",
+                claude,
+                &acct("/x"),
+                mapped,
+                true,
+            ),
+            ("mapped onto another folder", "", &acct("/x"), mapped, false),
+        ]);
+        let config = toml::from_str(&acct("/x")).unwrap();
+        crate::session::config::profile_config::save_profile_config("a", &config).unwrap();
+        let config = toml::from_str(claude).unwrap();
+        crate::session::config::profile_config::save_profile_config("b", &config).unwrap();
+        let mut parent = parent_in_a();
+        parent.tool = "claude-acct".into();
+        parent.agent_name = Some("claude".into());
+        for (project, allowed) in [(repo.path().to_str().unwrap(), true), ("/project", false)] {
+            parent.project_path = project.into();
+            let verdict = structured_fork_profile_compatible(&parent, side("b", "claude", None));
+            assert_eq!(verdict, allowed, "parent in {project}");
+        }
     }
 
     #[test]

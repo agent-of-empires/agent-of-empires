@@ -342,6 +342,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         }
         let parent = source.clone();
         let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+        let project_path = std::path::PathBuf::from(&body.path);
         // The caller refuses these with the sandbox reason.
         let sandboxed = source.is_sandboxed() || body.sandbox;
         let compatible = tokio::task::spawn_blocking(move || {
@@ -350,6 +351,7 @@ pub(super) async fn resolve_canonical_fork_seed(
                     &parent,
                     crate::session::fork::ForkTarget {
                         profile: &profile,
+                        project_path: &project_path,
                         tool: &tool,
                         agent_name: agent_name.as_deref(),
                     },
@@ -406,16 +408,15 @@ fn acp_agent_key<'a>(tool: &'a str, agent_name: Option<&'a str>) -> &'a str {
 pub(super) fn structured_fork_agent_name(
     rows: &[crate::session::Instance],
     parent_id: &str,
-    profile: &str,
-    tool: &str,
-    agent_name: Option<&str>,
+    target: crate::session::fork::ForkTarget<'_>,
     sandboxed: bool,
 ) -> Result<Option<String>, &'static str> {
     let parents: Vec<_> = rows
         .iter()
         .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
         .collect();
-    let agent_name = agent_name.filter(|s| !s.is_empty());
+    let tool = target.tool;
+    let agent_name = target.agent_name.filter(|s| !s.is_empty());
     let Some(parent) = parents.first() else {
         return Ok(agent_name.map(str::to_string));
     };
@@ -444,9 +445,8 @@ pub(super) fn structured_fork_agent_name(
             || crate::session::fork::structured_fork_profile_compatible(
                 row,
                 crate::session::fork::ForkTarget {
-                    profile,
-                    tool,
                     agent_name: agent_name.as_deref(),
+                    ..target
                 },
             )
     }) {
@@ -464,7 +464,7 @@ fn fork_check_failed() -> axum::response::Response {
 }
 
 const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the session it forks";
-const FORK_PROFILE_MISMATCH: &str = "A structured fork can move to another profile only when both profiles run the agent without a custom command and the new one uses the Claude folder that holds the conversation. Otherwise, create it in the profile of the session it forks.";
+const FORK_PROFILE_MISMATCH: &str = "The fork was not created, because the new session might not find the conversation from this profile: its agent or Claude folder may differ. Create it in the profile of the session it forks.";
 
 /// The view a create that names none opens in: the Agent's configured default view when
 /// that Agent can run Structured view at all, else terminal. Reads the config the Daemon
@@ -2139,14 +2139,18 @@ pub(crate) async fn create_session_with(
             let parent_id = parent_id.to_string();
             let profile = validation_profile.to_string();
             let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+            let project_path = std::path::PathBuf::from(&body.path);
             let sandboxed = body.sandbox;
             match tokio::task::spawn_blocking(move || {
                 structured_fork_agent_name(
                     &rows,
                     &parent_id,
-                    &profile,
-                    &tool,
-                    agent_name.as_deref(),
+                    crate::session::fork::ForkTarget {
+                        profile: &profile,
+                        project_path: &project_path,
+                        tool: &tool,
+                        agent_name: agent_name.as_deref(),
+                    },
                     sandboxed,
                 )
             })
