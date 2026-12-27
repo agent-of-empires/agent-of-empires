@@ -1365,6 +1365,35 @@ async fn persist_agent_switch(
     .await?
 }
 
+/// The launch failure's status and code, with `outcome` saying which agent the session has.
+/// The cause follows it only when it is the agent's own, without the session id.
+fn failed_launch_response(id: &str, error: &SupervisorError, outcome: String) -> Response {
+    let cause = error.to_string();
+    tracing::warn!(target: "acp.switch", session = %id, error = %cause, "the target did not start");
+    let shown = matches!(
+        error,
+        SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_)
+    ) && !cause.contains(id);
+    let message = if shown {
+        format!("{outcome} {cause}")
+    } else {
+        outcome
+    };
+    let (mut parts, _) = supervisor_error_response("spawn failed", error).into_parts();
+    let header = parts.headers.remove(crate::daemon::ERROR_CODE_HEADER);
+    let code = header
+        .as_ref()
+        .and_then(|code| code.to_str().ok())
+        .unwrap_or("agent_switch_failed");
+    let mut response = super::super::api_error(parts.status, code, message);
+    if let Some(header) = header {
+        response
+            .headers_mut()
+            .insert(crate::daemon::ERROR_CODE_HEADER, header);
+    }
+    response
+}
+
 /// Undo the switch commit after a failed launch, while the row is still as the
 /// commit left it. The switch claim keeps other launches out.
 async fn restore_previous_agent(
@@ -1636,25 +1665,35 @@ async fn switch_acp_agent_inner(
         };
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        match restore_previous_agent(&state, &instance, &target, previous).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(target: "acp.switch", session = %id,
-                "previous agent not restored: the session changed during the launch"),
+        return match restore_previous_agent(&state, &instance, &target, previous).await {
+            Ok(true) => {
+                let outcome =
+                    format!("{target} did not start, so the session is back on {from_agent}.");
+                failed_launch_response(&id, &e, outcome)
+            }
+            Ok(false) => {
+                tracing::warn!(target: "acp.switch", session = %id,
+                    "previous agent not restored: the session changed during the launch");
+                let outcome = format!(
+                    "{target} did not start, and the session changed meanwhile. Check which \
+                     agent it uses before you retry."
+                );
+                failed_launch_response(&id, &e, outcome)
+            }
             Err(error) => {
-                tracing::error!(target: "acp.switch", session = %id,
+                tracing::error!(target: "acp.switch", session = %id, cause = %e,
                     error = %format_args!("{error:#}"),
                     "failed to restore the previous agent");
-                return super::super::api_error(
+                super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "persist_failed",
                     format!(
-                        "spawn failed ({e}) and the previous agent was not restored \
-                         ({error:#}); the session stays on {target}"
+                        "{target} did not start, and the old agent could not be restored. The \
+                         session now uses {target} without its earlier conversation."
                     ),
-                );
+                )
             }
-        }
-        return supervisor_error_response("spawn failed", &e);
+        };
     }
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
@@ -3873,11 +3912,49 @@ mod tests {
         release.notify_one();
         let resp = within("switch returns", switch).await.unwrap();
 
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&body);
-        assert!(body.contains("previous agent was not restored"), "{body}");
+        let message = message_of(resp).await;
+        assert!(
+            message.starts_with(
+                "codex did not start, and the old agent could not be restored. \
+                 The session now uses codex without its earlier conversation."
+            ),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_says_which_agent_the_session_has() {
+        for (changed, outcome) in [
+            (
+                false,
+                "codex did not start, so the session is back on claude.",
+            ),
+            (
+                true,
+                "codex did not start, and the session changed meanwhile. \
+                 Check which agent it uses before you retry.",
+            ),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+                if changed {
+                    crate::session::Storage::new_unwatched("default")
+                        .unwrap()
+                        .update(|rows, _| {
+                            rows[0].acp_session_id = Some("acp-other".into());
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let message = message_of(switch_to_codex(state, id).await).await;
+
+            assert!(message.starts_with(outcome), "{message}");
+            assert!(message.ends_with("agent spawn failed: no"), "{message}");
+        }
     }
 
     #[tokio::test]
