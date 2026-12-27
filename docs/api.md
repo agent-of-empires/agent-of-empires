@@ -477,7 +477,8 @@ The option changes which events are sent, not the cursors. A failure keeps its o
 Shells on the Daemon's host that belong to no session: they start in the home folder, run outside any
 sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the one every client shows first.
 
-- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2]}`.
+- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2], "tmux_session": "…"}`. `tmux_session` is
+  shell 0's on the Daemon's tmux server, and is missing while that shell doesn't run.
 - `POST /api/home-terminal?index=N` starts shell N, or finds the running one. The optional body is
   `{"size": {"cols": 120, "rows": 40}, "only_if_running": false}`; the answer is
   `{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"`. `input_pane` names this

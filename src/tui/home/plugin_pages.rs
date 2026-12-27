@@ -1,4 +1,4 @@
-//! The rows of plugin pages with a terminal view, above every session.
+//! The rows above every session: the home terminal, and plugin pages with a terminal view.
 
 use ratatui::prelude::Style;
 
@@ -6,8 +6,6 @@ use super::*;
 use crate::plugin::ui_state::{TerminalPage, TerminalPageState};
 use crate::tui::session_feed::{NativeLease, NativePreparation, PreparedTerminal};
 use crate::tui::styles::Theme;
-
-pub(super) const PAGE_ENDED: &str = "The plugin's program ended or was restarted.";
 
 /// Names a page across changes of its title and state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -21,6 +19,19 @@ impl PageKey {
         Self {
             plugin_id: page.plugin_id.clone(),
             page_id: page.id.clone(),
+        }
+    }
+
+    fn is_home_terminal(&self) -> bool {
+        self.plugin_id.is_empty()
+    }
+
+    /// Why live mode ended with the row's program.
+    pub(super) fn ended(&self) -> &'static str {
+        if self.is_home_terminal() {
+            "The shell ended."
+        } else {
+            "The plugin's program ended or was restarted."
         }
     }
 }
@@ -48,6 +59,8 @@ pub(in crate::tui) enum PageOpened {
     Redraw,
     Attach {
         tmux_name: String,
+        /// The pane the Daemon opened. Missing only for a plugin's page.
+        input_pane: Option<crate::session::LegacyToolObservation>,
         lease: NativeLease,
     },
 }
@@ -74,7 +87,10 @@ impl HomeView {
     pub(super) fn plugin_page_rows(&self) -> Vec<Item> {
         let snapshot = &self.plugin_ui.snapshot;
         let mut pages: Vec<&TerminalPage> = snapshot.terminal_pages.iter().collect();
-        pages.sort_by_cached_key(|p| (p.title.to_lowercase(), p.plugin_id.clone()));
+        pages.sort_by_cached_key(|p| {
+            let home = p.is_home_terminal();
+            (!home, p.title.to_lowercase(), p.plugin_id.clone())
+        });
         pages
             .into_iter()
             .map(|page| Item::PluginPage {
@@ -120,6 +136,18 @@ impl HomeView {
         true
     }
 
+    /// Select the home terminal's row and open it.
+    pub(super) fn open_home_terminal(&mut self) {
+        let row = self.flat_items.iter().position(
+            |item| matches!(item, Item::PluginPage { page, .. } if page.is_home_terminal()),
+        );
+        if let Some(row) = row {
+            self.cursor = row;
+            self.update_selected();
+            self.activate_plugin_page(PageIntent::Live);
+        }
+    }
+
     /// Ask the Daemon for the page's view; `take_plugin_page` goes on once it runs.
     pub(super) fn open_plugin_view(
         &mut self,
@@ -140,13 +168,9 @@ impl HomeView {
             PageIntent::Attach => crate::terminal::get_size(),
         };
         let only_if_running = intent == PageIntent::Focus;
-        let opening = self.session_feed.open_plugin_page(
-            page.plugin_id.clone(),
-            page.id.clone(),
-            size,
-            restart,
-            only_if_running,
-        );
+        let opening =
+            self.session_feed
+                .open_plugin_page(page.clone(), size, restart, only_if_running);
         match opening {
             Ok(preparation) => {
                 self.pending_plugin_page = Some(PendingPluginPage {
@@ -242,15 +266,21 @@ impl HomeView {
                 return Some(PageOpened::Redraw);
             }
         };
-        self.note_running_view(&pending.key, &tmux_name);
         let lease = pending.preparation.lease;
-        if pending.intent == PageIntent::Attach {
-            return Some(PageOpened::Attach { tmux_name, lease });
+        let known = input_pane.is_some() || !pending.key.is_home_terminal();
+        let attach = pending.intent == PageIntent::Attach && known;
+        let running = attach || input_pane.is_some();
+        self.note_view(&pending.key, running.then_some(&*tmux_name));
+        if attach {
+            return Some(PageOpened::Attach {
+                tmux_name,
+                input_pane,
+                lease,
+            });
         }
         let Some(input_pane) = input_pane else {
-            let ended = outdated.map_or(PAGE_ENDED.to_owned(), |hint| {
-                format!("{PAGE_ENDED}\n\n{hint}")
-            });
+            let ended = pending.key.ended();
+            let ended = outdated.map_or(ended.to_owned(), |hint| format!("{ended}\n\n{hint}"));
             self.refuse_plugin_view(&pending.title, &ended);
             return Some(PageOpened::Redraw);
         };
@@ -261,15 +291,15 @@ impl HomeView {
         Some(PageOpened::Redraw)
     }
 
-    /// Show the view at once, without waiting for the next poll to name it.
-    fn note_running_view(&mut self, key: &PageKey, tmux_name: &str) {
+    /// Show at once which view runs, or that none does, without waiting for the next poll.
+    fn note_view(&mut self, key: &PageKey, running: Option<&str>) {
         let rows = self.flat_items.iter_mut().filter_map(|item| match item {
             Item::PluginPage { page, .. } => Some(page),
             _ => None,
         });
         for page in (self.plugin_ui.snapshot.terminal_pages.iter_mut()).chain(rows) {
             if PageKey::of(page) == *key {
-                page.tmux_session = Some(tmux_name.to_owned());
+                page.tmux_session = running.map(str::to_owned);
             }
         }
     }
@@ -285,6 +315,7 @@ impl HomeView {
             TerminalPageState::NeedsApproval => {
                 format!("The plugin needs approval. {key} opens its settings.")
             }
+            _ if page.tmux_session.is_some() => send::NATIVE_UNAVAILABLE.into(),
             TerminalPageState::Stopped => format!("Stopped. {key} starts it again."),
             TerminalPageState::Ready => format!("Not running. {key} starts it."),
         }
@@ -300,7 +331,12 @@ impl HomeView {
             self.flash_status("The web dashboard isn't running");
             return;
         };
-        url.set_path(&format!("/plugins/{}/{}", page.plugin_id, page.id));
+        let path = if page.is_home_terminal() {
+            "/terminal".to_owned()
+        } else {
+            format!("/plugins/{}/{}", page.plugin_id, page.id)
+        };
+        url.set_path(&path);
         self.open_dashboard_url(url.as_str(), &page.title);
     }
 
