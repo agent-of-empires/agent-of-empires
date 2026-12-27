@@ -2185,15 +2185,7 @@ pub fn resume_after_conversion(
         rows.into_iter().find(|row| row.id == session_id)
     };
 
-    if original_path.is_none() && load().is_some_and(|row| row.is_sandboxed()) {
-        // One that an earlier launch set aside has outdated mounts now too.
-        let mut container = crate::containers::DockerContainer::from_session_id(session_id);
-        if let Err(error) = container.retire() {
-            warnings.push(format!(
-                "the outdated sandbox container could not be put out of use ({error})"
-            ));
-        }
-    } else if quiesced.container_aside {
+    if quiesced.container_aside {
         // Its mounts are valid only while the session is still where it was.
         let unmoved = original_path.is_some_and(|path| {
             load().is_some_and(|row| {
@@ -2455,13 +2447,7 @@ mod tests {
     fn an_attach_keeps_the_container_until_a_new_one_runs() {
         use crate::containers::DockerContainer;
         use crate::session::test_support::{container_file_names, container_files_runtime};
-        // (the container before, whether the attach succeeds, the container after).
-        for (before, attached, after) in [
-            ("", true, "moved-"),
-            ("", false, ""),
-            ("tool-0-", true, "moved-"),
-            ("tool-0-", false, "tool-0-"),
-        ] {
+        for (attached, prefix) in [(true, "moved-"), (false, "")] {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -2479,8 +2465,7 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            let running = before.is_empty().to_string();
-            std::fs::write(containers.join(format!("{before}{name}")), running).unwrap();
+            std::fs::write(containers.join(&name), "true").unwrap();
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
                 .update(|rows, _| {
@@ -2493,15 +2478,14 @@ mod tests {
                 .unwrap();
 
             let quiesced = quiesce_for_conversion(&storage, &instance, Some(identity)).unwrap();
-            assert_eq!(quiesced.container_aside, before.is_empty());
+            assert_eq!(container_file_names(&containers), [format!("moved-{name}")]);
             let original = (!attached).then_some(project.as_path());
             let (warnings, failure) =
                 resume_after_conversion(&storage, &instance.id, quiesced, original);
             assert_eq!((warnings, failure), (Vec::new(), None));
             assert_eq!(
                 container_file_names(&containers),
-                [format!("{after}{name}")],
-                "{before} attached={attached}"
+                [format!("{prefix}{name}")]
             );
         }
     }
