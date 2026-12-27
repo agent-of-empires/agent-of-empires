@@ -1780,3 +1780,32 @@ fn a_missing_plugin_agent_shows_its_install_command_and_cannot_be_picked() {
     dialog.set_tool("zzagent");
     assert_eq!(dialog.selected_tool(), "claude");
 }
+
+#[test]
+fn plugin_offers_leave_room_for_the_form_and_confirm_prompt_on_a_short_terminal() {
+    let mut dialog = multi_tool_dialog();
+    dialog.missing_plugin_agents = (0..8)
+        .map(|n| crate::plugin::agent_integration::AgentPluginOffer {
+            plugin_id: "acme.zz".into(),
+            agent: format!("zz{n}"),
+            install_command: format!(
+                "aoe plugin install gh:an-organisation-with-a-long-name/plugin-{n}-end{n}"
+            ),
+        })
+        .collect();
+    dialog.confirm_create_dir = Some(false);
+    let shown = screen_of(&mut dialog, 80, 18);
+    for part in [
+        "Path:", "Agent:", "Title:", "Create?", "[y]es", "[N]o", "end0",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(!shown.contains("zz7:"), "{shown}");
+    for n in 0..8 {
+        assert_eq!(
+            shown.contains(&format!("zz{n}:")),
+            shown.contains(&format!("end{n}")),
+            "{n}: {shown}"
+        );
+    }
+}

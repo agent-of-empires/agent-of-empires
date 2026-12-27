@@ -39,6 +39,11 @@ impl NoAgentsDialog {
         }
     }
 
+    /// Re-reads which plugins are still missing, keeping focus and hover.
+    pub fn refresh_offers(&mut self) {
+        self.missing_plugin_agents = missing_plugin_agents();
+    }
+
     pub fn handle_click(&self, col: u16, row: u16) -> Option<DialogResult<NoAgentsAction>> {
         let pos = ratatui::layout::Position::from((col, row));
         if self.recheck_button_area.contains(pos) {
@@ -83,14 +88,15 @@ impl NoAgentsDialog {
         let block =
             super::toned_dialog_block(" Welcome to Agent of Empires ", theme.accent, theme.accent);
         let width = 70;
-        let mut offers: Vec<Line> = self
-            .missing_plugin_agents
-            .iter()
-            .flat_map(|offer| {
-                missing_agent_rows(offer, width.min(area.width).saturating_sub(4) as usize)
-            })
-            .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
-            .collect();
+        // Border, margin, the two button rows and the blank line above the offers.
+        let mut offers: Vec<Line> = missing_agent_rows(
+            &self.missing_plugin_agents,
+            width.min(area.width).saturating_sub(4) as usize,
+            area.height.saturating_sub(7) as usize,
+        )
+        .into_iter()
+        .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
+        .collect();
         if !offers.is_empty() {
             offers.insert(0, Line::from(""));
         }

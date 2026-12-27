@@ -536,6 +536,12 @@ impl App {
         match std::thread::Builder::new()
             .name("aoe-tool-detection".into())
             .spawn(move || {
+                // A plugin installed outside the TUI is not in the cached registry.
+                if force {
+                    if let Err(error) = crate::plugin::reload_registry_if_config_reads() {
+                        tracing::warn!(target: "tui.startup", %error, "could not reload plugins before agent re-check");
+                    }
+                }
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
                 let _ = tx.send(DetectedTools { tools });
             }) {
@@ -555,10 +561,11 @@ impl App {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
                 Ok(DetectedTools { tools }) => {
-                    if self.home.no_agents_dialog.is_some() {
+                    if let Some(dialog) = self.home.no_agents_dialog.as_mut() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
                         } else {
+                            dialog.refresh_offers();
                             self.startup_dialogs_pending = false;
                         }
                     }
@@ -6259,6 +6266,70 @@ mod tests {
             assert_eq!(app.home.telemetry_ask, asks, "{case:?}");
             assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
             assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    async fn recheck_picks_up_a_plugin_installed_outside_the_tui() {
+        use std::os::unix::fs::PermissionsExt;
+        for on_path in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let _registry = crate::plugin::ReloadRegistryOnDrop;
+            crate::session::get_profile_dir("test").unwrap();
+            let _memo = crate::tmux::AgentAvailabilityGuard::capture();
+            let bin = temp.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            // The stub login shell keeps the developer's own agents out of the probe.
+            let shell = bin.join("login-shell");
+            for path in [Some(&shell), on_path.then_some(&bin.join("zzmissing"))]
+                .into_iter()
+                .flatten()
+            {
+                std::fs::write(path, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let index = temp.path().join("featured.toml");
+            std::fs::write(&index, "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n").unwrap();
+            let _env = crate::session::test_support::EnvGuard::set(&[
+                ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+                ("SHELL", shell.display().to_string()),
+                ("AOE_FEATURED_INDEX_PATH", index.display().to_string()),
+            ]);
+            // Install, then leave the cached registry as it was before the install.
+            crate::session::test_support::install_agent_plugin(
+                "acme.zz",
+                "id = \"acme.zz\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 21\n\
+                 [[agent_integrations]]\ntool = \"zzmissing\"\ncommand = \"zzmissing\"\n",
+            );
+            let installed = crate::plugin::plugins_dir().unwrap().join("acme.zz");
+            let aside = temp.path().join("aside");
+            std::fs::rename(&installed, &aside).unwrap();
+            crate::plugin::reload_registry();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            app.home.show_no_agents();
+            std::fs::rename(&aside, &installed).unwrap();
+            assert!(crate::plugin::registry().get("acme.zz").is_none());
+            assert!(draw_at(&mut app, 100).contains("gh:acme/zz"));
+
+            app.spawn_tool_detection(true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !app.poll_tool_detection() {
+                assert!(std::time::Instant::now() < deadline, "no detection result");
+                std::thread::yield_now();
+            }
+
+            assert_eq!(app.home.no_agents_dialog.is_none(), on_path);
+            assert!(!draw_at(&mut app, 100).contains("gh:acme/zz"), "{on_path}");
         }
     }
 

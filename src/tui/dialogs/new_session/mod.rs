@@ -623,15 +623,24 @@ impl FieldIndices {
     }
 }
 
-/// The rows that offer the plugin for one missing agent.
-pub(super) fn missing_agent_rows(
-    offer: &crate::plugin::agent_integration::AgentPluginOffer,
+/// The rows that offer the plugins for missing agents: whole offers only, up to `max_rows`.
+pub(super) fn missing_agent_rows<'a>(
+    offers: impl IntoIterator<Item = &'a crate::plugin::agent_integration::AgentPluginOffer>,
     width: usize,
+    max_rows: usize,
 ) -> Vec<String> {
-    super::info::wrap_to_width(
-        &format!("  {}: needs {}", offer.agent, offer.install_command),
-        width,
-    )
+    let mut rows = Vec::new();
+    for offer in offers {
+        let wrapped = super::info::wrap_to_width(
+            &format!("  {}: needs {}", offer.agent, offer.install_command),
+            width,
+        );
+        if rows.len() + wrapped.len() > max_rows {
+            break;
+        }
+        rows.extend(wrapped);
+    }
+    rows
 }
 
 pub(super) fn missing_plugin_agents() -> Vec<crate::plugin::agent_integration::AgentPluginOffer> {

@@ -256,20 +256,9 @@ impl NewSessionDialog {
             constraints.push(Constraint::Length(profile_field_height));
         }
         constraints.push(Constraint::Length(1));
-        // A profile's custom agent of the same name is available, so it needs no plugin.
-        let missing: Vec<Line> = self
-            .missing_plugin_agents
-            .iter()
-            .filter(|offer| !self.available_tools.contains(&offer.agent))
-            .flat_map(|offer| {
-                super::missing_agent_rows(
-                    offer,
-                    dialog_width.min(area.width).saturating_sub(4) as usize,
-                )
-            })
-            .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
-            .collect();
-        constraints.push(Constraint::Length(missing.len() as u16));
+        // The plugin offers' row, sized once the rest of the form is known.
+        let offers_at = constraints.len();
+        constraints.push(Constraint::Length(0));
         constraints.push(Constraint::Length(1));
         for (field, height) in [
             (fields.issue_text, 1),
@@ -309,7 +298,19 @@ impl NewSessionDialog {
                 _ => 0,
             })
             .sum();
-        let dialog_height = fields_height + 4; // +2 border, +2 margin
+        // A profile's custom agent of the same name is available, so it needs no plugin.
+        let missing: Vec<Line> = super::missing_agent_rows(
+            self.missing_plugin_agents
+                .iter()
+                .filter(|offer| !self.available_tools.contains(&offer.agent)),
+            dialog_width.min(area.width).saturating_sub(4) as usize,
+            area.height.saturating_sub(fields_height + 4) as usize,
+        )
+        .into_iter()
+        .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
+        .collect();
+        constraints[offers_at] = Constraint::Length(missing.len() as u16);
+        let dialog_height = fields_height + missing.len() as u16 + 4; // +2 border, +2 margin
 
         if self.render_open_picker(
             frame,
