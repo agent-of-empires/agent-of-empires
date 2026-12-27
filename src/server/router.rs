@@ -10,7 +10,7 @@ use super::access::{access_policy, cityhall_gate, security_headers};
 use super::assets::{serve_asset, serve_index, serve_public_file};
 use super::state::AppState;
 use crate::server::{
-    acp_ws, api, auth, live_ws, login, passkeys, push, runtime_ws, session_status_ws,
+    acp_ws, api, auth, device_code, live_ws, login, passkeys, push, runtime_ws, session_status_ws,
 };
 
 pub(super) fn build_router(state: Arc<AppState>) -> Router {
@@ -701,6 +701,25 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/passkeys/{id}", delete(passkeys::delete_handler))
         // Devices.
         .route("/api/devices", get(login::devices_handler))
+        // One-time codes for a new device; making and allowing one are elevation-gated.
+        .route(
+            "/api/login/device-codes",
+            post(device_code::create_handler).layer(read_only.clone()),
+        )
+        .route(
+            "/api/login/device-codes/{id}",
+            get(device_code::status_handler).delete(device_code::close_handler),
+        )
+        .route(
+            "/api/login/device-codes/{id}/allow",
+            post(device_code::allow_handler).layer(read_only.clone()),
+        )
+        // Without sign-in, see `access::CREDENTIAL_FREE_ROUTES`.
+        .route("/api/login/device/claim", post(device_code::claim_handler))
+        .route(
+            "/api/login/device/collect",
+            post(device_code::collect_handler),
+        )
         // About (version, auth status, read-only state)
         .route("/api/about", get(api::get_about))
         // Update status (latest release, available flag)

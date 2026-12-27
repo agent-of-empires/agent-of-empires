@@ -224,6 +224,7 @@ interface QueuePosts {
   edited: Map<string, { text: string; confirm: () => void }>;
 }
 const queuePosts = new Map<string, QueuePosts>();
+const DELIVERY_UNKNOWN_MESSAGE = "The Daemon could not confirm delivery of this prompt.";
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
@@ -551,7 +552,14 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
 const failedPostIds = new Set<string>();
 
 /** "unresolved": it was removed while its POST was out, and nothing says yet whether it will still be sent. */
-type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared" | "unresolved";
+type QueuePostResult =
+  | "confirmed"
+  | "post_failed"
+  | "edit_failed"
+  | "deferred"
+  | "cleared"
+  | "unresolved"
+  | "delivery_unknown";
 
 async function postQueuedRow(
   sessionId: string,
@@ -624,10 +632,21 @@ async function postQueuedRow(
     bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
     if ("delivery_unknown" in saved) {
-      dispatchQueueAction(sessionId, {
-        kind: "error",
-        message: "The Daemon could not confirm delivery of this prompt.",
-      });
+      if (entry.taken.has(row.id) || posting.retired) return "cleared";
+      if (fresh) {
+        dispatchQueueAction(sessionId, {
+          kind: "mark_prompt_unconfirmed",
+          id: row.id,
+          text: sent,
+          attachments: attachmentPreviews(row.attachments),
+          reason: "The Daemon could not confirm delivery",
+          message: DELIVERY_UNKNOWN_MESSAGE,
+        });
+        reportSendFailure(sessionId, false);
+      } else {
+        dispatchQueueAction(sessionId, { kind: "error", message: DELIVERY_UNKNOWN_MESSAGE });
+      }
+      return "delivery_unknown";
     }
     // A cleared receipt is a removal, not a delivery: no turn follows it.
     return "cleared" in saved ? "cleared" : "confirmed";
@@ -1123,10 +1142,13 @@ export function useAcpSession(
             return { kind: "queued", queuedId: promptId, submissionId: promptId };
           }
           if (body.outcome === "delivery_unknown") {
-            const message = "The Daemon could not confirm delivery of this prompt.";
             refreshQueue();
             reportSendFailure(sessionId, false);
-            return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
+            return {
+              kind: "unconfirmed",
+              message: DELIVERY_UNKNOWN_MESSAGE,
+              reason: "The Daemon could not confirm delivery",
+            };
           }
           dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
           if (body.outcome === "cleared") {
@@ -1219,6 +1241,11 @@ export function useAcpSession(
           }
           if (queued === "cleared") {
             outcome = { kind: "refused", message: "This message was removed before it was sent." };
+            return;
+          }
+          if (queued === "delivery_unknown") {
+            refreshQueue();
+            outcome = { kind: "uncertain", rowId: promptId, message: DELIVERY_UNKNOWN_MESSAGE };
             return;
           }
           if (queued === "unresolved") {

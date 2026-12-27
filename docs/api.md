@@ -35,6 +35,31 @@ stream with one absolute budget, including explicit longer operation timeouts.
 Read-only mode (`aoe serve --read-only`) blocks every write endpoint
 with `403 read_only`. Read endpoints work normally.
 
+## Device sign-in
+
+A new device signs in with a one-time code that a signed-in browser or the TUI shows; see
+[Adding a device](guides/web-dashboard.md#authentication). It calls these two routes without any
+credentials. `device_binding_secret` is 32 random bytes in base64url that the device makes and keeps:
+the code, and then the login, work only with it.
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /api/login/device/claim` | Body `{"code", "device_binding_secret"}`. Ties the code to this device: `{"number"}`, which the person compares on both devices. The same device may claim again until Allow and gets the same number; no other device can. |
+| `POST /api/login/device/collect` | Body `{"code", "device_binding_secret", "finish"?}`. `202` `{"ok": false}` while the code waits for Allow, then `200` `{"ok": true}`. Only `"finish": true` signs the device in and sets the login cookie; without it the answer just says whether it may. |
+
+Each step has its own time limit:
+
+| Step | Limit |
+| --- | --- |
+| Claim | 2 minutes after the code was made |
+| Allow | 2 minutes after the first claim |
+| Collect | What is left of those 2 minutes after Allow, at least 30 seconds |
+| Collect again, when the answer was lost | 30 seconds after the sign-in, for the same login |
+
+Errors: `404` `device_code_ended`, as `AoE-Error-Code` too, for a code that is wrong, used by another
+device, closed or past its limit; `400` `bad_request`; and `429` `rate_limited` with `Retry-After` after 5
+wrong codes from one address. The Unix socket answers `409` `conflict`, and CityHall mode `403` `cityhall_mode`.
+
 ## MCP server
 
 Set `[mcp] enabled = true` in global `config.toml`, then restart the
@@ -477,7 +502,8 @@ The option changes which events are sent, not the cursors. A failure keeps its o
 Shells on the Daemon's host that belong to no session: they start in the home folder, run outside any
 sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the one every client shows first.
 
-- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2]}`.
+- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2], "tmux_session": "…"}`. `tmux_session` is
+  shell 0's on the Daemon's tmux server, and is missing while that shell doesn't run.
 - `POST /api/home-terminal?index=N` starts shell N, or finds the running one. The optional body is
   `{"size": {"cols": 120, "rows": 40}, "only_if_running": false}`; the answer is
   `{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"`. `input_pane` names this
@@ -1719,7 +1745,7 @@ the approval.
 | --- | --- | --- |
 | `200` | the document above | Session found |
 | `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
-| `404` | `{"error": "not_found", "message": "Session not found"}` | Outside CityHall mode, and no session has that id |
+| `404` | `{"error": "not_found", "message": "Session not found"}` with `AoE-Error-Code: session_not_found` | Outside CityHall mode, and no session has that id |
 
 `surfaces` does not require write access, so it works under `--read-only`.
 
