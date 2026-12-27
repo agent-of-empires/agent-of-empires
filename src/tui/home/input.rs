@@ -4889,6 +4889,9 @@ impl HomeView {
         crate::tui::telemetry::report_feature_use(
             crate::telemetry::feature_use::FeatureUse::CommandPalette,
         );
+        // Preserve the session selected when the palette opened so a later feed
+        // update cannot retarget a plugin command.
+        self.command_palette_target_session = self.selected_session.clone();
         let mut entries: Vec<PaletteCommand> = builtin_commands(self.strict_hotkeys);
 
         // Quit lives in the registry but is excluded from `builtin_commands` (no palette
@@ -5012,6 +5015,49 @@ impl HomeView {
             });
         }
 
+        // Same-title plugin commands (from different plugins, or with different
+        // dot-joined qualified ids) are indistinguishable unless their identifier
+        // is shown. Count titles first so only ambiguous ones get disambiguated.
+        let title_counts: std::collections::HashMap<&str, usize> = self
+            .plugin_ui
+            .commands
+            .iter()
+            .filter(|command| command.action.is_none())
+            .fold(std::collections::HashMap::new(), |mut acc, command| {
+                *acc.entry(command.title.as_str()).or_insert(0) += 1;
+                acc
+            });
+
+        for command in &self.plugin_ui.commands {
+            if command.action.is_some() {
+                continue;
+            }
+            let title = match (
+                command.title.is_empty(),
+                title_counts
+                    .get(command.title.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1,
+            ) {
+                (true, _) => command.fqid.clone(),
+                (false, true) => format!("{} ({})", command.title, command.fqid),
+                (false, false) => command.title.clone(),
+            };
+            entries.push(PaletteCommand {
+                id: "plugin-command",
+                title,
+                group: PaletteGroup::Actions,
+                keywords: vec!["plugin"],
+                // Home cannot execute plugin keybinds yet, so do not advertise
+                // them as TUI hotkeys.
+                hotkey: String::new(),
+                payload: PaletteAction::PluginCommand {
+                    fqid: command.fqid.clone(),
+                },
+            });
+        }
+
         if self.web_dashboard_link().is_some() {
             entries.push(PaletteCommand {
                 id: "open-web-dashboard",
@@ -5094,8 +5140,58 @@ impl HomeView {
                 self.open_web_dashboard();
                 None
             }
+            PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
+    }
+
+    fn run_plugin_command(&mut self, fqid: &str) -> Option<Action> {
+        // Preserve the session captured when the palette opened. A later feed
+        // update may have moved the selection, in which case running against the
+        // new row would retarget the command; refuse instead.
+        if self.selected_session != self.command_palette_target_session {
+            self.info_dialog = Some(InfoDialog::new(
+                "Session Changed",
+                "The selected session changed while the command palette was open. Reopen the palette and run the command again.",
+            ));
+            return None;
+        }
+        let Some(session_id) = self.command_palette_target_session.clone() else {
+            self.info_dialog = Some(InfoDialog::new(
+                "Select a session first",
+                "Plugin commands run in the selected session. Select a session, then run the command again.",
+            ));
+            return None;
+        };
+        // Reject an ambiguous or stale command id: the command must still be
+        // owned by exactly one active plugin contribution.
+        let owners = self
+            .plugin_ui
+            .commands
+            .iter()
+            .filter(|command| command.fqid == fqid)
+            .count();
+        if owners != 1 {
+            self.flash_status("That plugin command is no longer available");
+            return None;
+        }
+        if self
+            .get_instance(&session_id)
+            .is_some_and(|inst| inst.is_trashed())
+        {
+            self.flash_status("Plugin commands cannot run in a trashed session");
+            return None;
+        }
+        match self.plugin_ui.invoke_command(fqid, &session_id) {
+            Ok(()) => {}
+            Err(crate::acp::client::HttpError::PluginJobActive) => {
+                self.flash_status("A plugin command is still running");
+            }
+            Err(error) => {
+                self.flash_status(format!("command failed: {error}"));
+            }
+        }
+        None
     }
 
     pub(super) fn jump_to_session_id(&mut self, id: &str) {
