@@ -161,20 +161,25 @@ impl ContainerRuntime {
 
     /// Joins this process's running pull of `image`, or starts one.
     pub fn join_pull(&self, image: &str) -> image_pull::Waiter {
-        self.join_pull_with_timeout(image, PULL_TIMEOUT)
+        self.join_pull_with_timeout(image, PULL_TIMEOUT, Instant::now)
     }
 
-    fn join_pull_with_timeout(&self, image: &str, timeout: Duration) -> image_pull::Waiter {
+    fn join_pull_with_timeout(
+        &self,
+        image: &str,
+        timeout: Duration,
+        mut now: impl FnMut() -> Instant + Send + 'static,
+    ) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
             base: self.base,
             kind: self.kind,
         };
         let pulled = image.to_string();
         image_pull::join_with(self.pull_key(image), move |pull| {
-            let deadline = Instant::now() + timeout;
+            let deadline = now() + timeout;
             runtime.base.pull_with_timeout(&pulled, pull, timeout)?;
             // The pull succeeded; digest lookup is best effort within its remaining budget.
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(now());
             if !remaining.is_zero() && runtime.kind != RuntimeKind::AppleContainer {
                 pull.installed(
                     match runtime.inspect_repo_digest(&pulled, |cmd| {
@@ -1147,23 +1152,34 @@ mod tests {
     fn cancelling_a_hung_digest_lookup_finishes_the_successful_pull() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let (dir, runtime) = digest_runtime(
-            "case \"$1\" in\npull) exit 0;;\nimage) : > \"${0%/*}/inspect-started\"; exec /bin/sleep 5;;\n*) exit 1;;\nesac",
+            "case \"$1\" in\npull) exit 0;;\nimage) read _ < \"${0%/*}/inspect-gate\"; echo example/cancel-digest@sha256:abc;;\n*) exit 1;;\nesac",
         );
+        let gate = dir.path().join("inspect-gate");
+        nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
         let image = "example/cancel-digest:latest";
         let waiter = runtime.join_pull(image);
-        let started = dir.path().join("inspect-started");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !started.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // The open writer proves the inspect is blocked on the reader. It can only finish
+        // naturally with a real digest once this test releases the gate.
+        let writer = crate::process::test_support::open_fifo_writer(
+            &gate,
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(runtime.running_pull_id(image), Some(waiter.flight_id()));
         let (state, _) = runtime
             .cancel_pull(image, Some(waiter.flight_id()), Duration::from_secs(2))
             .unwrap();
+        drop(writer);
         waiter
             .wait(&tokio_util::sync::CancellationToken::new())
             .unwrap();
-        assert!(started.exists(), "image inspect never started");
         assert_eq!(state, image_pull::PullState::Done { digest: None });
+    }
+
+    #[cfg(unix)]
+    fn pull_clock(elapsed: Duration) -> impl FnMut() -> Instant + Send {
+        let start = Instant::now();
+        let mut times = [start, start + elapsed].into_iter();
+        move || times.next().unwrap()
     }
 
     #[cfg(unix)]
@@ -1172,14 +1188,47 @@ mod tests {
     fn digest_lookup_uses_the_remaining_pull_budget() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let (dir, runtime) = digest_runtime(
-            "case \"$1\" in\npull) exec /bin/sleep 1;;\nimage) trap 'exit 1' TERM; : > \"${0%/*}/inspect-started\"; /bin/sleep 2; echo example/deadline-digest@sha256:abc;;\n*) exit 1;;\nesac",
+            "case \"$1\" in\npull) exit 0;;\nimage) trap 'exit 1' TERM; i=0; while [ ! -e \"${0%/*}/release\" ] && [ $i -lt 600 ]; do /bin/sleep 0.02; i=$((i+1)); done; echo example/deadline-digest@sha256:abc;;\n*) exit 1;;\nesac",
         );
         let image = "example/deadline-digest:latest";
+        let waiter = runtime.join_pull_with_timeout(
+            image,
+            Duration::from_secs(10),
+            pull_clock(Duration::from_secs(9)),
+        );
+        let (done, finished) = std::sync::mpsc::sync_channel(1);
+        let waiting = std::thread::spawn(move || {
+            let result = waiter.wait(&tokio_util::sync::CancellationToken::new());
+            let _ = done.send(());
+            result
+        });
+        // Leave the inspector blocked well past its one remaining second, then allow it to
+        // return a digest before a fresh ten-second deadline. Always release and join.
+        let within_budget = finished.recv_timeout(Duration::from_secs(5)).is_ok();
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        waiting.join().unwrap().unwrap();
+        assert!(within_budget, "the digest lookup took a fresh timeout");
+        assert_eq!(
+            runtime.pull_state(image),
+            image_pull::PullState::Done { digest: None }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn digest_lookup_is_skipped_when_the_pull_used_the_deadline() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let (dir, runtime) = digest_runtime(
+            "case \"$1\" in\npull) exit 0;;\nimage) : > \"${0%/*}/inspect-started\"; echo example/expired-digest@sha256:abc;;\n*) exit 1;;\nesac",
+        );
+        let image = "example/expired-digest:latest";
+        let timeout = Duration::from_secs(10);
         runtime
-            .join_pull_with_timeout(image, Duration::from_millis(2500))
+            .join_pull_with_timeout(image, timeout, pull_clock(timeout))
             .wait(&tokio_util::sync::CancellationToken::new())
             .unwrap();
-        assert!(dir.path().join("inspect-started").exists());
+        assert!(!dir.path().join("inspect-started").exists());
         assert_eq!(
             runtime.pull_state(image),
             image_pull::PullState::Done { digest: None }
