@@ -179,6 +179,8 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
+    SurfaceUnavailable,
     ProjectNotFound,
     ProfileNotFound,
     InvalidMcpToggleKey,
@@ -340,6 +342,7 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
@@ -482,7 +485,8 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
-            | Self::SpeechAddressRefused => StatusCode::BAD_REQUEST,
+            | Self::SpeechAddressRefused
+            | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
@@ -678,6 +682,7 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
@@ -1233,6 +1238,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,
             InvalidMcpToggleKey,

@@ -1087,7 +1087,9 @@ function AppContent({
   const homeTerminal = useHomeTerminal({
     enabled: homeTerminalOffered,
     onPage: isMdUp && !activeSessionId && terminalMatch === null,
-    tabAvailable,
+    listed: sessionsLoaded && !error && !sessionsIncomplete,
+    sessions: sessionById,
+    observedById,
   });
   const closePaneAny = useCallback(
     (id: string) => {
@@ -3738,6 +3740,14 @@ function AppContent({
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
                     projects={projects}
+                    listsLoaded={
+                      sessionsLoaded &&
+                      !error &&
+                      !sessionsIncomplete &&
+                      projectsReady &&
+                      // CityHall gets no plugin entries.
+                      (caps.cityhall || pluginPages !== null)
+                    }
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
