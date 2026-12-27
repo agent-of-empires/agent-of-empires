@@ -1,6 +1,7 @@
 //! The Filter dialog: the rows its picks leave.
 
 use super::*;
+use crate::tui::home::session_filter::StatusPick;
 
 /// Three sessions with distinct Statuses and Agents, refreshed into the list.
 fn env_with_mixed_rows() -> TestEnv {
@@ -49,7 +50,7 @@ fn picking_a_status_keeps_only_its_rows_and_esc_keeps_the_pick() {
     env.view.handle_key(key(KeyCode::Char(' ')), None);
     assert_eq!(
         env.view.sessions_filter.statuses,
-        vec![Status::Running],
+        vec![StatusPick::Is(Status::Running)],
         "the pick applies while the dialog is open"
     );
     assert_eq!(titles(&env), vec!["session0"]);
@@ -58,7 +59,7 @@ fn picking_a_status_keeps_only_its_rows_and_esc_keeps_the_pick() {
     assert!(env.view.session_filter_dialog.is_none());
     assert_eq!(
         env.view.sessions_filter.statuses,
-        vec![Status::Running],
+        vec![StatusPick::Is(Status::Running)],
         "Esc keeps the picks"
     );
     assert_eq!(titles(&env), vec!["session0"]);
@@ -99,7 +100,10 @@ fn revealing_a_session_the_filter_hides_clears_the_picks() {
     env.view.handle_key(key(KeyCode::Char('F')), None);
     env.view.handle_key(key(KeyCode::Char(' ')), None);
     env.view.handle_key(key(KeyCode::Esc), None);
-    assert_eq!(env.view.sessions_filter.statuses, vec![Status::Waiting]);
+    assert_eq!(
+        env.view.sessions_filter.statuses,
+        vec![StatusPick::Is(Status::Waiting)]
+    );
 
     assert!(env.view.reveal_session(&one, true).unwrap());
     assert!(
@@ -111,4 +115,21 @@ fn revealing_a_session_the_filter_hides_clears_the_picks() {
         env.view.pending_created_attach.is_some(),
         "the new session can attach"
     );
+}
+
+#[test]
+#[serial]
+fn unread_is_a_choice_of_its_own_and_idle_leaves_it_out() {
+    let mut unread = with_status(Instance::new("unread", "/tmp/a"), Status::Idle);
+    unread.mark_unread();
+    let read = with_status(Instance::new("read", "/tmp/b"), Status::Idle);
+    let mut env = seeded_env(test_home(), &[unread, read], true);
+
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    env.view.handle_key(key(KeyCode::Char('u')), None);
+    assert_eq!(titles(&env), vec!["unread"]);
+
+    env.view.handle_key(key(KeyCode::Char('u')), None);
+    env.view.handle_key(key(KeyCode::Char('i')), None);
+    assert_eq!(titles(&env), vec!["read"]);
 }
