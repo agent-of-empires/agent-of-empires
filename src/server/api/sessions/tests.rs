@@ -13101,12 +13101,7 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         (AppleContainer, "cannot keep", "", Some("true")),
         (Docker, "one aside", "more than one sandbox", Some("true")),
         (Docker, "check", "could not start the new agent", None),
-        (
-            Docker,
-            "no image",
-            "could not start the new agent",
-            Some("false"),
-        ),
+        (Docker, "no image", "couldn't pull image", Some("false")),
     ];
     let views = [false, true];
     for ((runtime, fault, says, left), structured) in rows
@@ -13180,14 +13175,15 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         for text in [&*answer, shown] {
             assert!(!text.contains("irectory"), "{case}: {text}");
             assert!(!text.contains("container not found"), "{case}: {text}");
+            assert!(!text.contains("start the session"), "{case}: {text}");
         }
-        if fault != "one aside" {
-            assert!(
-                answer.contains("stays on its current agent"),
-                "{case}: {answer}"
-            );
-        }
-        if left != Some("true") {
+        assert!(
+            answer.contains("stays on its current agent"),
+            "{case}: {answer}"
+        );
+        assert!(answer.contains("switch again"), "{case}: {answer}");
+        // Apple Container refuses before the switch does anything, so no launch failed.
+        if runtime != AppleContainer {
             assert!(
                 answer.contains(shown) && !shown.is_empty(),
                 "{case}: {shown}"

@@ -237,7 +237,7 @@ pub(super) fn reap_migrated_container(
     use crate::containers::error::DockerError;
     match crate::containers::DockerContainer::new(id, "", runtime.clone()).retire() {
         Ok(()) => Ok(true),
-        Err(DockerError::ContainerKept(reason)) => {
+        Err(DockerError::ContainerKept(reason) | DockerError::CannotReplace(reason)) => {
             progress::sandbox_deferred(id, reason);
             Ok(false)
         }

@@ -83,6 +83,7 @@ impl Instance {
         self.command_delivered_turns = prior.command_delivered_turns;
         self.replaced_command = prior.replaced_command;
         self.launch_created_pane = prior.launch_created_pane;
+        self.unsettled_container = prior.unsettled_container;
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;

@@ -1265,6 +1265,14 @@ pub fn pane_ended(session_name: &str) -> bool {
     )
 }
 
+/// Whether `pane` still is the session's first pane and its program runs. An error when tmux did
+/// not answer.
+pub fn is_input_pane(name: &str, pane: &crate::session::LegacyToolObservation) -> Result<bool> {
+    let current = input_pane(name);
+    anyhow::ensure!(current.is_some() || pane_ended(name), "tmux did not answer");
+    Ok(current.as_ref() == Some(pane))
+}
+
 /// [`probe_pane`] of the pane `target` names.
 fn probe_pane_at(target: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> PaneProbe {
     // `tmux_query_command`, not `tmux_command`: `classify_pane_probe` matches

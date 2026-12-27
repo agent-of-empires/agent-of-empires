@@ -21,7 +21,7 @@ pub enum RuntimeKind {
     Podman,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
     pub kind: RuntimeKind,

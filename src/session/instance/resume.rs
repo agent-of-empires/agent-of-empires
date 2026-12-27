@@ -1174,6 +1174,73 @@ impl Instance {
         prior_session_id: Option<&mut Option<String>>,
         check_admission: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
+        let switched = reservation.set_aside;
+        let finished = self.create_reserved_pane(
+            storage,
+            size,
+            options,
+            reservation,
+            hook_result,
+            prior_session_id,
+            check_admission,
+        );
+        self.settle_launch_container(storage, finished.as_ref().err(), switched);
+        finished
+    }
+
+    /// Removes the container a launch replaced, or takes it back when the launch failed without
+    /// a pane. The caller of a launch that `switched` the agent takes it back with the row. A
+    /// launch that did not create the new one, lost its row or cannot tell its pane leaves both
+    /// to the next one.
+    pub(super) fn settle_launch_container(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        error: Option<&anyhow::Error>,
+        switched: bool,
+    ) {
+        let Some(unsettled) = self.unsettled_container.take() else {
+            return;
+        };
+        let super::UnsettledContainer {
+            container,
+            created,
+            generation,
+        } = *unsettled;
+        let Some(error) = error.filter(|_| !self.launch_created_pane) else {
+            return container.settle_aside();
+        };
+        if switched || !created || error.is::<LaunchIndeterminateCause>() {
+            return;
+        }
+        let taken_back = (|| {
+            let _lifecycle = storage
+                .storage()
+                .acquire_instance_lifecycle_lock(&self.id)?;
+            let owned = storage.load()?.iter().any(|row| {
+                row.id == self.id
+                    && row.lifecycle_generation == generation
+                    && row.lifecycle_reservation.is_none()
+            });
+            anyhow::ensure!(owned, LifecycleReservationError::Superseded);
+            Ok(container.undo_switch(&self.container_agent_identity()?)?)
+        })();
+        if let Err(error) = taken_back {
+            tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                "kept both sandbox containers of a failed launch for the next one");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_reserved_pane(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        options: ResumeLaunchOptions,
+        reservation: PreparedLaunchReservation,
+        hook_result: Result<()>,
+        prior_session_id: Option<&mut Option<String>>,
+        check_admission: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
         let PreparedLaunchReservation {
             generation,
             revival,

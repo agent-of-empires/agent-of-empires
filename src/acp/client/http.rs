@@ -20,10 +20,12 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The plugins' answer waits for this one, so a slow tmux must not hold it up.
+const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
 const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
@@ -613,6 +615,28 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
+    }
+
+    /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
+    /// predates it.
+    pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
+        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
+        let res = self.execute(request).await?;
+        if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
+        // An older Daemon answers an unknown path with the dashboard's page.
+        let json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if !json {
+            return Ok(None);
+        }
+        let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
+        Ok(Some(TerminalPage::home_terminal(shells.tmux_session)))
     }
 
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached
@@ -1208,7 +1232,7 @@ impl HttpClient {
             reason: reason.map(str::to_string),
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        let res = check_status(res, session_id)?;
+        let res = check_switch_status(res, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchAgentResponse>(res).await?)
     }
 
@@ -1226,7 +1250,7 @@ impl HttpClient {
             provider: provider.to_owned(),
         };
         let response = self.execute(self.http.post(&url).json(&body)).await?;
-        let response = check_status(response, session_id)?;
+        let response = check_switch_status(response, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
     }
 
@@ -1736,6 +1760,18 @@ fn check_status(res: reqwest::Response, session_id: &str) -> Result<reqwest::Res
     } else {
         Err(status_error(&res, Some(session_id), false))
     }
+}
+
+/// [`check_status`] for a switch, whose refusal says in its body what became of the session.
+async fn check_switch_status(
+    res: reqwest::Response,
+    session_id: &str,
+) -> Result<reqwest::Response, HttpError> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let error = status_error(&res, Some(session_id), false);
+    Err(brief_server_error(error, res).await)
 }
 
 /// The daemon's own message reads best for config commands; the typed error

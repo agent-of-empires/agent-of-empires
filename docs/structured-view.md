@@ -88,7 +88,9 @@ For Claude the pick only sets `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VER
 Two further effects are worth knowing before you switch:
 
 - The model the session chose is reset, because model ids differ between providers and a resumed conversation would otherwise stay on the model it last ran. Claude moves to the new provider's default; for another agent, the adapter's configured default or a model pin can still decide the next model. Pick a model again afterwards if you want another.
-- A sandboxed session's container is recreated when the new provider changes the variables or credential files it gets, as every Claude pick does, since those are fixed when the container is built. Anything written inside the container but outside the workspace volume is lost.
+- A sandboxed session's container is recreated when the new provider changes the variables or credential files it gets, as every Claude pick does, since those are fixed when the container is built. Anything written inside the container but outside the workspace volume is lost. The old container is removed only once the new one runs: if that fails, or AoE cannot get the image or tell whether the container has to change, the session stays on its current provider. Apple Container cannot keep the old one meanwhile, so AoE refuses such a switch and leaves the agent running: stop the session, remove the container with `container delete <name>`, then switch again. With a `before_start` hook AoE can refuse only after the agent stopped, and then tries to start it again. If AoE cannot tell what the container would get, that start is refused too, until you fix what the error names. A session that was stopped stays stopped.
+
+A switch to another agent treats the container the same way. When its new container cannot be started, in Structured or Terminal view, the session stays on its current agent and keeps the old container, and the error says what to fix before you switch again.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
 

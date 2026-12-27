@@ -2,7 +2,6 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
-use crate::containers::error::DockerError;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 
 pub async fn update_session_pin(
@@ -3634,22 +3633,6 @@ fn undo_failed_switch_launch(
     }
 }
 
-/// What a user reads about a failed switch. The raw cause is in the log.
-fn switch_undone_text(error: &anyhow::Error) -> String {
-    match error.downcast_ref::<DockerError>() {
-        Some(
-            cause @ (DockerError::NotInstalled
-            | DockerError::DaemonNotRunning
-            | DockerError::PermissionDenied
-            | DockerError::ContainerKept(_)),
-        ) => format!("The session stays on its current agent. {cause}"),
-        _ => "AoE could not start the new agent, so the session stays on its current agent. \
-              Check the agent and sandbox settings, then switch again. The Daemon log has the \
-              cause."
-            .to_owned(),
-    }
-}
-
 /// Shows `text` as the session's launch error.
 async fn publish_launch_error(state: &AppState, id: &str, text: &str) {
     let mut instances = state.instances.write().await;
@@ -3712,13 +3695,14 @@ fn launch_rejection(
     error: &anyhow::Error,
     report_terminal: bool,
 ) -> Option<axum::response::Response> {
-    if let Some(DockerError::ContainerKept(reason)) = error.downcast_ref() {
-        return Some(crate::server::api::api_error_with_code_header(
-            ApiErrorCode::StartFailed,
-            reason.clone(),
-        ));
-    }
-    let mut response = lifecycle_rejection(state, error)?;
+    let Some(mut response) = lifecycle_rejection(state, error) else {
+        // An undone switch has its own answer.
+        return if error.is::<SwitchUndone>() {
+            None
+        } else {
+            crate::server::api::container_kept_response(error)
+        };
+    };
     if report_terminal {
         let code = if error.is::<crate::session::SandboxLoginRequired>() {
             Some(ApiErrorCode::SandboxLoginRequired)
@@ -4073,7 +4057,12 @@ async fn undo_structured_switch(
     match undone {
         Ok(error) => {
             if error.is::<SwitchUndone>() {
-                publish_launch_error(state, id, &switch_undone_text(&error)).await;
+                publish_launch_error(
+                    state,
+                    id,
+                    &crate::server::api::switch_undone_text(id, "agent", &error),
+                )
+                .await;
             }
             error
         }
@@ -4325,8 +4314,11 @@ async fn finish_structured_restart(
             if error.is::<SwitchUndone>() {
                 return crate::server::api::api_error_with_code_header(
                     ApiErrorCode::StartFailed,
-                    switch_undone_text(&error),
+                    crate::server::api::switch_undone_text(id, "agent", &error),
                 );
+            }
+            if let Some(response) = crate::server::api::container_kept_response(&error) {
+                return response;
             }
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -5930,7 +5922,7 @@ async fn prepare_agent_session_inner(
                 )
             } else if error.is::<SwitchUndone>() {
                 tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "agent switch failed");
-                let text = switch_undone_text(&error);
+                let text = crate::server::api::switch_undone_text(&id, "agent", &error);
                 publish_launch_error(&state, &id, &text).await;
                 crate::server::api::api_error_with_code_header(ApiErrorCode::StartFailed, text)
             } else {

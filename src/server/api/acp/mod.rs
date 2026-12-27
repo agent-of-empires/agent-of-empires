@@ -331,37 +331,64 @@ async fn launch_store_for(
 }
 
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
+    if let Some(response) = typed_launch_error_response(context, error) {
+        return response;
+    }
+    tracing::warn!(target: "acp.supervisor", context, error = %format_args!("{error:#}"), "structured launch failed");
+    crate::server::api::container_kept_response(error).unwrap_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{context}: {error}"),
+        )
+            .into_response()
+    })
+}
+
+/// The answer to a launch error that has one of its own.
+fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<Response> {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
-        return crate::server::api::start_blocked_response(*blocked);
+        return Some(crate::server::api::start_blocked_response(*blocked));
     }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
-        return crate::server::api::sandbox_login_required_response(login);
+        return Some(crate::server::api::sandbox_login_required_response(login));
     }
     if let Some(unsupported) = error.downcast_ref::<crate::session::SandboxLoginUnsupported>() {
-        return crate::server::api::sandbox_login_unsupported_response(unsupported);
+        return Some(crate::server::api::sandbox_login_unsupported_response(
+            unsupported,
+        ));
     }
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         // The hook's own failure, in fixed words; a switch queues nothing.
-        return crate::server::api::before_start_hook_failed_response(hook);
+        return Some(crate::server::api::before_start_hook_failed_response(hook));
     }
     if error.is::<crate::session::SessionGone>() {
-        return session_not_found();
+        return Some(session_not_found());
     }
     if error.is::<crate::session::LifecycleReservationError>() {
-        return (
-            StatusCode::CONFLICT,
-            format!("spawn_cancelled: {context}: {error}"),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::CONFLICT,
+                format!("spawn_cancelled: {context}: {error}"),
+            )
+                .into_response(),
+        );
     }
     if error.is::<crate::session::NativeStoreUnavailable>() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response();
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response());
     }
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{context}: {error}"),
+    None
+}
+
+/// The answer to a switch that failed at its sandbox container and was undone.
+fn switch_undone_response(id: &str, what: &str, error: &anyhow::Error) -> Response {
+    if let Some(response) = typed_launch_error_response("sandbox container ensure", error) {
+        return response;
+    }
+    tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::StartFailed,
+        crate::server::api::switch_undone_text(id, what, error),
     )
-        .into_response()
 }
 
 async fn pick_agent(
