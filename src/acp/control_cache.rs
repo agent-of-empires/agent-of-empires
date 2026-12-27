@@ -1222,7 +1222,7 @@ mod tests {
             EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecovery,
             EstablishmentRecoveryAction,
         };
-        use crate::session::{Instance, ResumeIntent, Storage, View};
+        use crate::session::{Instance, ResumeIntent, SessionStore, Storage, View};
 
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
@@ -1270,7 +1270,12 @@ mod tests {
                 row.created_at,
                 row.lifecycle_generation,
             );
-            crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row]);
+            storage
+                .update(move |rows, _| {
+                    *rows = vec![row];
+                    Ok(())
+                })
+                .unwrap();
 
             let (projection, revision) = cache
                 .native_projection(&id, None, 0, Some(route), None)

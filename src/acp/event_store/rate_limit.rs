@@ -10,7 +10,7 @@ use crate::events;
 
 pub(crate) type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
 
-pub(crate) const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
+pub const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
 pub(crate) const LEGACY_QUOTA_RESTART_STOP: &str = "restart_legacy_quota";
 
 /// A session parked on a provider rate limit.

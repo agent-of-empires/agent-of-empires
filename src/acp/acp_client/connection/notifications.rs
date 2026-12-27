@@ -973,6 +973,7 @@ impl Shared {
         metadata.native_origin = evidence.physical_source.map(|source| source.witness);
         metadata.reported_session_id = Some(notification.session_id.clone());
         metadata.prompt_observation = evidence.prompt_observation;
+        let root_update = child_route.is_none();
         metadata.child_provenance = child_route.and_then(|(_, route)| route.provenance);
         let historical = self.event_tx.with_metadata(metadata.clone());
         if let Some(history) = &history {
@@ -1139,7 +1140,7 @@ impl Shared {
         });
         // Only an authenticated root update from this locally written turn
         // may drive the watchdog. Retained replay and foreign windows cannot.
-        if !suppress_replay && child_route.is_none() {
+        if !suppress_replay && root_update {
             if let (Some(_), Some(AcpPromptObservation::Written { window_id })) =
                 (&history, evidence.prompt_observation)
             {
