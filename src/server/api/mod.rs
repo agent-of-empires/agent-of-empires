@@ -346,9 +346,9 @@ pub(crate) fn api_error(
 /// The answer to a launch that kept the session's sandbox container, in the words of the
 /// refusal. The raw cause is in the log.
 pub(crate) fn container_kept_response(error: &anyhow::Error) -> Option<axum::response::Response> {
-    use crate::containers::error::DockerError;
+    use crate::containers::error::DockerError::*;
     match error.downcast_ref()? {
-        cause @ (DockerError::ContainerKept(_) | DockerError::ProviderInputUnknown { .. }) => {
+        cause @ (ContainerKept(_) | CannotReplace(_) | ProviderInputUnknown { .. }) => {
             let code = crate::daemon::ApiErrorCode::StartFailed;
             Some(api_error_with_code_header(code, cause.to_string()))
         }
@@ -356,31 +356,43 @@ pub(crate) fn container_kept_response(error: &anyhow::Error) -> Option<axum::res
     }
 }
 
-/// What a user reads when the sandbox container of session `id` stopped a switch to another
-/// `what` (agent, provider) and is still the one it had. `None` for any other error.
-pub(crate) fn switch_kept_container_text(
-    id: &str,
-    what: &str,
-    error: &anyhow::Error,
-) -> Option<String> {
-    use crate::containers::error::DockerError;
-    let cause = error.downcast_ref()?;
-    if matches!(cause, DockerError::ContainerKept(_)) {
+/// What a user reads when a switch of session `id` to another `what` (agent, provider) failed
+/// and was undone. A cause without words of its own is only in the log.
+pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) -> String {
+    use crate::containers::error::DockerError::*;
+    let cause = error.downcast_ref();
+    let fix = match cause {
         // A launch's own way out, Recreate container, does not help a switch.
-        let container = crate::containers::DockerContainer::from_session_id(id);
-        if let Err(refused) = container.ensure_switch_can_replace(what) {
-            return Some(refused.to_string());
+        Some(CannotReplace(_)) => {
+            let container = crate::containers::DockerContainer::from_session_id(id);
+            match container.ensure_switch_can_replace(what) {
+                Err(refused) => return refused.to_string(),
+                Ok(()) => None,
+            }
         }
+        // What to try again is the switch.
+        Some(ContainerKept(text)) => Some(
+            text.replace("try again", "switch again")
+                .replace("Try again", "Switch again"),
+        ),
+        Some(cause @ (NotInstalled | PermissionDenied)) => Some(cause.to_string()),
+        Some(cause @ (DaemonNotRunning | ProviderInputUnknown { .. })) => {
+            Some(format!("{cause}. Then switch again"))
+        }
+        Some(ImagePullFailed { runtime, image, .. }) => Some(format!(
+            "{runtime} couldn't pull image {image}. Check the image name and the network, then \
+             switch again"
+        )),
+        _ => None,
+    };
+    match fix {
+        Some(fix) => format!("The session stays on its current {what}. {fix}."),
+        None => format!(
+            "AoE could not start the new {what}, so the session stays on its current {what}. \
+             Check the {what} and sandbox settings, then switch again. The Daemon log has the \
+             cause."
+        ),
     }
-    matches!(
-        cause,
-        DockerError::NotInstalled
-            | DockerError::DaemonNotRunning
-            | DockerError::PermissionDenied
-            | DockerError::ProviderInputUnknown { .. }
-            | DockerError::ContainerKept(_)
-    )
-    .then(|| format!("The session stays on its current {what}. {cause}. To retry, switch again."))
 }
 
 /// [`api_error`] for a caller that switches on the code header: the header

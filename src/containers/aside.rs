@@ -136,7 +136,7 @@ impl DockerContainer {
             }
             return Err(two_containers(&self.name, &asides));
         }
-        Err(DockerError::ContainerKept(format!(
+        Err(DockerError::CannotReplace(format!(
             "This session needs a new sandbox container. {} cannot keep the old one until the \
              new one works, so AoE kept the old one and did not start the session. To go on, \
              {RECREATE}. That deletes the files the session wrote outside its mounts",
@@ -162,8 +162,8 @@ impl DockerContainer {
         if self.runtime.supports_rename() {
             return Ok(());
         }
-        Err(DockerError::ContainerKept(format!(
-            "The session stays on its current {what}. Another {what} needs a new sandbox \
+        Err(DockerError::CannotReplace(format!(
+            "The session stays on its current {what}. The switch needs a new sandbox \
              container, and {} cannot keep the old one until the new one works, so AoE kept \
              the old one. To switch anyway, stop the session, remove the container {} and \
              switch again. That deletes the files the session wrote outside its mounts",
@@ -294,7 +294,7 @@ impl DockerContainer {
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {
             if !self.runtime.supports_rename() {
-                return Err(DockerError::ContainerKept(format!(
+                return Err(DockerError::CannotReplace(format!(
                     "The session needs a new sandbox container. {} cannot keep the old one until \
                      the new one works, so AoE left the old one in place. To go on, {RECREATE}. \
                      That deletes the files the session wrote outside its mounts",

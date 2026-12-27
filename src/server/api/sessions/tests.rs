@@ -12866,12 +12866,7 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         (AppleContainer, "cannot keep", "", Some("true")),
         (Docker, "one aside", "more than one sandbox", Some("true")),
         (Docker, "check", "could not start the new agent", None),
-        (
-            Docker,
-            "no image",
-            "could not start the new agent",
-            Some("false"),
-        ),
+        (Docker, "no image", "couldn't pull image", Some("false")),
     ];
     let views = [false, true];
     for ((runtime, fault, says, left), structured) in rows

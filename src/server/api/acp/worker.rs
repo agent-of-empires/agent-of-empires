@@ -1426,11 +1426,6 @@ pub async fn switch_acp_agent(
     if let Some(refused) = refuse_switch_before_stop(&instance, &target, None).await {
         return refused;
     }
-    let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
-            Ok(instance) => instance,
-            Err(response) => return response,
-        };
     let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
         Ok(store) => store,
         Err(response) => return response,
@@ -1439,10 +1434,10 @@ pub async fn switch_acp_agent(
     // outgoing one, so the admission must not keep steering its container to the target.
     let response = async {
         // Sandbox login admission of the launch below, which runs `target`: refused here, a
-        // switch leaves the running worker alone. The container ensure after the stop checks
-        // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
-        // see, once per session (the resolution is the session's, not this copy's), so the
-        // launch below reuses it.
+        // switch leaves the running worker, or the stop of a stopped session, alone. The
+        // container ensure after the stop checks again, on the same target. It resolves a
+        // `before_start` hook the cheap decision cannot see, once per session (the resolution
+        // is the session's, not this copy's), so the launch below reuses it.
         let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
             native.clone(),
             instance.clone(),
@@ -1460,6 +1455,17 @@ pub async fn switch_acp_agent(
         if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
             return refused;
         }
+        let before = instance.clone();
+        let resumed =
+            crate::server::api::sessions::resume_structured_stop(&state, before.clone()).await;
+        let instance = match resumed {
+            Ok(instance) => instance,
+            Err(response) => return response,
+        };
+        let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
 
         if let Err(e) = state
             .acp_supervisor
@@ -1482,7 +1488,7 @@ pub async fn switch_acp_agent(
         // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
         // changes only after the spawn, in `persist_agent_switch`.
         let (sandbox_info, exclusion) =
-            match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+            match crate::server::acp_sandbox::ensure_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -1492,13 +1498,8 @@ pub async fn switch_acp_agent(
             .await
             {
                 Ok(info) => info,
-                Err(e) => {
-                    let Some(refused) = switch_kept_container_response(&id, "agent", &e) else {
-                        return launch_error_response("sandbox container ensure", &e);
-                    };
-                    // The row still names the outgoing agent, whose worker is stopped.
-                    state.acp_supervisor.request_respawn(&id);
-                    return refused;
+                Err(failed) => {
+                    return undo_switch(&state, native, "agent", &before, &instance, failed).await;
                 }
             };
 
@@ -1637,16 +1638,16 @@ fn provider_default_model(
 
 /// Pins `model` so a loaded transcript cannot restore a model id that belongs
 /// to the previous provider.
-async fn persist_provider_switch(
+/// Changes the row of a switch with `change` if it is still `expected`, whose launch
+/// `exclusion` holds.
+async fn persist_switch<Exclusion: Send + 'static>(
     store: Arc<crate::server::session_store::NativeSessionStore>,
     expected: &crate::session::Instance,
-    provider: Option<&str>,
-    model: Option<&str>,
-    exclusion: crate::server::acp_sandbox::LaunchExclusion,
-) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
+    exclusion: Exclusion,
+    change: impl Fn(&mut crate::session::Instance) + Send + 'static,
+) -> anyhow::Result<Exclusion> {
     use crate::session::SessionStore;
     let expected = expected.clone();
-    let (provider, model) = (provider.map(str::to_owned), model.map(str::to_owned));
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let _lifecycle = store
             .storage()
@@ -1666,13 +1667,57 @@ async fn persist_provider_switch(
                 crate::session::LifecycleReservationError::Superseded
             );
             row.ensure_startable()?;
-            row.agent_provider.clone_from(&provider);
-            row.agent_model.clone_from(&model);
+            change(row);
             Ok(())
         })?;
         Ok(exclusion)
     })
     .await?
+}
+
+/// Undoes a switch whose container did not come up: the session is as `before` again, stopped if
+/// it was, and otherwise its worker is asked back. `current` is its row since the switch began.
+async fn undo_switch(
+    state: &Arc<AppState>,
+    native: Arc<crate::server::session_store::NativeSessionStore>,
+    what: &str,
+    before: &crate::session::Instance,
+    current: &crate::session::Instance,
+    (error, exclusion): (
+        anyhow::Error,
+        Option<crate::server::acp_sandbox::LaunchExclusion>,
+    ),
+) -> axum::response::Response {
+    let id = &before.id;
+    let keeps_pick = error.is::<crate::server::acp_sandbox::ContainerUnrecorded>();
+    let stopped = before.status == crate::session::Status::Stopped || before.is_idle_dormant();
+    let old = before.clone();
+    // Under the exclusion, so no launch runs on the refused pick in between.
+    let undone = persist_switch(native, current, exclusion, move |row| {
+        if !keeps_pick {
+            row.agent_provider.clone_from(&old.agent_provider);
+            row.agent_model.clone_from(&old.agent_model);
+            if let (Some(sandbox), Some(old)) = (&mut row.sandbox_info, &old.sandbox_info) {
+                sandbox.provider.clone_from(&old.provider);
+            }
+        }
+        if stopped {
+            row.status = old.status;
+            row.idle_dormant_since = old.idle_dormant_since;
+            row.set_idle_entry(old.idle_entered_at);
+        }
+    })
+    .await;
+    if let Err(failed) = &undone {
+        tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{failed:#}"), "could not undo a failed switch");
+    }
+    if !stopped && undone.as_ref().err().is_none_or(is_store_write_failure) {
+        state.acp_supervisor.request_respawn(id);
+    }
+    if undone.is_err() || keeps_pick {
+        return launch_error_response("sandbox container ensure", &error);
+    }
+    switch_undone_response(id, what, &error)
 }
 
 /// The refusal of a switch whose container the runtime cannot keep, or for which AoE cannot
@@ -1689,8 +1734,21 @@ async fn refuse_switch_before_stop(
     })
     .await
     .ok()?;
-    let what = provider.map_or("agent", |_| "provider");
-    switch_kept_container_response(&instance.id, what, &checked.err()?)
+    let error = checked.err()?;
+    use crate::containers::error::DockerError::*;
+    matches!(
+        error.downcast_ref()?,
+        NotInstalled
+            | DaemonNotRunning
+            | PermissionDenied
+            | ContainerKept(_)
+            | CannotReplace(_)
+            | ProviderInputUnknown { .. }
+    )
+    .then(|| {
+        let what = provider.map_or("agent", |_| "provider");
+        switch_undone_response(&instance.id, what, &error)
+    })
 }
 
 /// Refuses `provider` unless it is one of `providers`, those `agent` declares.
@@ -1728,8 +1786,8 @@ fn check_declared_provider(
 /// both the sandbox container reconcile and the spawn request read it from the
 /// row. A failed spawn therefore leaves the pick in place, which is what lets
 /// the user see the error and switch back rather than silently landing on the
-/// old provider. A launch that kept the old container puts the old pick back:
-/// that container serves no other.
+/// old provider. A container that does not come up puts the old pick back: the
+/// one the session has serves no other.
 pub async fn switch_acp_provider(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1825,6 +1883,7 @@ pub async fn switch_acp_provider(
     if let Some(refused) = refuse_switch_before_stop(&instance, &agent, Some(&provider)).await {
         return refused;
     }
+    let before = instance.clone();
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -1867,18 +1926,21 @@ pub async fn switch_acp_provider(
 
     let model = provider_default_model(&agents, &agent, &session);
     let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
-    let exclusion =
-        match persist_provider_switch(native.clone(), &instance, Some(&provider), model, exclusion)
-            .await
-        {
-            Ok(exclusion) => exclusion,
-            Err(error) => {
-                if is_store_write_failure(&error) {
-                    state.acp_supervisor.request_respawn(&id);
-                }
-                return launch_error_response("persisting the provider switch", &error);
+    let pick = (provider.clone(), model.map(str::to_owned));
+    let exclusion = match persist_switch(native.clone(), &instance, exclusion, move |row| {
+        row.agent_provider = Some(pick.0.clone());
+        row.agent_model.clone_from(&pick.1);
+    })
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(error) => {
+            if is_store_write_failure(&error) {
+                state.acp_supervisor.request_respawn(&id);
             }
-        };
+            return launch_error_response("persisting the provider switch", &error);
+        }
+    };
     drop(native);
 
     let Some(updated) = find_instance(&state, &id).await.filter(|row| {
@@ -1902,28 +1964,8 @@ pub async fn switch_acp_provider(
         .await
         {
             Ok(info) => info,
-            Err((e, exclusion)) => {
-                let refused = switch_kept_container_response(&id, "provider", &e);
-                if let Some((refused, exclusion)) = refused.zip(exclusion) {
-                    let (provider, model) = (&instance.agent_provider, &instance.agent_model);
-                    let (provider, model) = (provider.as_deref(), model.as_deref());
-                    // Under the exclusion, so no launch runs on the refused pick in between.
-                    match persist_provider_switch(native, &updated, provider, model, exclusion)
-                        .await
-                    {
-                        Ok(_exclusion) => {
-                            state.acp_supervisor.request_respawn(&id);
-                            return refused;
-                        }
-                        Err(failed) => tracing::warn!(
-                            target: "acp.switch",
-                            session = %id,
-                            error = %format_args!("{failed:#}"),
-                            "could not put the provider back after a refused switch"
-                        ),
-                    }
-                }
-                return launch_error_response("sandbox container ensure", &e);
+            Err(failed) => {
+                return undo_switch(&state, native, "provider", &before, &updated, failed).await;
             }
         };
 
@@ -3827,17 +3869,16 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
                 .await
                 .unwrap();
-            persist_provider_switch(
-                native,
-                &expected,
-                Some(provider),
-                provider_default_model(
-                    &crate::acp::AgentRegistry::with_defaults(),
-                    "claude",
-                    &crate::session::config::SessionConfig::default(),
-                ),
-                exclusion,
+            let model = provider_default_model(
+                &crate::acp::AgentRegistry::with_defaults(),
+                "claude",
+                &crate::session::config::SessionConfig::default(),
             )
+            .map(str::to_owned);
+            persist_switch(native, &expected, exclusion, move |row| {
+                row.agent_provider = Some(provider.to_owned());
+                row.agent_model.clone_from(&model);
+            })
             .await
             .expect("persisting the pick");
 

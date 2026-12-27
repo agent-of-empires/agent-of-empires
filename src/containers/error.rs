@@ -62,6 +62,11 @@ pub enum DockerError {
     #[error("{0}")]
     ContainerKept(String),
 
+    /// [`Self::ContainerKept`] because the runtime cannot keep it next to the new one the
+    /// launch needs, whatever the launch needs that for.
+    #[error("{0}")]
+    CannotReplace(String),
+
     #[error("Cancelled: {0}")]
     Cancelled(String),
 

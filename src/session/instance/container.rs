@@ -523,10 +523,16 @@ impl Instance {
         )?;
         // A structured launch still has to record the container, and a Terminal one to run its
         // `on_launch` hooks and create its pane.
-        if agent_launch && !structured && container.has_aside() {
-            self.unsettled_container = Some(Box::new(container.clone()));
-        } else if !structured {
-            container.settle_aside();
+        match launch_generation {
+            Some(generation) if !structured && container.has_aside() => {
+                self.unsettled_container = Some(Box::new(UnsettledContainer {
+                    container: container.clone(),
+                    created,
+                    generation,
+                }));
+            }
+            _ if !structured => container.settle_aside(),
+            _ => {}
         }
         Ok((container, created))
     }
@@ -653,7 +659,7 @@ impl Instance {
         let mut other_tool = false;
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
-            if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
+            if self.built_for_other_tool(&container)? {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
@@ -735,9 +741,7 @@ impl Instance {
         if other_tool {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
             // Decided again: the hook gives the locks up and may reload the row.
-            if container.exists()?
-                && container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false)
-            {
+            if container.exists()? && self.built_for_other_tool(&container)? {
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
@@ -751,7 +755,7 @@ impl Instance {
                 self.ensure_container_mounts_project(&container)?;
             }
             if self.sandbox_store_generation >= container_config::CURRENT_SANDBOX_STORE_GENERATION
-                && container.sandbox_store_generation_matches()? == Some(false)
+                && Self::on_older_store(&container)?
             {
                 anyhow::bail!(
                     "running sandbox {} uses a legacy store generation; stop it before relaunch",
@@ -825,13 +829,13 @@ impl Instance {
         }
 
         if replace.is_none() && container.exists()? {
-            if container.sandbox_store_generation_matches()? == Some(false) {
+            if Self::on_older_store(&container)? {
                 container.ensure_replaceable()?;
             }
             // A stopped container is restarted or replaced, a come-up either way: refresh so a
             // short-lived token is re-minted, and a refusal keeps the container.
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
-            if container.sandbox_store_generation_matches()? == Some(false) {
+            if Self::on_older_store(&container)? {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
@@ -1080,6 +1084,16 @@ impl Instance {
         Ok(())
     }
 
+    /// The container mounts the config of another tool than the session's.
+    fn built_for_other_tool(&self, container: &DockerContainer) -> Result<bool> {
+        Ok(container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false))
+    }
+
+    /// The container mounts a store of an earlier layout.
+    fn on_older_store(container: &DockerContainer) -> Result<bool> {
+        Ok(container.sandbox_store_generation_matches()? == Some(false))
+    }
+
     /// Refuses a Structured switch to `agent` or `provider`, before anything is stopped, when its
     /// launch would have to replace the container and the runtime cannot keep it, or when AoE
     /// cannot tell. The launch decides again. It plans the container as a launch into a running
@@ -1112,7 +1126,10 @@ impl Instance {
         }
         let fold = container_config::CredentialFold::SeedOnly;
         let plan = switched.build_container_config_with(&config, fold)?;
-        if !container.provider_inputs_match(&plan)? {
+        // What the launch replaces whatever the provider inputs are, known or not.
+        let replaced = self.built_for_other_tool(&container)?
+            || (!container.is_running()? && Self::on_older_store(&container)?);
+        if replaced || !container.provider_inputs_match(&plan)? {
             container.ensure_switch_can_replace(provider.map_or("agent", |_| "provider"))?;
         }
         Ok(())

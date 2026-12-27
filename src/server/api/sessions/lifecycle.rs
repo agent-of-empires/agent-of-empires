@@ -3606,15 +3606,6 @@ fn undo_failed_switch_launch(
     }
 }
 
-/// What a user reads about a failed switch. The raw cause is in the log.
-fn switch_undone_text(id: &str, error: &anyhow::Error) -> String {
-    crate::server::api::switch_kept_container_text(id, "agent", error).unwrap_or_else(|| {
-        "AoE could not start the new agent, so the session stays on its current agent. Check \
-         the agent and sandbox settings, then switch again. The Daemon log has the cause."
-            .to_owned()
-    })
-}
-
 /// Shows `text` as the session's launch error.
 async fn publish_launch_error(state: &AppState, id: &str, text: &str) {
     let mut instances = state.instances.write().await;
@@ -4039,7 +4030,12 @@ async fn undo_structured_switch(
     match undone {
         Ok(error) => {
             if error.is::<SwitchUndone>() {
-                publish_launch_error(state, id, &switch_undone_text(id, &error)).await;
+                publish_launch_error(
+                    state,
+                    id,
+                    &crate::server::api::switch_undone_text(id, "agent", &error),
+                )
+                .await;
             }
             error
         }
@@ -4291,7 +4287,7 @@ async fn finish_structured_restart(
             if error.is::<SwitchUndone>() {
                 return crate::server::api::api_error_with_code_header(
                     ApiErrorCode::StartFailed,
-                    switch_undone_text(id, &error),
+                    crate::server::api::switch_undone_text(id, "agent", &error),
                 );
             }
             if let Some(response) = crate::server::api::container_kept_response(&error) {
@@ -5899,7 +5895,7 @@ async fn prepare_agent_session_inner(
                 )
             } else if error.is::<SwitchUndone>() {
                 tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "agent switch failed");
-                let text = switch_undone_text(&id, &error);
+                let text = crate::server::api::switch_undone_text(&id, "agent", &error);
                 publish_launch_error(&state, &id, &text).await;
                 crate::server::api::api_error_with_code_header(ApiErrorCode::StartFailed, text)
             } else {
