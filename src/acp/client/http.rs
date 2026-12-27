@@ -1232,7 +1232,10 @@ impl HttpClient {
             provider: provider.to_owned(),
         };
         let response = self.execute(self.http.post(&url).json(&body)).await?;
-        let response = check_status(response, session_id)?;
+        if !response.status().is_success() {
+            let error = status_error(&response, Some(session_id), false);
+            return Err(brief_server_error(error, response).await);
+        }
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
     }
 
@@ -2164,10 +2167,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switch_agent_keeps_the_daemons_reason() {
+    async fn agent_and_provider_switches_keep_the_daemons_reason() {
         use axum::{http::StatusCode, routing::post, Json, Router};
         let app = Router::new().route(
-            "/api/sessions/{id}/acp/switch-agent",
+            "/api/sessions/{id}/acp/{switch}",
             post(|| async {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -2183,6 +2186,8 @@ mod tests {
             .switch_agent("s", "codex", None, None)
             .await
             .unwrap_err();
+        assert!(error.to_string().contains("Retry the switch."), "{error}");
+        let error = client.switch_provider("s", "bedrock").await.unwrap_err();
         assert!(error.to_string().contains("Retry the switch."), "{error}");
         server.abort();
         let _ = server.await;
