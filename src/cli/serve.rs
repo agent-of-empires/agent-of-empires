@@ -981,11 +981,13 @@ async fn rollback_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
     let transaction = migrate_managed_launch(transaction, false).await?;
     let (launch, passphrase) = retained_launch()?;
-    let committed = crate::session::config::ServeConfig::load_strict()?
-        .last_update
-        .is_some_and(|update| {
-            launch.instance_id.is_some() && update.predecessor_instance == launch.instance_id
-        });
+    let saved = crate::session::config::ServeConfig::load_strict()?;
+    let pending = saved.pending_update.filter(|pending| {
+        launch.instance_id.is_some() && pending.commit.predecessor_instance == launch.instance_id
+    });
+    let committed = saved.last_update.is_some_and(|update| {
+        launch.instance_id.is_some() && update.predecessor_instance == launch.instance_id
+    });
     anyhow::ensure!(
         !committed || launch.core_only,
         "Web serving settings already committed; refusing rollback to the superseded Web launch"
@@ -1003,6 +1005,18 @@ async fn rollback_daemon() -> Result<()> {
     }
     let transaction = migrate_managed_launch(transaction, true).await?;
     tracing::info!(target: "serve.lifecycle", "rolling back to retained launch");
+    if let Some(pending) = pending {
+        crate::session::update_config(|config| {
+            if config
+                .serve
+                .pending_update
+                .as_ref()
+                .is_some_and(|update| update.commit.id == pending.commit.id)
+            {
+                config.serve.pending_update = None;
+            }
+        })?;
+    }
     complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, true).await)?;
     if committed {
         println!("Restored the running private Daemon only; saved Web settings still apply on autostart.");
@@ -1577,8 +1591,10 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         let activation: ServeSettingsActivation = receive_serve_settings_payload()?;
         // The parent publishes managed identity while holding this lock across the spawn.
         let _state = lock_serve_state()?;
-        managed_launch(std::process::id())?;
-        Some(activation)
+        let instance = managed_launch(std::process::id())?
+            .instance_id
+            .context("Settings successor has no managed instance")?;
+        Some((activation, instance))
     } else {
         None
     };
@@ -1608,9 +1624,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
 
-    let before_serving = activation.map(|activation| {
+    let before_serving = activation.map(|(activation, instance)| {
         let args = &args;
-        Box::new(move || persist_serve_settings(args, activation))
+        Box::new(move || stage_serve_policy(args, activation, instance))
             as Box<dyn FnOnce() -> Result<()> + Send + '_>
     });
     let result = crate::server::start_server(
@@ -2082,9 +2098,10 @@ async fn start_daemon_with_commit(
     if let Some(existing) = tokio::task::spawn_blocking(daemon_pid).await? {
         bail!("aoe serve daemon already running (PID {existing}); not starting another");
     }
-    crate::daemon::host_transport::ensure_socket_path_fits(
-        &crate::daemon::host_transport::local_socket_path()?,
-    )?;
+    let socket_path = crate::daemon::host_transport::local_socket_path()?;
+    crate::daemon::host_transport::ensure_socket_path_fits(&socket_path)?;
+    let endpoint = crate::acp::client::discovery::local_unix_endpoint(socket_path);
+    let client = endpoint.daemon_client()?;
     let exe = std::env::current_exe()?;
     let instance_id = uuid::Uuid::new_v4().to_string();
     let mut cmd = Command::new(exe);
@@ -2188,13 +2205,11 @@ async fn start_daemon_with_commit(
         return Err(error);
     }
     drop(_state_lock);
-    let endpoint = crate::acp::client::discovery::local_unix_endpoint(
-        crate::daemon::host_transport::local_socket_path()?,
-    );
-    let client = endpoint.daemon_client()?;
     // A remote child stops itself at the tunnel deadline with the reason in the log, so wait
     // past it rather than killing it first with nothing to say.
-    let readiness = if args.remote || args.tailnet {
+    let readiness = if commits_settings {
+        SERVE_SETTINGS_WAIT
+    } else if args.remote || args.tailnet {
         crate::server::startup::TUNNEL_STARTUP_DEADLINE + std::time::Duration::from_secs(15)
     } else {
         std::time::Duration::from_secs(60)
@@ -2238,6 +2253,8 @@ async fn start_daemon_with_commit(
         // while it may be saving the policy.
         if !commits_settings {
             stop_unready_daemon(&mut child).await;
+        } else if !matches!(child.try_wait(), Ok(Some(_))) {
+            return Err(error.context(ServeSettingsUnconfirmed));
         }
         return Err(error);
     }
@@ -2441,6 +2458,12 @@ async fn replay_managed_launch(
         Ok::<_, anyhow::Error>((launch, passphrase))
     })
     .await??;
+    anyhow::ensure!(
+        !crate::session::config::ServeConfig::load_strict().is_ok_and(|config| {
+            config.pending_update.is_some_and(|pending| pending_owns_launch(&pending, &launch))
+        }),
+        "Web serving settings are unconfirmed. Retry the same settings update or run `aoe serve --rollback` before restarting."
+    );
     let args = replay_args(
         &launch,
         override_args,
@@ -2473,6 +2496,7 @@ fn check_serve_settings_credentials(passphrase: Option<&str>) -> Result<()> {
 struct ServeSettingsActivation {
     id: uuid::Uuid,
     predecessor_instance: Option<String>,
+    baseline: toml::Table,
     update_port: bool,
     update_tunnel: bool,
     update_funnel_port: bool,
@@ -2482,6 +2506,7 @@ struct ServeSettingsActivation {
 struct ServeSettingsWrite<'a> {
     profile: &'a str,
     id: uuid::Uuid,
+    baseline: toml::Table,
     update_port: bool,
     update_tunnel: bool,
     update_funnel_port: bool,
@@ -2549,9 +2574,10 @@ async fn replace_managed_launch(
             check_serve_settings_credentials(args.passphrase.as_deref())?;
         }
         stage("Starting the new Daemon");
-        let activation = settings.as_ref().map(|settings| ServeSettingsActivation {
+        let activation = settings.map(|settings| ServeSettingsActivation {
             id: settings.id,
             predecessor_instance: launch.instance_id.clone(),
+            baseline: settings.baseline,
             update_port: settings.update_port,
             update_tunnel: settings.update_tunnel,
             update_funnel_port: settings.update_funnel_port,
@@ -2562,7 +2588,8 @@ async fn replace_managed_launch(
             managed_launch(daemon_pid().context("Restart successor is unavailable")?)
         })
         .await??;
-        if settings.is_some() {
+        if let Some(id) = settings_id {
+            confirm_serve_policy(id, &successor).context(ServeSettingsUnconfirmed)?;
             if !launch.core_only {
                 if let Err(error) = complete_rollback_after(Ok(())) {
                     tracing::warn!(target: "serve.lifecycle", "Could not consume rollback state: {error:#}");
@@ -2594,8 +2621,13 @@ async fn replace_managed_launch(
     Ok(successor)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The settings successor may still start; readiness is unconfirmed")]
+struct ServeSettingsUnconfirmed;
+
 pub const APPLY_SERVE_SETTINGS_HELPER: &str = "__apply-serve-settings";
 const SERVE_SETTINGS_FD: std::os::fd::RawFd = 4;
+const SERVE_SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
 const SERVE_SETTINGS_RESULT_PREFIX: &str = "serve.settings-result.";
 
 fn serve_settings_result(id: uuid::Uuid) -> Result<crate::session::ResolvedDataFile> {
@@ -2809,7 +2841,7 @@ async fn apply_serve_settings(pid: u32, change: ServeSettingsChange) -> Result<(
         })?;
     let request_id = uuid::Uuid::parse_str(&id)?;
     let file = serve_settings_result(request_id)?;
-    let receipt = tokio::time::timeout(std::time::Duration::from_secs(150), async {
+    let receipt = tokio::time::timeout(SERVE_SETTINGS_WAIT, async {
         loop {
             if let Some(raw) = file.read()? {
                 return Ok::<_, anyhow::Error>(raw);
@@ -2848,8 +2880,11 @@ async fn apply_serve_settings(pid: u32, change: ServeSettingsChange) -> Result<(
                     return Ok(());
                 }
             }
-            bail!("Web serving update outcome is unknown; inspect `aoe serve --status`. \
-                   If the Daemon stopped, `aoe serve --rollback` checks whether the update committed.");
+            bail!(
+                "Web serving update unconfirmed; the successor may still start. \
+                   Check `aoe serve --status` before retrying. \
+                   If stopped, use `aoe serve --rollback` to recover an unconfirmed replacement."
+            );
         }
     };
     if let Err(error) = file.remove() {
@@ -2904,14 +2939,8 @@ pub(crate) async fn reap_serve_settings_helper(id: uuid::Uuid, mut child: tokio:
         Ok(status) => status.to_string(),
         Err(error) => error.to_string(),
     };
-    let outcome = Err(format!(
-        "Web serving settings helper failed ({detail}). Check `aoe serve --status`: \
-         if the Daemon is still running, restart it before retrying; \
-         if it stopped, use `aoe serve --rollback` to recover the retained launch"
-    ));
-    if let Err(error) = save_serve_settings_result(id, outcome) {
-        tracing::warn!(target: "serve.lifecycle", "Could not report Web settings helper failure: {error:#}");
-    }
+    // The detached successor can still start after the helper exits.
+    tracing::warn!(target: "serve.lifecycle", %id, %detail, "Web settings helper exited without confirming the outcome");
 }
 
 fn require_private_serve_payload(file: &std::fs::File) -> Result<()> {
@@ -2956,7 +2985,16 @@ pub async fn finish_serve_settings() -> Result<()> {
         let transaction = migrate_managed_launch(transaction, false).await?;
         let launch = managed_launch(request.predecessor)?;
         let passphrase = recall_serve_passphrase(&launch)?;
-        let saved = crate::session::Config::load()?.serve;
+        let mut saved = crate::session::Config::load()?.serve;
+        if let Some(pending) = saved
+            .pending_update
+            .as_ref()
+            .filter(|pending| pending_owns_launch(pending, &launch))
+        {
+            // This verified successor admitted the new request.
+            confirm_serve_policy(pending.commit.id, &launch)?;
+            saved = crate::session::Config::load()?.serve;
+        }
         if let Some(commit) = &saved.last_update {
             if serve_settings_result(commit.id)?.read()?.is_none() {
                 save_serve_settings_result(commit.id, Ok(commit.successor_pid))?;
@@ -2965,7 +3003,14 @@ pub async fn finish_serve_settings() -> Result<()> {
         let settings = ServeSettingsWrite {
             profile: &profile,
             id: request.id,
-            update_port: launch.core_only || request.change.port.is_some(),
+            baseline: serve_policy_table(&saved)?,
+            update_port: request.change.port.is_some()
+                || (launch.core_only
+                    && request
+                        .change
+                        .env_port
+                        .as_ref()
+                        .is_some_and(|value| !value.is_empty())),
             update_tunnel: request.change.remote || request.change.tailnet,
             update_funnel_port: request.change.funnel_port.is_some(),
             preserve_tailnet: launch.core_only
@@ -2987,10 +3032,14 @@ pub async fn finish_serve_settings() -> Result<()> {
         .await?;
         Ok::<_, anyhow::Error>(successor.pid)
     };
-    save_serve_settings_result(
-        request.id,
-        outcome.await.map_err(|error| format!("{error:#}")),
-    )
+    let outcome = outcome.await;
+    if let Err(error) = &outcome {
+        if error.downcast_ref::<ServeSettingsUnconfirmed>().is_some() {
+            tracing::warn!(target: "serve.lifecycle", "Web settings update unconfirmed: {error:#}");
+            return Ok(());
+        }
+    }
+    save_serve_settings_result(request.id, outcome.map_err(|error| format!("{error:#}")))
 }
 
 fn serve_settings_committed(id: uuid::Uuid) -> bool {
@@ -2998,15 +3047,34 @@ fn serve_settings_committed(id: uuid::Uuid) -> bool {
         .is_ok_and(|config| config.last_update.is_some_and(|commit| commit.id == id))
 }
 
-fn persist_serve_settings(args: &ServeArgs, settings: ServeSettingsActivation) -> Result<()> {
+fn pending_owns_launch(
+    pending: &crate::session::config::ServeSettingsPending,
+    launch: &ServeLaunch,
+) -> bool {
+    launch.pid == pending.commit.successor_pid
+        && launch.instance_id.as_deref() == Some(pending.successor_instance.as_str())
+}
+
+fn serve_policy_table(config: &crate::session::config::ServeConfig) -> Result<toml::Table> {
+    let mut policy = config.clone();
+    policy.pending_update = None;
+    policy.last_update = None;
+    Ok(toml::Table::try_from(policy)?)
+}
+
+fn stage_serve_policy(
+    args: &ServeArgs,
+    settings: ServeSettingsActivation,
+    instance: String,
+) -> Result<()> {
     let commit = crate::session::config::ServeSettingsCommit {
         id: settings.id,
         predecessor_instance: settings.predecessor_instance,
         successor_pid: std::process::id(),
     };
-    crate::session::update_config(|config| {
-        let serve = &mut config.serve;
-        serve.last_update = Some(commit);
+    crate::session::update_config(|config| -> Result<()> {
+        let before = settings.baseline;
+        let mut serve: crate::session::config::ServeConfig = before.clone().try_into()?;
         let tailnet = args.tailnet
             || (settings.preserve_tailnet
                 && serve
@@ -3039,8 +3107,61 @@ fn persist_serve_settings(args: &ServeArgs, settings: ServeSettingsActivation) -
         if let Some(port) = args.funnel_port.filter(|_| settings.update_funnel_port) {
             serve.funnel_port = port;
         }
-    })
-    .context("Could not save Web serving settings")
+        let after = toml::Table::try_from(&serve)?;
+        config.serve.pending_update = Some(crate::session::config::ServeSettingsPending {
+            commit,
+            successor_instance: instance,
+            before,
+            after,
+        });
+        Ok(())
+    })?
+    .context("Could not stage Web serving settings")
+}
+
+fn confirm_serve_policy(id: uuid::Uuid, launch: &ServeLaunch) -> Result<()> {
+    crate::session::update_config(|config| -> Result<()> {
+        let pending = config
+            .serve
+            .pending_update
+            .as_ref()
+            .filter(|pending| pending.commit.id == id && pending_owns_launch(pending, launch))
+            .context("No matching staged Web serving settings for the verified successor")?;
+        let mut current = serve_policy_table(&config.serve)?;
+        let tunnel_unchanged = ["remote", "tunnel_opt_in"]
+            .into_iter()
+            .all(|field| current.get(field) == pending.before.get(field));
+        let named_tunnel_unchanged = ["tunnel_name", "tunnel_url"]
+            .into_iter()
+            .all(|field| current.get(field) == pending.before.get(field));
+        for field in pending
+            .before
+            .keys()
+            .chain(pending.after.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if (matches!(field.as_str(), "remote" | "tunnel_opt_in") && !tunnel_unchanged)
+                || (matches!(field.as_str(), "tunnel_name" | "tunnel_url")
+                    && !named_tunnel_unchanged)
+            {
+                continue;
+            }
+            let before = pending.before.get(field);
+            let after = pending.after.get(field);
+            if before != after && current.get(field) == before {
+                if let Some(value) = after {
+                    current.insert(field.clone(), value.clone());
+                } else {
+                    current.remove(field);
+                }
+            }
+        }
+        let mut confirmed: crate::session::config::ServeConfig = current.try_into()?;
+        confirmed.last_update = Some(pending.commit.clone());
+        config.serve = confirmed;
+        Ok(())
+    })?
+    .context("Could not confirm Web serving settings")
 }
 
 /// Says how to start AoE again when a failed restart left no Daemon behind.

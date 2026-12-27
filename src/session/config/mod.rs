@@ -2955,6 +2955,10 @@ pub struct ServeConfig {
     #[setting(skip)]
     pub last_update: Option<ServeSettingsCommit>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(skip)]
+    pub pending_update: Option<ServeSettingsPending>,
+
     /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[setting(skip)]
@@ -3041,6 +3045,7 @@ impl Default for ServeConfig {
         Self {
             bootstrap: None,
             last_update: None,
+            pending_update: None,
             tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
@@ -3058,6 +3063,15 @@ pub struct ServeSettingsCommit {
     pub id: uuid::Uuid,
     pub predecessor_instance: Option<String>,
     pub successor_pid: u32,
+}
+
+/// Durable launch intent awaiting the external readiness check.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServeSettingsPending {
+    pub commit: ServeSettingsCommit,
+    pub successor_instance: String,
+    pub before: toml::Table,
+    pub after: toml::Table,
 }
 
 /// Companion policy needed to autostart the last configured Web exposure safely.

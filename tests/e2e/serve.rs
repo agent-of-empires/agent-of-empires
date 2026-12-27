@@ -131,62 +131,63 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     h.run_cli_ok(&["serve", "--rollback"]);
     assert_eq!(read_launch()["port"], port_before_probe_failure);
 
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::write(&gate, "").unwrap();
+        let mut unconfirmed =
+            h.spawn_cli(&["serve", "--remote", "--no-tailscale", "--auth", "token"]);
+        wait_for_tunnel_fixture(&waiting, &mut unconfirmed);
+        let pid = read_launch()["pid"].as_u64().unwrap() as i32;
+        let suspended = suspend_settings_helper(pid);
+        std::fs::remove_file(&gate).unwrap();
+        wait_for_staged_policy(&config);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .map_err(|error| error.to_string())?;
+            status
+                .lines()
+                .any(|line| line.starts_with("State:\tZ"))
+                .then_some(())
+                .ok_or_else(|| "Unconfirmed successor has not exited".into())
+        });
+        drop(suspended);
+        let stopped = unconfirmed.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&stopped.stderr);
+        assert!(!stopped.status.success());
+        assert!(error.contains("exited before readiness"), "{error}");
+        assert!(error.contains("aoe serve --rollback"), "{error}");
+        h.run_cli_ok(&["serve", "--rollback"]);
+        assert_eq!(read_launch()["port"], port_before_probe_failure);
+        assert_eq!(std::fs::read(&config).unwrap(), snapshot);
+        std::fs::remove_file(&waiting).unwrap();
+    }
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let snapshot = std::fs::read(&config).unwrap();
     std::fs::write(&gate, "").unwrap();
     let mut pending = h.spawn_cli(&["serve", "--remote", "--auth", "token"]);
     wait_for_tunnel_fixture(&waiting, &mut pending);
     let pending_config = std::fs::read(&config).unwrap();
-    h.append_config("[serve]\nfunnel_port = \"10000\"\n");
+    let saved_tcp_port = pick_free_port();
+    h.append_config(&format!(
+        "[serve]\nport = {saved_tcp_port}\nfunnel_port = \"10000\"\n"
+    ));
     #[cfg(target_os = "linux")]
-    let before_commit = std::fs::read(&config).unwrap();
-    #[cfg(target_os = "linux")]
-    let suspended = {
-        use nix::{
-            sys::signal::{kill, Signal},
-            unistd::Pid,
-        };
-
-        struct Resume(Pid);
-        impl Drop for Resume {
-            fn drop(&mut self) {
-                let _ = kill(self.0, Signal::SIGCONT);
-            }
-        }
-
-        let child_status =
-            std::fs::read_to_string(format!("/proc/{}/status", read_launch()["pid"])).unwrap();
-        let parent: i32 = child_status
-            .lines()
-            .find_map(|line| line.strip_prefix("PPid:"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let cmdline = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
-        assert!(cmdline
-            .split(|byte| *byte == 0)
-            .any(|arg| arg == b"__apply-serve-settings"));
-        let helper = Resume(Pid::from_raw(parent));
-        kill(helper.0, Signal::SIGSTOP).unwrap();
-        wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
-            let status = std::fs::read_to_string(format!("/proc/{parent}/status"))
-                .map_err(|error| error.to_string())?;
-            status
-                .lines()
-                .any(|line| line.starts_with("State:\tT"))
-                .then_some(())
-                .ok_or_else(|| "Settings helper did not stop".to_owned())
-        });
-        helper
-    };
+    let suspended = suspend_settings_helper(read_launch()["pid"].as_u64().unwrap() as i32);
     std::fs::remove_file(gate).unwrap();
     #[cfg(target_os = "linux")]
     {
-        wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
-            let committed = std::fs::read(&config).map_err(|error| error.to_string())?;
-            (committed != before_commit)
-                .then_some(())
-                .ok_or_else(|| "Successor did not commit while the helper was stopped".to_owned())
-        });
+        let staged = wait_for_staged_policy(&config);
+        assert_eq!(
+            staged["serve"]["bootstrap"]["auth"].as_str(),
+            Some("passphrase")
+        );
         drop(suspended);
     }
     let completed = pending.wait_with_output().unwrap();
@@ -198,6 +199,14 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     assert_eq!(pending_config, snapshot);
     let committed: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
     assert_eq!(committed["serve"]["funnel_port"].as_str(), Some("10000"));
+    assert_eq!(
+        committed["serve"]["port"].as_integer(),
+        Some(i64::from(saved_tcp_port))
+    );
+    assert_ne!(
+        read_launch()["port"].as_u64(),
+        Some(u64::from(saved_tcp_port))
+    );
     assert!(primary_serve_url(&h)
         .unwrap()
         .starts_with("https://fixture.trycloudflare.com/"));
@@ -248,6 +257,63 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     ] {
         assert_eq!(autostart[field], predecessor[field], "{field}");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_staged_policy(config: &std::path::Path) -> toml::Table {
+    wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
+        let config: toml::Table = std::fs::read_to_string(config)
+            .map_err(|error| error.to_string())?
+            .parse::<toml::Table>()
+            .map_err(|error| error.to_string())?;
+        if config["serve"].get("pending_update").is_none() {
+            return Err("Successor did not stage policy while the helper was stopped".into());
+        }
+        Ok(config)
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct ResumeSettingsHelper(nix::unistd::Pid);
+
+#[cfg(target_os = "linux")]
+impl Drop for ResumeSettingsHelper {
+    fn drop(&mut self) {
+        let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn suspend_settings_helper(successor: i32) -> ResumeSettingsHelper {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+
+    let child_status = std::fs::read_to_string(format!("/proc/{successor}/status")).unwrap();
+    let parent: i32 = child_status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let cmdline = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
+    assert!(cmdline
+        .split(|byte| *byte == 0)
+        .any(|arg| arg == b"__apply-serve-settings"));
+    let helper = ResumeSettingsHelper(Pid::from_raw(parent));
+    kill(helper.0, Signal::SIGSTOP).unwrap();
+    wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+        let status = std::fs::read_to_string(format!("/proc/{parent}/status"))
+            .map_err(|error| error.to_string())?;
+        status
+            .lines()
+            .any(|line| line.starts_with("State:\tT"))
+            .then_some(())
+            .ok_or_else(|| "Settings helper did not stop".to_owned())
+    });
+    helper
 }
 
 fn wait_for_tunnel_fixture(waiting: &std::path::Path, command: &mut std::process::Child) {
