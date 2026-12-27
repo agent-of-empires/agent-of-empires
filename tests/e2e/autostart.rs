@@ -459,6 +459,27 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     assert_eq!(pid.trim(), second.id().unwrap().to_string(), "{stderr}");
 }
 
+/// Holds a start that comes after the signal handlers, until dropped.
+fn block_start(app: &std::path::Path) -> fs::File {
+    let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&identity).unwrap();
+    identity
+}
+
+/// Waits for the second step, which follows the signal handlers.
+fn wait_for_blocked_start(app: &std::path::Path) {
+    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
+        progress.ends_with(" 2").then_some(()).ok_or(progress)
+    });
+}
+
+fn stop_blocked_start(h: &TuiTestHarness) {
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
+    assert!(stopped.contains("Stopped aoe serve daemon"), "{stopped}");
+    assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+}
+
 /// A stop must not wait for a startup step that never ends.
 #[tokio::test]
 #[parallel]
@@ -468,26 +489,24 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
     let app = app_dir_in(service.h.home_path());
 
     for command in [false, true] {
-        let identity = fs::File::create(app.join(".title-mutation.lock")).unwrap();
-        fs2::FileExt::lock_exclusive(&identity).unwrap();
+        let _blocked = block_start(&app);
         let mut daemon = service.start();
-        // The second step follows the signal handlers; the lock holds the start after it.
-        let installed = format!("{} 2", daemon.id().unwrap());
-        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
-            let progress =
-                fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
-            (progress == installed).then_some(()).ok_or(progress)
-        });
+        wait_for_blocked_start(&app);
         if command {
-            let stopped = service.h.run_cli_ok(&["serve", "--stop"]);
-            assert!(stopped.contains("Stopped aoe serve daemon"), "{stopped}");
-            assert!(!app.join("serve.pid").exists());
+            stop_blocked_start(&service.h);
         } else {
             terminate(&daemon);
         }
         let status = tokio::time::timeout(Duration::from_secs(60), daemon.wait()).await;
         assert!(status.unwrap().unwrap().success());
     }
+
+    // In the background, the launcher holds the lifecycle lock too.
+    let _blocked = block_start(&app);
+    let mut launcher = service.h.spawn_cli(&["serve", "--core-only"]);
+    wait_for_blocked_start(&app);
+    stop_blocked_start(&service.h);
+    assert!(!launcher.wait().unwrap().success());
 }
 
 /// An older Daemon left no record, so a Client can win the first restart after an update.

@@ -2803,6 +2803,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
     };
     match stopped {
         Some(pid) if daemon_status() == DaemonStatus::Absent => {
+            let _lifetime = lifetime_after_exit(&transaction, AfterStop::Nothing).await?;
             clear_serve_state(pid as i32);
             println!("Stopped aoe serve daemon (PID {pid})");
             Ok(())
@@ -2816,11 +2817,12 @@ async fn stop_starting_daemon() -> Result<Option<u32>> {
     let Some(pid) = crate::daemon::lifecycle::starting_pid() else {
         return Ok(None);
     };
-    // Capture before inspecting, so a reused PID is never signalled.
-    let Some(birth) = crate::process::process_birth_identity(pid)? else {
+    // Capture before inspecting, so a reused PID is never signalled. One that now belongs to
+    // another user cannot be captured on macOS, and is not a Daemon to stop.
+    let Ok(Some(birth)) = crate::process::process_birth_identity(pid) else {
         return Ok(None);
     };
-    let Some(process) = crate::process::CapturedProcess::capture(pid, &birth)? else {
+    let Ok(Some(process)) = crate::process::CapturedProcess::capture(pid, &birth) else {
         return Ok(None);
     };
     let ours = tokio::task::spawn_blocking(move || {
@@ -2831,7 +2833,8 @@ async fn stop_starting_daemon() -> Result<Option<u32>> {
         return Ok(None);
     }
     tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to starting daemon");
-    terminate(&process, UNREADY_DAEMON_GRACE).await?;
+    // Twice, because the last startup steps finish before the normal shutdown runs.
+    terminate(&process, 2 * UNREADY_DAEMON_GRACE).await?;
     Ok(Some(pid))
 }
 

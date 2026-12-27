@@ -1625,12 +1625,12 @@ pub(crate) async fn start_server(
         .as_ref()
         .map(|_| state.lifecycle.install_commit_observer());
 
-    // Launch plugin workers for every active plugin that declares a runtime.
-    // Non-blocking: each worker runs in its own supervised task. A daemon with
-    // no community plugin workers (the common case) does nothing here.
     // A forced exit cannot reap plugin workers, so from here a signal waits for the normal
     // shutdown.
     forced_exit.abort();
+    // Launch plugin workers for every active plugin that declares a runtime.
+    // Non-blocking: each worker runs in its own supervised task. A daemon with
+    // no community plugin workers (the common case) does nothing here.
     if let Some(host) = state.plugin_host.clone() {
         // Record the sessions on disk before a worker can list them, so a change made after
         // its list is reported against that baseline instead of being absorbed into it.
