@@ -3,8 +3,8 @@
 use std::fmt::Display;
 
 use crate::session::worktree_edit::{
-    edit_worktree_workdir, release_sandbox_container, ReleasedContainer, WorktreeEditError,
-    WorktreeEditOutcome, WorktreeEditRequest,
+    discard_sandbox_container_after_move, edit_worktree_workdir, ensure_sandbox_container_released,
+    WorktreeEditError, WorktreeEditOutcome, WorktreeEditRequest,
 };
 use crate::session::{duplicate_session_error, is_duplicate_session, Instance};
 
@@ -18,9 +18,6 @@ pub enum RenameRefusal {
         "The sandbox container still holds the worktree; stop it before renaming its directory"
     )]
     ContainerHoldsWorktree,
-    /// The container cannot be kept through the move; says what the user can do.
-    #[error("{0}")]
-    ContainerKept(String),
     #[error("Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead")]
     Tied,
 }
@@ -80,35 +77,32 @@ pub fn ensure_idle(
     Ok(())
 }
 
-/// [`release_sandbox_container`] when the edit moves the directory.
+/// A sandbox container pins the worktree bind mount, so a directory move needs
+/// it released. Fails closed when its state cannot be read.
 pub fn ensure_container_released(
     session_id: &str,
     sandboxed: bool,
     change: WorktreeChange,
-    worktree: &std::path::Path,
-) -> Result<ReleasedContainer, RenameRefusal> {
-    release_sandbox_container(session_id, sandboxed && change.moves_dir, worktree)
+) -> Result<(), RenameRefusal> {
+    if change.moves_dir && ensure_sandbox_container_released(session_id, sandboxed) {
+        return Err(RenameRefusal::ContainerHoldsWorktree);
+    }
+    Ok(())
 }
 
-/// Apply the git edit. The container released for it stays aside only if the directory moved.
+/// Apply the git edit, then drop the now-stale sandbox container if the
+/// directory moved. The gate must already have passed.
 pub fn apply_worktree_edit(
     request: WorktreeEditRequest<'_>,
-    released: ReleasedContainer,
+    session_id: &str,
+    sandboxed: bool,
 ) -> Result<WorktreeEditOutcome, WorktreeEditError> {
     let current_path = request.current_path;
-    match edit_worktree_workdir(request) {
-        Ok(outcome) => {
-            if outcome.new_path != current_path {
-                released.moved();
-            }
-            Ok(outcome)
-        }
-        Err(WorktreeEditError::Git(error)) => Err(released.still_holds(&error.to_string()).map_or(
-            WorktreeEditError::Git(error),
-            WorktreeEditError::ContainerHolds,
-        )),
-        Err(error) => Err(error),
+    let outcome = edit_worktree_workdir(request)?;
+    if outcome.new_path != current_path {
+        discard_sandbox_container_after_move(session_id, sandboxed);
     }
+    Ok(outcome)
 }
 
 pub fn rekey_warning(error: &dyn Display) -> String {

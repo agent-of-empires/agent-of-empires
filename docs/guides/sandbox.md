@@ -87,13 +87,6 @@ A launch replaces the session's container when it was built for another agent, f
 - **Docker and Podman:** AoE gets the new image, runs the `before_start` hooks, stops the old container and renames it, then creates the new one. The old one becomes `old-<name>`; `tool-<id>-<name>` after a tool switch when nothing on it says which tool it was built for, so only that tool gets it back; or `moved-<name>` when it must not run again. If the new container does not start, the launch fails and the old one is kept; the next start tries again. After a tool switch that fails before the new tool runs, the session stays on its current tool. A renamed container you see in between is removed once a later start sees the new one running, or with the session. If the new one does not stay up, AoE keeps both and names them. After a tool switch that failed, a switch back uses the old container again.
 - **Apple Container:** it cannot rename a container, so AoE keeps the old one and refuses the launch. Recreate the container to go on. AoE refuses a tool switch before it stops anything, and the session stays on its current tool: to switch, stop the session, remove the container with `container delete <name>`, then switch again.
 
-Moving a session's worktree (renaming it, or moving it to or from the trash) and attaching a project change the folders the container mounts, so it cannot run again afterwards:
-
-- **Docker and Podman:** AoE renames the stopped container to `moved-<name>` and removes it once a later start sees a new one running. If the move or attach fails and the folder is still where it was, AoE gives the container its name back. Docker Desktop can keep hold of a stopped container's folder, and then the move fails.
-- **Apple Container:** AoE refuses a rename or an attach before it changes anything, and leaves a trashed worktree where it is.
-
-Where AoE refuses, or the container holds the folder, stop the session and remove the container with the command the message shows, then try again. Recreating the container does not help, because the new one blocks too.
-
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
 A Podman container created before AoE recorded these sources is also kept when it holds a provider variable or mount that a new one would not get: recreate it once. On Docker AoE replaces it, and on Apple Container it refuses the launch.

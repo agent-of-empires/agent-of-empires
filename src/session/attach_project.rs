@@ -2107,8 +2107,6 @@ pub struct Quiesced {
     /// `None` when no pane was stopped; never inferred from a later reload.
     pub lifecycle_generation: Option<u64>,
     pub original_identity: Option<super::DirectoryIdentity>,
-    /// The session's container was set aside, to come back if the attach fails.
-    pub container_aside: bool,
 }
 
 /// Stop everything holding the session's current working directory.
@@ -2121,7 +2119,7 @@ pub struct Quiesced {
 /// [`resume_after_conversion`] writes the restart marker only after the new path
 /// is durable, so the reconciler cannot respawn the worker in the old directory.
 ///
-/// BLOCKING: kills a tmux session and shells out to the container runtime.
+/// BLOCKING: kills a tmux session and shells out to `docker rm`.
 pub fn quiesce_for_conversion(
     storage: &dyn super::SessionStore,
     instance: &super::Instance,
@@ -2162,8 +2160,7 @@ pub fn quiesce_for_conversion(
         quiesced.pane_was_live = true;
     }
 
-    quiesced.container_aside =
-        set_aside_sandbox_container(storage, &instance.id, instance.is_sandboxed())?;
+    reset_sandbox_container(storage, &instance.id, instance.is_sandboxed())?;
     Ok(quiesced)
 }
 
@@ -2180,31 +2177,13 @@ pub fn resume_after_conversion(
 ) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
     let mut failure = None;
-    let load = || {
-        let rows = storage.load().ok()?;
-        rows.into_iter().find(|row| row.id == session_id)
-    };
-
-    if quiesced.container_aside {
-        // Its mounts are valid only while the session is still where it was.
-        let unmoved = original_path.is_some_and(|path| {
-            load().is_some_and(|row| {
-                let current = Path::new(&row.project_path);
-                verify_restore_target(current, path, quiesced.original_identity).is_ok()
-            })
-        });
-        if unmoved {
-            let container = crate::containers::DockerContainer::from_session_id(session_id);
-            if let Err(error) = container.restore_after_failed_change() {
-                warnings.push(format!(
-                    "the sandbox container could not be taken back ({error})"
-                ));
-            }
-        }
-    }
 
     if quiesced.pane_was_live || original_path.is_some() && quiesced.worker_was_running {
-        match load() {
+        match storage
+            .load()
+            .ok()
+            .and_then(|all| all.into_iter().find(|i| i.id == session_id))
+        {
             Some(instance) => {
                 if let Some(path) = original_path {
                     if let Err(error) = verify_restore_target(
@@ -2308,25 +2287,49 @@ pub fn verify_restore_target(
     Ok(())
 }
 
-/// Set a sandbox session's container aside so its next start creates one that mounts the new
-/// repo: mounts are fixed at creation. It stays until that one runs, and comes back when the
-/// attach fails ([`resume_after_conversion`]). Clearing the create-time pins lets the workdir
-/// and container id be re-derived. `true` when there was a container.
+/// Drop a sandbox session's container so its next start mounts the new repo.
+///
+/// A container's bind mounts are fixed at `docker run`, and
+/// [`super::Instance::get_container_for_instance`] reuses an existing container
+/// by name: a stopped one is simply started again. Nothing short of removing it
+/// changes the mount set, so without this the agent comes back up in a container
+/// that has no idea the repo was attached. `discard` keeps the session's named
+/// cache volumes, and clearing the create-time pins lets the workdir and
+/// container id be re-derived against the new set.
+///
+/// Every surface needs it, so it lives here rather than in the daemon: the CLI
+/// and the TUI bounce their worker through the registry and would otherwise
+/// restart it into the stale container.
+///
+/// A no-op when `is_sandboxed` is false, so an unsandboxed session pays no
+/// `docker` subprocess. Errors from the pin clear are logged rather than
+/// returned: the removal is what makes the next start correct, and a stale pin
+/// on disk is re-derived on the next create anyway.
+///
+/// BLOCKING: shells out to `docker rm`.
 ///
 /// The caller must have stopped any worker running inside the container first.
-fn set_aside_sandbox_container(
+/// Removing a container out from under a live agent kills it mid-turn.
+pub(crate) fn reset_sandbox_container(
     storage: &dyn super::SessionStore,
     session_id: &str,
     is_sandboxed: bool,
-) -> Result<bool> {
+) -> Result<()> {
     if !is_sandboxed {
-        return Ok(false);
+        return Ok(());
     }
-    let mut container = crate::containers::DockerContainer::from_session_id(session_id);
-    if container.is_running()? {
-        container.stop()?;
+
+    match crate::containers::DockerContainer::from_session_id(session_id).discard() {
+        crate::containers::Teardown::Removed => tracing::info!(
+            target: "containers.runtime",
+            session = %session_id,
+            "removed the sandbox container after attaching a repo; it is recreated with the new mount set on next start"
+        ),
+        crate::containers::Teardown::AlreadyGone => {}
+        crate::containers::Teardown::Failed(e) => {
+            bail!("could not remove the old container: {e}")
+        }
     }
-    let set_aside = container.set_aside_for_new_mounts()?;
 
     let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
@@ -2338,13 +2341,10 @@ fn set_aside_sandbox_container(
         }
         Ok(())
     });
-    if let Err(error) = cleared {
-        if set_aside {
-            container.restore_after_failed_change()?;
-        }
-        return Err(error.context("could not record that the sandbox container is outdated"));
-    }
-    Ok(set_aside)
+    cleared.context(
+        "the old sandbox container was removed, but its durable pins could not be cleared",
+    )?;
+    Ok(())
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -2439,56 +2439,6 @@ mod tests {
     use super::test_support::{git_in, init_repo, PortablePlacement};
     use super::*;
     use crate::session::{Instance, Status, WorkspaceInfo, WorkspaceRepo, WorktreeInfo};
-
-    /// A new repo needs new mounts, so the container is set aside. A failed attach gives it back.
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn an_attach_keeps_the_container_until_a_new_one_runs() {
-        use crate::containers::DockerContainer;
-        use crate::session::test_support::{container_file_names, container_files_runtime};
-        for (attached, prefix) in [(true, "moved-"), (false, "")] {
-            let _app = crate::session::test_support::isolate_app_dir();
-            crate::session::config::update_config(|config| {
-                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-            })
-            .unwrap();
-            let root = tempfile::tempdir().unwrap();
-            let (_path, containers) = container_files_runtime(root.path(), ":");
-            let project = root.path().join("project");
-            std::fs::create_dir(&project).unwrap();
-            let mut instance = Instance::new("Attach", project.to_str().unwrap());
-            let name = DockerContainer::generate_name(&instance.id);
-            instance.sandbox_info = Some(
-                serde_json::from_value(serde_json::json!({
-                    "enabled": true, "image": "fixture", "container_name": name,
-                }))
-                .unwrap(),
-            );
-            std::fs::write(containers.join(&name), "true").unwrap();
-            let storage = crate::session::Storage::new_unwatched("default").unwrap();
-            storage
-                .update(|rows, _| {
-                    rows.push(instance.clone());
-                    Ok(())
-                })
-                .unwrap();
-            let identity = AnchoredDir::open_traversal(&project)
-                .and_then(|directory| directory.directory_identity())
-                .unwrap();
-
-            let quiesced = quiesce_for_conversion(&storage, &instance, Some(identity)).unwrap();
-            assert_eq!(container_file_names(&containers), [format!("moved-{name}")]);
-            let original = (!attached).then_some(project.as_path());
-            let (warnings, failure) =
-                resume_after_conversion(&storage, &instance.id, quiesced, original);
-            assert_eq!((warnings, failure), (Vec::new(), None));
-            assert_eq!(
-                container_file_names(&containers),
-                [format!("{prefix}{name}")]
-            );
-        }
-    }
 
     fn workspace_instance() -> Instance {
         let mut inst = Instance::new("WS", "/tmp/ws");

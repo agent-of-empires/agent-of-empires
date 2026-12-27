@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use crate::time::Timestamp;
 
 use crate::git::GitWorktree;
-use crate::session::worktree_edit::{release_sandbox_container, ReleasedContainer};
+use crate::session::worktree_edit::{
+    discard_sandbox_container_after_move, ensure_sandbox_container_released,
+};
 use crate::session::Instance;
 
 /// Hidden, product-owned holding directory for trashed worktrees. A relocated
@@ -172,16 +174,6 @@ fn is_sandboxed(inst: &Instance) -> bool {
     inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
 }
 
-fn release_container(inst: &Instance, worktree: &Path) -> Result<ReleasedContainer, String> {
-    use super::rename_transaction::RenameRefusal;
-    release_sandbox_container(&inst.id, is_sandboxed(inst), worktree).map_err(|refusal| {
-        match refusal {
-            RenameRefusal::ContainerKept(reason) => reason,
-            _ => "sandbox container still holds the worktree; stop the session first".into(),
-        }
-    })
-}
-
 /// Move a freshly-trashed session's managed worktree into the holding area and
 /// repoint `project_path`, capturing the original location in
 /// `pre_trash_project_path`. The caller MUST have stopped the live agent first
@@ -230,10 +222,12 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             reason: format!("trash holding path {} already exists", target.display()),
         };
     }
-    let released = match release_container(inst, &current) {
-        Ok(released) => released,
-        Err(reason) => return RelocateOutcome::Failed { reason },
-    };
+    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
+        return RelocateOutcome::Failed {
+            reason: "sandbox container still holds the worktree; stop the session first"
+                .to_string(),
+        };
+    }
 
     let main_repo = inst
         .worktree_info
@@ -258,14 +252,13 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     let warning = match git.move_worktree(&current, &target) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
-            let reason = format!("git worktree move: {e}");
             return RelocateOutcome::Failed {
-                reason: released.still_holds(&reason).unwrap_or(reason),
-            };
+                reason: format!("git worktree move: {e}"),
+            }
         }
     };
 
-    released.moved();
+    discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
     inst.pre_trash_project_path = Some(inst.project_path.clone());
     inst.project_path = target.to_string_lossy().into_owned();
     tracing::info!(
@@ -451,10 +444,12 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.pre_trash_project_path = None;
         return RestoreOutcome::NoChange;
     }
-    let released = match release_container(inst, &current) {
-        Ok(released) => released,
-        Err(reason) => return RestoreOutcome::Failed { reason },
-    };
+    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
+        return RestoreOutcome::Failed {
+            reason: "sandbox container still holds the worktree; stop the session first"
+                .to_string(),
+        };
+    }
     if original.exists() {
         return RestoreOutcome::Failed {
             reason: format!(
@@ -479,13 +474,12 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
     let warning = match git.move_worktree(&current, &original) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
-            let reason = format!("git worktree move: {e}");
             return RestoreOutcome::Failed {
-                reason: released.still_holds(&reason).unwrap_or(reason),
-            };
+                reason: format!("git worktree move: {e}"),
+            }
         }
     };
-    released.moved();
+    discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
     inst.project_path = original.to_string_lossy().into_owned();
     inst.pre_trash_project_path = None;
     tracing::info!(

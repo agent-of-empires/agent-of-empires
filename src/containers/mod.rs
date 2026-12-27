@@ -416,8 +416,10 @@ impl DockerContainer {
     /// classification, but the session-scoped named ignore volumes
     /// (`aoe-vi-{session_id}-*`, e.g. `target/`, `node_modules/`) are left
     /// intact so the recreated container re-attaches the ones whose container
-    /// path is unchanged. Only for Recreate container: whatever else replaces a
-    /// container keeps it until the new one runs.
+    /// path is unchanged. Used on the worktree-move discard path where the
+    /// container is dropped to pick up a new bind mount and will be recreated
+    /// immediately; [`Self::remove_stranded_named_ignore_volumes`] reclaims the rest
+    /// at that create.
     ///
     /// The same invariant as [`Self::teardown`] applies: callers must invoke
     /// this unconditionally and act on the returned outcome; it must never
@@ -430,8 +432,18 @@ impl DockerContainer {
     /// Remove this container only if it is not running, preserving its named
     /// ignore volumes.
     ///
-    /// The non-force counterpart to [`Self::discard`]: the runtime refuses a container that came
-    /// up meanwhile, which surfaces as [`Teardown::Failed`].
+    /// The non-force counterpart to [`Self::discard`], for the one caller that
+    /// legitimately reaches removal through a `probe_running()` gate
+    /// ([`crate::session::worktree_edit::ensure_sandbox_container_released`]).
+    /// That gate must not force-remove: it runs unlocked from the CLI and TUI
+    /// paths, so a container that started between the probe and here would be
+    /// force-killed under a live agent. Without `-f` the runtime refuses,
+    /// which surfaces as [`Teardown::Failed`] and makes the gate report the
+    /// worktree as held, which is the fail-closed answer it already wants.
+    ///
+    /// Do not reach for this anywhere else: [`Self::discard`]'s
+    /// invoke-unconditionally invariant (#2596) still holds for every other
+    /// removal path.
     pub fn discard_if_stopped(&self) -> Teardown {
         self.remove_every_name(false)
     }

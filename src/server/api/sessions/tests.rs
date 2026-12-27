@@ -8620,7 +8620,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
     std::fs::write(&runtime_state, "true")?;
     std::fs::write(
         &pin.runtime.program,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rename ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rm ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
     )?;
     row.sandbox_pin = Some(pin);
     let (dev, ino) = crate::process::metadata_identity(&original_mount);
@@ -8747,7 +8747,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
         assert!(body["message"]
             .as_str()
             .unwrap()
-            .contains("The stopped sandbox container was set aside"));
+            .contains("The stopped sandbox was removed"));
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
         if code == "superseded" {
             std::fs::remove_dir(&moved)?;
@@ -8780,12 +8780,11 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
         "worker still holds the old cwd"
     );
     let log = std::fs::read_to_string(calls)?;
-    let name = crate::containers::DockerContainer::generate_name(&id);
     assert_eq!(
         log.lines()
-            .filter(|line| line.starts_with("rm ") || line.starts_with("rename "))
+            .filter(|line| line.starts_with("rm "))
             .collect::<Vec<_>>(),
-        [format!("rename {name} moved-{name}").as_str(); 3]
+        ["rm -v pinned-id"; 3]
     );
     Ok(())
 }
@@ -9312,7 +9311,7 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
     assert_response_status(edited, StatusCode::OK, "stopped sandbox").await;
     assert!(std::fs::read_to_string(&calls)?
         .lines()
-        .any(|line| line.starts_with("rename ") && line.contains(" moved-")));
+        .any(|line| line == "rm -v pinned-id"));
     assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
     assert_eq!(checkout.head()?.shorthand()?, "new");
     Ok(())

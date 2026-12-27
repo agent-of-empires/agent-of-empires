@@ -117,11 +117,6 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-            if restarts && instance.is_sandboxed() {
-                // Before anything is stopped.
-                crate::containers::DockerContainer::from_session_id(&plan_id)
-                    .ensure_mounts_can_change()?;
-            }
             let original_identity = if restarts {
                 Some(
                     crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
@@ -210,13 +205,7 @@ pub(crate) async fn attach_project(
     .await;
     let mut outcome = match result {
         Ok(outcome) => outcome,
-        Err(mut error) => {
-            if quiesced.container_aside {
-                let container = crate::containers::DockerContainer::from_session_id(id);
-                if let Some(hint) = container.still_holds_folder(&format!("{error:#}")) {
-                    error = error.context(hint);
-                }
-            }
+        Err(error) => {
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));
             }
