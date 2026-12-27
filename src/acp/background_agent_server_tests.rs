@@ -98,7 +98,7 @@ async fn tailer_completes_after_initial_and_recurring_registry_contention() {
             let start_active = Arc::clone(&active);
             let authority = Arc::clone(&f.authority);
             let path = f.path.to_str().unwrap().to_owned();
-            let task = tokio::spawn(async move {
+            let start = async move {
                 fixture::wait_for_tracking(async || {
                     spawn_tailer(
                         ("dup".into(), path.clone()),
@@ -117,9 +117,9 @@ async fn tailer_completes_after_initial_and_recurring_registry_contention() {
                     );
                     owner
                 })
-                .await;
-            });
-            tokio::time::timeout(Duration::from_secs(10), async {
+                .await
+            };
+            let contend = async {
                 for (ready, release) in gates {
                     ready.await.expect("tailer reached guarded read");
                     let exclusion = storage
@@ -131,7 +131,9 @@ async fn tailer_completes_after_initial_and_recurring_registry_contention() {
                     observed_busy.await.expect("read observed real RegistryBusy");
                     drop(exclusion);
                 }
-                task.await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(start, contend);
             })
             .await
             .expect("tailer retries both reads");
