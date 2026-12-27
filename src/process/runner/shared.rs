@@ -101,7 +101,7 @@ const MAX_KEPT_TURN_SIGNALS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TurnSignal {
     TurnError,
-    RateLimit(Option<String>),
+    RateLimit(String),
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +110,8 @@ pub(super) struct TurnSignals {
     rate_limit: Option<serde_json::Value>,
     /// Replayed instead of the frame itself when its content already reached the transcript.
     replay: Option<Arc<[u8]>>,
+    /// Replayed instead when the report beside a `turn_error` is refused.
+    without_limit: Option<Arc<[u8]>>,
 }
 
 fn update_session(params: &serde_json::Value) -> Option<&str> {
@@ -117,6 +119,11 @@ fn update_session(params: &serde_json::Value) -> Option<&str> {
         .get("sessionId")
         .or_else(|| params.get(0))
         .and_then(|id| id.as_str())
+}
+
+/// An absent `window` and `""` are one, as the daemon keys them.
+fn window_of(report: &serde_json::Value) -> String {
+    report["window"].as_str().unwrap_or_default().to_owned()
 }
 
 fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
@@ -128,8 +135,7 @@ fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
         signals.push(TurnSignal::TurnError);
     }
     if !aoe["rate_limit"].is_null() {
-        let window = aoe["rate_limit"]["window"].as_str().map(str::to_owned);
-        signals.push(TurnSignal::RateLimit(window));
+        signals.push(TurnSignal::RateLimit(window_of(&aoe["rate_limit"])));
     }
     signals
 }
@@ -156,12 +162,39 @@ fn signal_only_frame(session: &str, update: &serde_json::Value) -> Option<Arc<[u
         "content": {"type": "text", "text": ""},
         "_meta": {"aoe": copy},
     }});
+    update_frame(params)
+}
+
+fn update_frame(params: serde_json::Value) -> Option<Arc<[u8]>> {
     control_protocol::encode_frame(&ControlBody::Notify {
         method: "session/update".into(),
         params,
     })
     .ok()
     .map(Into::into)
+}
+
+/// The replay of a frame whose report is refused; an ephemeral one keeps the rest of itself.
+fn without_rate_limit(
+    session: &str,
+    params: &serde_json::Value,
+    ephemeral: bool,
+) -> Option<Arc<[u8]>> {
+    let mut params = params.clone();
+    let update = if params.get("update").is_some() {
+        "/update"
+    } else {
+        "/1"
+    };
+    params
+        .pointer_mut(&format!("{update}/_meta/aoe"))?
+        .as_object_mut()?
+        .remove("rate_limit");
+    if ephemeral {
+        update_frame(params)
+    } else {
+        signal_only_frame(session, aoe_meta::session_update_of(&params)?)
+    }
 }
 
 pub(super) struct QueuedControl {
@@ -180,27 +213,30 @@ pub(super) struct KeptTurn {
     /// The prompt's session: a subagent's frames are not kept.
     session: Option<String>,
     frames: Vec<QueuedControl>,
-    /// Each window's dated rejection, as last received.
-    resets: HashMap<Option<String>, crate::time::Timestamp>,
+    /// Each window's dated rejection, as last received, in epoch seconds.
+    resets: HashMap<String, i64>,
 }
 
 impl KeptTurn {
     /// The daemon's rule, by this clock: a rejection with no reset does not
     /// replace one still ahead.
     fn admits(&mut self, report: &serde_json::Value) -> bool {
-        let window = report["window"].as_str().map(str::to_owned);
+        let window = window_of(report);
         let rejected = report["status"] == "rejected" && report["overage"] != "allowed";
-        let now = crate::time::Timestamp::now();
+        let now = crate::time::Timestamp::now().as_unix_secs();
         if rejected
             && report["resets_at"].is_null()
-            && self.resets.get(&window).is_some_and(|at| *at > now)
+            && self.resets.get(&window).is_some_and(|&at| at > now)
         {
             return false;
         }
         let reset = report["resets_at"]
             .as_str()
-            .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok());
-        match reset.filter(|_| rejected) {
+            .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
+            .map(|at| at.as_unix_secs());
+        // A window past the frame cap is not indexed, so the daemon alone rules on it.
+        let room = self.resets.len() < MAX_KEPT_TURN_SIGNALS || self.resets.contains_key(&window);
+        match reset.filter(|_| rejected && room) {
             Some(at) => self.resets.insert(window, at),
             None => self.resets.remove(&window),
         };
@@ -929,13 +965,20 @@ impl RunnerShared {
                     }
                     false => None,
                 };
+                let without_limit = (found.len() > 1)
+                    .then(|| without_rate_limit(session, params, ephemeral))
+                    .flatten();
                 signals = replay.map(|replay| {
                     (
                         session.to_owned(),
                         TurnSignals {
                             signals: found,
-                            rate_limit: update.pointer("/_meta/aoe/rate_limit").cloned(),
+                            rate_limit: update
+                                .pointer("/_meta/aoe/rate_limit")
+                                .filter(|report| !report.is_null())
+                                .cloned(),
                             replay,
+                            without_limit,
                         },
                     )
                 });
@@ -984,6 +1027,7 @@ impl RunnerShared {
                         if turn.rate_limit.as_ref().is_some_and(|r| !kept.admits(r)) {
                             turn.signals
                                 .retain(|s| !matches!(s, TurnSignal::RateLimit(_)));
+                            turn.replay = turn.without_limit.take().or(turn.replay);
                         }
                         (!turn.signals.is_empty()).then_some(turn)
                     });
@@ -1803,54 +1847,107 @@ mod tests {
         }
     }
 
-    /// An undated rejection does not replace a reset of its window that is still ahead.
+    /// An undated rejection does not replace a reset of its window that is still ahead,
+    /// and a refused one is not replayed beside a `turn_error`.
     #[tokio::test]
     async fn kept_rate_limits_follow_the_daemons_reset_rule() {
-        let dated = &serde_json::json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"});
-        let undated = &serde_json::json!({"status": "rejected"});
-        let past = &serde_json::json!({"status": "rejected", "resets_at": "2000-01-01T00:00:00Z"});
-        let allowed = &serde_json::json!({"status": "allowed"});
-        let overage = &serde_json::json!({"status": "rejected", "overage": "allowed"});
-        for (reports, kept) in [
-            (vec![dated, undated, undated], vec![dated]),
-            (vec![past, undated], vec![undated]),
-            (vec![undated, dated], vec![dated]),
-            (vec![dated, allowed, undated], vec![undated]),
-            (vec![dated, overage], vec![overage]),
+        use serde_json::{json, Value};
+        let limit = |report: Value| json!({"rate_limit": report});
+        let failed = |report: Value| json!({"rate_limit": report, "turn_error": {"kind": "other"}});
+        let at = |reset: &str| json!({"status": "rejected", "resets_at": reset});
+        let dated = at("2100-01-01T00:00:00Z");
+        let named =
+            json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z", "window": ""});
+        let undated = json!({"status": "rejected"});
+        let past = at("2000-01-01T00:00:00Z");
+        let allowed = json!({"status": "allowed"});
+        let overage = json!({"status": "rejected", "overage": "allowed"});
+        // Later within this second, so not ahead in whole seconds.
+        let now = crate::time::Timestamp::now().as_unix_secs();
+        let this_second = crate::time::Timestamp::from_millis_saturating(now * 1000 + 999);
+        let soon = at(&this_second.expect("in range").to_rfc3339());
+        let kept = |report: &Value| (report.clone(), false);
+        let error = (Value::Null, true);
+        for (sent, want) in [
+            (
+                vec![
+                    limit(dated.clone()),
+                    limit(undated.clone()),
+                    limit(undated.clone()),
+                ],
+                vec![kept(&dated)],
+            ),
+            (
+                vec![limit(past), limit(undated.clone())],
+                vec![kept(&undated)],
+            ),
+            (
+                vec![limit(undated.clone()), limit(named.clone())],
+                vec![kept(&named)],
+            ),
+            (
+                vec![limit(soon), limit(undated.clone())],
+                vec![kept(&undated)],
+            ),
+            (
+                vec![limit(dated.clone()), limit(allowed), limit(undated.clone())],
+                vec![kept(&undated)],
+            ),
+            (
+                vec![limit(dated.clone()), limit(overage.clone())],
+                vec![kept(&overage)],
+            ),
+            (
+                vec![
+                    limit(dated.clone()),
+                    failed(Value::Null),
+                    limit(undated.clone()),
+                ],
+                vec![kept(&dated), error.clone()],
+            ),
+            (
+                vec![limit(dated.clone()), failed(undated.clone())],
+                vec![kept(&dated), error.clone()],
+            ),
         ] {
-            let (shared, stdin, _child) = shared_with_stdin().await;
-            let attachment = shared.begin_attachment().await;
-            shared.control.lock().await.session_announced = true;
-            shared
-                .agent_prompt(&stdin, attachment, serde_json::json!({"sessionId": "s"}))
-                .await
-                .expect("prompt written");
-            for report in &reports {
-                let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
-                    "params": {"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": ""},
-                    "_meta": {"aoe": {"v": 4, "ephemeral": true, "rate_limit": report}}}}});
+            for ephemeral in [true, false] {
+                let (shared, stdin, _child) = shared_with_stdin().await;
+                let attachment = shared.begin_attachment().await;
+                shared.control.lock().await.session_announced = true;
                 shared
-                    .deliver_line(line.to_string().as_bytes(), &stdin)
-                    .await;
-            }
-            while let Some((entry, _)) = shared.next_outbound(attachment).await {
-                shared.commit_outbound(attachment, entry).await;
-            }
-            shared.disconnect_control(attachment, &stdin, "s").await;
-            shared.begin_attachment().await;
+                    .agent_prompt(&stdin, attachment, json!({"sessionId": "s"}))
+                    .await
+                    .expect("prompt written");
+                for mut aoe in sent.clone() {
+                    aoe["v"] = 4.into();
+                    aoe["ephemeral"] = ephemeral.into();
+                    let line = json!({"jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": "s", "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": ""}, "_meta": {"aoe": aoe}}}});
+                    shared
+                        .deliver_line(line.to_string().as_bytes(), &stdin)
+                        .await;
+                }
+                while let Some((entry, _)) = shared.next_outbound(attachment).await {
+                    shared.commit_outbound(attachment, entry).await;
+                }
+                shared.disconnect_control(attachment, &stdin, "s").await;
+                shared.begin_attachment().await;
 
-            let frames = queued(&shared).await;
-            let replayed: Vec<_> = frames
-                .iter()
-                .filter_map(|frame| match frame {
-                    ControlBody::Notify { params, .. } => {
-                        Some(&params["update"]["_meta"]["aoe"]["rate_limit"])
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(replayed, kept, "{reports:?}");
+                let frames = queued(&shared).await;
+                let replayed: Vec<_> = frames
+                    .iter()
+                    .filter_map(|frame| match frame {
+                        ControlBody::Notify { params, .. } => {
+                            let aoe = &params["update"]["_meta"]["aoe"];
+                            Some((aoe["rate_limit"].clone(), aoe["turn_error"].is_object()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(replayed, want, "ephemeral {ephemeral}: {sent:?}");
+            }
         }
     }
 
