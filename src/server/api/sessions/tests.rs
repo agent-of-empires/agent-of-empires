@@ -12524,6 +12524,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "unsaved move",
         "unsaved move, then moved out",
         "moved out",
+        "moved back",
     ] {
         // Only a default branch goes back to its original path.
         let branch = match case {
@@ -12579,6 +12580,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 }
             }
             "moved out" => std::fs::rename(&holding, &moved_out)?,
+            "moved back" => std::fs::rename(&holding, &original)?,
             _ => {}
         }
         let unrelated = original.join("unrelated");
@@ -12643,12 +12645,14 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         assert_eq!(holding.exists(), kept_in_trash, "{case}");
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
         assert!(git.branch_exists(branch)?, "{case}");
-        if case.ends_with("moved out") {
-            // What the kept record is for: git can take the checkout back.
-            let moved_out = moved_out.to_str().unwrap();
-            run_git(&bare, &["worktree", "repair", moved_out]);
-            run_git(moved_out.as_ref(), &["status"]);
-        }
+        let moved_to = match case {
+            "moved back" => &original,
+            _ if case.ends_with("moved out") => &moved_out,
+            _ => continue,
+        };
+        // What the kept record is for: git can take the checkout back.
+        run_git(&bare, &["worktree", "repair", moved_to.to_str().unwrap()]);
+        run_git(moved_to, &["status"]);
     }
     Ok(())
 }

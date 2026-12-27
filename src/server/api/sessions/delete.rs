@@ -933,8 +933,14 @@ pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
             ..Default::default()
         };
         match purge_session_artifacts(state, &id, instance, &body, recent_entry, None, None).await {
-            Ok(outcome) => {
-                tracing::info!(target: "http.api.sessions", session = %id, removed = matches!(outcome, PurgeOutcome::Deleted { .. }), "expired trash purge completed")
+            Ok(PurgeOutcome::Deleted {
+                messages,
+                cleanup_errors,
+            }) => {
+                tracing::info!(target: "http.api.sessions", session = %id, removed = true, ?messages, ?cleanup_errors, "expired trash purge completed")
+            }
+            Ok(PurgeOutcome::Kept { messages, .. }) => {
+                tracing::info!(target: "http.api.sessions", session = %id, removed = false, ?messages, "expired trash purge completed")
             }
             Err(error) => {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "expired trash purge failed")

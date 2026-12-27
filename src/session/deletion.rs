@@ -2173,11 +2173,16 @@ fn stage_collect_preserved_worktrees(
             ))
         } else if crate::session::trash::left_holding_without_git(instance) {
             // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
+            let repo = instance
+                .worktree_info
+                .as_ref()
+                .map(|info| crate::session::environment::shell_escape(&info.main_repo_path));
             Some(format!(
-                "Git's record of the worktree kept; the checkout is no longer at {0}. If you moved \
-                 it, run `git worktree repair '<new path>'` in its repository. If you deleted it, \
-                 run `git worktree remove -f -f '{0}'`",
-                path.display()
+                "The checkout is no longer in the trash, so its branch was kept. If you moved the \
+                 checkout, run `git -C {repo} worktree repair '<new path>'`. If you deleted it, \
+                 run `git -C {repo} worktree remove -f -f {}` to free the branch",
+                crate::session::environment::shell_escape(&instance.project_path),
+                repo = repo.unwrap_or_default(),
             ))
         } else {
             None

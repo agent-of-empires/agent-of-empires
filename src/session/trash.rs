@@ -610,10 +610,13 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             let branch = inst.worktree_info.as_ref().map_or("", |info| &info.branch);
             return RestoreOutcome::Failed {
                 reason: format!(
-                    "the checkout is no longer in the trash, and the files at {} could not be \
-                     confirmed as it; if they are, check out branch '{branch}' there and restore \
-                     again, otherwise move them somewhere else",
-                    original.display()
+                    "the checkout is no longer in the trash. The session is still in the trash, \
+                     and the files at {} were not changed. If they are the checkout, check out \
+                     branch '{branch}' there and restore again. If you moved the checkout \
+                     somewhere else, move these files away, put the checkout back at {} and \
+                     restore again",
+                    original.display(),
+                    current.display()
                 ),
             };
         }
@@ -683,8 +686,6 @@ enum ReconcilePlan {
     Relocate,
     /// The worktree is in the holding area but the pointer persist was lost.
     PointAtHolding { holding: PathBuf, original: PathBuf },
-    /// The holding move never took (or was undone); point back at the original.
-    PointAtOriginal(PathBuf),
 }
 
 /// Any pane Trash stops (agent, terminals, tools) still alive. A failed scan reads as alive:
@@ -807,26 +808,21 @@ fn plan_trashed_reconcile_cached(
     if holding_matches_registered_worktree(inst, &holding, &original) {
         return ReconcilePlan::PointAtHolding { holding, original };
     }
-    // Only the checkout itself: a purge deletes what the row names, and the user may have put other
-    // files there.
-    if original != current && is_moved_back_by_hand(inst, &original) {
-        return ReconcilePlan::PointAtOriginal(original);
-    }
+    // Never point back at the original: a purge deletes what the row names, and a checkout there is
+    // one that the user took out of the trash. Only a restore accepts it.
     ReconcilePlan::Nothing
 }
 
 /// Load-time reconciliation for a single trashed session. Returns `true` when
 /// it mutated the instance (the caller must then persist).
 ///
-/// Three jobs, all idempotent:
+/// Two jobs, both idempotent:
 ///   - Backfill: a managed worktree trashed before relocation existed (no
 ///     `pre_trash_project_path`, worktree still in the active dir) is relocated
 ///     into the holding area now.
 ///   - Heal-after-crash: if `project_path` no longer exists on disk but the
 ///     deterministic holding path does, the move landed but the second persist
 ///     was lost; repoint `project_path` and set `pre_trash_project_path`.
-///   - Heal-back: if `project_path` is gone and only the original survives, the
-///     move never took (or was undone); point back at the original.
 ///
 /// Best-effort and non-fatal: a git failure logs and leaves the row as-is. A
 /// checkout the repo no longer registers never reaches the move at all, since
@@ -868,19 +864,6 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
                 session = %inst.id,
                 to = %holding.display(),
                 "reconciled trashed worktree pointer to holding area"
-            );
-            true
-        }
-        ReconcilePlan::PointAtOriginal(original) => {
-            if let Err(error) = point_at_original(inst, &original) {
-                tracing::warn!(target: "session.trash", session = %inst.id, %error, "could not repair a checkout that was moved back by hand");
-                return false;
-            }
-            tracing::info!(
-                target: "session.trash",
-                session = %inst.id,
-                to = %original.display(),
-                "reconciled trashed worktree pointer back to original (holding move never landed)"
             );
             true
         }
@@ -1575,7 +1558,6 @@ mod tests {
                     matches!(refused, RestoreOutcome::Failed { .. }),
                     "{refused:?}"
                 );
-                assert!(!reconcile_trashed_location(&mut unrepaired));
                 assert_eq!(unrepaired.project_path, inst.project_path);
             }
             let back = restore_worktree_location(&mut inst);
