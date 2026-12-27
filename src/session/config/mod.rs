@@ -660,29 +660,14 @@ pub struct AcpConfig {
         summary = "How long an info or warning banner stays before it goes away on its own."
     )]
     pub notice_timeout_secs: u32,
-    /// Silent-orphan watchdog: vendor-agnostic correctness grace. When
-    /// a prompt is in flight, `tool_calls_in_flight` is empty, at least
-    /// one progress notification has arrived, and no further progress
-    /// arrives for this many seconds, the daemon sends best-effort
-    /// `session/cancel` and arms the existing cancel-escalation grace.
-    /// Closes the gap where claude-agent-acp finishes streaming but
-    /// never sends `PromptResponse` (upstream
-    /// agentclientprotocol/claude-agent-acp#688). Upstream
-    /// agentclientprotocol/claude-agent-acp#706 (shipped in 0.37.0)
-    /// recovers the prompt stream after a failed turn for some cases,
-    /// reducing the false-positive rate, but cannot rescue every wedge
-    /// (transport-level stalls, child process hangs, lost terminal
-    /// frames), so the watchdog stays as the vendor-agnostic floor.
-    /// Default 120s; raised
-    /// from 60s in #1360 so async-agent flows (Claude SDK `Agent` tool
-    /// with `isAsync: true`) get a longer wait window before the
-    /// watchdog cancels them. `0` disables the watchdog. Long-running
-    /// tools are not affected; the watchdog only fires when no
-    /// in-flight tool call is open. The async-agent extension lifts the
-    /// effective grace to at least 30 minutes when the daemon observes
-    /// an async-agent launch in the current prompt. Nonzero values
-    /// below 120 clamp up at runtime so a typo cannot disable the
-    /// watchdog accidentally. See #1240, #1360.
+    /// Silent-orphan watchdog: once a turn has shown progress, how long it may
+    /// go without more, with no tool call open, before the daemon cancels it.
+    /// It covers an adapter that finishes streaming but never sends
+    /// `PromptResponse` (agentclientprotocol/claude-agent-acp#688). Default
+    /// 120s; `0` disables it, and other values clamp up to 120 so a typo
+    /// cannot. Claude gets at least 480s and Codex 300s, since both can work
+    /// for minutes without reporting anything. A turn that launched an async
+    /// agent gets at least 30 minutes. See #1240, #1360, #7378.
     #[serde(default = "default_silent_orphan_grace_secs")]
     #[setting(
         label = "Cancel a stuck reply after",
@@ -691,7 +676,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         advanced,
-        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
+        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds and Codex 300."
     )]
     pub silent_orphan_grace_secs: u32,
     /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
@@ -2755,6 +2740,29 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Show the command or path being approved, and the question and answer text, with an
+    /// approval or question notification.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show request details in notifications",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show the command or path and the question text on the lock screen. Off uses generic text such as 'Wants to run a command'."
+    )]
+    pub notify_show_request_details: bool,
+
+    /// Offer Allow once, Deny and answer buttons on approval and question notifications.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Answer from the notification",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show Allow once, Deny and answer buttons on the notification. Off means tapping it opens the session."
+    )]
+    pub notify_inline_actions: bool,
+
     /// Ids of plugins that may not send push notifications to the user's devices. Their messages
     /// in AoE itself still show.
     #[serde(default)]
@@ -2850,6 +2858,8 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_show_request_details: true,
+            notify_inline_actions: true,
             notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,

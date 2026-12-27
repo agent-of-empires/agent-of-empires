@@ -1177,6 +1177,7 @@ mod tests {
         std::fs::create_dir_all(peer.sandbox_capture_store_dir().unwrap()).unwrap();
         let bind = |instance: &mut Instance, store: &std::path::Path| {
             instance.active_execution = Some(super::ActiveExecution {
+                capture_plugin: None,
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding: crate::session::ExecutionBinding {
                     agent: "gemini".into(),
@@ -1457,6 +1458,7 @@ mod tests {
     #[test]
     fn a_start_does_not_report_another_execution_poller_as_started() {
         let execution = || super::ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".to_string(),
             binding: crate::session::ExecutionBinding {
                 agent: "claude".into(),
@@ -1486,6 +1488,7 @@ mod tests {
         assert!(stale.lock().unwrap().is_running());
         // The launch that replaced the execution installed none of its own.
         inst.active_execution = Some(super::ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-2".to_string(),
             ..execution()
         });

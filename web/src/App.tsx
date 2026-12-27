@@ -52,7 +52,7 @@ import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
-import { useLatestRef } from "./hooks/useLatestRef";
+import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
 import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
@@ -81,8 +81,24 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
-import { useDeviceSurface } from "./hooks/useSessionSurfaces";
-import { selectionRaisesKeyboard, structuredCandidates, unopenedSurface, type Surface } from "./lib/sessionSurface";
+import {
+  publishSessionSurfaces,
+  sessionSurfaceIdentity,
+  useDeviceSurface,
+  useSurfaceCapabilityReader,
+} from "./hooks/useSessionSurfaces";
+import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
+import {
+  selectionRaisesKeyboard,
+  sessionRuntime,
+  structuredCandidates,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
+  unopenedSurface,
+  type Surface,
+  type SurfacePreference,
+} from "./lib/sessionSurface";
+import { preferenceFor, readSurfacePreference } from "./lib/surfacePreference";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -127,6 +143,8 @@ import {
   stopSession,
   startSession,
   acpEnable,
+  fetchSessionSurfaces,
+  type SessionSurfaces,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -323,18 +341,24 @@ import { PairedShellPane, ShellModeToggle } from "./components/PairedTerminal";
 import { TerminalSwitcherButton, TerminalSwitcherOverlay } from "./components/TerminalSwitcher";
 import {
   effectiveShellMode,
+  HOME_TERMINAL,
   liveShellIndices,
   pairedShellGroups,
   shellLabel,
   type PairedShell,
+  type ShellOwner,
 } from "./lib/pairedShells";
 import { usePairedShellModes } from "./hooks/usePairedShellModes";
+import { PAGE_PANEL_ATTR, useHomeTerminal } from "./hooks/useHomeTerminal";
+import { HomeTerminalPage } from "./components/HomeTerminalPage";
 import { useOpenPairedTerminal, usePairedTerminalReveal } from "./hooks/usePairedTerminalReveal";
 import {
   BUILTIN_PANES,
   emptyPanelPane,
+  HOME_OWNER,
   parseTerminalTabId,
   TERMINAL_DOCK,
+  terminalTabId,
   type DockLocation,
   type TerminalRef,
 } from "./lib/panes";
@@ -534,6 +558,9 @@ function isInsideEditable(target: EventTarget | null): boolean {
   return false;
 }
 
+const SWITCH_VIEW_SURFACES_DEADLINE_MS = 5_000;
+const SWITCH_VIEW_SURFACES_RETRIES = 2;
+
 const noop = (): void => {};
 
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
@@ -596,6 +623,7 @@ function AppContent({
   const focusMode = focusSessionId !== null;
   useDashboardPresence(focusSessionId);
   const suggestionsMatch = useMatch("/suggestions");
+  const terminalMatch = useMatch("/terminal");
   // A plugin page's split pane shows its session, docks and all, as the routed one; `?session=` alone does not.
   const splitPaneSessionId = useSplitPaneSession();
   const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? splitPaneSessionId : null);
@@ -744,6 +772,7 @@ function AppContent({
   useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
+  const readSurfaceCapability = useSurfaceCapabilityReader();
   const openPluginPage = pluginPageMatch
     ? pluginPages?.find(
         (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
@@ -755,7 +784,11 @@ function AppContent({
   // Absent placement is a header page once the list has loaded.
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
   // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
-  const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
+  const fullPageView =
+    showSettings ||
+    (pluginPageMatch !== null && !sidebarPluginPage) ||
+    suggestionsMatch !== null ||
+    terminalMatch !== null;
   const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
@@ -848,15 +881,19 @@ function AppContent({
   // Host or Container per shell, so choosing one never switches another shell.
   const { modeFor: shellModeFor, setMode: setShellMode } = usePairedShellModes();
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const homeTerminalOffered = caps.canUseTerminal && !caps.readOnly;
+  const shellOwner = (id: string | undefined): ShellOwner | null =>
+    id === HOME_OWNER ? HOME_TERMINAL : (sessionById.get(id ?? "") ?? null);
   // A persisted tab is visible only if its backing pane currently exists: diff
   // always does; a terminal while its Session is listed; a plugin tab while its plugin is loaded.
   const tabAvailable = useCallback(
     (id: string) => {
       if (id.startsWith("plugin:")) return pluginPaneById.has(id);
       const shell = parseTerminalTabId(id);
+      if (shell?.sessionId === HOME_OWNER) return homeTerminalOffered;
       return !shell || sessionById.has(shell.sessionId);
     },
-    [pluginPaneById, sessionById],
+    [pluginPaneById, sessionById, homeTerminalOffered],
   );
   const {
     layout: paneLayout,
@@ -903,11 +940,17 @@ function AppContent({
         return { title: plugin.title, icon, iconAssetUrl: identity?.iconAssetUrl };
       }
       const shell = parseTerminalTabId(id);
+      if (shell?.sessionId === HOME_OWNER) {
+        const titleSuffix = shell.index === 0 ? "" : ` · ${shell.index + 1}`;
+        return { title: `${HOME_TERMINAL.title}${titleSuffix}`, titleSuffix, icon: SquareTerminal };
+      }
       if (shell) {
         const term = BUILTIN_PANES.find((p) => p.id === "terminal")!;
         const session = sessionById.get(shell.sessionId);
+        const titleSuffix = ` · ${shell.index + 1}`;
         return {
-          title: `${session?.title ?? term.title} · ${shell.index + 1}`,
+          title: `${session?.title ?? term.title}${titleSuffix}`,
+          titleSuffix,
           icon: term.icon,
           badge: session?.is_sandboxed
             ? shellModeFor(shell.sessionId, shell.index) === "container"
@@ -974,6 +1017,17 @@ function AppContent({
     },
     [paneLayout, activateTab, toggleKind, focusAgent],
   );
+  // Layout topology is width-driven so it stays aligned with the `md:`
+  // Tailwind classes the rest of the layout uses. At md and up the
+  // side-by-side ContentSplit renders; below md a single full-viewport
+  // pane shows one of agent / diff / paired, chosen via the picker (#1452).
+  const isMdUp = useIsWideViewport();
+  const singlePane = !isMdUp;
+  const homeTerminal = useHomeTerminal({
+    enabled: homeTerminalOffered,
+    onPage: isMdUp && !activeSessionId && terminalMatch === null,
+    tabAvailable,
+  });
   const closePaneAny = useCallback(
     (id: string) => {
       // Closing an extra terminal tab kills its tmux shell so it does not leak;
@@ -1008,12 +1062,6 @@ function AppContent({
     },
     [paneLayout, placeTab, tabAvailable],
   );
-  // Layout topology is width-driven so it stays aligned with the `md:`
-  // Tailwind classes the rest of the layout uses. At md and up the
-  // side-by-side ContentSplit renders; below md a single full-viewport
-  // pane shows one of agent / diff / paired, chosen via the picker (#1452).
-  const isMdUp = useIsWideViewport();
-  const singlePane = !isMdUp;
   // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
   // where a sidebar or a plugin page's split leaves the main area too narrow for both.
   const [mainCramped, setMainCramped] = useState(false);
@@ -1070,12 +1118,16 @@ function AppContent({
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
   // Read when a create that outlived the wizard finishes.
   const activeSessionIdRef = useLatestRef(activeSessionId);
+  const readSessions = useLatestReader(sessions);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
   // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
   // terminal and, where its plugin feeds one, a structured surface.
   const deviceSurface = useDeviceSurface(activeSession ?? null);
+  const setSurfacePreference = deviceSurface.setPreference;
   const surface = deviceSurface.surface;
+  const { canChoose: canChooseSurface, choose: chooseSurface } = deviceSurface;
+  const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
   // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
   // drawn as cards, so another Session becoming active does not unmount their feeds.
   const structuredSessions = useMemo(
@@ -1084,8 +1136,17 @@ function AppContent({
   );
   // Offered only where the runtime serves both, so the choice has something to change.
   const surfaceChoice = useMemo(
-    () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
-    [deviceSurface.canChoose, deviceSurface.choose, surface],
+    () =>
+      canChooseSurface
+        ? {
+            surface,
+            choose: (next: Surface) => {
+              supersedeSwitchView();
+              chooseSurface(next);
+            },
+          }
+        : null,
+    [canChooseSurface, chooseSurface, surface, supersedeSwitchView],
   );
   // The surface this device draws for a Session: the resolved one for the open Session, whose
   // document this dashboard reads, and for one it has not opened the surface it will actually
@@ -1482,7 +1543,11 @@ function AppContent({
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
-  const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
+  const [switchViewTarget, setSwitchViewTarget] = useState<{
+    sessionId: string;
+    toStructured: boolean;
+    preferenceAtOpen: SurfacePreference;
+  } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
@@ -1770,9 +1835,85 @@ function AppContent({
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
     : null;
 
-  const handleSwitchView = useCallback((sessionId: string, toStructured: boolean) => {
-    setSwitchViewTarget({ sessionId, toStructured });
-  }, []);
+  const handleSwitchView = useCallback(
+    async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
+      const target: Surface = toStructured ? "structured" : "terminal";
+      const seq = beginSwitchView();
+      let session = readSessions().find((s) => s.id === sessionId);
+      if (!session) return;
+      const preferenceAtStart = readSurfacePreference();
+      // A Worker never serves a terminal, so switching a known Worker to the terminal is always a
+      // conversion. Skip the read and let the switch dialog run its terminal precheck.
+      if (target === "terminal" && sessionRuntime(session) === "structured") {
+        // The displayed action must have been a conversion for this to be safe to run.
+        if (expectedDeviceLocal === true) {
+          toastBus.handler?.error("That session changed. Please try again.");
+          return;
+        }
+        setSwitchViewTarget({ sessionId, toStructured: false, preferenceAtOpen: readSurfacePreference() });
+        return;
+      }
+      let capability = readSurfaceCapability();
+      let identity = sessionSurfaceIdentity(session);
+      let surfaces: SessionSurfaces | null = null;
+      let settled = false;
+      for (let attempt = 0; attempt <= SWITCH_VIEW_SURFACES_RETRIES; attempt++) {
+        surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
+        if (!isCurrentSwitchView(seq)) return;
+        const latest = readSessions().find((s) => s.id === sessionId);
+        if (!latest) return;
+        const latestIdentity = sessionSurfaceIdentity(latest);
+        const latestCapability = readSurfaceCapability();
+        session = latest;
+        if (latestIdentity !== identity || latestCapability !== capability) {
+          identity = latestIdentity;
+          capability = latestCapability;
+          // The row moved while this read was in flight; give React a tick to commit it before re-reading.
+          // This is not a poll wait: a row that has not updated by the last attempt is a stale read.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        // A surfaces document whose runtime disagrees with this row is a stale row (for example after
+        // a conversion from another device); retry a few times, then report a recoverable error.
+        const expectedRuntime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+        if (surfaces && surfaces.runtime !== expectedRuntime) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        if (surfaces) {
+          settled = true;
+          break;
+        }
+        // A failed or timed-out read: wait briefly too, so three of them do not fire back to back.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (!settled) {
+        toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
+        return;
+      }
+      const actualDeviceLocal = surfaces ? surfaceSwitchIsDeviceLocal(session, surfaces, target) : false;
+      // The surfaces read at click time must agree with the action the menu advertised; a provider
+      // change in between leaves the displayed choice stale, so ask for a new selection instead.
+      if (expectedDeviceLocal !== undefined && expectedDeviceLocal !== actualDeviceLocal) {
+        toastBus.handler?.error("That session changed. Please try again.");
+        return;
+      }
+      if (surfaces && actualDeviceLocal) {
+        // Another tab changed the shared preference while this read was in flight: keep that
+        // newer choice instead of overwriting it with this older action.
+        if (readSurfacePreference() !== preferenceAtStart) return;
+        publishSessionSurfaces(session, surfaces, capability);
+        const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
+        setSurfacePreference(preferenceFor(target, runtimeView));
+        toastBus.handler?.info(
+          target === "structured" ? "Showing structured view on this device" : "Showing terminal on this device",
+        );
+        return;
+      }
+      setSwitchViewTarget({ sessionId, toStructured, preferenceAtOpen: readSurfacePreference() });
+    },
+    [setSurfacePreference, beginSwitchView, isCurrentSwitchView, readSurfaceCapability, readSessions],
+  );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.
   const canSwitchToTerminal = !caps.readOnly && caps.canUseTerminal;
@@ -1781,6 +1922,7 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
+    supersedeSwitchView();
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
     const enabled = await acpEnable(switchViewTarget.sessionId);
@@ -1790,14 +1932,21 @@ function AppContent({
       return;
     }
     toastBus.handler?.info("Switched to structured view");
-  }, [switchViewTarget]);
+  }, [switchViewTarget, supersedeSwitchView]);
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.
   // A stale dialog's late success must not close a dialog retargeted to another session.
-  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
-    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
-    toastBus.handler?.info("Switched to terminal");
-  }, []);
+  const handleSwitchedToTerminal = useCallback(
+    (sessionId: string, preferenceAtOpen: SurfacePreference) => {
+      supersedeSwitchView();
+      if (readSurfacePreference() === preferenceAtOpen) {
+        setSurfacePreference(preferenceFor("terminal", "terminal"));
+      }
+      setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
+      toastBus.handler?.info("Switched to terminal");
+    },
+    [setSurfacePreference, supersedeSwitchView],
+  );
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -2238,25 +2387,27 @@ function AppContent({
       return shell && tabAvailable(t.id) ? [shell] : [];
     });
   }, [singlePane, rightPanelView, mobileShellShown, paneLayout, tabAvailable]);
-  const shellGroups = useMemo(
-    () =>
-      pairedShellGroups(
-        sessions,
-        shownShells,
-        (session, index) => effectiveShellMode(session, shellModeFor(session.id, index)),
-        activeSessionId,
-      ),
-    [sessions, shownShells, shellModeFor, activeSessionId],
+  const pageShells = homeTerminal.shown ? homeTerminal.tabs.map((id) => parseTerminalTabId(id)!) : [];
+  const shellGroups = pairedShellGroups(
+    // A phone reaches the home terminal from the ⋯ itself.
+    homeTerminalOffered && !singlePane ? [HOME_TERMINAL, ...sessions] : sessions,
+    activeSessionId ? shownShells : pageShells,
+    (session, index) => effectiveShellMode(session, shellModeFor(session.id, index)),
+    activeSessionId,
+    homeTerminal.running,
   );
-  const pickShell = useCallback(
-    (shell: PairedShell) =>
-      revealShell(shell, () => {
-        const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
-        setShellMode(shell.sessionId, shell.index, shell.mode);
-        return remounts;
-      }),
-    [revealShell, shownShellMode, setShellMode],
-  );
+  const pickShell = (shell: PairedShell) => {
+    if (!activeSessionId) {
+      setShellMode(shell.sessionId, shell.index, shell.mode);
+      homeTerminal.open(terminalTabId(shell.sessionId, shell.index));
+      return;
+    }
+    revealShell(shell, () => {
+      const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
+      setShellMode(shell.sessionId, shell.index, shell.mode);
+      return remounts;
+    });
+  };
   // A new shell skips the indices the Daemon sees alive, which another browser may have opened.
   const newTerminal = useCallback(
     (dock?: DockLocation) =>
@@ -2266,8 +2417,10 @@ function AppContent({
       ),
     [addTerminal, paneLayout, activeSession],
   );
-  const canOpenTerminals = caps.canUseTerminal && !!activeSession;
-  const newTerminalFor = caps.readOnly || !activeSession ? undefined : activeSession.title;
+  const pageTerminals = homeTerminalOffered && isMdUp && !activeSessionId && terminalMatch === null;
+  const canOpenTerminals = (caps.canUseTerminal && !!activeSession) || pageTerminals;
+  const newTerminalFor = pageTerminals ? HOME_TERMINAL.title : caps.readOnly ? undefined : activeSession?.title;
+  const newShell = (dock?: DockLocation) => (pageTerminals ? void homeTerminal.openNew() : newTerminal(dock));
   const toggleTerminalSwitcher = useCallback(() => {
     if (canOpenTerminals) setTerminalSwitcherOpen((o) => !o);
   }, [canOpenTerminals]);
@@ -2278,8 +2431,17 @@ function AppContent({
     setShellMode,
   );
 
+  const pageTerminalShortcut = useLatestRef(() => {
+    if (terminalMatch) handleClosePluginPage();
+    else if (!homeTerminalOffered) return;
+    else if (singlePane) requestNavigate("/terminal");
+    else homeTerminal.toggleFocus();
+  });
   const handleToggleTerminalFocus = useCallback(() => {
-    if (!activeSessionId) return;
+    if (!activeSessionId) {
+      pageTerminalShortcut.current();
+      return;
+    }
     // Probe by data-term attribute rather than a component ref: it is
     // robust against panel reorderings and against the paired terminal
     // living in either the desktop split or the mobile single pane.
@@ -2318,7 +2480,7 @@ function AppContent({
       return;
     }
     dispatchFocusTerminal(target);
-  }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
+  }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal, pageTerminalShortcut]);
 
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
@@ -2503,6 +2665,32 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
+    if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
+      // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
+      // does not label a device-local switch as a runtime conversion.
+      if (!(sessionRuntime(s) === "terminal" && deviceSurface.read === "pending")) {
+        const offer = switchOffer(surface);
+        const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
+        // Archived rows keep the no-launch Worker-to-Terminal conversion; trashed rows and
+        // archived Pane-to-Worker conversions stay blocked, since the Daemon refuses them.
+        const archivedConversion = !deviceLocal && (s.trashed_at || (s.archived_at && offer !== "terminal"));
+        // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
+        if (!archivedConversion && !(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
+          items.push({
+            id: `switch-view:${s.id}`,
+            label: deviceLocal
+              ? offer === "structured"
+                ? "Show structured view on this device"
+                : "Show terminal on this device"
+              : offer === "structured"
+                ? "Switch to structured view…"
+                : "Switch to terminal…",
+            icon: offer === "structured" ? Sparkles : SquareTerminal,
+            onClick: () => void handleSwitchView(s.id, offer === "structured", deviceLocal),
+          });
+        }
+      }
+    }
     items.push(
       s.pinned_at != null
         ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
@@ -2523,7 +2711,21 @@ function AppContent({
     // Cycle mode is the agent's, a group of its own above the Session's actions.
     if (cycle && items[1]) items[1] = { ...items[1], separated: true };
     return items;
-  }, [singlePane, activeSession, caps.readOnly, rightPanelView, cycleTap, handleSessionStateAction, handleStopSession]);
+  }, [
+    singlePane,
+    activeSession,
+    caps.readOnly,
+    caps.canUseTerminal,
+    rightPanelView,
+    cycleTap,
+    handleSessionStateAction,
+    handleStopSession,
+    deviceSurface.canChoose,
+    deviceSurface.document,
+    deviceSurface.read,
+    surface,
+    handleSwitchView,
+  ]);
 
   const commandActions = useCommandActions({
     sessions,
@@ -2586,24 +2788,55 @@ function AppContent({
     [conversationHits, sessions, activeSessionId, handleSelectSession, focusMode],
   );
 
+  // A sandboxed Session's shell switches Host or Container from its dock's strip.
+  const shellModeActions = (id: string): ReactNode => {
+    const shell = parseTerminalTabId(id);
+    const session = shell && sessionById.get(shell.sessionId);
+    if (!shell || !session?.is_sandboxed) return null;
+    return (
+      <ShellModeToggle
+        mode={shellModeFor(shell.sessionId, shell.index)}
+        onModeChange={(mode) => setShellMode(shell.sessionId, shell.index, mode)}
+        label={`${session.title} ${shellLabel(shell.index).toLowerCase()}`}
+      />
+    );
+  };
+  const renderShell = (id: string): ReactNode => {
+    const shell = parseTerminalTabId(id);
+    return (
+      <PairedShellPane
+        readOnly={caps.readOnly}
+        session={shellOwner(shell?.sessionId)}
+        terminalIndex={shell?.index ?? 0}
+        mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
+        onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
+      />
+    );
+  };
+  // Another browser may have started or ended a shell.
+  const refreshHomeTerminals = () => {
+    if (homeTerminalOffered) void homeTerminal.refresh();
+  };
+  const terminalControls = (dock: DockLocation): DockControls => ({
+    onNewTerminal: newTerminalFor === undefined ? undefined : () => newShell(dock),
+    newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
+    tabActions: shellModeActions,
+    terminalSwitcher: canOpenTerminals ? (
+      <TerminalSwitcherButton
+        groups={shellGroups}
+        newTerminalFor={newTerminalFor}
+        onShown={refreshHomeTerminals}
+        onPick={pickShell}
+        onNew={() => newShell(dock)}
+      />
+    ) : undefined,
+  });
+
   /** The routed session with its docks: the session route, or a plugin page's split pane. */
   const renderSessionLayout = () => {
     // Render a pane body by id. Passed to the docks as a callback (rather than
     // building an array of {icon, body} objects here) so the per-session JSX is
     // constructed inside the dock, not threaded through a prop object.
-    // A sandboxed Session's shell switches Host or Container from its dock's strip.
-    const shellModeActions = (id: string): ReactNode => {
-      const shell = parseTerminalTabId(id);
-      const session = shell && sessionById.get(shell.sessionId);
-      if (!shell || !session?.is_sandboxed) return null;
-      return (
-        <ShellModeToggle
-          mode={shellModeFor(shell.sessionId, shell.index)}
-          onModeChange={(mode) => setShellMode(shell.sessionId, shell.index, mode)}
-          label={`${session.title} ${shellLabel(shell.index).toLowerCase()}`}
-        />
-      );
-    };
     const renderPaneBody = (id: string): ReactNode => {
       const plugin = pluginPaneById.get(id);
       if (plugin) return <PluginPaneBody entry={plugin.entry} />;
@@ -2651,30 +2884,8 @@ function AppContent({
           />
         );
       }
-      const shell = parseTerminalTabId(id);
-      return (
-        <PairedShellPane
-          readOnly={caps.readOnly}
-          session={(shell && sessionById.get(shell.sessionId)) ?? null}
-          terminalIndex={shell?.index ?? 0}
-          mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
-          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
-        />
-      );
+      return renderShell(id);
     };
-    const dockControls = (dock: DockLocation): DockControls => ({
-      onNewTerminal: newTerminalFor === undefined ? undefined : () => newTerminal(dock),
-      newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
-      tabActions: shellModeActions,
-      terminalSwitcher: canOpenTerminals ? (
-        <TerminalSwitcherButton
-          groups={shellGroups}
-          newTerminalFor={newTerminalFor}
-          onPick={pickShell}
-          onNew={() => newTerminal(dock)}
-        />
-      ) : undefined,
-    });
     // A maximized or sheeted dock covers the conversation, so a structured view
     // there is not on screen.
     const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
@@ -2717,6 +2928,7 @@ function AppContent({
                           active={active}
                           selected={selected}
                           feedOnly={session.view !== "structured"}
+                          paneApprovals={session.pending_approvals}
                           sessionId={session.id}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
@@ -2820,7 +3032,7 @@ function AppContent({
                   onActivate={(id) => activateTab("right", id)}
                   onMove={movePaneAny}
                   onClose={closePaneAny}
-                  {...dockControls("right")}
+                  {...terminalControls("right")}
                   maximize={
                     rightDockSheet
                       ? undefined
@@ -2838,7 +3050,7 @@ function AppContent({
               onActivate={(id) => activateTab("bottom", id)}
               onMove={movePaneAny}
               onClose={closePaneAny}
-              {...dockControls("bottom")}
+              {...terminalControls("bottom")}
             />
           )}
         </PaneDndController>
@@ -2898,6 +3110,9 @@ function AppContent({
           banner={singlePane && !sidebarPluginPage ? bannerStack : undefined}
         />
       );
+    }
+    if (terminalMatch) {
+      return <HomeTerminalPage available={homeTerminalOffered} ownHeader={singlePane} onBack={handleClosePluginPage} />;
     }
     if (suggestionsMatch) {
       return (
@@ -3086,7 +3301,7 @@ function AppContent({
           canRestartAgent={canRestartAgent}
           newSessionLike={newSessionLike}
           pairedShell={{
-            session: (mobileShellShown && sessionById.get(mobileShellShown.sessionId)) ?? null,
+            session: shellOwner(mobileShellShown?.sessionId),
             index: mobileShellShown?.index ?? 0,
           }}
           shellMode={mobileShellShown ? shellModeFor(mobileShellShown.sessionId, mobileShellShown.index) : "host"}
@@ -3188,9 +3403,20 @@ function AppContent({
   }, []);
   const closeLegend = useCallback(() => setLegend(null), []);
   const openPageSettings = openPluginPage && openPluginPage.plugin_id;
+  const openPhoneTerminal = useCallback(() => {
+    if (activeSessionId) revealShell({ sessionId: HOME_OWNER, index: 0 });
+    else requestNavigate("/terminal");
+  }, [activeSessionId, revealShell]);
   // On a plugin's page the header's ⋯ leads to that plugin's settings.
   const headerMenuItems = useMemo<OverflowItem[]>(() => {
     const items = [...(phoneSessionItems ?? [])];
+    // A Session's own Terminal is among its views, so this one names the computer there.
+    if (singlePane && homeTerminalOffered)
+      items.unshift({
+        label: activeSessionId ? HOME_TERMINAL.title : "Terminal",
+        icon: SquareTerminal,
+        onClick: openPhoneTerminal,
+      });
     if (openPageSettings)
       items.push({
         label: "Plugin settings",
@@ -3198,7 +3424,7 @@ function AppContent({
         onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
       });
     return items;
-  }, [phoneSessionItems, openPageSettings]);
+  }, [phoneSessionItems, openPageSettings, singlePane, homeTerminalOffered, activeSessionId, openPhoneTerminal]);
   const appMenu = useMemo(
     () =>
       appMenuItems({
@@ -3283,13 +3509,20 @@ function AppContent({
   if (isMdUp && showSettings) headerPage = { title: "Settings", onBack: handleCloseSettings };
   else if (isMdUp && !pluginPagesPending && pluginPageTitle !== null && !sidebarPluginPage)
     headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
+  else if (isMdUp && terminalMatch) headerPage = { title: HOME_TERMINAL.title, onBack: handleClosePluginPage };
   const topBar = (
     <TopBar
       activeWorkspace={activeWorkspace}
       activeSession={activeSession ?? null}
       onToggleSidebar={handleToggleSidebar}
       onOpenPalette={() => setShowPalette(true)}
-      terminal={caps.canUseTerminal ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") } : undefined}
+      terminal={
+        pageTerminals
+          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle() }
+          : caps.canUseTerminal && activeWorkspace && activeSession
+            ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") }
+            : undefined
+      }
       phoneFloating={singlePane && !fullPageView && !focusMode}
       page={headerPage}
       pageSlot={isMdUp && sidebarPluginPage}
@@ -3367,7 +3600,8 @@ function AppContent({
                 // Hidden here, not by a media query, which would drop a focused Back's focus before it can be handed on.
                 <div
                   className={
-                    singlePane && (showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
+                    singlePane &&
+                    (showSettings || terminalMatch || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
                       ? "hidden"
                       : undefined
                   }
@@ -3497,6 +3731,18 @@ function AppContent({
                     </div>
                   )}
                   {renderContent()}
+                  {homeTerminal.shown && (
+                    <div {...{ [PAGE_PANEL_ATTR]: "" }} className="contents">
+                      <BottomDock
+                        groups={[{ group: 0, tabs: homeTerminal.tabs, active: homeTerminal.active }]}
+                        descriptorFor={dockDescriptor}
+                        renderBody={renderShell}
+                        onActivate={homeTerminal.activate}
+                        onClose={(id) => void homeTerminal.close(id)}
+                        {...terminalControls("bottom")}
+                      />
+                    </div>
+                  )}
                   {phoneDrawer && (
                     // Dims the pushed-aside Session; a tap on it closes the drawer.
                     <button
@@ -3604,8 +3850,9 @@ function AppContent({
                 <TerminalSwitcherOverlay
                   groups={shellGroups}
                   newTerminalFor={isMdUp ? newTerminalFor : undefined}
+                  onShown={refreshHomeTerminals}
                   onPick={pickShell}
-                  onNew={() => newTerminal()}
+                  onNew={() => newShell()}
                   onClose={() => setTerminalSwitcherOpen(false)}
                 />
               )}
@@ -3664,7 +3911,8 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
-                        onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
+                        onSwitched: () =>
+                          handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}
                   sessionTitle={switchViewSession.title}
                   onCancel={() => setSwitchViewTarget(null)}

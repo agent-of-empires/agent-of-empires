@@ -184,7 +184,7 @@ export function useCommandActions({
       const other = deviceSurface.surface === "structured" ? "terminal" : "structured";
       actions.push({
         id: "action:choose-device-surface",
-        title: other === "structured" ? "Default this device to cards" : "Default this device to the terminal",
+        title: other === "structured" ? "Default this device to structured view" : "Default this device to terminal",
         subtitle: "every Session on this browser",
         group: "Actions",
         keywords: ["view", "surface", "structured", "terminal", "cards", "device", "phone", "desktop", "switch"],

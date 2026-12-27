@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { putSuggestionAutoStart } from "../../lib/api";
 import type { SuggestionProvider, SuggestionSource } from "../../lib/types";
 import { SuggestionSwitch } from "./suggestionsShared";
@@ -6,6 +6,10 @@ import { SuggestionSwitch } from "./suggestionsShared";
 const CAPS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const DEFAULT_CAP = 3;
 const DEFAULT_IN_FLIGHT = 3;
+
+// Serializes saves for one kind across component instances, so a save started
+// before navigation finishes before the next one reads the shared snapshot.
+const pendingSaves = new Map<string, Promise<void>>();
 
 const BUTTON =
   "inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
@@ -48,35 +52,70 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
   const off = disabled || busy;
   // A failed reload leaves the snapshot stale; keep the saved values until a reload succeeds.
   const kept = ack && ack.server === server ? ack : null;
-  const current = kept
-    ? kept.enabled
-      ? { cap: kept.cap, in_flight: kept.inFlight, retained: kept.retained }
-      : null
-    : server;
+  const current = useMemo(
+    () =>
+      kept
+        ? kept.enabled
+          ? { cap: kept.cap, in_flight: kept.inFlight, retained: kept.retained }
+          : null
+        : server,
+    [kept, server],
+  );
+  // Latest saved value, re-read after a serialized save finishes.
+  const currentRef = useRef(current);
+  useLayoutEffect(() => {
+    currentRef.current = current;
+  }, [current]);
 
-  const save = async (enabled: boolean, nextCap: number, nextInFlight: number, nextRetained: boolean) => {
-    setBusy(true);
-    setError(null);
-    const result = await putSuggestionAutoStart(
-      provider.id,
-      source.criterion,
-      enabled,
-      nextCap,
-      nextInFlight,
-      nextRetained,
-    );
-    if (!result.ok) setError(result.error);
-    else {
-      setAck({ server, enabled, cap: nextCap, inFlight: nextInFlight, retained: nextRetained });
-      patchAutoStart?.(
+  const save = async (patch: {
+    enabled?: boolean;
+    cap?: number;
+    inFlight?: number;
+    retained?: boolean;
+  }) => {
+    const key = `${provider.id}/${source.criterion}`;
+    const prior = pendingSaves.get(key);
+    if (prior) await prior;
+    // Let React flush updates from the prior save before reading the saved value.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const base = currentRef.current;
+    const enabled = patch.enabled ?? (base !== null);
+    const nextCap = patch.cap ?? base?.cap ?? DEFAULT_CAP;
+    const nextInFlight = patch.inFlight ?? base?.in_flight ?? DEFAULT_IN_FLIGHT;
+    const nextRetained = patch.retained ?? base?.retained ?? false;
+
+    const run = async () => {
+      setBusy(true);
+      setError(null);
+      const result = await putSuggestionAutoStart(
         provider.id,
         source.criterion,
-        enabled ? { cap: nextCap, in_flight: nextInFlight, retained: nextRetained } : null,
+        enabled,
+        nextCap,
+        nextInFlight,
+        nextRetained,
       );
-      setConfirming(false);
-      await onChanged();
+      if (!result.ok) {
+        setError(result.error);
+      } else {
+        setAck({ server, enabled, cap: nextCap, inFlight: nextInFlight, retained: nextRetained });
+        patchAutoStart?.(
+          provider.id,
+          source.criterion,
+          enabled ? { cap: nextCap, in_flight: nextInFlight, retained: nextRetained } : null,
+        );
+        setConfirming(false);
+        await onChanged();
+      }
+      setBusy(false);
+    };
+    const promise = run();
+    pendingSaves.set(key, promise);
+    try {
+      await promise;
+    } finally {
+      if (pendingSaves.get(key) === promise) pendingSaves.delete(key);
     }
-    setBusy(false);
   };
 
   return (
@@ -97,7 +136,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             on
               ? setConfirming(true)
               : current
-                ? void save(false, current.cap, current.in_flight, current.retained ?? false)
+                ? void save({ enabled: false, retained: false })
                 : setConfirming(false)
           }
         />
@@ -115,7 +154,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               aria-label="Auto start limit per refresh"
               value={current.cap}
               disabled={off}
-              onChange={(e) => void save(true, Number(e.target.value), current.in_flight, current.retained ?? false)}
+              onChange={(e) => void save({ cap: Number(e.target.value) })}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
@@ -129,7 +168,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               aria-label="Auto start in-flight limit per Project"
               value={current.in_flight}
               disabled={off}
-              onChange={(e) => void save(true, current.cap, Number(e.target.value), current.retained ?? false)}
+              onChange={(e) => void save({ inFlight: Number(e.target.value) })}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
@@ -145,7 +184,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               type="checkbox"
               checked={current.retained ?? false}
               disabled={off}
-              onChange={(e) => void save(true, current.cap, current.in_flight, e.target.checked)}
+              onChange={(e) => void save({ retained: e.target.checked })}
             />
             Count finished Sessions until archived or trashed
           </label>
@@ -214,7 +253,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               type="button"
               className={BUTTON}
               disabled={off}
-              onClick={() => void save(true, cap, inFlight, retained)}
+              onClick={() => void save({ enabled: true, cap, inFlight, retained })}
             >
               Turn on auto start
             </button>

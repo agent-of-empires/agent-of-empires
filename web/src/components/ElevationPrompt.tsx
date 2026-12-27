@@ -64,8 +64,11 @@ export function ElevationPrompt() {
         </>
       }
     >
-      <form id="elevation-prompt-form" onSubmit={handleSubmit}>
-        <p id="elevation-prompt-note" className="mb-3 text-[13px] md:text-xs text-text-muted">
+      <form id="elevation-prompt-form" onSubmit={handleSubmit} className="flex flex-col">
+        <p
+          id="elevation-prompt-note"
+          className="mb-3 phone-landscape:order-last phone-landscape:mt-3 phone-landscape:mb-0 text-[13px] md:text-xs text-text-muted"
+        >
           This action requires re-entering your passphrase. The confirmation stays valid for 15 minutes; you will not be
           prompted again during that window.
         </p>
@@ -79,9 +82,9 @@ export function ElevationPrompt() {
           disabled={loading}
           placeholder="Enter passphrase"
           aria-label="Passphrase"
-          className={INPUT}
+          className={`${INPUT} pointer-coarse:text-[16px]`}
         />
-        {error && <p className="mt-3 text-[13px] md:text-xs text-status-error">{error}</p>}
+        {error && <p className="mt-3 phone-landscape:mt-1 text-[13px] md:text-xs text-status-error">{error}</p>}
       </form>
     </Dialog>
   );

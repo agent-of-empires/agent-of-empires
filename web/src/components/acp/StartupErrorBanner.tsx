@@ -24,6 +24,8 @@ const RETRY = (
 
 // Matches STOP_FENCE_MESSAGE in src/server/acp_reconciler/mod.rs
 const STOP_FENCE = /\(aoe acp stop\)/;
+// Matches the context in src/server/acp_sandbox.rs. What follows is the runtime's text, which can say "login".
+const SANDBOX_START = /ensuring sandbox container/;
 
 /** The Daemon's repair line; a cause stored before it carried one names core's copy. */
 const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp doctor --fix --adapter @aoe:${adapter}`;
@@ -66,6 +68,33 @@ function unavailableRemediation(adapter: string, reason: AdapterUnavailableReaso
   }
 }
 
+function unreadableConfigRemediation(path: string, repair?: string) {
+  const folder = (
+    <p className="my-1 wrap-anywhere">
+      <Code>{path}</Code>
+    </p>
+  );
+  // No repair line means a chown of this Session's Sandbox config wouldn't fix it, or isn't safe.
+  if (!repair) {
+    return (
+      <>
+        AoE can't open this folder: permission denied.
+        {folder}
+        Give the user the Daemon runs as access to it, then Retry.
+      </>
+    );
+  }
+  return (
+    <>
+      AoE can't open a folder in this Session's Sandbox config: permission denied.
+      {folder}
+      The Sandbox container runs as root and can leave folders only root can open. Run this where the Daemon runs, then
+      Retry:
+      <CommandBlock command={repair} testId="startup-error-banner-command" />
+    </>
+  );
+}
+
 function specificRemediation(
   message: string,
   profile: AgentProfile,
@@ -81,7 +110,7 @@ function specificRemediation(
       </>
     );
   }
-  if (/authentic|login|api[_ -]?key/i.test(message)) {
+  if (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message)) {
     const steps = signInSteps(sandboxed === undefined ? null : profile.sign_in, name, sandboxed === true);
     // Retry respawns the Agent, which reads a new sign-in.
     return (
@@ -205,6 +234,7 @@ export function StartupErrorBanner({
   // The refusal says what to change; the adapter and credentials remediation does not apply.
   const loginUnsupported = cause?.kind === "sandbox_login_unsupported";
   const loginCase = loginRequired || loginUnsupported;
+  const unreadableConfig = cause?.kind === "sandbox_config_unreadable";
   const [info, setInfo] = useState<AgentInstallInfo | null>(null);
   const [infoRequest, setInfoRequest] = useState(0);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -246,6 +276,8 @@ export function StartupErrorBanner({
       </>
     ) : cause?.kind === "adapter_unavailable" ? (
       unavailableRemediation(cause.adapter, cause.reason, cause.repair)
+    ) : cause?.kind === "sandbox_config_unreadable" ? (
+      unreadableConfigRemediation(cause.path, cause.repair)
     ) : null;
   const specific = loginCase
     ? null
@@ -291,7 +323,7 @@ export function StartupErrorBanner({
   const errorLine = startupErrorCause(message);
   const firstLine = errorLine.split("\n")[0]!.replace(CLIENT_ERROR_PREFIX, "");
   const changed =
-    retriedError === null
+    retriedError === null || unreadableConfig
       ? null
       : errorLine === startupErrorCause(retriedError)
         ? "Same error as before."
