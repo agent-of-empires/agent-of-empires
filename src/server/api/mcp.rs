@@ -967,6 +967,44 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn resolve_refuses_a_conflict_shown_for_another_store() {
+        let f = fixture().await;
+        let [a, b] = ["a", "b"].map(|dir| f._guard.path().join(dir));
+        // Serve `dir` and give it the same conflict, so only the store differs.
+        let conflict = async |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut view = Value::Null;
+            for command in ["old", "new"] {
+                let native = json!({"mcpServers": {"fs": {"command": command}}});
+                std::fs::write(dir.join(".claude.json"), native.to_string()).unwrap();
+                let uri = "/api/mcp/servers?agent=claude";
+                view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+            }
+            json!({"agent": "claude", "winner": "aoe", "store": view["nativeStore"],
+                "fingerprint": view["conflicts"][0]["fingerprint"]})
+        };
+        let _a = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", a.clone())]);
+        let shown_a = conflict(&a).await;
+        let _b = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", b.clone())]);
+        let shown_b = conflict(&b).await;
+        assert_eq!(shown_a["fingerprint"], shown_b["fingerprint"]);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let stored = || {
+            ["mcp_state.json", "mcp.json"]
+                .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
+        };
+        let before = stored();
+
+        let uri = "/api/mcp/servers/fs/resolve";
+        let reply = call(&f.app, Method::POST, uri, shown_a).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(stored(), before);
+        let reply = call(&f.app, Method::POST, uri, shown_b).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_session_override_beats_the_global_default_for_that_session_only() {
         let f = fixture().await;
         let session = format!("?session={}", f.session);
