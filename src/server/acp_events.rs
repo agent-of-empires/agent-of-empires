@@ -113,6 +113,16 @@ pub(crate) fn listener_lags(state: &AppState) -> u64 {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Queues a barrier that resolves once the listener has applied the frames broadcast so far.
+fn request_barrier(state: &AppState) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+    let Some(listener) = state.acp_listener_barrier.get() else {
+        return Ok(None);
+    };
+    let (ack, applied) = tokio::sync::oneshot::channel();
+    listener.send(ack)?;
+    Ok(Some(applied))
+}
+
 /// Waits until every event published before this call is stored and applied by the listener, and
 /// fails if the listener skipped any frames since `lags_before`. The caller must hold no session
 /// lock: applying a frame can take it.
@@ -121,12 +131,10 @@ pub(crate) async fn listener_catch_up(state: &AppState, lags_before: u64) -> any
         let supervisor = state.acp_supervisor.clone();
         tokio::task::spawn_blocking(move || supervisor.flush_events()).await?;
         // Without a listener nothing applies.
-        let Some(listener) = state.acp_listener_barrier.get() else {
+        let Some(applied) = request_barrier(state)? else {
             return Ok(());
         };
-        let (ack, applied) = tokio::sync::oneshot::channel();
-        listener.send(ack)?;
-        // A dropped `ack` means the listener skipped frames.
+        // A dropped barrier means the listener skipped frames.
         applied.await?;
         anyhow::ensure!(
             listener_lags(state) == lags_before,
@@ -2923,12 +2931,11 @@ mod tests {
             state.acp_events_tx.send(frame).unwrap();
         }
         let lags = listener_lags(&state);
-        let waiter = state.clone();
-        let caught_up = tokio::spawn(async move { listener_catch_up(&waiter, lags).await });
-        tokio::task::yield_now().await;
+        // Queued before the listener first runs, so the lag finds it waiting.
+        let waiting = request_barrier(&state).unwrap().expect("a listener");
         let listener = tokio::spawn(listener);
 
-        assert!(caught_up.await.unwrap().is_err());
+        assert!(waiting.await.is_err());
         assert!(
             listener_catch_up(&state, lags).await.is_err(),
             "a lag the barrier did not see"
