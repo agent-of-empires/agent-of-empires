@@ -422,6 +422,9 @@ mod tests {
     #[serial_test::serial]
     fn a_store_write_failing_after_promotion_says_so_and_can_be_retried() {
         use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into a read-only directory
+        }
         let _home = set_tmp_home();
         let conflict = make_conflict("claude");
         // Only the drift store's directory is read-only, so the global write lands.
