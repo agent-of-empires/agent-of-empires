@@ -13,9 +13,17 @@
 //! `Instance::swap_tool` already parks the outgoing ids for it.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nix::errno::Errno;
 
 use crate::agents::{AgentDef, SessionCaptureBackend};
 use crate::session::capture::is_valid_session_id;
@@ -30,6 +38,37 @@ const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Encoded-cwd directories scanned under `projects/`. One entry per directory
 /// an account has ever run the agent in.
 const PROJECT_DIR_SCAN_MAX: usize = 4096;
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+const HELPER_MOUNT: &str = "/aoe-source";
+/// Arguments: the mounted store, the pattern's folder, the file name and the size limit.
+/// Exits 10 with no file, 11 for one that is not regular and 12 for one over the limit.
+/// The path is checked on the opened descriptor, since the source's sandbox can swap it.
+const HELPER_SCRIPT: &str = r#"
+root=$1 prefix=$2 leaf=$3 max=$4
+base=$root${prefix:+/$prefix}
+best= odd=
+if [ ! -L "$base" ]; then
+  for dir in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+    [ -L "$dir" ] && continue
+    file=$dir/$leaf
+    if [ -L "$file" ]; then odd=1; continue; fi
+    [ -e "$file" ] || continue
+    if [ ! -f "$file" ]; then odd=1; continue; fi
+    if [ -z "$best" ] || [ "$file" -nt "$best" ]; then best=$file; fi
+  done
+fi
+if [ -z "$best" ]; then
+  [ -n "$odd" ] && exit 11
+  exit 10
+fi
+exec 3<"$best" || exit 1
+[ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$best" ] || exit 11
+size=$(stat -L -c %s /proc/self/fd/3) || exit 1
+[ "$size" -le "$max" ] || exit 12
+printf '\0%s\0' "${best#"$root"/}" >&2
+exec head -c "$size" <&3
+"#;
 
 /// A planned copy of one session's transcript from the outgoing account's
 /// agent config root into the incoming account's.
@@ -562,7 +601,8 @@ impl ConversationCarry {
             .with_context(|| format!("opening {}", self.target_root.display()))?;
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
-            let (relatives, capped) = claude_transcripts_for(&source, session_id)?;
+            let (found, capped) = claude_transcripts_for(&source, claude_pattern()?, session_id)?;
+            let relatives = matched(found);
             if relatives.is_empty() {
                 anyhow::ensure!(
                     !(self.required && capped),
@@ -702,7 +742,8 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while Claude wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (relatives, _) = claude_transcripts_for(&source, &binding.session_id)?;
+        let (found, _) = claude_transcripts_for(&source, claude_pattern()?, &binding.session_id)?;
+        let relatives = matched(found);
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -760,12 +801,251 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
     Ok(())
 }
 
+/// Why a sandboxed fork did not get its parent's conversation, in the user's words.
+#[derive(Debug, thiserror::Error)]
+enum ForkCopyRefusal {
+    #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
+    StoreGone,
+    #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
+    Missing,
+    #[error("This fork didn't start, because the source session's conversation file is a link or not a regular file, so it wasn't copied. Delete this fork and start a new session.")]
+    NotRegular,
+    #[error("This fork didn't start, because the source session's conversation is over the 2 GiB copy limit. Delete this fork and start a new session.")]
+    TooBig,
+    #[error("This fork didn't start, because the source session's conversation has no complete line yet. The fork is kept, so start it again after the source session replies.")]
+    NoCompleteLine,
+    #[error("This fork didn't start, because {0} couldn't read the source session's conversation. The fork is kept. Check that {0} is running and has the sandbox image, then start it again.")]
+    Helper(&'static str),
+    #[error("This fork didn't start, because only the sandbox can read the source session's conversation, and AoE can't do that with {0}. Delete this fork and start a new session.")]
+    NoHelper(&'static str),
+    #[error("This fork didn't start, because the source session's folder has ':' in its path, so its conversation can't be read. Delete this fork and start a new session.")]
+    ColonInPath,
+    #[error("This fork didn't start, because the source session's conversation couldn't be copied. The fork is kept, so you can start it again.")]
+    Failed,
+}
+
+/// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
+/// the sandboxed fork `child`'s store, up to its last complete line.
 pub fn copy_fork_conversation(
-    _source_store: &Path,
-    _child: &Instance,
-    _session_id: &str,
+    source_store: &Path,
+    child: &Instance,
+    session_id: &str,
 ) -> Result<()> {
-    anyhow::bail!("not implemented")
+    try_copy_fork_conversation(source_store, child, session_id).map_err(|error| {
+        if error.downcast_ref::<ForkCopyRefusal>().is_some() {
+            error
+        } else {
+            error.context(ForkCopyRefusal::Failed)
+        }
+    })
+}
+
+fn try_copy_fork_conversation(
+    source_store: &Path,
+    child: &Instance,
+    session_id: &str,
+) -> Result<()> {
+    let profile = child.effective_profile();
+    let agent = crate::session::fork::structured_fork_native_agent(
+        &child.tool,
+        child.agent_name.as_deref(),
+        &resolve_config_or_warn(&profile).session,
+    )
+    .context("the fork names no native agent")?;
+    let pattern = agent
+        .native_store
+        .and_then(|store| store.conversation_files.as_deref())
+        .context("the fork's agent names no conversation file")?;
+    let home = dirs::home_dir().context("no home directory")?;
+    let child_store = config_root(child, &profile, &child.tool, agent, &home)
+        .context("the fork has no sandbox store")?;
+    let target = AnchoredDir::open(&child_store)?;
+    let (kept, _) = claude_transcripts_for(&target, pattern, session_id)?;
+    if !matched(kept).is_empty() {
+        return Ok(());
+    }
+
+    let (relative, file, len) = match read_directly(source_store, pattern, session_id) {
+        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
+            read_through_helper(source_store, child, &child_store, pattern, session_id)?
+        }
+        read => read?,
+    };
+    let mut lines = complete_lines(file, len)?;
+    if let Some(folder) = relative.parent() {
+        target.ensure_dir(folder)?;
+    }
+    target.publish_file(
+        &relative,
+        &mut lines,
+        std::fs::Permissions::from_mode(0o600),
+        false,
+        None,
+    )?;
+    Ok(())
+}
+
+fn is_errno(error: &anyhow::Error, any: &[Errno]) -> bool {
+    error
+        .downcast_ref::<Errno>()
+        .is_some_and(|errno| any.contains(errno))
+}
+
+/// The newest regular file `pattern` names for `session_id` in `store`, with its path there
+/// and its size when opened. No link below `store` is followed.
+fn read_directly(store: &Path, pattern: &str, session_id: &str) -> Result<(PathBuf, File, u64)> {
+    let root = match AnchoredDir::open(store) {
+        Err(error) if is_errno(&error, &[Errno::ENOENT]) => {
+            return Err(error.context(ForkCopyRefusal::StoreGone))
+        }
+        root => root?,
+    };
+    let (found, _) = claude_transcripts_for(&root, pattern, session_id)?;
+    let mut newest: Option<(std::time::SystemTime, PathBuf, File)> = None;
+    let mut irregular = false;
+    for (relative, lookup) in found {
+        match lookup {
+            Ok(Some(true)) => {
+                let Some(file) = root.open_regular(&relative, usize::MAX)? else {
+                    continue;
+                };
+                let modified = file.metadata()?.modified()?;
+                if newest.as_ref().is_none_or(|(at, ..)| modified > *at) {
+                    newest = Some((modified, relative, file));
+                }
+            }
+            Ok(Some(false)) => irregular = true,
+            Ok(None) => {}
+            // A linked folder, or an entry that is not a folder.
+            Err(error) if is_errno(&error, &[Errno::ENOENT, Errno::ENOTDIR, Errno::ELOOP]) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((_, relative, file)) = newest else {
+        anyhow::bail!(if irregular {
+            ForkCopyRefusal::NotRegular
+        } else {
+            ForkCopyRefusal::Missing
+        });
+    };
+    let len = file.metadata()?.len();
+    anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
+    Ok((relative, file, len))
+}
+
+/// [`read_directly`] for a store AoE is denied: a one-shot container finds and reads the file
+/// as root, into an unnamed file beside the copy's destination.
+fn read_through_helper(
+    store: &Path,
+    child: &Instance,
+    child_store: &Path,
+    pattern: &str,
+    session_id: &str,
+) -> Result<(PathBuf, File, u64)> {
+    let runtime = crate::containers::get_container_runtime();
+    let runtime_name = runtime.display_name();
+    anyhow::ensure!(
+        crate::session::sandbox_login::helper::supports_runtime(runtime.kind),
+        ForkCopyRefusal::NoHelper(runtime_name)
+    );
+    anyhow::ensure!(
+        !store.as_os_str().as_bytes().contains(&b':'),
+        ForkCopyRefusal::ColonInPath
+    );
+    let image = &child
+        .sandbox_info
+        .as_ref()
+        .context("the fork has no sandbox")?
+        .image;
+    anyhow::ensure!(!image.starts_with('-'), "invalid sandbox image {image:?}");
+    let relabel = resolve_config_or_warn(&child.effective_profile())
+        .sandbox
+        .selinux_relabel
+        && runtime.base.supports_selinux_relabel;
+    let mut mount = store.as_os_str().to_os_string();
+    mount.push(format!(
+        ":{HELPER_MOUNT}:ro{}",
+        if relabel { ",z" } else { "" }
+    ));
+    let (folder, leaf) = split_pattern(pattern, session_id)?;
+    let name = format!("aoe-fork-copy-{}", uuid::Uuid::new_v4().simple());
+
+    let mut content = tempfile::tempfile_in(child_store)?;
+    let mut report = tempfile::tempfile()?;
+    let mut helper = runtime
+        .base
+        .command()
+        .args(["run", "--rm", "--name", &name, "--network", "none"])
+        .args(["--user", "0", "--pull", "never", "--entrypoint", "sh", "-v"])
+        .arg(mount)
+        .arg(image)
+        .args(["-c", HELPER_SCRIPT, "sh", HELPER_MOUNT])
+        .arg(&folder)
+        .arg(&leaf)
+        .arg(TRANSCRIPT_MAX_BYTES.to_string())
+        .stdin(Stdio::null())
+        .stdout(content.try_clone()?)
+        .stderr(report.try_clone()?)
+        .spawn()
+        .context(ForkCopyRefusal::Helper(runtime_name))?;
+    let Some(status) = crate::process::wait_with_timeout(&mut helper, HELPER_TIMEOUT)? else {
+        // Killing the client leaves the container running.
+        if let Err(error) = runtime.remove(&name, true) {
+            tracing::warn!(target: "session.store", %name, %error, "could not remove the fork helper");
+        }
+        return Err(anyhow::anyhow!("the fork helper timed out")
+            .context(ForkCopyRefusal::Helper(runtime_name)));
+    };
+
+    let mut stderr = Vec::new();
+    report.rewind()?;
+    report.take(64 * 1024).read_to_end(&mut stderr)?;
+    match status.code() {
+        Some(0) => {}
+        Some(10) => anyhow::bail!(ForkCopyRefusal::Missing),
+        Some(11) => anyhow::bail!(ForkCopyRefusal::NotRegular),
+        Some(12) => anyhow::bail!(ForkCopyRefusal::TooBig),
+        _ => {
+            return Err(anyhow::anyhow!(
+                "the fork helper ended with {status}: {}",
+                String::from_utf8_lossy(&stderr)
+            )
+            .context(ForkCopyRefusal::Helper(runtime_name)))
+        }
+    }
+    // The source's sandbox names the folder, so only a path the pattern names is used.
+    let relative = stderr
+        .split(|byte| *byte == 0)
+        .nth(1)
+        .map(|reported| Path::new(OsStr::from_bytes(reported)))
+        .filter(|path| {
+            path.components()
+                .all(|part| matches!(part, Component::Normal(_)))
+                && path.file_name() == Some(OsStr::new(&leaf))
+                && path.parent().and_then(Path::parent) == Some(&folder)
+        })
+        .context("the fork helper reported no path the pattern names")?
+        .to_path_buf();
+    let len = content.metadata()?.len();
+    anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
+    content.rewind()?;
+    Ok((relative, content, len))
+}
+
+/// `file` up to and including the last newline within its first `len` bytes.
+fn complete_lines(file: File, len: u64) -> Result<std::io::Take<File>> {
+    let mut buffer = vec![0; 64 * 1024];
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let chunk = &mut buffer[..(end - start) as usize];
+        file.read_exact_at(chunk, start)?;
+        if let Some(newline) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(file.take(start + newline as u64 + 1));
+        }
+        end = start;
+    }
+    anyhow::bail!(ForkCopyRefusal::NoCompleteLine)
 }
 
 /// Whether AoE knows where this agent keeps one conversation inside its config
@@ -888,21 +1168,57 @@ pub fn launched_account(instance: &Instance) -> Option<&str> {
     (key == name).then_some(name)
 }
 
-/// Every `projects/<encoded-cwd>/<sid>.jsonl` under `root`.
+fn claude_pattern() -> Result<&'static str> {
+    crate::session::capture::store::declared_store("claude")
+        .and_then(|store| store.conversation_files.as_deref())
+        .context("Claude declares no conversation file")
+}
+
+/// The folder before `pattern`'s `*`, and the file name it gives `session_id`.
+fn split_pattern(pattern: &str, session_id: &str) -> Result<(PathBuf, String)> {
+    anyhow::ensure!(
+        is_valid_session_id(session_id),
+        "invalid conversation id {session_id:?}"
+    );
+    let (folder, name) = pattern
+        .split_once("*/")
+        .context("the conversation file pattern has no `*` folder")?;
+    Ok((
+        PathBuf::from(folder.trim_end_matches('/')),
+        name.replace("{session_id}", session_id),
+    ))
+}
+
+/// Each folder's path to the conversation file, and what is there, as
+/// [`AnchoredDir::regular_lookup`] answers it.
+type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
+
+fn matched(found: Transcripts) -> Vec<PathBuf> {
+    found
+        .into_iter()
+        .filter(|(_, lookup)| matches!(lookup, Ok(Some(true))))
+        .map(|(relative, _)| relative)
+        .collect()
+}
+
+/// Every file `pattern` can name for `session_id` under `root`.
 ///
-/// The encoded directory is derived from the cwd the agent ran in, which for a
+/// The `*` folder is derived from the cwd the agent ran in, which for a
 /// sandboxed session is the container's workspace path rather than the host's,
-/// so this scans `projects/` instead of recomputing it. A session that moved
+/// so this scans for it instead of recomputing it. A session that moved
 /// between directories has one transcript per cwd it spoke in.
 /// The second value says the scan stopped at [`PROJECT_DIR_SCAN_MAX`], so a transcript may
 /// exist beyond it.
-fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<PathBuf>, bool)> {
-    let projects = Path::new("projects");
-    if root.directory_modified(projects)?.is_none() {
+fn claude_transcripts_for(
+    root: &AnchoredDir,
+    pattern: &str,
+    session_id: &str,
+) -> Result<(Transcripts, bool)> {
+    let (projects, leaf) = split_pattern(pattern, session_id)?;
+    if root.directory_modified(&projects)?.is_none() {
         return Ok((Vec::new(), false));
     }
-    let leaf = format!("{session_id}.jsonl");
-    let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
+    let encoded_dirs = root.read_dir(&projects, PROJECT_DIR_SCAN_MAX)?;
     let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
     if capped {
         tracing::warn!(
@@ -913,13 +1229,14 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<P
              beyond it will not be carried"
         );
     }
-    let mut found = Vec::new();
-    for encoded in encoded_dirs {
-        let relative = projects.join(encoded).join(&leaf);
-        if root.regular_exists(&relative) {
-            found.push(relative);
-        }
-    }
+    let found = encoded_dirs
+        .into_iter()
+        .map(|encoded| {
+            let relative = projects.join(encoded).join(&leaf);
+            let lookup = root.regular_lookup(&relative);
+            (relative, lookup)
+        })
+        .collect();
     Ok((found, capped))
 }
 

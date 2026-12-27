@@ -811,6 +811,31 @@ impl<S: BroadcastSink> Supervisor<S> {
                         "sandbox context handoff: {error}"
                     )))
                 })?;
+                if let (Some(source_store), Some(parent)) =
+                    (context.fork_source_store, context.fork_from.clone())
+                {
+                    let child = context.instance;
+                    tokio::task::spawn_blocking(move || {
+                        crate::session::conversation_carry::copy_fork_conversation(
+                            &source_store,
+                            &child,
+                            &parent,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        SupervisorError::Acp(AcpError::Spawn(format!("fork copy task: {error}")))
+                    })?
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "acp.supervisor",
+                            session = %req.session_id,
+                            error = %format_args!("{error:#}"),
+                            "could not copy the forked conversation"
+                        );
+                        SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                    })?;
+                }
                 let reset_profile = context.profile.clone();
                 let reset = context
                     .notice

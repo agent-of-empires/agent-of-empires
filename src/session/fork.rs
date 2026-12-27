@@ -214,6 +214,22 @@ pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
             })
 }
 
+/// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
+/// behind the adapter, or the one a custom agent declares it executes as.
+pub fn structured_fork_native_agent(
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    let base = if builtin_acp_registry().get(resolved).is_some() {
+        resolved
+    } else {
+        session.agent_execution_as.get(resolved)?
+    };
+    crate::agents::terminal_tool_for_acp_agent(base).and_then(native_definition)
+}
+
 /// True when a custom agent's own `agent_acp_cmd` can run `session/fork`: the
 /// wrapper declares the `agent_execution_as` and `agent_config_dir` contract for
 /// a native agent whose adapter forks. `agent_detect_as` proves nothing about

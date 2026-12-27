@@ -210,6 +210,8 @@ pub(crate) struct AcpLaunchContext {
     pub(crate) fork_from: Option<String>,
     pub(crate) seed_history_replay: bool,
     pub(crate) notice: Option<(String, Vec<String>)>,
+    pub(crate) fork_source_store: Option<PathBuf>,
+    pub(crate) instance: crate::session::Instance,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +298,8 @@ pub(crate) fn prepare_acp_context(
             fork_from,
             seed_history_replay,
             notice,
+            fork_source_store: instance.fork_source_store.clone(),
+            instance: instance.clone(),
         })
     })
 }

@@ -175,9 +175,20 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
 }
 
 fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
-    entry.store.is_none()
-        || super::bundled_agents::definition(&entry.tool).and_then(|fallback| fallback.native_store)
-            == entry.store.as_ref()
+    let Some(declared) = &entry.store else {
+        return true;
+    };
+    super::bundled_agents::definition(&entry.tool)
+        .and_then(|fallback| fallback.native_store)
+        .is_some_and(|bundled| {
+            let mut declared = declared.clone();
+            if declared.conversation_files.is_none() {
+                declared
+                    .conversation_files
+                    .clone_from(&bundled.conversation_files);
+            }
+            declared == *bundled
+        })
 }
 
 /// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
