@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { fetchSettings, updateSettings } from "../../../lib/api";
 import { SettingsPageContext } from "../../../lib/settingRow";
-import { onSettingsChanged } from "../../../lib/settingsEvents";
+import { onServersSaved, readServers } from "../../../lib/servers";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import { ServersWidget } from "../ServersWidget";
 
@@ -83,16 +83,18 @@ it("sends an unconfirmed removal again before the next one, so neither server co
   await waitFor(() => expect(saved()).toEqual([[LAB], [LAB], []]));
 });
 
-it("says an unconfirmed save is unconfirmed, and tells the sidebar once a second press finds the server there", async () => {
+it("says an unconfirmed save is unconfirmed, and tells the sidebar once a second press has confirmed it", async () => {
   vi.mocked(updateSettings).mockResolvedValue("uncertain");
   mount();
   expect(await add("Lab", "lab.example.com")).toContain("Could not confirm the save");
   daemonHas(WORK, LAB);
-  const changed = vi.fn();
-  onSettingsChanged(changed);
+  vi.mocked(updateSettings).mockResolvedValue("committed");
+  const listed = vi.fn();
+  onServersSaved(listed);
   fireEvent.submit(screen.getByLabelText("Address").closest("form")!);
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(changed).toHaveBeenCalledOnce();
+  expect(saved().at(-1)).toEqual([WORK, LAB]);
+  expect(listed).toHaveBeenCalledExactlyOnceWith(readServers([WORK, LAB]));
 });
 
 it("frees the form when the Daemon doesn't answer in time", async () => {

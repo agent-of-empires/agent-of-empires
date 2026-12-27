@@ -49,8 +49,11 @@ const announceSaved = (others: SavedServer[]) =>
 
 const MAX_SENDS = 2;
 
+/** An unconfirmed save may still land and undo what a read shows. The Daemon drops it once it has a newer one. */
+let unsettled = false;
+
 /** Applies `edit` to the list as the Daemon has it now, which another window may have changed. After an unconfirmed
- *  save it reads the list again, and sends the edit once more if it is not there. */
+ *  save it reads the list again and sends once more, even when the edit is already there. */
 async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): Promise<ServerSave> {
   const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
   for (let sends = 0; ; sends++) {
@@ -59,7 +62,7 @@ async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): P
     const now = parseServers(settings).others;
     const next = edit(now);
     if (typeof next === "string") return next;
-    if (next.length === now.length) {
+    if (next.length === now.length && !unsettled) {
       notifySettingsChanged();
       announceSaved(now);
       return true;
@@ -67,6 +70,7 @@ async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): P
     if (sends === MAX_SENDS) return UNCERTAIN_ERROR;
     const servers = next.map((s) => `${s.name}=${s.address}`);
     const outcome = await updateSettings({ web: { servers } }, undefined, signal);
+    if (outcome !== "rejected") unsettled = outcome === "uncertain";
     if (outcome === "committed") announceSaved(next);
     if (outcome !== "uncertain") return outcome === "committed";
   }
