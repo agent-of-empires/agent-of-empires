@@ -2149,18 +2149,20 @@ mod tests {
         use axum::{http::StatusCode, routing::post, Router};
         let app = Router::new().route(
             "/api/sessions/{id}/acp/disable",
-            post(|| async { (StatusCode::CONFLICT, "switch_in_progress: retry shortly") }),
+            post(|| async {
+                let refusal =
+                    serde_json::json!({"error": "switch_in_progress", "message": "Retry shortly."});
+                (StatusCode::CONFLICT, axum::Json(refusal))
+            }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let error = client.acp_disable("s").await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("switch_in_progress: retry shortly"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "daemon returned HTTP 409 Conflict: Retry shortly."
         );
         server.abort();
         let _ = server.await;

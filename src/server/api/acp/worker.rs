@@ -417,11 +417,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         Ok(restart) => restart,
         Err(crate::acp::supervisor::RestartClaimConflict::Switch) => {
-            return (
-                StatusCode::CONFLICT,
-                "switch_in_progress: an agent switch is already in progress for this session",
-            )
-                .into_response();
+            return crate::server::api::switch_in_progress_response();
         }
         Err(crate::acp::supervisor::RestartClaimConflict::Restart) => {
             return (
@@ -3895,7 +3891,12 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert!(body.starts_with("switch_in_progress"), "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON refusal");
+        assert_eq!(
+            body["message"],
+            "Another agent or provider switch is still running for this session. \
+             Wait for it to finish, then try again."
+        );
     }
 
     #[tokio::test]

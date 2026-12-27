@@ -2455,7 +2455,14 @@ export async function acpDisable(
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
-    const message = (await response.text()).trim();
+    const body = (await response.text()).trim();
+    // Some refusals are JSON with a `message`, the rest plain text.
+    let message = body;
+    try {
+      message = stringField(JSON.parse(body) as Payload, "message") ?? body;
+    } catch {
+      // Plain text.
+    }
     const code = response.headers.get("AoE-Error-Code") ?? undefined;
     return { ok: false, ...(message && { message }), ...(code && { code }) };
   } catch {

@@ -177,10 +177,7 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
             (StatusCode::CONFLICT, format!("restart_in_progress: {err}"))
         }
         SupervisorError::SwitchInProgress(_) => {
-            return crate::server::api::text_error_with_code_header(
-                crate::daemon::ApiErrorCode::SwitchInProgress,
-                format!("switch_in_progress: {err}"),
-            )
+            return crate::server::api::switch_in_progress_response()
         }
         SupervisorError::Superseded(_) | SupervisorError::StopSuperseded(_) => {
             (StatusCode::CONFLICT, err.to_string())

@@ -876,7 +876,7 @@ describe("request shapes", () => {
 
 describe("switchAcpAgent refusals", () => {
   it.each([
-    ["a plain-text body", new Response("switch_in_progress: busy", { status: 409 }), "switch_in_progress: busy"],
+    ["a plain-text body", new Response("spawn failed: busy", { status: 409 }), "spawn failed: busy"],
     ["a JSON message", json({ error: "persist_failed", message: "not restored" }, 500), "not restored"],
     ["an empty body", empty(502), "request failed (502)"],
   ])("throws the server's reason from %s", async (_shape, response, message) => {
@@ -1381,6 +1381,11 @@ describe("ensureTerminal", () => {
   });
 });
 describe("acpDisable", () => {
+  it("returns only the message of a JSON refusal", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: "switch_in_progress", message: "Try again." }, 409));
+    expect(await api.acpDisable("s-1")).toEqual({ ok: false, message: "Try again." });
+  });
+
   it("sends the expected plan alone when the server picks the conversation", async () => {
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;

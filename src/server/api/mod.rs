@@ -355,6 +355,13 @@ pub(crate) fn api_error_with_code_header(
     response
 }
 
+pub(crate) fn switch_in_progress_response() -> axum::response::Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SwitchInProgress,
+        crate::daemon::SWITCH_IN_PROGRESS_MESSAGE,
+    )
+}
+
 /// The code header with a plain-text body, for an endpoint whose existing
 /// clients show the body as it is.
 pub(crate) fn text_error_with_code_header(
