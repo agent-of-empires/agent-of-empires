@@ -4345,6 +4345,8 @@ mod tests {
         let mut attach = |checkout: &Path| {
             let folders = [checkout.join("packages/app"), checkout.to_path_buf()];
             std::fs::create_dir_all(&folders[0]).unwrap();
+            let submodule = format!("gitdir: {}/.git", main_repo.display());
+            std::fs::write(folders[0].join(".git"), submodule).unwrap();
             let root = |folder: &PathBuf| AttachmentRoot::new(folder).unwrap();
             owner.attachment_roots = folders.each_ref().map(root).into();
             let files = folders.map(|folder| save_in(&folder, &owner.id, None));
