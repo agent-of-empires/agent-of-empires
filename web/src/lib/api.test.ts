@@ -2186,14 +2186,15 @@ describe("closing a home tab after another page started a newer shell with its n
 });
 
 it.each([
-  ["resolve", () => api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")],
-  ["keep", () => api.keepMcpServer("n", "a", "/s")],
-])("MCP %s returns the Daemon's refusal sentence", async (_name, call) => {
-  const headers = { "AoE-Error-Code": "mcp_server_exists" };
+  ["mcp_server_exists", 409, { refused: "taken" }],
+  ["elevation_required", 403, "elevation"],
+])("MCP promotions report a %s refusal", async (code, status, expected) => {
+  const headers = { "AoE-Error-Code": code };
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => Response.json({ message: "taken" }, { status: 409, headers })),
+    vi.fn(async () => Response.json({ message: "taken" }, { status, headers })),
   );
-  expect(await call()).toEqual({ refused: "taken" });
+  expect(await api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")).toEqual(expected);
+  expect(await api.keepMcpServer("n", "a", "/s")).toEqual(expected);
   vi.unstubAllGlobals();
 });

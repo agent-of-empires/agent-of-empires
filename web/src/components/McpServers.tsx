@@ -323,6 +323,8 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     setBusy(true);
     const result = await resolveMcpConflict(active.name, active.agent, active.store, winner, active.fingerprint);
     setBusy(false);
+    // The dialog stays, so the choice can be made again after the passphrase prompt.
+    if (result === "elevation") return;
     setActive(null);
     if (result === "stale") {
       setNotice(`"${active.name}" changed since this list was loaded. Nothing was applied. Check the refreshed list.`);
@@ -340,6 +342,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     setBusy(true);
     const kept = await keepMcpServer(name, agent, nativeStore);
     setBusy(false);
+    if (kept === "elevation") return;
     if (kept !== true) {
       setNotice(kept === false ? `Could not keep "${name}".` : kept.refused);
       return;

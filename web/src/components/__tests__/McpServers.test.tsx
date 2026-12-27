@@ -7,7 +7,7 @@ import type { McpMutationResult, McpServerInput, McpServersResponse, McpResolveR
 
 const fetchMcpServers = vi.fn<[string?], Promise<McpServersResponse | null>>();
 const resolveMcpConflict = vi.fn<[string, string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
-const keepMcpServer = vi.fn<[string, string, string], Promise<boolean | { refused: string }>>();
+const keepMcpServer = vi.fn<[string, string, string], Promise<boolean | "elevation" | { refused: string }>>();
 const dropMcpServer = vi.fn<[string, string, string], Promise<boolean>>();
 const createMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const updateMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
@@ -112,6 +112,17 @@ describe("McpServers conflict resolution", () => {
     await waitFor(() =>
       expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", "/h/.claude.json", "native", "fp-123"),
     );
+  });
+
+  it("keeps the dialog open and says nothing when the passphrase is needed", async () => {
+    resolveMcpConflict.mockResolvedValue("elevation");
+    const dialog = await openConflictModal();
+    const keep = within(dialog).getByText("Keep AoE version") as HTMLButtonElement;
+    fireEvent.click(keep);
+    await waitFor(() => expect(resolveMcpConflict).toHaveBeenCalled());
+    await waitFor(() => expect(keep.disabled).toBe(false));
+    expect(screen.queryByText(/changed since|Could not/)).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
   it.each([

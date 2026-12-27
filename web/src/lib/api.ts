@@ -4186,13 +4186,16 @@ export interface McpRefusal {
   refused: string;
 }
 
-async function mcpRefusal(res: Response): Promise<McpRefusal | null> {
-  if (res.headers.get("AoE-Error-Code") !== "mcp_server_exists") return null;
+/** `elevation`: the passphrase prompt is up and nothing was changed. */
+async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
+  const code = res.headers.get("AoE-Error-Code");
+  if (code === "elevation_required") return "elevation";
+  if (code !== "mcp_server_exists") return null;
   const body = (await res.json()) as { message: string };
   return { refused: body.message };
 }
 
-export type McpResolveResult = "applied" | "stale" | "error" | McpRefusal;
+export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
 
 export async function resolveMcpConflict(
   name: string,
@@ -4211,7 +4214,11 @@ export async function resolveMcpConflict(
   }
 }
 
-export async function keepMcpServer(name: string, agent: string, store: string): Promise<boolean | McpRefusal> {
+export async function keepMcpServer(
+  name: string,
+  agent: string,
+  store: string,
+): Promise<boolean | "elevation" | McpRefusal> {
   try {
     const res = await fetch(mcpPath(name, "keep"), jsonInit("POST", { agent, store }));
     return res.ok || ((await mcpRefusal(res)) ?? false);
