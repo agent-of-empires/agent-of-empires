@@ -908,7 +908,7 @@ function ComposerDock({
           currentProvider={acpProvider}
           waitingFor={startingAgent}
           blockedReason={blockedReason}
-          sendReason={reason && !reason.blocking ? reason.text : null}
+          sendReason={reason && (!reason.blocking || reason.showBlockedLine) ? reason.text : null}
           serverDown={serverDown}
           connecting={connecting}
           availableModes={state.availableModes}

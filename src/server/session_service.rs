@@ -4600,7 +4600,9 @@ impl SessionService {
         .await;
         let (projection, establishment_revision, wait) = match result {
             Ok(Ok((projection, expected))) => {
-                let eligible = projection.prompt_wake_eligible || prompt_wake_eligible;
+                // A prepared selection can be resumed by explicit Retry, never by Send.
+                let eligible = !projection.prepared_retry
+                    && (projection.prompt_wake_eligible || prompt_wake_eligible);
                 (
                     projection.with_prompt_wake_eligibility(eligible),
                     expected,

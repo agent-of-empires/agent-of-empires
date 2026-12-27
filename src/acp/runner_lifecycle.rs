@@ -2288,6 +2288,14 @@ impl LifecycleTable {
         }
     }
 
+    /// Unlike `phase`, this distinguishes an empty slot from one awaiting retirement ACK.
+    pub(crate) fn can_reuse_or_admit(&self, session_id: &str) -> bool {
+        matches!(
+            self.entries.get(session_id).map(|entry| &entry.phase),
+            None | Some(Phase::Running { .. })
+        )
+    }
+
     /// The start of a worker that is coming up, `None` in every other phase.
     pub fn start(&self, session_id: &str) -> Option<WorkerStart> {
         match self.entries.get(session_id).map(|e| &e.phase) {

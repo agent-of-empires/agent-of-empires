@@ -566,7 +566,7 @@ pub(crate) async fn resume_rate_limited(
         .and_then(|info| info.resets_at)
         .unwrap_or_else(Timestamp::now);
     if let QuotaResume::Automatic { park_seq } = kind {
-        if !quota_release_phase_allows(state, id).await {
+        if !quota_release_phase_allows(state, id) {
             return Ok(());
         }
         let settings = resolve_per_profile([profile.clone()].into_iter(), |config| {
@@ -630,7 +630,7 @@ pub(crate) async fn resume_rate_limited(
             )
             .await?;
             if let Some(frontier) = frontier {
-                if quota_release_phase_allows(state, id).await
+                if quota_release_phase_allows(state, id)
                     && state.acp_supervisor.publish_stopped_if_seq(
                         id,
                         RATE_LIMIT_EXHAUSTED_RETRIES_REASON,
@@ -665,7 +665,7 @@ pub(crate) async fn resume_rate_limited(
         })
         .await;
         if !enabled.get(&profile).copied().unwrap_or(false)
-            || !quota_release_phase_allows(state, id).await
+            || !quota_release_phase_allows(state, id)
         {
             return Ok(());
         }
@@ -1023,8 +1023,8 @@ async fn reap_rate_limit_resumes_at(
             skip("park window has not elapsed");
             continue;
         }
-        if !quota_release_phase_allows(state, &id).await {
-            skip("worker is starting, stopping or restarting");
+        if !quota_release_phase_allows(state, &id) {
+            skip("worker is starting, stopping, restarting or awaiting retirement ACK");
             continue;
         }
         if !auto_resume {
@@ -1060,14 +1060,9 @@ fn quota_turn_closed(
         && store.has_open_agent_turn(id)? == Known(false))
 }
 
-async fn quota_release_phase_allows(state: &AppState, id: &str) -> bool {
-    use crate::daemon::AcpWorkerState;
-
+fn quota_release_phase_allows(state: &AppState, id: &str) -> bool {
     !state.acp_supervisor.restart_in_progress(id)
-        && matches!(
-            state.acp_supervisor.worker_state(id).await,
-            AcpWorkerState::Absent | AcpWorkerState::Running
-        )
+        && state.acp_supervisor.can_reuse_or_admit_worker(id)
 }
 
 fn on_parked_account(row: &crate::session::Instance, park: &RateLimitPark) -> bool {

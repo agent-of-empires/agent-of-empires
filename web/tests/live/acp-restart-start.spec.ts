@@ -68,6 +68,8 @@ recordedTest(
     await expect(retry).toBeEnabled();
     await expect(fresh).toBeEnabled();
     await expect(page.getByTestId("composer-reason")).toHaveText(reason);
+    const composer = page.locator('textarea[name="input"]');
+    await expect(composer).toBeDisabled();
     await expect(page.getByRole("button", { name: reason, exact: true })).toBeDisabled();
     await info.attach("interrupted-start-retry-start-fresh-composer", {
       body: await page.screenshot({ fullPage: true, animations: "disabled" }),
@@ -90,7 +92,6 @@ recordedTest(
     await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
     await expect(recovery).toBeHidden();
     await expect(page.getByTestId("composer-reason")).toHaveCount(0);
-    const composer = page.locator('textarea[name="input"]');
     await composer.fill("Continue in the same conversation.");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
     await expect(page.getByText(reply, { exact: true })).toBeVisible();

@@ -950,6 +950,7 @@ mod tests {
         with_managed(|scope| {
             Box::pin(async move {
                 const LIMIT: &str = "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits";
+                let mut deferred_for_ack = false;
                 for (label, negotiated, autonomous, admitted_unstored) in [
                     ("qualified-quota", true, true, false),
                     ("unsettled-admission", true, true, true),
@@ -1150,8 +1151,8 @@ mod tests {
                     let _ = scope.bind_external_launch(&id, config);
                     super::super::test_fixtures::enable_auto_resume(true);
                     live.make_quota_due();
-                    // A removed handle is not proof that the old runner's registry
-                    // retirement finished. Observe ownership before opening a fresh lane.
+                    // Physical retirement can clear the registry while the exact
+                    // lease still owns a durable binding checkpoint.
                     {
                         let registry = crate::process::worker_registry::registry_lock_until(
                             &id,
@@ -1161,6 +1162,26 @@ mod tests {
                         .expect("old worker releases registry admission");
                         assert!(registry.record().unwrap().is_none());
                     }
+                    if sup.retired_binding_targets().iter().any(|(session, target)| {
+                        session == &id && target.lease.as_ref() == Some(&live.client.lease)
+                    }) {
+                        deferred_for_ack = true;
+                        let submission = state.session_service.prompt_submission(&id).await;
+                        let before_ack = store.highest_seq(&id).unwrap();
+                        super::super::rate_limit::resume_rate_limited(
+                            state,
+                            &id,
+                            submission,
+                            super::super::rate_limit::QuotaResume::Automatic { park_seq: park.seq },
+                        )
+                        .await
+                        .expect("automatic release defers while the old lease owns its checkpoint");
+                        assert_eq!(store.highest_seq(&id).unwrap(), before_ack);
+                        assert!(replacement_peer.requests().is_empty());
+                    }
+                    // Drive the same exact-producer checkpoint and ACK as maintenance.
+                    crate::server::acp_events::commit_background_bindings(state).await;
+                    assert!(sup.capture_retirement(&id).unwrap().is_unowned());
                     let submission = state.session_service.prompt_submission(&id).await;
                     tokio::time::timeout(
                         Duration::from_secs(15),
@@ -1203,6 +1224,7 @@ mod tests {
                     assert_eq!(delivered, [("continue", true)]);
                     sup.shutdown_and_wait(&id, Duration::from_secs(10)).await.unwrap();
                 }
+                assert!(deferred_for_ack, "exercise automatic release before the exact binding ACK");
             })
         })
         .await;

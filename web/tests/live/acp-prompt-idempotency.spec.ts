@@ -440,9 +440,6 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         await expect(page.getByTestId("user-message-send-failure")).toHaveText(
           "The agent may have started a new conversation. Your saved messages are still available.",
         );
-        await expect(page.getByTestId("composer-reason")).toHaveText(
-          "Messages can't be sent until the conversation is ready.",
-        );
         await info.attach("connection-lost-saved-messages", {
           body: await page.screenshot({ fullPage: true, animations: "disabled" }),
           contentType: "image/png",

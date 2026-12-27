@@ -26,6 +26,8 @@ export interface ComposerReason {
   text: string;
   /** Send is off, not merely delayed. */
   blocking: boolean;
+  /** Keep this reason visible below the composer even when Send is off. */
+  showBlockedLine?: true;
 }
 
 export interface SessionState {
@@ -70,7 +72,11 @@ function reasonFor(input: SessionStateInput): ComposerReason | null {
   if (input.containerGone) return { text: input.containerGone, blocking: true };
   if (input.readOnly) return { text: "This Daemon is read-only, so messages can't be sent.", blocking: true };
   if (input.conversationUnresolved)
-    return { text: "Messages can't be sent until the conversation is ready.", blocking: true };
+    return {
+      text: "Messages can't be sent until the conversation is ready.",
+      blocking: true,
+      showBlockedLine: true,
+    };
   if (input.serverDown) return { text: SERVER_DOWN_LINE, blocking: false };
   if (input.waitingFor) return { text: `Sends when ${input.waitingFor} is ready.`, blocking: false };
   if (input.workerStarting) return { text: `Sends when ${input.agent} starts.`, blocking: false };
