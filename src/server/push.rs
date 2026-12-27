@@ -1760,7 +1760,8 @@ pub async fn fire_sandbox_login_push(
 /// Drop subscriptions whose login is gone before any sender can use them. An unbound row is
 /// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
 /// Without a passphrase no login sessions are loaded, so bindings are ignored. When the login
-/// store could not be read at start, a bound row is skipped, and kept until a start that can.
+/// store could not be read at start, a bound row is skipped, and kept until a sign-in replaces
+/// that store or a later start can read it.
 pub(crate) async fn live_subscriptions(
     push: &PushState,
     login: &super::login::LoginManager,
@@ -3155,6 +3156,33 @@ mod tests {
             let subs = push.store.snapshot().await;
             assert!(live_subscriptions(&push, &login, subs).await.is_empty());
             assert_eq!(push.store.snapshot().await.len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_sign_in_that_replaces_the_unread_store_ends_the_logins_it_held() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, push) = push_state();
+        push.store
+            .upsert(subscription("https://p/a", Some("login")))
+            .await
+            .unwrap();
+        let file = dir.path().join("login_sessions.toml");
+        std::fs::write(&file, "not a store").unwrap();
+        // The store writes over a private file only.
+        let set_mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o644);
+        let login =
+            crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
+        for (mode, kept) in [(0o644, 1), (0o600, 0)] {
+            set_mode(mode);
+            login.create_session(&[1; 32], "203.0.113.7", "UA").await;
+            let subs = push.store.snapshot().await;
+            assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+            assert_eq!(push.store.snapshot().await.len(), kept, "mode {mode:o}");
         }
     }
 

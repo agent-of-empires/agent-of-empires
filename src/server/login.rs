@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -142,8 +143,8 @@ pub struct LoginManager {
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
     sessions_path: Option<PathBuf>,
-    /// The session store could not be read, so what it held is unknown.
-    store_unread: bool,
+    /// The session store could not be read and still stands, so what it holds is unknown.
+    store_unread: AtomicBool,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -173,7 +174,7 @@ impl LoginManager {
             sessions: RwLock::new(HashMap::new()),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: None,
-            store_unread: false,
+            store_unread: AtomicBool::new(false),
         }
     }
 
@@ -213,7 +214,7 @@ impl LoginManager {
             sessions: RwLock::new(sessions),
             page_tickets: RwLock::new(HashMap::new()),
             sessions_path: Some(sessions_path),
-            store_unread,
+            store_unread: AtomicBool::new(store_unread),
         }
     }
 
@@ -395,7 +396,7 @@ impl LoginManager {
 
     /// Whether a session missing here has ended for certain.
     pub(super) fn knows_every_login(&self) -> bool {
-        !self.store_unread
+        !self.store_unread.load(Ordering::Relaxed)
     }
 
     /// Cancelled with `shutdown` and when `session_id` ends, so at once if it already has.
@@ -610,9 +611,13 @@ impl LoginManager {
             let sessions = self.sessions.read().await;
             build_persisted(&self.passphrase_hash, &sessions)
         };
-        tokio::task::spawn_blocking(move || write_sessions(&path, &snapshot))
+        let written = tokio::task::spawn_blocking(move || write_sessions(&path, &snapshot))
             .await
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if written {
+            self.store_unread.store(false, Ordering::Relaxed);
+        }
+        written
     }
 
     /// Spawn periodic cleanup.
