@@ -590,17 +590,42 @@ impl ConversationCarry {
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
         let destination = instance.attested_carry_destination()?;
+        let fork_parent = instance.unwritten_fork_parent();
+        let unwritten_fork = fork_parent.is_some();
         let mut bindings = [
-            instance.agent_session_binding.clone(),
+            instance
+                .agent_session_binding
+                .clone()
+                .filter(|_| !unwritten_fork),
             instance.resume_binding.clone(),
         ];
         let relocated = relocate_known_bindings(&destination, &mut bindings)?;
         if relocated {
             let [agent, resume] = bindings;
-            instance.agent_session_binding = agent;
+            if !unwritten_fork {
+                instance.agent_session_binding = agent;
+            }
             instance.resume_binding = resume;
         } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
-            if self.required && !self.session_ids.is_empty() {
+            if let Some(parent) = fork_parent {
+                let mut carry = self.clone();
+                carry.retarget(vec![parent.session_id.clone()]);
+                if let Some(store) = destination.stores.first() {
+                    carry.target_root.clone_from(store);
+                }
+                let launched = instance
+                    .agent_session_binding
+                    .as_ref()
+                    .and_then(|child| child.execution.as_ref()?.stores.first());
+                if let Some(store) = launched {
+                    carry.source_root.clone_from(store);
+                }
+                anyhow::ensure!(
+                    carry.execute()?.contains(&parent.session_id),
+                    "could not carry the fork's parent conversation {} to the new account",
+                    parent.session_id
+                );
+            } else if self.required && !self.session_ids.is_empty() {
                 self.execute()
                     .context("could not carry the conversation to the new account")?;
             } else {
