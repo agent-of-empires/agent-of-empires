@@ -107,7 +107,7 @@ async fn pause_assignment_for_test(
 const LISTENER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The row fields an identity event rewrites a conversation under.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct IdentityRow(String, Option<String>, Option<String>);
 
 impl IdentityRow {
@@ -124,7 +124,8 @@ impl IdentityRow {
 pub(crate) struct MissedIdentity {
     /// Events up to this seq are applied.
     since: u64,
-    row: IdentityRow,
+    /// The row as each miss found it: any of them may be what the store holds.
+    rows: Vec<IdentityRow>,
 }
 
 fn mark_identity_missed(state: &AppState, id: &str, since: u64, row: IdentityRow) {
@@ -132,10 +133,13 @@ fn mark_identity_missed(state: &AppState, id: &str, since: u64, row: IdentityRow
         .acp_identity_missed
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // The first miss holds until a later save succeeds.
-    missed
-        .entry(id.to_string())
-        .or_insert(MissedIdentity { since, row });
+    let missed = missed.entry(id.to_string()).or_insert(MissedIdentity {
+        since,
+        rows: Vec::new(),
+    });
+    if !missed.rows.contains(&row) {
+        missed.rows.push(row);
+    }
 }
 
 /// The row reached the latest identity, or a switch repaired it.
@@ -151,23 +155,14 @@ pub(crate) fn clear_missed_identity(state: &AppState, id: &str) {
 pub(crate) async fn missed_identity(
     state: &AppState,
     id: &str,
-) -> anyhow::Result<Option<(IdentityRow, AcpSessionChange)>> {
+) -> anyhow::Result<Option<(Vec<IdentityRow>, AcpSessionChange)>> {
     let found = state
         .acp_identity_missed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
-        .map(|missed| {
-            (
-                missed.since,
-                IdentityRow(
-                    missed.row.0.clone(),
-                    missed.row.1.clone(),
-                    missed.row.2.clone(),
-                ),
-            )
-        });
-    let Some((since, row)) = found else {
+        .map(|missed| (missed.since, missed.rows.clone()));
+    let Some((since, rows)) = found else {
         return Ok(None);
     };
     let store = state.acp_event_store.clone();
@@ -179,15 +174,15 @@ pub(crate) async fn missed_identity(
     .await??;
     Ok(event
         .and_then(|(_, event)| derive_acp_session_change(&event))
-        .map(|change| (row, change)))
+        .map(|change| (rows, change)))
 }
 
 /// Applies a missed change unless something else rewrote the row since, as a tool swap does.
 pub(crate) fn repair_identity(
     row: &mut crate::session::Instance,
-    (expected, change): &(IdentityRow, AcpSessionChange),
+    (expected, change): &(Vec<IdentityRow>, AcpSessionChange),
 ) {
-    if IdentityRow::of(row) == *expected {
+    if expected.contains(&IdentityRow::of(row)) {
         let id = row.id.clone();
         // The missed frame came from the Session's own admitted worker, so a pin or a
         // pending fork or import does not refuse it.

@@ -1334,7 +1334,7 @@ async fn persist_agent_switch(
     target: &str,
     model: Option<&str>,
     missed: Option<(
-        crate::server::acp_events::IdentityRow,
+        Vec<crate::server::acp_events::IdentityRow>,
         crate::server::acp_events::AcpSessionChange,
     )>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
@@ -4293,7 +4293,13 @@ mod tests {
     #[serial_test::serial]
     async fn a_later_agent_switch_repairs_an_identity_the_listener_missed() {
         // A pinned row takes only an admitted save, which is what the missed one was.
-        for (lagged, pinned) in [(false, false), (true, false), (true, true)] {
+        // `rebound`: something else rewrites the row after one miss, then another follows.
+        for (lagged, pinned, rebound) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
                 Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
@@ -4335,6 +4341,35 @@ mod tests {
             let _ = crate::server::acp_events::listener_catch_up(&state).await;
             drop(failure);
             assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "missed");
+            let mut latest = "acp-new";
+            if rebound {
+                state.instances.write().await[0].acp_session_id = Some("acp-rebound".into());
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    state.instances.read().await.clone(),
+                );
+                latest = "acp-newer";
+                for seq in 11..=20 {
+                    let event = if seq == 11 {
+                        crate::acp::Event::AcpSessionAssigned {
+                            acp_session_id: latest.into(),
+                        }
+                    } else {
+                        crate::acp::Event::ThinkingStarted
+                    };
+                    state.acp_event_store.record(&id, seq, &event).unwrap();
+                    let frame = crate::acp::protocol::AcpBroadcastFrame {
+                        session_id: id.clone(),
+                        seq,
+                        event: Arc::new(event),
+                        worker_generation: None,
+                        sidebar_status: None,
+                        recorded_at: None,
+                    };
+                    state.acp_events_tx.send(frame).unwrap();
+                }
+                let _ = crate::server::acp_events::listener_catch_up(&state).await;
+            }
             // The failed write left the profile degraded until a reload succeeds.
             *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
 
@@ -4342,8 +4377,8 @@ mod tests {
 
             assert_eq!(
                 stored_pick(),
-                pick("claude", Some("acp-new")),
-                "lagged={lagged} pinned={pinned}"
+                pick("claude", Some(latest)),
+                "lagged={lagged} pinned={pinned} rebound={rebound}"
             );
             listener.abort();
         }
