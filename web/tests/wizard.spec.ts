@@ -1,6 +1,6 @@
 // New-session wizard: TUI-style rows, detail panels, agents, progress, and the create payload.
 
-import type { Locator, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import {
   MOCK_AGENT,
@@ -515,56 +515,81 @@ test.describe("View row", () => {
   });
 });
 
-for (const width of [1280, 375]) {
-  test(`at ${width}px focus follows the pull box and the Sandbox image choice as they swap (#6112)`, async ({
-    page,
-  }) => {
-    let running = false;
+test.describe("pull choice focus (#6112)", () => {
+  const WAIT = "Wait for the update";
+  const NOW = "Start now on the current image";
+
+  async function openPullRow(page: Page, width: number, height: number) {
+    let image: object = {};
     await page.route("**/api/sandbox/image-status**", (r) =>
-      r.fulfill({
-        json: {
-          image: "ghcr.io/example/sandbox:latest",
-          state: "available",
-          dismissed: false,
-          pull_blocked: null,
-          pull_command: "",
-          pull: running
-            ? { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 }
-            : { state: "idle" },
-        },
-      }),
+      r.fulfill({ json: { dismissed: false, pull_blocked: null, pull_command: "", ...image } }),
     );
-    await page.clock.install();
-    await startWizard(page, { docker: true, settings: { sandbox: { enabled_by_default: true } } });
-    await page.setViewportSize({ width, height: 812 });
-    await showMoreOptions(page);
-    const box = wizard(page).getByRole("checkbox", { name: "Pull latest image first" });
-    const choice = (name: string) => wizard(page).getByRole("radio", { name });
-    const swapTo = async (row: Locator, download: boolean) => {
-      running = download;
+    const now = async (state: "available" | "current", downloading = false) => {
+      image = {
+        state,
+        pull: downloading
+          ? { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 }
+          : { state: "idle" },
+      };
       // Past the wizard's 10 s between checks.
       await page.clock.runFor(10_000);
-      await expect(row).toBeVisible();
     };
+    await page.clock.install();
+    await startWizard(page, { docker: true, settings: { sandbox: { enabled_by_default: true } } });
+    await page.setViewportSize({ width, height });
+    await showMoreOptions(page);
+    await now("available");
+    const box = wizard(page).getByRole("checkbox", { name: "Pull latest image first" });
+    return { now, box, choice: (name: string) => wizard(page).getByRole("radio", { name }) };
+  }
 
-    await box.focus();
-    await swapTo(choice("Wait for the update"), true);
-    await expect(choice("Wait for the update")).toBeFocused();
-    await page.keyboard.press("ArrowDown");
-    await expect(choice("Start now on the current image")).toBeChecked();
-    await swapTo(box, false);
+  for (const width of [1280, 375]) {
+    test(`at ${width}px focus follows the box and the choice as they swap, then goes to the Sandbox row`, async ({
+      page,
+    }) => {
+      const { now, box, choice } = await openPullRow(page, width, 812);
+      await box.focus();
+      await now("available", true);
+      await expect(choice(WAIT)).toBeFocused();
+      // A screen reader's press checks a choice without moving the focus to it.
+      await choice(NOW).evaluate((e: HTMLElement) => e.click());
+      await expect(choice(NOW)).toBeChecked();
+      await expect(choice(WAIT)).toBeFocused();
+      await now("available");
+      await expect(box).toBeFocused();
+      await now("available", true);
+      await expect(choice(NOW)).toBeFocused();
+      await now("current");
+      await expect(wizard(page).getByRole("button", { name: "Configure sandbox" })).toBeFocused();
+
+      // With focus elsewhere, neither swap moves it.
+      const title = wizard(page).locator("#wizard-title");
+      await title.focus();
+      await now("available");
+      await now("available", true);
+      await expect(choice(NOW)).toBeVisible();
+      await expect(title).toBeFocused();
+    });
+  }
+
+  test("a swap keeps the focus in view, but does not scroll back to a box scrolled away", async ({ page }) => {
+    const { now, box, choice } = await openPullRow(page, 375, 500);
+    await box.uncheck();
+    // Leaves the box at the bottom edge, so the choice below it opens out of view.
+    const top = wizard(page).getByTestId("wizard-project-row");
+    await top.scrollIntoViewIfNeeded();
+    await box.evaluate((e) => e.scrollIntoView({ block: "end" }));
+    await now("available", true);
+    await expect(choice(NOW)).toBeFocused();
+    await expect(choice(NOW)).toBeInViewport();
+
+    await top.scrollIntoViewIfNeeded();
+    await expect(choice(NOW)).not.toBeInViewport();
+    await now("available");
     await expect(box).toBeFocused();
-    await swapTo(choice("Start now on the current image"), true);
-    await expect(choice("Start now on the current image")).toBeFocused();
-
-    // With focus elsewhere, neither swap moves it.
-    const title = wizard(page).locator("#wizard-title");
-    await title.focus();
-    await swapTo(box, false);
-    await swapTo(choice("Start now on the current image"), true);
-    await expect(title).toBeFocused();
+    await expect(box).not.toBeInViewport();
   });
-}
+});
 
 test.describe("create failure", () => {
   for (const width of [1280, 375]) {

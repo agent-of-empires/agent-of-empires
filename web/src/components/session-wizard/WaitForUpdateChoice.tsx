@@ -37,7 +37,7 @@ export function WaitForUpdateChoice({
       {options.map((option) => (
         <label key={String(option.value)} className="flex items-start gap-2 cursor-pointer">
           <input
-            ref={wait === option.value ? pullChoiceRef : undefined}
+            ref={pullChoiceRef}
             type="radio"
             name={name}
             className="mt-0.5 accent-brand-600"

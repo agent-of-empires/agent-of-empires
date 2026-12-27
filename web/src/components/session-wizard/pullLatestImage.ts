@@ -6,9 +6,11 @@ export const PULL_LATEST_HINT =
   "Your image is out of date; Structured view Sessions may stop with an adapter error without it.";
 export const PULL_GATED_HINT = "Run this on the Daemon's machine, then reopen this dialog.";
 
-/** Ref for the "Pull latest image first" box and the checked "Sandbox image" choice, which replace each other as a
- *  download starts or ends. */
-export const pullChoiceRef = focusHandoffRef<HTMLInputElement>();
+/** Ref for the "Pull latest image first" box and the "Sandbox image" choices, which replace each other as a download
+ *  starts or ends. When neither can take the focus, the Sandbox row's status does. */
+export const pullChoiceRef = focusHandoffRef<HTMLInputElement>(() =>
+  document.querySelector<HTMLElement>('[data-testid="wizard-sandbox-row"] [aria-label="Configure sandbox"]'),
+);
 
 export interface PullLatestOffer {
   /** Unchecked once the user has dismissed this update. */
