@@ -1082,6 +1082,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         worker_registry::load(session_id)
             .ok()
             .flatten()
+            .as_ref()
             .is_some_and(recorded)
     }
 
