@@ -1160,9 +1160,10 @@ the source counts as sandboxed when every session that records the conversation
 is. An ID no session records does not count as sandboxed, so forking it on the
 host is accepted, and fails when the agent starts if the host does not have that
 conversation. A Structured view fork can use another profile than its source only
-when both profiles run the same registry adapter and Claude folder. Otherwise
-`fork_from` returns `400 fork_unsupported` and `fork_session_id` returns
-`409 fork_unsupported`.
+when both profiles run the same registry adapter and the new profile uses the
+Claude folder that holds the conversation. Folders set by a `before_session` hook
+in the new profile are not seen. Otherwise `fork_from` returns
+`400 fork_unsupported` and `fork_session_id` returns `409 fork_unsupported`.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

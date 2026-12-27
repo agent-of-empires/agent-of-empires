@@ -461,7 +461,7 @@ fn fork_check_failed() -> axum::response::Response {
 }
 
 const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the session it forks";
-const FORK_PROFILE_MISMATCH: &str = "A structured fork can move to another profile only when both profiles run the agent without a custom command and with the same Claude folder. Create it in the profile of the session it forks.";
+const FORK_PROFILE_MISMATCH: &str = "A structured fork can move to another profile only when both profiles run the agent without a custom command and the new one uses the Claude folder that holds the conversation. Otherwise, create it in the profile of the session it forks.";
 
 /// The view a create that names none opens in: the Agent's configured default view when
 /// that Agent can run Structured view at all, else terminal. Reads the config the Daemon

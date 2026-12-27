@@ -1384,6 +1384,19 @@ impl Instance {
         true
     }
 
+    /// The host Claude folder recorded for this row's current ACP conversation.
+    pub(crate) fn recorded_acp_store(&self) -> Option<&std::path::Path> {
+        let sid = self.acp_session_id.as_deref()?;
+        [&self.resume_binding, &self.agent_session_binding]
+            .into_iter()
+            .flatten()
+            .filter(|binding| binding.session_id == sid && binding.is_known())
+            .filter_map(|binding| binding.execution.as_ref())
+            .find(|execution| execution.agent == "claude" && execution.filesystem == "host")
+            .and_then(|execution| execution.stores.first())
+            .map(|store| store.as_path())
+    }
+
     /// The persisted observed store for `sid`, only while its transcript still exists.
     fn persisted_observed_store(&self, sid: &str) -> Option<&ExecutionBinding> {
         let execution = self

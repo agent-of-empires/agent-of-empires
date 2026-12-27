@@ -243,8 +243,8 @@ pub struct ForkTarget<'a> {
 }
 
 /// Whether a structured fork of `parent` may run as `child`: in the same profile, or where both
-/// launch the same adapter on the same Claude folder. A folder recorded with the parent's
-/// conversation outranks its profile's, as it does when the parent launches.
+/// launch the same adapter on the same Claude folder. The folder recorded with the parent's
+/// conversation outranks its profile's, which may have changed since.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: ForkTarget<'_>,
@@ -272,8 +272,8 @@ pub fn structured_fork_profile_compatible(
         return false;
     };
     let parent_dir = parent
-        .selected_claude_store_pin()
-        .map(|pin| crate::session::capture::store::identity(&pin.store))
+        .recorded_acp_store()
+        .map(crate::session::capture::store::identity)
         .or(parent_dir);
     parent_dir.is_some()
         && launch(&child_profile, child.tool, child.agent_name) == Some((parent_row, parent_dir))
@@ -797,25 +797,19 @@ mod tests {
             crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
         }
         let mut parent = parent_in_a();
-        let binding = crate::session::ConversationBinding {
-            session_id: "sid".into(),
-            execution: Some(crate::session::ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec!["/old".into()],
-                configuration: Vec::new(),
-                cwd: "/project".into(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: Some(true),
-            }),
-            provenance: crate::session::ConversationProvenance::Imported,
-            transcript_path: None,
-        };
-        parent.set_agent_conversation(Some("sid".into()), Some(binding), None);
-        for (profile, allowed) in [("b", true), ("c", false)] {
+        let mut binding = bound(ConversationProvenance::Observed);
+        binding.execution.as_mut().unwrap().stores = vec!["/old".into()];
+        parent.record_observed_acp_store("sid", binding.execution.as_ref());
+        for (acp_id, profile, allowed) in [
+            ("sid", "b", true),
+            ("sid", "c", false),
+            ("other", "b", false),
+            ("other", "c", true),
+        ] {
+            parent.acp_session_id = Some(acp_id.into());
             let verdict =
                 structured_fork_profile_compatible(&parent, side(profile, "claude", None));
-            assert_eq!(verdict, allowed, "{profile}");
+            assert_eq!(verdict, allowed, "{acp_id} into {profile}");
         }
     }
 
