@@ -746,13 +746,11 @@ impl PluginManagerDialog {
                             // resyncs and cannot clobber the dismissal.
                             self.mutated = true;
                             self.info = Some(format!("Declined update for {}.", review.id));
-                            let id = review.id.clone();
-                            tokio::spawn(async move {
-                                use crate::plugin::update_check::dismiss_declined;
-                                if let Err(e) = dismiss_declined(&id).await {
-                                    tracing::warn!(target: "plugin.host", plugin = %id, "its update notice stays: {e:#}");
-                                }
-                            });
+                            if let Err(e) =
+                                crate::plugin::update_check::dismiss_declined(&review.id)
+                            {
+                                tracing::warn!(target: "plugin.host", plugin = %review.id, "its update notice stays: {e:#}");
+                            }
                         }
                         Err(e) => self.error = Some(format!("{e:#}")),
                     }

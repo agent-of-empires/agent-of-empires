@@ -1406,7 +1406,7 @@ pub async fn dismiss_plugin_update(
     match result {
         Ok(Ok(())) => {
             tracing::debug!(target: "plugin.host", %plugin, "plugin update dismissed");
-            if let Err(e) = plugin::update_check::dismiss_declined(&plugin).await {
+            if let Err(e) = plugin::update_check::dismiss_declined(&plugin) {
                 tracing::warn!(target: "plugin.host", %plugin, "its update notice stays: {e:#}");
             }
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()

@@ -27,7 +27,7 @@ pub struct PendingUpdate {
     pub version: String,
 }
 
-/// The last successful check of each plugin, shared by the Daemon and every Client.
+/// The last judged check of each plugin, shared by the Daemon and every Client.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Cache {
     aoe_version: String,
@@ -51,13 +51,13 @@ struct Target {
 
 /// Checks every installed external plugin now.
 pub async fn outdated() -> Vec<UpdateStatus> {
-    check_all(true, None).await
+    check_all(true).await
 }
 
 /// The periodic check: probes only the plugins whose cached result is older than
 /// the AoE update interval.
 pub async fn refresh_stale() {
-    check_all(false, None).await;
+    check_all(false).await;
 }
 
 /// Read from disk rather than the registry, which does not see an install made
@@ -75,9 +75,8 @@ fn targets() -> Vec<Target> {
         .collect()
 }
 
-/// `force` judges every plugin now, release assets included; `recheck` probes
-/// that plugin alone, whatever its age.
-async fn check_all(force: bool, recheck: Option<&str>) -> Vec<UpdateStatus> {
+/// `force` judges every plugin now, release assets included.
+async fn check_all(force: bool) -> Vec<UpdateStatus> {
     let targets = targets();
     let lock = Lockfile::load();
     let mut cache = load_cache();
@@ -91,27 +90,17 @@ async fn check_all(force: bool, recheck: Option<&str>) -> Vec<UpdateStatus> {
             .entries
             .remove(&target.id)
             .filter(|e| e.matches(&target.source, installed.as_deref()));
-        if recheck.is_some_and(|id| id != target.id) {
-            if let Some(entry) = previous {
-                entries.insert(target.id, entry);
-            }
-            continue;
-        }
         let status = match previous {
-            Some(entry)
-                if !force
-                    && recheck != Some(target.id.as_str())
-                    && now - entry.checked_at < max_age =>
-            {
+            Some(entry) if !force && now - entry.checked_at < max_age => {
                 out.push(entry.status.clone());
                 entries.insert(target.id, entry);
                 continue;
             }
             previous => {
                 // A forced or failed check judges the candidate again.
-                let known = previous.as_ref().filter(|e| {
-                    !force && recheck != Some(target.id.as_str()) && e.status.error.is_none()
-                });
+                let known = previous
+                    .as_ref()
+                    .filter(|e| !force && e.status.error.is_none());
                 let (status, remote) = check_one(&target, lock.as_ref(), known, force).await;
                 if let Some(entry) = settle(previous, &status, remote, installed, now) {
                     entries.insert(target.id, entry);
@@ -221,16 +210,9 @@ fn announce(
         .collect()
 }
 
-/// Silences the notice for an update declined in the consent dialog. The dialog
-/// may have shown a newer candidate than the cache holds, so check it again.
-pub async fn dismiss_declined(id: &str) -> anyhow::Result<()> {
-    if !crate::session::get_update_settings()
-        .update_check_mode
-        .is_enabled()
-    {
-        return Ok(());
-    }
-    check_all(false, Some(id)).await;
+/// Silences the notice for an update declined in the consent dialog. No network:
+/// a candidate newer than the cached one is announced once.
+pub fn dismiss_declined(id: &str) -> anyhow::Result<()> {
     let mut declined = announce(cached(), &BTreeMap::new());
     declined.retain(|update| update.id == id);
     dismiss(&declined)

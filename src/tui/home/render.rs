@@ -5532,7 +5532,7 @@ impl HomeView {
             UpdateBar::PluginUpdates(updates) => {
                 let ids: Vec<&str> = updates.iter().map(|u| u.id.as_str()).collect();
                 format!(
-                    " plugin updates: {}  [{dismiss_key}] dismiss  ·  review in Plugins (command palette)",
+                    " plugin updates: {}  [{dismiss_key}] dismiss  ·  review in Manage plugins",
                     ids.join(", ")
                 )
             }
