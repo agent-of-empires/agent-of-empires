@@ -342,10 +342,10 @@ impl RecoveredWorktree {
 #[error("Cannot verify the original sandbox runtime. Start the session on its original runtime to refresh the binding, then stop it before renaming")]
 struct RecoveredSandboxUnverified;
 
-const SANDBOX_REMOVED_NOTICE: &str =
-    " The stopped sandbox was removed before the edit failed; the next start recreates it.";
+const SANDBOX_ASIDE_NOTICE: &str =
+    " The stopped sandbox container was set aside before the edit failed, because its folder has moved; the next start creates a new one.";
 
-fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bool> {
+fn release_recovered_sandbox(row: &Instance, set_aside: bool) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
 
     if !row.is_sandboxed() {
@@ -380,10 +380,15 @@ fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bo
                 anyhow::ensure!(same_endpoint, RecoveredSandboxUnverified);
             }
             pin.runtime
-                .release_stopped_slot(&container.name, id, discard)
+                .release_stopped_slot(&container.name, id, set_aside)
                 .map_err(|error| {
                     tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
-                    RenameRefusal::ContainerHoldsWorktree.into()
+                    match error.downcast::<DockerError>() {
+                        Ok(DockerError::ContainerKept(reason)) => {
+                            RenameRefusal::ContainerKept(reason).into()
+                        }
+                        _ => RenameRefusal::ContainerHoldsWorktree.into(),
+                    }
                 })
         }
         (None, None) => Ok(false),
@@ -903,6 +908,9 @@ async fn edit_session(
         }
         if recovered.is_some() && moves_workspace && (before.is_structured() || cli_rename) {
             release_recovered_sandbox(&before, false)?;
+        } else if moves_directory && before.is_structured() {
+            // Before its worker is stopped.
+            worktree_edit::ensure_container_can_leave(&before.id, before.is_sandboxed())?;
         }
         Ok((
             native,
@@ -1052,15 +1060,16 @@ async fn edit_session(
                 }
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
             } else {
-                ensure_container_released(
+                let released = ensure_container_released(
                     &before.id,
                     before.is_sandboxed(),
                     WorktreeChange {
                         moves_dir: moves_directory,
                         renames_branch: false,
                     },
+                    current_path,
                 )?;
-                apply_worktree_edit(request, &before.id, before.is_sandboxed())
+                apply_worktree_edit(request, released)
             };
             match result {
                 Ok(result) => {
@@ -1242,7 +1251,7 @@ fn session_edit_error(
 ) -> axum::response::Response {
     let describe = |message: &str| {
         if sandbox_removed {
-            format!("{message}{SANDBOX_REMOVED_NOTICE}")
+            format!("{message}{SANDBOX_ASIDE_NOTICE}")
         } else {
             message.to_owned()
         }
@@ -1314,6 +1323,7 @@ fn session_edit_error(
             RenameRefusal::Running | RenameRefusal::ContainerHoldsWorktree => {
                 ApiErrorCode::SessionRunning
             }
+            RenameRefusal::ContainerKept(_) => ApiErrorCode::WorktreeEditConflict,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
         return if typed_worktree_errors {
@@ -1432,6 +1442,7 @@ fn worktree_edit_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to move the worktree, and rolling back the branch rename also failed; the repository may be left on the new branch".to_string(),
         ),
+        E::ContainerHolds(message) => (StatusCode::CONFLICT, message.clone()),
         E::Git(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to move the worktree".to_string(),

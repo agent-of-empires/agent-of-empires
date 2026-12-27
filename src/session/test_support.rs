@@ -255,7 +255,7 @@ pub fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            "case \"$*\" in --version|info|'system status'|'ps '*) exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
             calls.display()
         ),
     )
@@ -347,7 +347,7 @@ pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            "case \"$*\" in --version|info|'system status'|'ps '*) exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
             seen.display()
         ),
     )
