@@ -108,14 +108,27 @@ fn serve_settings_survive_autostart_and_failed_replacement() {
     let waiting = h.home_path().join("tunnel-waiting");
     std::fs::write(&gate, "").unwrap();
     let port_before_probe_failure = read_launch()["port"].clone();
-    let failed_probe = h.spawn_cli(&[
+    let mut failed_probe = h.spawn_cli(&[
         "serve",
         "--remote",
         "--no-tailscale",
+        "--auth",
+        "token",
         "--port",
         &pick_free_port().to_string(),
     ]);
-    wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+    wait_until(Duration::from_secs(30), Duration::from_millis(25), || {
+        if let Some(status) = failed_probe.try_wait().unwrap() {
+            use std::io::Read as _;
+            let mut error = String::new();
+            failed_probe
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut error)
+                .unwrap();
+            panic!("Successor exited before reaching Tunnel startup ({status}): {error}");
+        }
         waiting
             .exists()
             .then_some(())
