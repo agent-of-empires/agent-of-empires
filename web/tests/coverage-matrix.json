@@ -1002,6 +1002,23 @@
       "components": ["web/src/components/PasskeySettings.tsx"]
     },
     {
+      "id": "auth.device-code",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "description": "The … menu shows a one-time code, asks to compare a number and signs the new device in only after Allow; the scanned code leaves the address bar. The Daemon's rules are tested in src/server/device_code.rs.",
+      "specs": [
+        "tests/add-device.spec.ts",
+        "src/components/__tests__/AddDeviceDialog.test.tsx",
+        "src/components/__tests__/DeviceSignIn.test.tsx",
+        "src/lib/deviceCode.test.ts"
+      ],
+      "components": [
+        "web/src/components/AddDeviceDialog.tsx",
+        "web/src/components/DeviceSignIn.tsx",
+        "web/src/lib/deviceCode.ts"
+      ]
+    },
+    {
       "id": "auth.token-entry",
       "kind": "live-playwright",
       "risk": "medium",
@@ -2524,7 +2541,8 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/pullLatestImage.test.ts",
         "src/components/session-wizard/createRequest.test.ts",
-        "src/components/session-wizard/wizardReducer.test.ts"
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "tests/wizard.spec.ts"
       ],
       "components": [
         "web/src/components/session-wizard/SessionWizard.tsx",
@@ -3533,7 +3551,7 @@
         "web/src/components/sidebar/FilterChips.tsx",
         "web/src/components/sidebar/useMenuFilters.ts"
       ],
-      "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it."
+      "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it. An open bar comes back with its filters after a reload."
     },
     {
       "id": "plugins.link-navigation",
@@ -5438,6 +5456,13 @@
       "specs": ["tests/acp-mobile-jump-to-bottom.spec.ts", "src/components/acp/useTranscriptScroll.test.tsx"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/useTranscriptScroll.ts"],
       "notes": "The two mobile stories cover reader escape, streaming follow and reload. Hook consumers distinguish a coarse viewport resize from an actual reader gesture while retaining the unchanged coarse fold-movement contract."
+    },
+    {
+      "id": "acp.prompt-bar",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/acp-prompt-bar.spec.ts"],
+      "components": ["web/src/components/acp/PromptBar.tsx", "web/src/components/acp/StructuredView.tsx"]
     },
     {
       "id": "acp.tool-stopped-sweep",

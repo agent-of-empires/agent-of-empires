@@ -8,6 +8,9 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    /// The agent refused to start for want of a login.
+    #[error("agent spawn failed: {0}")]
+    AuthRequired(String),
     /// aoe could not set up its pinned copy of `adapter`, or the agent CLI it drives.
     /// `repair` is the `doctor --fix` line that selects this exact adapter.
     #[error("Couldn't set up `{adapter}`: {message}")]
@@ -106,10 +109,32 @@ impl std::fmt::Display for IncompatibleAgentError {
 }
 
 impl AcpError {
-    /// The agent refused to start for want of a login. The ready-channel failure carries only
-    /// the agent's message, so this reads it.
-    pub fn is_authentication_failure(&self) -> bool {
-        matches!(self, AcpError::Spawn(message) if is_authentication_failure(message))
+    /// The cause the startup error of this failed launch carries, if aoe diagnosed one.
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+        use crate::acp::state::StartupCause;
+        Some(match self {
+            AcpError::AuthRequired(_) => StartupCause::AuthRequired,
+            AcpError::AgentCliMissing { agent, .. } => StartupCause::AgentCliMissing {
+                agent: agent.clone(),
+            },
+            AcpError::AdapterUnavailable {
+                adapter,
+                reason,
+                repair,
+                ..
+            } => StartupCause::AdapterUnavailable {
+                adapter: adapter.clone(),
+                reason: *reason,
+                repair: repair.clone(),
+            },
+            AcpError::AdapterSetup {
+                adapter, repair, ..
+            } => StartupCause::AdapterSetupFailed {
+                adapter: adapter.clone(),
+                repair: Some(repair.clone()),
+            },
+            _ => return None,
+        })
     }
 
     /// POSIX returns ENOENT for both "binary not on PATH" and "cwd is gone",

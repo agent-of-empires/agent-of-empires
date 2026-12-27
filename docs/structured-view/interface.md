@@ -76,7 +76,7 @@ Tool calls render per kind rather than as one generic line: an edit or write sho
 
 When a tool returns images, audio, or resources they render inline on the card (a textual placeholder in the TUI), and anything that cannot be shown degrades to a labelled placeholder rather than being dropped.
 
-In the dashboard, links in transcript messages open in a new tab. Local `path:line` references are the exception: clicking one opens that file in the in-app viewer and keeps you on the session, unless the file lives outside the session's repo, which shows a brief notice.
+In the dashboard, links in transcript messages open in a new tab. Local `path:line` references are the exception: clicking one opens that file in the in-app viewer and keeps you on the session. On a phone, the file takes the conversation's place until you close it. A path outside the session's repo is plain text in a message, unless it is an [artifact](../structured-view.md#agent-artifacts); when the agent read or changed that file, its tool card opens it.
 
 ## Composer
 
@@ -84,7 +84,7 @@ On desktop, Enter sends and Shift+Enter inserts a newline, in both surfaces. On 
 
 In the dashboard, when Send won't simply send, a line under the composer says what it will do: wait while a new session or a restarted agent starts, or start a stopped session and then send. Once the dashboard finds the Daemon unreachable (a session list check fails), the line says so, and that a message that doesn't go through will be marked in the transcript. A send the Daemon refuses goes back into the composer if it is empty; otherwise (you have typed something new, opened a queued message to edit, or staged a file, another tab has saved a draft for the session, or the session is no longer open) it stays in the transcript marked **Not sent**. A message the Daemon had already stored when its handoff to the agent failed stays in the transcript even after its text goes back into the composer. The dashboard, the native TUI and `aoe acp history` mark it **Not sent**, or **Outcome unknown** if the agent may have acted on it; **Dismiss** then removes only the mark, in that browser. When the queue sends the same message again, only a failure of that new attempt marks it; **Retry send** on a scheduled message adds a separate message, so the earlier one keeps its mark. A send that may have reached the Daemon (a server error, or no answer) stays in the transcript marked **Not confirmed**, since it may still run, and nothing goes back. A marked message says why under its mark, keeps its place as later messages arrive, and has **Dismiss** to remove it; until then it comes back after a reload. One the Daemon never stored is kept only in that browser, for up to 7 days, without its attachments' files. When nothing can be sent, as when a sandbox's container is gone or the Daemon is read-only, the empty field says why instead. A stopped session, a gone container, an out-of-date adapter and a lost connection each also get a card at the end of the transcript with the fix: **Start**, **Recreate container**, the adapter's update steps, or **Reconnect**.
 
-Tapping anywhere in the transcript focuses the composer and raises the soft keyboard, while tapping a control inside a message still does its own thing. While the composer is folded away (see [the dashboard guide](../guides/web/dashboard.md#on-mobile)) it cannot be typed into or focused, and tapping the transcript does nothing.
+Tapping the transcript leaves the soft keyboard closed; it opens when you tap the composer. While the composer is folded away (see [the dashboard guide](../guides/web/dashboard.md#on-mobile)) it cannot be typed into or focused.
 
 ### Attachments
 
@@ -160,5 +160,7 @@ Two kinds of runs fold into collapsible cards:
 A todo update among real actions, or a sub-agent card, stays its own card and splits the stretch; the actions on each side fold on their own.
 
 In the dashboard, **Jump to latest** immediately moves to the newest output and keeps following through folds and streaming updates. Scroll away to read earlier content without being pulled back by streaming text; reopening the page keeps that reading position. Folding preserves an opened tool card's position; focus the transcript to scroll with the keyboard.
+
+In the dashboard, the prompt you scrolled past stays as one line at the top edge while you read its answer. Click the line to read the whole prompt, or its arrow to go back to it. On a phone the line hides while the keyboard is open.
 
 The **Compact tools** toggle at the top of the transcript collapses every tool card to its header for scanning, and new cards arrive collapsed while it is on. The agent's narration stays visible, errored cards stay open, and you can still expand a single card. It is a per-browser preference.
