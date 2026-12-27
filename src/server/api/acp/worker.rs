@@ -1359,6 +1359,8 @@ async fn persist_agent_switch(
             let link = older.as_ref().filter(|link| link.agent == target);
             if let Some(link) = link {
                 link.apply(instance);
+                // The link may hold none, and the default agent can change.
+                instance.agent_name = Some(target.clone());
                 if model.is_some() {
                     instance.agent_model = model.clone();
                 }
@@ -3830,6 +3832,11 @@ mod tests {
         let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
         let saved = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(saved["agent_switch_undo"]["acp_session_id"], "acp-old");
+
+        // A row that never named its agent: the link then holds no `agent_name`.
+        let mut rows = rows;
+        rows[0].agent_switch_undo.as_mut().unwrap().agent_name = None;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
 
         // A new Daemon: one failed switch back, which keeps the link, then one that launches.
         let resumed = Arc::new(std::sync::Mutex::new(Vec::new()));
