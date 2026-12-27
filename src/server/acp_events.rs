@@ -1791,7 +1791,8 @@ impl RetryStartingGuard {
 
     /// A resumed stop's `Starting`, armed before its sandbox is prepared so the row never shows
     /// the resume's `Idle` while it waits; [`Self::admit`] gives it the launch's epoch. `None`
-    /// for any other origin, or a row already `Starting`: only admission proves an earlier
+    /// for any other origin unless the same resumed row quietly rolled back before admission,
+    /// or a row already `Starting`: only admission proves an earlier
     /// attempt is no longer launching, so a takeover waits for [`Self::begin`]. Callers hold the
     /// session's launch exclusion.
     pub(crate) async fn prepare(
@@ -1799,9 +1800,6 @@ impl RetryStartingGuard {
         id: &str,
         origin: RetryOrigin,
     ) -> Option<Self> {
-        if origin != RetryOrigin::ResumedStop {
-            return None;
-        }
         Self::arm(state, id, origin, None).await
     }
 
@@ -1820,6 +1818,26 @@ impl RetryStartingGuard {
             .unwrap_or_else(|e| e.into_inner());
         // Under the owner lock, where a failed attempt allocates its startup error.
         let watermark = state.acp_supervisor.latest_seq(id);
+        // A refusal before admission leaves the resumed row Idle, not Stopped. Recover
+        // its origin only while the same row and quiet rollback still own that history.
+        // Any newly allocated frame (even before its projection) supersedes this evidence.
+        let origin = if origin == RetryOrigin::Error
+            && inst.status == Status::Idle
+            && !inst.is_idle_dormant()
+            && owners.get(id).is_some_and(|earlier| {
+                earlier.rolled_back
+                    && earlier.origin == RetryOrigin::ResumedStop
+                    && earlier.epoch.is_none()
+                    && earlier.resumed_stop_generation == Some(inst.lifecycle_generation)
+                    && watermark == earlier.watermark
+            }) {
+            RetryOrigin::ResumedStop
+        } else {
+            origin
+        };
+        if epoch.is_none() && origin != RetryOrigin::ResumedStop {
+            return None;
+        }
         let took_over = inst.status == Status::Starting;
         let origin = match (inst.status, owners.get(id)) {
             (Status::Starting, _) if epoch.is_none() => return None,
@@ -1847,6 +1865,8 @@ impl RetryStartingGuard {
                 watermark,
                 epoch,
                 origin,
+                resumed_stop_generation: (origin == RetryOrigin::ResumedStop && epoch.is_none())
+                    .then_some(inst.lifecycle_generation),
                 rolled_back: false,
             },
         );
@@ -2021,6 +2041,16 @@ async fn revert_retry_starting(
         match owners.get_mut(id) {
             Some(owner) if owner.attempt == attempt && !owner.rolled_back => {
                 owner.rolled_back = failure.is_none();
+                // Do not preserve preparation provenance if the original row is gone, changed
+                // lifecycle, or no longer Starting. Existing rollback handling stays unchanged.
+                if !instances.iter().any(|inst| {
+                    inst.id == id
+                        && inst.status == Status::Starting
+                        && !inst.is_trashed()
+                        && owner.resumed_stop_generation == Some(inst.lifecycle_generation)
+                }) {
+                    owner.resumed_stop_generation = None;
+                }
             }
             _ => return,
         }
@@ -3149,6 +3179,59 @@ mod tests {
         .expect("the released rollback finishes");
     }
 
+    /// Only the quiet, pre-admission rollback of the same resumed row can restore its
+    /// preparation origin. A new generation, frame, dormancy, or forgotten owner cannot.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refused_preparation_origin_is_fenced_to_the_same_resumed_row() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        for case in [
+            "same",
+            "generation",
+            "frame",
+            "dormant",
+            "forgotten",
+            "admitted",
+        ] {
+            let mut inst = stopped_structured_instance();
+            inst.status = Status::Idle;
+            let id = inst.id.clone();
+            let state = test_support::build_test_app_state(vec![inst]);
+            let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+                .await
+                .expect("resumed stop enters preparation");
+            if case == "admitted" {
+                guard.admit(NO_LAUNCH).await;
+            }
+            drop(guard);
+            drained(&state).await;
+            assert_eq!(state.instances.read().await[0].status, Status::Idle);
+            match case {
+                "generation" => state.instances.write().await[0].lifecycle_generation += 1,
+                "frame" => state.acp_supervisor.observe_stored_seq(&id, 1),
+                "dormant" => state.instances.write().await[0].mark_idle_dormant(),
+                "forgotten" => {
+                    state.retry_starting.lock().unwrap().remove(&id);
+                }
+                _ => {}
+            }
+            let next = RetryStartingGuard::prepare(&state, &id, RetryOrigin::Error).await;
+            assert_eq!(next.is_some(), case == "same", "{case}");
+            assert_eq!(
+                state.instances.read().await[0].status,
+                if case == "same" {
+                    Status::Starting
+                } else {
+                    Status::Idle
+                },
+                "{case}"
+            );
+            drop(next);
+            drained(&state).await;
+        }
+    }
+
     /// A resumed stop's Agent failing to start publishes its startup error. A refusal the
     /// response answers, or a failure the supervisor already reported, publishes nothing and puts
     /// back the `Idle` the resume saved, as a rollback.
@@ -4114,6 +4197,7 @@ mod tests {
                         watermark: seq - 1,
                         epoch: Some(epoch),
                         origin: RetryOrigin::Error,
+                        resumed_stop_generation: None,
                         rolled_back: false,
                     },
                 );

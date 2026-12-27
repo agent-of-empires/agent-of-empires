@@ -48,6 +48,9 @@ pub struct RetryAttempt {
     pub epoch: Option<u64>,
     /// The status the first attempt started from; a takeover keeps it.
     pub origin: RetryOrigin,
+    /// Row generation of a resumed stop prepared before launch admission. Only a quiet
+    /// rollback of that same row can carry this origin into its next preparation.
+    pub resumed_stop_generation: Option<u64>,
     /// The attempt's launch failed and its rollback restored the Error. Kept until the new worker
     /// reports past its cutoff, since its startup error can arrive after the rollback.
     pub rolled_back: bool,
@@ -75,6 +78,7 @@ impl RetryAttempt {
             watermark: 0,
             epoch: None,
             origin: RetryOrigin::Error,
+            resumed_stop_generation: None,
             rolled_back: true,
         }
     }
