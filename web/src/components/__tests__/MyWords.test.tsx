@@ -575,6 +575,21 @@ it("looks whether a delete without an answer went through, and then offers Undo"
   await waitFor(() => expect(screen.queryByLabelText("Word")).toBeNull());
 });
 
+it("keeps the form when a word is refused and the reason is cut off, though the list has that word", async () => {
+  let words: { word: string; heard: string[] }[] = [];
+  server.use(http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: words.length })));
+  render(<MyWords />);
+  fireEvent.change(await search(), { target: { value: "merge" } });
+  press("Add “merge”");
+  // Another Client adds it first.
+  words = [{ word: "merge", heard: [] }];
+  const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
+  vi.spyOn(window, "fetch").mockResolvedValueOnce(new Response(cut, { status: 400 }));
+  press("Add");
+  expect((await screen.findByRole("alert")).textContent).toBe("That did not work.");
+  expect(screen.getByLabelText<HTMLInputElement>("Word").value).toBe("merge");
+});
+
 it("counts a save without an answer as done once the list has it as sent", async () => {
   const merge = { word: "merge", heard: ["murge"] };
   let words = [merge];
