@@ -1720,15 +1720,13 @@ async fn acquire_for_autostart(
         let Some(manager) = recorded_service_manager() else {
             return Ok((transaction, status));
         };
-        let waiting = match status {
-            DaemonStatus::Absent => true,
-            // It accepts connections before it releases the lock, so a refusal means it is stopping.
-            DaemonStatus::Verified(_) => {
-                transaction.try_lifetime()?.is_none() && !accepts_connections()?
-            }
-            DaemonStatus::Unverified => false,
-        };
-        if !waiting {
+        // A Daemon that exits between two of these checks looks foreign or outdated, so any
+        // other answer counts only once the wait is over.
+        let serving = matches!(status, DaemonStatus::Verified(_))
+            && transaction.try_lifetime()?.is_none()
+            && accepts_connections()?;
+        let expired = deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        if serving || (expired && status != DaemonStatus::Absent) {
             return Ok((transaction, status));
         }
         // The replacement needs the lock to start.
