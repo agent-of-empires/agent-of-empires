@@ -1107,7 +1107,8 @@ fn sync_shared_credential(
         return Ok(None);
     };
     std::fs::create_dir_all(root)?;
-    let candidates = credential_candidates(mount, host_dir, sandbox_dir, name, fold, |service| {
+    let copy = (sandbox_dir, SymlinkPolicy::Never);
+    let candidates = credential_candidates(mount, host_dir, copy, name, fold, |service| {
         crate::process::read_keychain_credential(service, STORE_FILE_READ_MAX)
     });
 
@@ -1115,28 +1116,22 @@ fn sync_shared_credential(
     // subprocess); the file is read again under it, right before the write,
     // so another come-up or a container's own refresh in between is seen.
     crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, || {
-        shared_credential_write(
-            credential,
-            &shared,
-            sandbox_dir,
-            &candidates,
-            fold,
-            needs_shared,
-        )?
-        .map_or(Ok(()), |content| {
-            write_credential_in_place(&shared, &content)
-        })
+        shared_credential_write(credential, &shared, copy, &candidates, fold, needs_shared)?
+            .map_or(Ok(()), |content| {
+                write_credential_in_place(&shared, &content)
+            })
     })?;
     Ok(Some(shared))
 }
 
 /// Refuse the come-up [`sync_shared_credential`] would refuse once `store`
-/// holds the credential copy now in `source`. Writes no credential.
+/// holds the credential copy now in `source`, whose links staging follows when
+/// it is `retired`. Writes no credential.
 fn check_shared_credential(
     mount: &AgentConfigMount,
     host_dir: &Path,
     store: &Path,
-    source: &Path,
+    (source, retired): (&Path, bool),
     fold: CredentialFold,
     needs_shared: bool,
 ) -> Result<()> {
@@ -1147,11 +1142,24 @@ fn check_shared_credential(
     let Some(shared) = shared_credential_path(store, name) else {
         return Ok(());
     };
-    let candidates = credential_candidates(mount, host_dir, source, name, fold, |service| {
+    // Staging copies the file a link inside the store names, and no other.
+    let carried = retired
+        && source
+            .join(name)
+            .canonicalize()
+            .and_then(|file| Ok(file.is_file() && file.starts_with(source.canonicalize()?)))
+            .unwrap_or(false);
+    let links = if carried {
+        SymlinkPolicy::Follow
+    } else {
+        SymlinkPolicy::Never
+    };
+    let copy = (source, links);
+    let candidates = credential_candidates(mount, host_dir, copy, name, fold, |service| {
         crate::process::read_keychain_credential(service, STORE_FILE_READ_MAX)
     });
     let decide =
-        || shared_credential_write(credential, &shared, source, &candidates, fold, needs_shared);
+        || shared_credential_write(credential, &shared, copy, &candidates, fold, needs_shared);
     // Locking a missing file would create its root and lock file.
     let decided = if shared.exists() {
         crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, decide)
@@ -1173,7 +1181,7 @@ fn check_shared_credential(
 fn shared_credential_write(
     credential: &Credential,
     shared: &Path,
-    store: &Path,
+    (store, links): (&Path, SymlinkPolicy),
     candidates: &[(String, bool)],
     fold: CredentialFold,
     needs_shared: bool,
@@ -1185,7 +1193,7 @@ fn shared_credential_write(
         (fold == CredentialFold::Freshest
             && needs_shared
             && matches!(
-                read_credential_file(store, name, SymlinkPolicy::Never),
+                read_credential_file(store, name, links),
                 Ok(CredentialRead::Oversized)
             ))
         .then(|| OversizedCredentialCopy {
@@ -1285,7 +1293,7 @@ impl std::error::Error for OversizedCredentialCopy {}
 fn credential_candidates(
     mount: &AgentConfigMount,
     host_dir: &Path,
-    sandbox_dir: &Path,
+    (sandbox_dir, links): (&Path, SymlinkPolicy),
     name: &str,
     fold: CredentialFold,
     read_keychain: impl FnOnce(&str) -> Result<Option<String>>,
@@ -1294,9 +1302,7 @@ fn credential_candidates(
     if fold == CredentialFold::SeparateLogin {
         return candidates;
     }
-    candidates.extend(
-        read_credential_candidate(sandbox_dir, name, SymlinkPolicy::Never).map(|c| (c, true)),
-    );
+    candidates.extend(read_credential_candidate(sandbox_dir, name, links).map(|c| (c, true)));
     candidates.extend(
         read_credential_candidate(host_dir, name, SymlinkPolicy::Follow).map(|c| (c, false)),
     );
@@ -3991,6 +3997,9 @@ pub(crate) enum ConfigPass {
         legacy_store: bool,
     },
     Build,
+    /// Build what [`Self::Check`] passed, whose container and store are gone:
+    /// decide neither the seeds nor the credential again.
+    Admitted,
 }
 
 /// Build a sandboxed container config with the selected profile's overrides;
@@ -4146,12 +4155,14 @@ pub(crate) fn build_container_config(
         }
     }
 
-    check_sandbox_seeds(
-        agent_selection,
-        profile_session_config,
-        instance_id,
-        Path::new(&workspace_path),
-    )?;
+    if pass != ConfigPass::Admitted {
+        check_sandbox_seeds(
+            agent_selection,
+            profile_session_config,
+            instance_id,
+            Path::new(&workspace_path),
+        )?;
+    }
     let declared_config_dir =
         profile_session_config.agent_config_dir_for(agent_selection.tool, &home);
     // Global-only and read without the repo merge.
@@ -4159,25 +4170,34 @@ pub(crate) fn build_container_config(
         .credential_fold
         .under(profile_config.sandbox.shared_credential);
     let needs_shared = |mount: &AgentConfigMount| {
-        mount.credential.is_some_and(|credential| {
-            agent_selection
-                .launch_auth
-                .is_none_or(|auth| credential.needs(auth))
-        })
+        pass != ConfigPass::Admitted
+            && mount.credential.is_some_and(|credential| {
+                agent_selection
+                    .launch_auth
+                    .is_none_or(|auth| credential.needs(auth))
+            })
     };
 
     if let ConfigPass::Check { legacy_store } = pass {
+        use crate::migrations::v033_isolate_sandbox_content;
         for mount in mounts.iter().filter(|m| m.tool_name == config_tool) {
             let host = declared_config_dir
                 .clone()
                 .unwrap_or_else(|| home.join(&mount.host_rel));
             let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
-            // The move carries this file over unchanged.
+            // The move carries this file over.
             let source = Some(host.join(SANDBOX_SUBDIR))
                 .filter(|legacy| legacy_store && legacy.is_dir())
                 .unwrap_or_else(|| store.clone());
+            let app = crate::session::get_app_dir()?;
+            let owned = crate::session::anchored_fs::AnchoredDir::open(&source)
+                .and_then(|root| {
+                    v033_isolate_sandbox_content::owns_content_root(&app, instance_id, &root)
+                })
+                .unwrap_or(false);
+            let source = (source.as_path(), !owned);
             let needed = needs_shared(mount);
-            check_shared_credential(mount, &host, &store, &source, credential_fold, needed)?;
+            check_shared_credential(mount, &host, &store, source, credential_fold, needed)?;
         }
         return Ok(None);
     }
@@ -6310,11 +6330,17 @@ mod tests {
             (CredentialFold::SeedOnly, true, 3),
         ] {
             let read = std::cell::Cell::new(false);
-            let gathered =
-                credential_candidates(mount, &host, &store, ".credentials.json", fold, |_| {
+            let gathered = credential_candidates(
+                mount,
+                &host,
+                (&store, SymlinkPolicy::Never),
+                ".credentials.json",
+                fold,
+                |_| {
                     read.set(true);
                     Ok(Some(credential(3000)))
-                });
+                },
+            );
             assert_eq!(read.get(), keychain_read, "{fold:?}");
             assert_eq!(gathered.len(), candidates, "{fold:?}");
         }

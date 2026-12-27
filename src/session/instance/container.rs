@@ -599,13 +599,17 @@ impl Instance {
         let plan = super::LaunchPlan::for_instance(self);
         let _pin = crate::plugin::pin_registry(plan.registry.clone());
         let mut ready_image = None;
+        // Whether this launch passed the checks below, and nothing is left to keep
+        // by refusing again.
+        let mut admitted = false;
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
             let running = present && container.is_running()?;
             let wrong_tool = present
                 && container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false);
             let mut moves = !running || wrong_tool;
-            if present && moves {
+            let replaces = present || self.retires_sandbox_store()?;
+            if replaces && moves {
                 reloaded.context("cannot confirm the session before moving its sandbox store")?;
                 if self.terminal_destination_preflight && running {
                     return Err(DestinationContainerDeferred.into());
@@ -618,9 +622,9 @@ impl Instance {
                 // container stays until the replacement is ready.
                 moves = !wrong_tool || self.store_must_move(&plan.declaration)?;
             }
-            if present && moves {
-                // The move removes the container: whatever can refuse without the
-                // moved store does so first.
+            if replaces && moves {
+                // The move removes the container and retires the store: whatever can
+                // refuse without the moved store does so first.
                 self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
                 self.before_start_minted_for_launch =
                     !profile_config.host_hooks.before_start.is_empty();
@@ -634,6 +638,7 @@ impl Instance {
                             < container_config::CURRENT_SANDBOX_STORE_GENERATION,
                     },
                 )?;
+                admitted = true;
                 ready_image = Some(ensure_image()?);
                 crate::migrations::ensure_sandbox_store_can_move(
                     &self.id,
@@ -673,6 +678,7 @@ impl Instance {
         // still permits reuse, never removal.
         let mut wrong_tool = false;
         if container.exists()? {
+            admitted = false;
             let reloaded = self.try_reconcile_from_store(store);
             wrong_tool =
                 container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false);
@@ -705,6 +711,7 @@ impl Instance {
         // applies to the next launch.
         if !plan.plans(self) {
             plan = super::LaunchPlan::for_instance(self);
+            admitted = false;
         }
         self.planned_launch = Some(plan.clone());
         self.launch_plan = Some(plan.clone());
@@ -713,7 +720,9 @@ impl Instance {
         let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
         let command = selection.command.unwrap_or_default();
         // Before admission, which may already add an agent's files to the store.
-        self.check_planned_seeds(&declaration, &profile_config.session)?;
+        if !admitted {
+            self.check_planned_seeds(&declaration, &profile_config.session)?;
+        }
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
             crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
@@ -831,8 +840,8 @@ impl Instance {
             );
         }
 
-        // The image of a container removed below, which goes only once nothing but
-        // its replacement's create is left to refuse.
+        // The image and config of a container removed below, which goes only once
+        // nothing but its replacement's create is left to refuse.
         let mut replacement = None;
         if container.exists()? {
             let obsolete =
@@ -864,7 +873,8 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_config_mounts_project(&config)?;
                 }
-                replacement = Some(ready_image.take().map_or_else(ensure_image, Ok)?);
+                let ready = ready_image.take().map_or_else(ensure_image, Ok)?;
+                replacement = Some((ready, config));
                 // Read again: the hook ran unlocked, and only a container of
                 // another tool may be running here.
                 let force = wrong_tool
@@ -901,8 +911,10 @@ impl Instance {
             }
         }
 
-        let recreate = replacement.is_some();
-        let used_image = replacement.or(ready_image).map_or_else(ensure_image, Ok)?;
+        let (replacement_image, validated) = replacement.unzip();
+        let used_image = replacement_image
+            .or(ready_image)
+            .map_or_else(ensure_image, Ok)?;
         // The automatic image may have fallen back to its minor tag; record
         // what the container actually runs.
         let container = if used_image == image {
@@ -921,7 +933,7 @@ impl Instance {
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
         // A container just removed was minted for above.
-        if !recreate {
+        if validated.is_none() {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
         // A `before_start` hook may have reloaded the row, which records the
@@ -929,17 +941,27 @@ impl Instance {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
-        // No earlier container is left to mount a trust record this launch cannot clear.
-        container_config::discard_staged_declared_trust(
-            selection,
-            &profile_config.session,
-            &self.id,
-        );
-        let mut config = self.build_container_config_with(
-            &launch_config,
-            container_config::CredentialFold::Freshest,
-            Some(&declaration),
-        )?;
+        let mut config = if let Some(config) = validated {
+            config
+        } else {
+            // No earlier container is left to mount a trust record this launch cannot clear.
+            container_config::discard_staged_declared_trust(
+                selection,
+                &profile_config.session,
+                &self.id,
+            );
+            self.container_config_pass(
+                &launch_config,
+                container_config::CredentialFold::Freshest,
+                Some(&declaration),
+                if admitted {
+                    container_config::ConfigPass::Admitted
+                } else {
+                    container_config::ConfigPass::Build
+                },
+            )?
+            .context("the sandbox config was only checked")?
+        };
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
         // container lands in its session's slice.
         config.cgroup_parent =
@@ -1939,6 +1961,16 @@ impl Instance {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether a pending move retires a store this session already has.
+    fn retires_sandbox_store(&self) -> Result<bool> {
+        Ok(
+            self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION
+                || crate::migrations::v033_isolate_sandbox_content::instance_roots(self)?
+                    .iter()
+                    .any(|root| root.path.exists()),
+        )
     }
 
     fn check_planned_seeds(
@@ -3418,7 +3450,7 @@ mod tests {
              case \"$*\" in\n\
              rm*) [ ! -e no-rm ] || {{ echo 'permission denied' >&2; exit 1; }}; touch removed; exit 0;;\n\
              stop*) echo false > running; exit 0;;\n\
-             image*|pull*) [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
+             image*|pull*) [ ! -e blanked ] || echo '{{}}' > \"$(cat blanked)\"; [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
              container\\ inspect*) if [ -e removed ]; then echo 'Error: No such container: c' >&2; exit 1; fi;;\n\
              *) echo 'permission denied' >&2; exit 1;;\n\
              esac\n\
@@ -3461,6 +3493,14 @@ mod tests {
             ("pending credential", ("claude", "2", "false"), false),
             ("pending credential", ("codex", "2", "true"), false),
             ("legacy credential", ("claude", "1", "false"), false),
+            // The move carries what a link inside the store names.
+            ("pending linked credential", ("claude", "2", "false"), false),
+            ("legacy linked credential", ("claude", "1", "false"), false),
+            ("pending absent credential", ("claude", "2", "false"), false),
+            // Another sandbox empties the shared login once this launch passed.
+            ("ready blanked", ("codex", "2", "false"), true),
+            ("pending blanked", ("claude", "2", "false"), true),
+            ("legacy blanked", ("claude", "1", "false"), true),
             ("pending api key", ("claude", "2", "false"), true),
             // Its own mount, or a declared one, reaches the retired originals.
             ("pending exposed", ("codex", "2", "true"), false),
@@ -3488,7 +3528,7 @@ mod tests {
             ("none", wrong_tool, true),
             ("none", ("codex", "2", "true"), true),
         ] {
-            for stale in ["calls", "removed", "no-image"] {
+            for stale in ["calls", "removed", "no-image", "blanked"] {
                 let _ = std::fs::remove_file(path(stale));
             }
             let recovery = path(crate::migrations::v033_isolate_sandbox_content::RECOVERY);
@@ -3561,9 +3601,29 @@ mod tests {
                 store.join(".credentials.json")
             };
             let login = "x".repeat((1 << 20) + 1);
-            if case.ends_with("credential") || case.ends_with("api key") {
+            let absent = case.contains("absent");
+            if absent {
+                std::fs::write(path("removed"), "").unwrap();
+            }
+            let ready = case.starts_with("ready");
+            if ready {
+                super::test_helpers::admit_sandbox_fixture(&instance);
+            }
+            if ["credential", "api key", "blanked"]
+                .iter()
+                .any(|end| case.ends_with(end))
+            {
                 std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                if case.contains("linked") {
+                    std::os::unix::fs::symlink("login.json", &copy).unwrap();
+                }
                 std::fs::write(&copy, &login).unwrap();
+                if case.ends_with("blanked") {
+                    let shared = path(".claude/sandbox-v2/.credentials.json");
+                    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+                    std::fs::write(&shared, usable_credential()).unwrap();
+                    std::fs::write(path("blanked"), shared.to_str().unwrap()).unwrap();
+                }
             } else if case.ends_with("exposed") {
                 std::fs::create_dir_all(&legacy).unwrap();
             } else if case.ends_with("recovery") {
@@ -3577,7 +3637,7 @@ mod tests {
                 let orphan = orphans.join("00000000000000aa");
                 std::os::unix::fs::symlink(path("project"), orphan).unwrap();
             }
-            assert!(instance.sandbox_store_move_pending());
+            assert_eq!(instance.sandbox_store_move_pending(), !ready, "{case}");
             let mut rows_on_disk = vec![instance.clone()];
             let mut peer_name = "no-peer".to_owned();
             if case.ends_with("peer") {
@@ -3641,7 +3701,7 @@ mod tests {
 
             let calls = std::fs::read_to_string(path("calls")).unwrap();
             let case = format!("{case} {tool} {generation} {running}: {error:#}\n{calls}");
-            assert_eq!(path("removed").exists(), removed, "{case}");
+            assert_eq!(path("removed").exists(), removed || absent, "{case}");
             let created = calls.lines().any(|call| call.starts_with("run "));
             assert_eq!(created, removed, "{case}");
             let stopped = calls.lines().any(|call| call.starts_with("stop"));
@@ -3659,6 +3719,7 @@ mod tests {
                 let app = crate::session::get_app_dir().unwrap();
                 let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
                 assert!(!pending(&app, &instance.id).unwrap(), "{case}");
+                assert!(!recovery.exists(), "{case}");
             }
             let conflict = case.contains("shared root ");
             assert_eq!(
