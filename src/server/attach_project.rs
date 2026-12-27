@@ -114,6 +114,11 @@ pub(crate) async fn attach_project(
                 &repo,
                 on_existing,
             )?;
+            crate::session::attach_project::ensure_worktree_unshared(
+                storage.storage(),
+                &instance,
+                &plan,
+            )?;
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
@@ -527,6 +532,49 @@ mod tests {
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worktree_that_another_session_uses_stays_where_it_is() {
+        use crate::session::{Instance, Storage, View, WorktreeInfo};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let shared = root.path().join("shared");
+        crate::git::GitWorktree::new(main.path().into())
+            .unwrap()
+            .create_worktree("feature", &shared, true, None)
+            .unwrap();
+        let mut row = Instance::new("First", shared.to_str().unwrap());
+        row.view = View::Structured;
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: main.path().to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let rows = vec![
+            row.clone(),
+            Instance::new("Second", shared.to_str().unwrap()),
+        ];
+        support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = support::build_test_app_state(rows);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::Rejected(error)) = result else {
+            panic!("attachment was not refused");
+        };
+        assert!(error.to_string().contains("'Second'"), "{error:#}");
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        assert!(shared.join(".git").exists());
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        assert!(stored.iter().all(|row| row.workspace_info.is_none()));
     }
 
     #[tokio::test]

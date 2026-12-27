@@ -290,7 +290,9 @@ impl RecoveredWorktree {
                     &id,
                     &observed.path,
                     moves_directory,
-                )? {
+                )?
+                .is_some()
+                {
                     return Ok(true);
                 }
                 observed.recheck_checkout()?;
