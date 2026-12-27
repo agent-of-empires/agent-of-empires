@@ -418,6 +418,9 @@
       },
       "acp_origin": {
         "adapter": "string",
+        "other_stores": [
+          "string"
+        ],
         "session_id": "string",
         "store": "string"
       },

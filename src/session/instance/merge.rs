@@ -1421,6 +1421,7 @@ mod tests {
                 session_id: "sid".into(),
                 adapter: None,
                 store: Some("/store".into()),
+                other_stores: Vec::new(),
             });
             inst.swap_account_from(tool, launched);
             assert_eq!(inst.acp_origin.is_some(), kept, "{fork} {tool} {launched}");

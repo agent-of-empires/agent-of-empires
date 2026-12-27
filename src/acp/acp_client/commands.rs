@@ -157,7 +157,7 @@ pub(super) enum ConnectMode {
         /// advertises the fork capability, the handshake sends
         /// `session/fork` instead of `session/new` / `session/load`.
         fork_from: Option<String>,
-        fork_check: Option<ForkCheck>,
+        fork_check: Option<Box<ForkCheck>>,
         /// The conversation a fork made; a failed load of it fails the launch.
         fork_child: Option<String>,
         /// A conversation existed before this launch, even without a stored id.

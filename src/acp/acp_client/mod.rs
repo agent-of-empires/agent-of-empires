@@ -768,9 +768,11 @@ impl AcpClient {
                     .fork_origin
                     .clone()
                     .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref())
-                    .map(|parent| ForkCheck {
-                        parent,
-                        store: launched_store.conversation.clone(),
+                    .map(|parent| {
+                        Box::new(ForkCheck {
+                            parent,
+                            store: launched_store.conversation.clone(),
+                        })
                     }),
                 fork_child: config.fork_child.clone(),
                 prior_conversation: config.prior_conversation,
@@ -1121,6 +1123,7 @@ impl AcpClient {
             session_id: acp_session_id.to_owned(),
             adapter: self.adapter_name.get().cloned(),
             store: self.conversation_store.clone(),
+            other_stores: Vec::new(),
         }
     }
 

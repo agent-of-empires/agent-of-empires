@@ -42,6 +42,9 @@ pub struct AcpOrigin {
     /// The canonical native store of the launch environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
+    /// On a pending fork, the other folders that rows agreeing with `store` recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_stores: Vec<PathBuf>,
 }
 
 impl AcpOrigin {
@@ -74,7 +77,9 @@ impl AcpOrigin {
             ));
         }
         let recorded = self.store.as_deref()?;
-        (!may_hold_conversation(recorded, store)).then(|| {
+        let folders =
+            || std::iter::once(recorded).chain(self.other_stores.iter().map(PathBuf::as_path));
+        (!may_hold_conversation(folders, store)).then(|| {
             let used = store.map_or_else(
                 || "its folder is unknown".to_owned(),
                 |store| format!("it uses {}", store.display()),
@@ -90,13 +95,18 @@ impl AcpOrigin {
     }
 }
 
-/// Whether a launch on `store` can reach a conversation recorded in `recorded`. A recorded folder
-/// that is gone was moved, so the adapter decides.
-fn may_hold_conversation(recorded: &Path, store: Option<&Path>) -> bool {
-    store.is_some_and(|store| same_store(recorded, store))
-        || recorded
-            .canonicalize()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+/// Whether a launch on `store` can reach a conversation recorded in any of `folders`. When all of
+/// them are gone it was moved, so the adapter decides.
+fn may_hold_conversation<'a, I: Iterator<Item = &'a Path>>(
+    folders: impl Fn() -> I,
+    store: Option<&Path>,
+) -> bool {
+    store.is_some_and(|store| folders().any(|recorded| same_store(recorded, store)))
+        || folders().all(|recorded| {
+            recorded
+                .canonicalize()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
 }
 
 /// The same folder however spelled, or two that share their `projects` directory.
@@ -549,7 +559,7 @@ mod tests {
     fn a_fork_compares_only_what_its_parent_recorded() {
         let root = tempfile::tempdir().unwrap();
         let dir = |name: &str| root.path().join(name);
-        for folder in ["store/projects", "other/projects", "shares"] {
+        for folder in ["store/projects", "other/projects", "third", "shares"] {
             std::fs::create_dir_all(dir(folder)).unwrap();
         }
         std::os::unix::fs::symlink(dir("store/projects"), dir("shares/projects")).unwrap();
@@ -583,6 +593,7 @@ mod tests {
                 session_id: "parent".into(),
                 adapter: adapter.map(Into::into),
                 store: recorded.map(dir),
+                other_stores: Vec::new(),
             };
             let message = origin.refusal(worker.0, worker.1.map(dir).as_deref());
             assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
@@ -594,7 +605,15 @@ mod tests {
             session_id: "parent".into(),
             adapter: None,
             store: Some(dir(folder)),
+            other_stores: Vec::new(),
         };
+        // A fork of two agreeing rows keeps both, so one folder's link may change later.
+        let both = AcpOrigin {
+            other_stores: vec![dir("shares")],
+            ..record("other")
+        };
+        assert_eq!(both.refusal(None, Some(&dir("shares"))), None);
+        assert!(both.refusal(None, Some(&dir("third"))).is_some());
         assert!(record("store").agrees_with(&record("shares")));
         assert!(!record("store").agrees_with(&record("other")));
     }

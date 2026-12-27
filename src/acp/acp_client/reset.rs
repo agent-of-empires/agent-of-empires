@@ -964,6 +964,7 @@ done
                 session_id: "parent".into(),
                 adapter: Some("adapter".into()),
                 store: Some(store),
+                other_stores: Vec::new(),
             };
             let mut config = reset_fake_spawn_config(&script, &home);
             config.host_environment =

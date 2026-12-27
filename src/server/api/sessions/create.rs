@@ -81,10 +81,7 @@ pub(super) fn resolve_create_fork_seed(
     if structured {
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
-            origin: parents
-                .iter()
-                .find_map(|row| row.acp_origin_of(parent_id))
-                .cloned(),
+            origin: merged_origin(parent_id, parents),
             source_id: None,
         });
     }
@@ -95,6 +92,24 @@ pub(super) fn resolve_create_fork_seed(
         parents[index].is_sandboxed(),
     )
     .map_err(|denied| (denied, Some(index)))
+}
+
+/// The first record of `parent_id`, keeping the folder of every other row's too, so a retry is
+/// held to any of them. Rows that disagree were refused by [`origins_disagree`].
+fn merged_origin(
+    parent_id: &str,
+    parents: &[crate::session::Instance],
+) -> Option<crate::session::AcpOrigin> {
+    let mut origins = parents
+        .iter()
+        .filter_map(|row| row.acp_origin_of(parent_id));
+    let mut merged = origins.next()?.clone();
+    for store in origins.filter_map(|origin| origin.store.as_ref()) {
+        if merged.store.as_ref() != Some(store) && !merged.other_stores.contains(store) {
+            merged.other_stores.push(store.clone());
+        }
+    }
+    Some(merged)
 }
 
 /// Whether two rows recorded different origins for `parent_id`, which leaves no way to tell
