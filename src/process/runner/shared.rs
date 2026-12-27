@@ -1801,10 +1801,10 @@ mod tests {
     /// An undated rejection does not replace the dated report of its window.
     #[tokio::test]
     async fn kept_rate_limits_follow_the_daemons_reset_rule() {
-        let dated = r#"{"status":"rejected","resets_at":"2100-01-01T00:00:00Z"}"#;
-        let undated = r#"{"status":"rejected"}"#;
-        let allowed = r#"{"status":"allowed"}"#;
-        let overage = r#"{"status":"rejected","overage":"allowed"}"#;
+        let dated = &serde_json::json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"});
+        let undated = &serde_json::json!({"status": "rejected"});
+        let allowed = &serde_json::json!({"status": "allowed"});
+        let overage = &serde_json::json!({"status": "rejected", "overage": "allowed"});
         for (reports, kept) in [
             (vec![dated, undated, undated], vec![dated, undated]),
             (vec![undated, dated], vec![dated]),
@@ -1819,10 +1819,13 @@ mod tests {
                 .await
                 .expect("prompt written");
             for report in &reports {
-                let line = format!(
-                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":""}},"_meta":{{"aoe":{{"v":4,"ephemeral":true,"rate_limit":{report}}}}}}}}}}}"#
-                );
-                shared.deliver_line(line.as_bytes(), &stdin).await;
+                let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                    "params": {"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": ""},
+                    "_meta": {"aoe": {"v": 4, "ephemeral": true, "rate_limit": report}}}}});
+                shared
+                    .deliver_line(line.to_string().as_bytes(), &stdin)
+                    .await;
             }
             while let Some((entry, _)) = shared.next_outbound(attachment).await {
                 shared.commit_outbound(attachment, entry).await;
@@ -1830,19 +1833,15 @@ mod tests {
             shared.disconnect_control(attachment, &stdin, "s").await;
             shared.begin_attachment().await;
 
-            let replayed: Vec<_> = queued(&shared)
-                .await
-                .into_iter()
+            let frames = queued(&shared).await;
+            let replayed: Vec<_> = frames
+                .iter()
                 .filter_map(|frame| match frame {
                     ControlBody::Notify { params, .. } => {
-                        Some(params["update"]["_meta"]["aoe"]["rate_limit"].clone())
+                        Some(&params["update"]["_meta"]["aoe"]["rate_limit"])
                     }
                     _ => None,
                 })
-                .collect();
-            let kept: Vec<serde_json::Value> = kept
-                .iter()
-                .map(|report| serde_json::from_str(report).unwrap())
                 .collect();
             assert_eq!(replayed, kept, "{reports:?}");
         }
