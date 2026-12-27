@@ -230,7 +230,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(login.rejected(output), rejected, "{output}");
+            assert_eq!(login.rejected(output).is_some(), rejected, "{output}");
         }
     }
 

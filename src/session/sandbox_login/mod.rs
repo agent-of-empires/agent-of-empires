@@ -98,11 +98,13 @@ impl AgentLogin {
         self.credential.usable(content)
     }
 
-    pub(crate) fn rejected(&self, output: &str) -> bool {
+    /// The declared refusal text `output` holds, if any.
+    pub(crate) fn rejected(&self, output: &str) -> Option<&str> {
         let output = output.to_lowercase();
         self.rejected_output
             .iter()
-            .any(|text| output.contains(text))
+            .find(|text| output.contains(*text))
+            .map(String::as_str)
     }
 }
 

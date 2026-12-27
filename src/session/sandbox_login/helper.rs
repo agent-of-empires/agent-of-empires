@@ -752,7 +752,8 @@ impl LoginHelper {
             // Measured: a rejected code is reported on the terminal and the client then
             // keeps running without ever exiting, so the text has to end the wait.
             let since = lock(&self.output).since(mark).to_string();
-            if self.login.rejected(&since) {
+            if let Some(matched) = self.login.rejected(&since) {
+                tracing::info!(target: LOG_TARGET, helper = %self.name(), matched, "Sandbox login client refused the code");
                 self.kill_and_cleanup().await;
                 return Err(LoginError::Failed {
                     message: CODE_REFUSED.to_string(),

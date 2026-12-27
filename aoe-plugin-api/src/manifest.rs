@@ -2335,7 +2335,7 @@ fn validate_agent_credential(
                         && !text.trim().is_empty()
                         && !text.contains(char::is_control)
                 }),
-            format!("{at}.login.rejected_output must hold at most {AGENT_CREDENTIAL_REJECTED_MAX} non-blank strings of at most 128 bytes"),
+            format!("{at}.login.rejected_output must hold at most {AGENT_CREDENTIAL_REJECTED_MAX} non-blank strings of at most 128 bytes with no control character"),
         );
     }
 }
