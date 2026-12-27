@@ -383,10 +383,9 @@ impl LoginManager {
 
     /// [`Self::session_live`] for what a push subscription stores of its login.
     pub(super) async fn binding_live(&self, binding: &str) -> bool {
+        let sessions = self.sessions.read().await;
         let now = Instant::now();
-        self.sessions
-            .read()
-            .await
+        sessions
             .iter()
             .any(|(id, s)| now < s.expires_at && super::push::login_binding(id) == binding)
     }
@@ -1839,6 +1838,19 @@ mod tests {
         }
         let late = mgr.socket_stop(&id, &CancellationToken::new()).await;
         assert!(late.is_cancelled(), "a login gone before the upgrade");
+    }
+
+    #[tokio::test]
+    async fn a_login_that_ends_while_its_binding_waits_for_the_lock_is_not_live() {
+        let mgr = LoginManager::new(Some("pass"));
+        let id = session(&mgr, &binding(0xF7)).await;
+        let bound = crate::server::push::login_binding(&id);
+        let mut sessions = mgr.sessions.write().await;
+        let mut live = std::pin::pin!(mgr.binding_live(&bound));
+        assert!(futures_util::poll!(live.as_mut()).is_pending());
+        sessions.get_mut(&id).unwrap().expires_at = Instant::now();
+        drop(sessions);
+        assert!(!live.await);
     }
 
     const PEER_IP: [u8; 4] = [127, 0, 0, 1];

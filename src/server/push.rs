@@ -462,26 +462,6 @@ fn write_private_file(target: &Path, body: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Main builds from #7001 on stored the login's id itself, as `login_session`. Nothing reads it
-/// any more, so save the file without it.
-pub(super) fn erase_stored_login_ids(path: &Path) -> anyhow::Result<()> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if !raw.contains("\"login_session\"") {
-        return Ok(());
-    }
-    // The parse error could quote the file.
-    let rows: Vec<Subscription> = serde_json::from_str(&raw)
-        .map_err(|_| anyhow::anyhow!("the push subscriptions file is damaged"))?;
-    let tmp = path.with_extension("json.tmp");
-    write_private_file(&tmp, &serde_json::to_string_pretty(&rows)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 impl SubscriptionStore {
     fn new(path: PathBuf, subs: HashMap<String, Subscription>) -> Self {
         let next_generation = subs
@@ -2861,24 +2841,14 @@ mod tests {
         assert!(!file.contains(&id));
     }
 
+    /// The row of a main build that stored no binding, after its migration.
     #[tokio::test]
-    async fn a_stored_login_id_is_erased_at_start_and_its_row_removed_by_the_next_push() {
-        let (dir, push) = push_state();
+    async fn a_row_without_a_binding_is_removed_by_the_next_push() {
+        let (_dir, push) = push_state();
         let login = crate::server::login::LoginManager::new(Some("pass"));
-        let id = login.create_session(&[1; 32], "203.0.113.7", "UA").await;
         let old = subscription("https://p/a", None);
         push.store.upsert(old).await.unwrap();
-        let path = dir.path().join(SUBSCRIPTIONS_FILE);
-        let mut rows: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        rows[0]["login_session"] = id.clone().into();
-        std::fs::write(&path, rows.to_string()).unwrap();
-
-        erase_stored_login_ids(&path).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains(&id));
-        let push = PushState::init(dir.path()).unwrap();
         let subs = push.store.snapshot().await;
-        assert_eq!(subs.len(), 1);
         assert!(live_subscriptions(&push, &login, subs).await.is_empty());
         assert!(push.store.snapshot().await.is_empty());
     }
