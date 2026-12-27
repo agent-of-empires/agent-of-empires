@@ -506,6 +506,7 @@
       "attachment_roots": [
         {
           "admin": "string",
+          "checkout": "string",
           "path": "string"
         }
       ],

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -59,42 +59,73 @@ impl Drop for SavedFiles {
 /// A folder where a Session's files were saved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentRoot {
-    /// Its path, in a linked worktree from the worktree's root.
+    /// The linked worktree that the folder is in, or the folder itself.
+    checkout: PathBuf,
+    /// The folder's path in `checkout`.
     path: PathBuf,
-    /// The linked worktree's directory in the repository, where `gitdir` says where it is now.
+    /// The linked worktree's directory in the repository, which says where the worktree is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admin: Option<PathBuf>,
 }
 
 impl AttachmentRoot {
-    /// Fails where a file could not be deleted again.
+    /// Marks a linked worktree for `remove`. Fails where a file could not be deleted again.
     pub fn new(folder: &Path, session_id: &str) -> Result<Self> {
         let folder = folder.canonicalize()?;
         each_file(&folder, session_id, |_, _| Ok(()))?;
         let linked = folder.ancestors().find_map(|dir| {
-            let git_file = GitWorktree::read_pointer(dir, ".git").ok()??;
-            let admin = GitWorktree::gitfile_target(dir, &String::from_utf8_lossy(&git_file))?;
-            let path = folder.strip_prefix(dir).ok()?.to_path_buf();
-            admin.join("gitdir").is_file().then_some((path, admin))
+            let admin = GitWorktree::admin_dir(dir)?;
+            GitWorktree::admin_points_back_to(&admin, dir).then_some((dir, admin))
         });
-        let (path, admin) = linked.unzip();
-        let path = path.unwrap_or(folder);
-        Ok(Self { path, admin })
+        let (checkout, admin) = linked.unzip();
+        if let Some(admin) = &admin {
+            let mark = AnchoredDir::open(admin)?.create_new_regular(&admin_mark(session_id));
+            mark.with_context(|| format!("marking {}", admin.display()))?;
+        }
+        let checkout = checkout.unwrap_or(&folder).to_path_buf();
+        let path = folder.strip_prefix(&checkout)?.to_path_buf();
+        Ok(Self {
+            checkout,
+            path,
+            admin,
+        })
     }
 
     /// Removes the files that the Session saved here, and nothing else that was put there. An
     /// error comes with the folder it is about.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), (PathBuf, anyhow::Error)> {
-        let folder = match &self.admin {
-            None => self.path.clone(),
-            Some(admin) => match GitWorktree::worktree_git_file(admin) {
-                Ok(Some(git_file)) => git_file.with_file_name(&self.path),
-                // The worktree is gone. What is at its old place now may be a backup.
-                Ok(None) => return Ok(()),
-                Err(error) => return Err((admin.clone(), error)),
-            },
+        let clean = |folder: PathBuf| {
+            each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
         };
-        each_file(&folder, session_id, discard).map_err(|error| (folder.join(DIR), error))
+        let Some(admin) = &self.admin else {
+            return clean(self.checkout.join(&self.path));
+        };
+        // `git worktree repair` writes a moved repository's new place into the worktree.
+        let repaired = GitWorktree::admin_dir(&self.checkout);
+        for admin in repaired.iter().chain([admin]) {
+            let git_file = marked_git_file(admin, session_id);
+            if let Some(git_file) = git_file.map_err(|error| (admin.clone(), error))? {
+                clean(git_file.with_file_name(&self.path))?;
+                let _ = std::fs::remove_file(admin.join(admin_mark(session_id)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An empty file in a linked worktree's directory in the repository. A copy of the worktree, or
+/// the next one that Git gives this directory to, does not have it.
+fn admin_mark(session_id: &str) -> PathBuf {
+    format!("aoe-attached-{session_id}").into()
+}
+
+/// The `.git` file of the linked worktree at `admin`, if the Session saved files there.
+fn marked_git_file(admin: &Path, session_id: &str) -> Result<Option<PathBuf>> {
+    match AnchoredDir::find(admin)? {
+        Some(dir) if dir.entry_stat(&admin_mark(session_id))?.is_some() => {
+            GitWorktree::worktree_git_file(admin)
+        }
+        _ => Ok(None),
     }
 }
 

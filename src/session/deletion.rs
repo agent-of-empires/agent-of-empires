@@ -4339,20 +4339,31 @@ mod tests {
     fn attached_files_are_found_after_a_move() {
         let (tmp, main_repo, worktree, owner) = test_worktree_fixture("feature/moves");
         let folder = worktree.join("packages/app");
-        std::fs::create_dir_all(&folder).unwrap();
+        let attach = || {
+            std::fs::create_dir_all(&folder).unwrap();
+            save_in(&folder, &owner.id, None).keep()["id"].clone()
+        };
+        let file = attach();
         let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
-        let attach = || save_in(&folder, &owner.id, None).keep()["id"].clone();
-        let to = tmp.path().join("moved");
-        let file = to.join(attach().strip_prefix(&worktree).unwrap());
-        let (from, moved) = (worktree.to_str().unwrap(), to.to_str().unwrap());
-        test_git_in(&main_repo, &["worktree", "move", from, moved]);
-        assert!(file.exists());
-
-        std::fs::create_dir_all(&folder).unwrap();
-        let backup = attach();
+        let repo = tmp.path().join("moved-repo");
+        std::fs::rename(main_repo, &repo).unwrap();
+        let (to, from) = (tmp.path().join("moved"), worktree.to_str().unwrap());
+        test_git_in(&repo, &["worktree", "repair", from]);
         root.remove(&owner.id).unwrap();
         assert!(!file.exists());
-        test_git_in(&main_repo, &["worktree", "remove", moved]);
+
+        let root = AttachmentRoot::new(&folder, &owner.id).unwrap();
+        let file = to.join(attach().strip_prefix(&worktree).unwrap());
+        let to = to.to_str().unwrap();
+        test_git_in(&repo, &["worktree", "move", from, to]);
+        assert!(file.exists());
+        root.remove(&owner.id).unwrap();
+        assert!(!file.exists());
+
+        // The next worktree of that name, with a backup in it.
+        test_git_in(&repo, &["worktree", "remove", to]);
+        test_git_in(&repo, &["worktree", "add", "--detach", from]);
+        let backup = attach();
         root.remove(&owner.id).unwrap();
         assert!(backup.exists());
     }
