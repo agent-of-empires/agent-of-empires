@@ -896,6 +896,8 @@ pub struct UpdateConsent {
     pub from_version: String,
     pub to_version: String,
     /// What the update notice calls this candidate, sent back on decline.
+    /// Absent from a Daemon older than this field.
+    #[serde(default)]
     pub notice_version: String,
     pub prior_capabilities: Vec<String>,
     pub new_capabilities: Vec<String>,

@@ -437,9 +437,12 @@ fn stage_with_limits(
             // A read that failed, short of a missing file, says nothing
             // about the content.
             let unread = e.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    // These two describe the content: a missing
+                    // manifest, a symlink or a non-UTF-8 file.
+                    use std::io::ErrorKind::{InvalidData, NotFound};
+                    !matches!(io.kind(), NotFound | InvalidData)
+                })
             });
             if unread {
                 e
