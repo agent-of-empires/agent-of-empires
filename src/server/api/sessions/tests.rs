@@ -16575,17 +16575,25 @@ async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
                     })
                     .collect();
                 assert_eq!(resumes.len(), 1);
+                let replacement = agent.owned_runner();
                 let ready = tail
                     .iter()
                     .find(|stored| {
                         matches!(
                             stored.event.as_ref(),
-                            Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
-                                if acp_session_id == sid
+                            Event::AcpSessionAssigned {
+                                acp_session_id,
+                                connection_ready: true,
+                                native_subject: Some(subject),
+                            } if acp_session_id == sid && subject.owner == Some(replacement)
                         )
                     })
                     .expect("replacement assigns the carried conversation");
-                assert_eq!(resumes[0].seq > ready.seq, automatic);
+                assert_eq!(
+                    resumes[0].seq > ready.seq,
+                    automatic,
+                    "automatic={automatic}"
+                );
                 let prompts: Vec<_> = tail
                     .iter()
                     .filter_map(|stored| match stored.event.as_ref() {
