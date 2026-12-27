@@ -660,8 +660,8 @@ fn session_meta_set(
 /// Adopt a session id the declaring plugin captured for one of its rows.
 ///
 /// The write takes the pollers' capture path: peer ownership, excludes and the
-/// pin hold. A `launch_id` must name the current launch, and a plugin fork
-/// requires one while pending or once a launch recorded one. See `docs/plugin-api.md`.
+/// pin hold. A `launch_id` must name the current launch. It is required while a fork
+/// is pending, and by a plugin's own fork once a launch recorded one. See `docs/plugin-api.md`.
 fn session_capture_set(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -694,11 +694,17 @@ fn session_capture_set(
             "this plugin does not own session-id capture for the session's tool",
         ));
     }
-    let declares_fork = instance
-        .declared_agent()
+    let agent = instance.declared_agent();
+    let host_fork = agent
+        .as_ref()
         .and_then(|agent| agent.with_definition(|def| def.fork_host_only))
         .unwrap_or(false);
-    let pending_fork = declares_fork
+    // Not an inherited one: that worker may predate `launch_id`.
+    let declares_fork = agent.is_some_and(|agent| {
+        let launch = agent.contribution().launch.as_ref();
+        launch.is_some_and(|launch| launch.fork.is_some())
+    });
+    let pending_fork = host_fork
         && matches!(
             instance.resume_intent,
             crate::session::ResumeIntent::Fork { .. }
@@ -2866,6 +2872,53 @@ method = "{tool}.session_id"
             json!({ "applied": false, "reason": "stale" })
         );
         assert_eq!(row(&id).agent_session_id.as_deref(), Some("child"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_with_an_inherited_fork_takes_an_unnamed_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let manifest = r#"
+id = "aoe.omp-takeover"
+name = "OMP takeover"
+version = "1.0.0"
+api_version = 75
+capabilities = ["runtime.worker"]
+[runtime]
+kind = "command"
+system = true
+command = ["node"]
+[[agent_integrations]]
+tool = "omp"
+command = "omp"
+[agent_integrations.session_id]
+method = "omp.session_id"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#;
+        crate::session::test_support::install_agent_plugin("aoe.omp-takeover", manifest);
+        let id = seed_reserved(tmp.path(), "omp", crate::session::Status::Running);
+        let seeded = row(&id);
+        let inherited = seeded
+            .declared_agent()
+            .and_then(|agent| agent.with_definition(|def| def.fork_host_only));
+        assert_eq!(inherited, Some(true));
+        assert!(crate::plugin::agent_integration::active_launch(&seeded).is_some());
+
+        let report = json!({ "session_id": id, "agent_session_id": "next" });
+        let ctx = ctx_for("aoe.omp-takeover", &[CAP_SESSION_WRITE]);
+        assert_eq!(
+            dispatch(&state(tmp.path()), &ctx, "session.capture.set", &report).unwrap(),
+            json!({ "applied": true })
+        );
+        assert_eq!(row(&id).agent_session_id.as_deref(), Some("next"));
     }
 
     /// A stopped row whose launch `launch-1` minted `minted` and left it reserved.
