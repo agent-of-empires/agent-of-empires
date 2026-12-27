@@ -921,7 +921,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     let plan = daemon
         .plan_session_import(&request, &info.epoch)
         .await
-        .map_err(refusal)?
+        .map_err(super::maintenance_preview_error)?
         .outcome;
 
     println!(
@@ -986,7 +986,13 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     let outcome = daemon
         .apply_session_import(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
         .await
-        .map_err(super::maintenance_apply_error)?;
+        .map_err(|error| {
+            if matches!(&error, DaemonClientError::Status { code: Some(ApiErrorCode::StaleTarget), .. }) {
+                anyhow::anyhow!("Nothing was imported. This preview is no longer valid. Rerun the original import command with the same profile and arguments.")
+            } else {
+                super::maintenance_apply_error(error)
+            }
+        })?;
     for path in outcome.skipped_paths {
         eprintln!(
             "Skipping {}: its project path is missing or being purged",

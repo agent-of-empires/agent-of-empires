@@ -59,8 +59,7 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
     use super::terminal_text;
     use crate::acp::client::HttpClient;
     use crate::daemon::{
-        ApiErrorCode, DaemonClientError, OrphanSessionApplyBody, OrphanSessionKeepReason,
-        OrphanSessionPlanBody,
+        ApiErrorCode, DaemonClientError, OrphanSessionApplyBody, OrphanSessionPlanBody,
     };
     use std::io::{self, Write};
 
@@ -86,7 +85,8 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
             },
             &info.epoch,
         )
-        .await?
+        .await
+        .map_err(super::maintenance_preview_error)?
         .outcome;
 
     println!(
@@ -101,25 +101,7 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
         );
         println!("    Missing checkout: {}", terminal_text(&row.missing_path));
     }
-    if !plan.unchecked.is_empty() {
-        println!("Sessions whose checkout could not be verified (not eligible for cleanup):");
-        for row in &plan.unchecked {
-            println!(
-                "  {} ({})",
-                terminal_text(&row.title),
-                terminal_text(&row.id)
-            );
-            if let Some(reason) = &row.reason {
-                println!("    {}", terminal_text(reason));
-            }
-        }
-        if plan.more_unchecked > 0 {
-            println!(
-                "  {} more Sessions could not be verified.",
-                plan.more_unchecked
-            );
-        }
-    }
+    print_unchecked_sessions(&plan.unchecked, plan.more_unchecked);
     if plan.sessions.is_empty() {
         println!(
             "No verified orphaned Sessions at this offset ({} total).",
@@ -195,7 +177,35 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
     for id in &outcome.removed {
         println!("Removed Session {}", terminal_text(id));
     }
-    for row in outcome.kept {
+    print_kept_sessions(outcome.kept);
+    Ok(())
+}
+
+fn print_unchecked_sessions(rows: &[crate::daemon::UncheckedOrphanSession], more: usize) {
+    use super::terminal_text;
+    if rows.is_empty() {
+        return;
+    }
+    println!("Sessions whose checkout could not be verified (not eligible for cleanup):");
+    for row in rows {
+        println!(
+            "  {} ({})",
+            terminal_text(&row.title),
+            terminal_text(&row.id)
+        );
+        if let Some(reason) = &row.reason {
+            println!("    {}", terminal_text(reason));
+        }
+    }
+    if more > 0 {
+        println!("  {more} more Sessions could not be verified.");
+    }
+}
+
+fn print_kept_sessions(rows: Vec<crate::daemon::KeptOrphanSession>) {
+    use super::terminal_text;
+    use crate::daemon::OrphanSessionKeepReason;
+    for row in rows {
         let reason = match row.reason {
             OrphanSessionKeepReason::Busy => "busy",
             OrphanSessionKeepReason::Changed => "no longer matches the preview",
@@ -210,7 +220,6 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
         };
         println!("Kept Session {}: {reason}", terminal_text(&row.id));
     }
-    Ok(())
 }
 
 async fn list_worktrees() -> Result<()> {
@@ -322,13 +331,56 @@ async fn show_info(profile: &str, identifier: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn cleanup_distinguishes_stale_preview_from_unknown_delivery() {
+    use crate::daemon::{ApiErrorCode, DaemonClientError};
+    let stale = cleanup_apply_error(DaemonClientError::Status {
+        status: ApiErrorCode::StaleTarget.status(),
+        code: Some(ApiErrorCode::StaleTarget),
+        body: String::new(),
+        truncated: false,
+    })
+    .to_string();
+    assert!(
+        stale.contains("Nothing was removed") && stale.contains("same profile"),
+        "{stale}"
+    );
+    let uncertain = cleanup_apply_error(DaemonClientError::Timeout).to_string();
+    assert!(
+        uncertain.contains("outcome unconfirmed") && uncertain.contains("checkout paths"),
+        "{uncertain}"
+    );
+}
+
+fn cleanup_apply_error(error: crate::daemon::DaemonClientError) -> anyhow::Error {
+    use crate::daemon::{ApiErrorCode, DaemonClientError};
+    if matches!(
+        &error,
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StaleTarget),
+            ..
+        }
+    ) {
+        return anyhow!("Nothing was removed. This preview is no longer valid. Rerun the original cleanup command with the same profile and arguments.");
+    }
+    if super::maintenance_outcome_uncertain(&error) {
+        return anyhow!("{}", super::terminal_text(&error.to_string())).context(
+            "Cleanup outcome unconfirmed. Compare the preview's Session IDs and checkout paths with the same Daemon and its filesystem before confirming another cleanup",
+        );
+    }
+    super::maintenance_apply_error(error)
+}
+
 async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     use super::terminal_text;
     use crate::daemon::{ApplyMaintenancePlanBody, CleanupCheckoutStatus, WorktreeCleanupPlanBody};
     use std::io::{self, Write};
 
-    let (daemon, info) =
-        super::maintenance_daemon("CLI worktree cleanup", |info| info.cli_worktree_cleanup).await?;
+    let (daemon, info) = super::maintenance_daemon("CLI worktree cleanup", |info| {
+        info.cli_worktree_cleanup_guarded
+    })
+    .await?;
     let plan = daemon
         .plan_worktree_cleanup(
             &WorktreeCleanupPlanBody {
@@ -338,9 +390,11 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
             },
             &info.epoch,
         )
-        .await?
+        .await
+        .map_err(super::maintenance_preview_error)?
         .outcome;
 
+    print_unchecked_sessions(&plan.unchecked_sessions, plan.more_unchecked_sessions);
     if !plan.protected.is_empty() {
         println!("Skipped (default-branch checkouts, never removed):\n");
         for wt in &plan.protected {
@@ -366,7 +420,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     }
 
     if !plan.sessions.is_empty() {
-        println!("Orphaned Sessions (worktree deleted but session remains):\n");
+        println!("Orphaned Session candidates (history and runtime resources are kept):\n");
         for row in &plan.sessions {
             println!(
                 "  • {} ({})",
@@ -395,7 +449,10 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     if !force {
         println!("This is a dry-run. Use --force to actually remove orphaned items.");
         println!("\nWhat would be cleaned up:");
-        println!("  - {} orphaned sessions", plan.sessions.len());
+        println!(
+            "  - {} Session records to check for removal",
+            plan.sessions.len()
+        );
         println!("  - {removable} orphaned worktrees");
         return checked(plan.worktrees_unchecked);
     }
@@ -404,7 +461,10 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         .plan_id
         .context("Daemon did not return an applicable cleanup plan")?;
     println!("\nProceed with cleanup? This will:");
-    println!("  - Remove {} sessions from aoe", plan.sessions.len());
+    println!(
+        "  - Check {} Session records for removal",
+        plan.sessions.len()
+    );
     println!("  - Delete {removable} worktree directories");
     print!("(y/N): ");
     io::stdout().flush()?;
@@ -418,11 +478,11 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
     let outcome = daemon
         .apply_worktree_cleanup(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
         .await
-        .map_err(super::maintenance_apply_error)
-        .context("If the outcome is unconfirmed, compare the preview's Session IDs and checkout paths with the same Daemon and its filesystem before confirming another cleanup")?;
+        .map_err(cleanup_apply_error)?;
     for id in outcome.busy_sessions {
-        eprintln!("✗ Skipped session {}: it is busy", terminal_text(&id));
+        println!("Kept Session {}: busy", terminal_text(&id));
     }
+    print_kept_sessions(outcome.kept_sessions);
     if !plan.sessions.is_empty() {
         println!("✓ Removed {} orphaned sessions", outcome.removed_sessions);
     }

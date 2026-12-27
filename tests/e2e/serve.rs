@@ -309,7 +309,11 @@ fn full_worktree_cleanup_confirms_rows_and_checkouts_on_the_daemon() {
     let mut h = TuiTestHarness::new_in_tmp("cli-worktree-cleanup");
     h.stop_daemon_on_drop();
     h.remove_env("AOE_CITYHALL_MODE");
-    let rows = seed_orphan_cleanup(&h, &["orphan"]);
+    std::fs::write(h.home_path().join("blocked"), b"not a directory").unwrap();
+    let rows = seed_orphan_cleanup(&h, &["orphan", "with-history", "blocked/checkout"]);
+    let mut existing = h.read_sessions();
+    existing[1]["agent_session_id"] = serde_json::json!("retained-conversation");
+    std::fs::write(&rows, serde_json::to_vec(&existing).unwrap()).unwrap();
     let repo = h.project_path();
     crate::harness::init_git_repo(&repo);
     let checkout = h.home_path().join("checkout");
@@ -346,8 +350,27 @@ fn full_worktree_cleanup_confirms_rows_and_checkouts_on_the_daemon() {
     assert!(run("no\n").contains("Cleanup cancelled"));
     assert_eq!(std::fs::read(&rows).unwrap(), before);
     assert!(checkout.is_dir());
-    assert!(run("yes\n").contains("Cleanup complete: 2 items removed"));
-    assert!(h.read_sessions().as_array().unwrap().is_empty());
+    let applied = run("yes\n");
+    assert!(
+        applied.contains("Cleanup complete: 2 items removed"),
+        "{applied}"
+    );
+    assert!(
+        applied.contains("Conversation binding or history exists"),
+        "{applied}"
+    );
+    assert!(
+        applied.contains("checkout could not be verified"),
+        "{applied}"
+    );
+    let remaining = h.read_sessions();
+    let remaining: Vec<_> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, ["with-history", "blocked/checkout"]);
     assert!(!checkout.exists());
 }
 

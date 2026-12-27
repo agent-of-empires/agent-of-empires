@@ -1,10 +1,6 @@
 use std::sync::Arc;
 
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
+use axum::{response::Response, Json};
 
 use crate::daemon::{ApiErrorCode, RuntimeHealth};
 use crate::server::{api::api_error_with_code_header, AppState};
@@ -32,7 +28,9 @@ pub(super) async fn profile(
     requested: Option<String>,
 ) -> Result<String, Response> {
     if *state.canonical_health.read().await != RuntimeHealth::Healthy {
-        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        return Err(unavailable(
+            "Nothing was changed. The Daemon is not ready; check its health and retry.",
+        ));
     }
     let metadata = state.canonical_metadata.read().await;
     let name = requested.unwrap_or_else(|| metadata.default_profile.clone());
@@ -87,9 +85,33 @@ pub(super) fn stale_plan() -> Response {
     api_error_with_code_header(ApiErrorCode::StaleTarget, StalePlan.to_string())
 }
 
-pub(super) fn preview_failed(error: impl std::fmt::Display) -> Response {
+#[derive(Debug, thiserror::Error)]
+#[error("could not read profile data")]
+pub(super) struct ProfileReadFailed;
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not read the Claude conversation inventory")]
+pub(super) struct ImportInventoryFailed;
+
+fn preflight_refusal(error: &anyhow::Error) -> Option<Response> {
+    if error.is::<ProfileReadFailed>() || error.is::<crate::session::NativeStoreUnavailable>() {
+        Some(unavailable("Nothing was changed. The Daemon could not read this profile's data. Check the Daemon log and retry."))
+    } else if error.is::<ImportInventoryFailed>() {
+        Some(unavailable("Nothing was changed. The Daemon could not read the Claude conversation store. Check its path, permissions, and the Daemon log."))
+    } else {
+        None
+    }
+}
+
+fn unavailable(message: &'static str) -> Response {
+    api_error_with_code_header(ApiErrorCode::MaintenanceUnavailable, message)
+}
+
+pub(super) fn preview_failed(error: anyhow::Error) -> Response {
     tracing::warn!(%error, "maintenance preview failed");
-    StatusCode::SERVICE_UNAVAILABLE.into_response()
+    preflight_refusal(&error).unwrap_or_else(|| {
+        unavailable("Nothing was changed. The Daemon could not prepare the preview; check the Daemon log and retry.")
+    })
 }
 
 pub(super) fn outcome_unconfirmed() -> Response {
@@ -126,10 +148,17 @@ pub(super) async fn committed_receipt<T: serde::Serialize>(
 }
 
 pub(super) fn apply_failed(error: anyhow::Error) -> Response {
-    if error.is::<StalePlan>() {
+    if error.is::<StalePlan>()
+        || error.is::<crate::server::orphan_session_cleanup::ProfileChanged>()
+    {
         return stale_plan();
     }
     tracing::warn!(%error, "maintenance outcome unavailable");
+    if !error.is::<crate::session::SessionCommitApplied>() {
+        if let Some(response) = preflight_refusal(&error) {
+            return response;
+        }
+    }
     outcome_unconfirmed()
 }
 
@@ -145,6 +174,28 @@ mod tests {
         extract::{Extension, State},
         Json,
     };
+
+    #[tokio::test]
+    async fn profile_read_refusal_distinguishes_no_write_from_unknown_outcome() {
+        let refusal = apply_failed(ProfileReadFailed.into());
+        assert_eq!(
+            ApiErrorCode::from_headers(refusal.status(), refusal.headers(), false),
+            Some(ApiErrorCode::MaintenanceUnavailable)
+        );
+        let body = axum::body::to_bytes(refusal.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing was changed."));
+        let uncertain = apply_failed(anyhow::anyhow!("write failed"));
+        assert_eq!(
+            ApiErrorCode::from_headers(uncertain.status(), uncertain.headers(), false),
+            Some(ApiErrorCode::OutcomeUnconfirmed)
+        );
+    }
 
     #[tokio::test]
     #[serial_test::serial]

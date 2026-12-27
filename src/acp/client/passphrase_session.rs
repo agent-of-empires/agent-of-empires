@@ -747,7 +747,7 @@ pub mod test_daemon {
                 cli_orphan_session_cleanup: false,
                 cli_session_import_per_target: false,
                 cli_set_session_id: false,
-                cli_worktree_cleanup: false,
+                cli_worktree_cleanup_guarded: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

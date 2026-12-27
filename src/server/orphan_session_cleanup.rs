@@ -44,10 +44,52 @@ struct Entry<T> {
     data: T,
 }
 
-pub(super) struct Plan {
-    profile: String,
-    identity: (u64, u64),
-    rows: BTreeMap<String, RowIdentity>,
+pub(in crate::server) struct Plan {
+    pub profile: String,
+    pub identity: (u64, u64),
+    pub rows: BTreeMap<String, RowIdentity>,
+}
+
+impl Plan {
+    pub(in crate::server) fn preview(
+        storage: &Storage,
+        offset: usize,
+        limit: usize,
+    ) -> anyhow::Result<(Self, Candidates)> {
+        let identity = storage.bound_profile_identity()?;
+        let mut candidates = select_candidates(&storage.load_instances_complete()?, offset, limit)?;
+        storage.verify_bound_profile()?;
+        let plan = Self {
+            profile: storage.profile().to_owned(),
+            identity,
+            rows: std::mem::take(&mut candidates.rows),
+        };
+        Ok((plan, candidates))
+    }
+
+    pub(in crate::server) async fn lock_rows(
+        &mut self,
+        state: &AppState,
+    ) -> (
+        Vec<tokio::sync::OwnedMutexGuard<()>>,
+        Vec<KeptOrphanSession>,
+    ) {
+        let mut kept = Vec::new();
+        let mut guards = Vec::new();
+        for id in self.rows.keys() {
+            match state.instance_lock(id).await.try_lock_owned() {
+                Ok(guard) => guards.push(guard),
+                Err(_) => kept.push(KeptOrphanSession {
+                    id: id.clone(),
+                    reason: Keep::Busy,
+                }),
+            }
+        }
+        for row in &kept {
+            self.rows.remove(&row.id);
+        }
+        (guards, kept)
+    }
 }
 
 impl<T> Default for Plans<T> {
@@ -130,15 +172,19 @@ impl RowIdentity {
 }
 
 #[derive(Default)]
-struct Candidates {
+pub(in crate::server) struct Candidates {
     rows: BTreeMap<String, RowIdentity>,
-    display: Vec<OrphanSessionCandidate>,
+    pub display: Vec<OrphanSessionCandidate>,
     total: usize,
-    unchecked: Vec<UncheckedOrphanSession>,
-    more_unchecked: usize,
+    pub unchecked: Vec<UncheckedOrphanSession>,
+    pub more_unchecked: usize,
 }
 
-fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Candidates> {
+fn select_candidates(
+    inventory: &[Instance],
+    offset: usize,
+    limit: usize,
+) -> anyhow::Result<Candidates> {
     let mut candidates = Candidates::default();
     let mut seen = HashSet::with_capacity(inventory.len());
     let now = Timestamp::now();
@@ -168,7 +214,7 @@ fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Ca
             }
         }
         candidates.total += 1;
-        if candidates.total <= offset || candidates.rows.len() == MAX_CANDIDATES {
+        if candidates.total <= offset || candidates.rows.len() == limit {
             continue;
         }
         let binding = RowIdentity::of(row).expect("orphaned rows have a checkout");
@@ -274,20 +320,17 @@ pub(super) async fn plan_orphan_sessions(
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let _namespace = namespace;
         let storage = Storage::open_unwatched(&worker_profile)?;
-        let identity = storage.bound_profile_identity()?;
-        let candidates = select_candidates(&storage.load_instances_complete()?, body.offset)?;
-        storage.verify_bound_profile()?;
-        Ok((identity, candidates))
+        Plan::preview(&storage, body.offset, MAX_CANDIDATES)
     })
     .await;
     let Ok(Ok((
-        identity,
+        plan,
         Candidates {
-            rows,
             display: sessions,
             total: total_candidates,
             unchecked,
             more_unchecked,
+            ..
         },
     ))) = result
     else {
@@ -296,15 +339,8 @@ pub(super) async fn plan_orphan_sessions(
     let Ok(snapshot) = state.runtime.publish(&state).await else {
         return inventory_unavailable();
     };
-    let plan_id = if body.prepare_apply && !rows.is_empty() {
-        let Some(id) = state.runtime.orphan_session_plans.insert(
-            caller,
-            Plan {
-                profile: profile.clone(),
-                identity,
-                rows,
-            },
-        ) else {
+    let plan_id = if body.prepare_apply && !plan.rows.is_empty() {
+        let Some(id) = state.runtime.orphan_session_plans.insert(caller, plan) else {
             return refuse(
                 ApiErrorCode::CleanupPlanCapacity,
                 "Cleanup plan capacity reached; try a fresh preview shortly",
@@ -333,7 +369,7 @@ struct NoChange;
 
 #[derive(Debug, thiserror::Error)]
 #[error("the bound profile changed")]
-struct ProfileChanged;
+pub(in crate::server) struct ProfileChanged;
 
 pub(super) async fn apply_orphan_session_plan(
     State(state): State<Arc<AppState>>,
@@ -389,20 +425,7 @@ pub(super) async fn apply_orphan_session_plan(
     {
         return stale_plan();
     }
-    let mut busy = Vec::new();
-    let mut guards = Vec::new();
-    for id in plan.rows.keys() {
-        match state.instance_lock(id).await.try_lock_owned() {
-            Ok(guard) => guards.push(guard),
-            Err(_) => busy.push(KeptOrphanSession {
-                id: id.clone(),
-                reason: Keep::Busy,
-            }),
-        }
-    }
-    for row in &busy {
-        plan.rows.remove(&row.id);
-    }
+    let (guards, busy) = plan.lock_rows(&state).await;
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _guards = (namespace, guards);
@@ -473,10 +496,19 @@ fn retained_resources(
     None
 }
 
-fn apply(
+pub(in crate::server) fn apply(
+    state: &Arc<AppState>,
+    plan: Plan,
+    kept: Vec<KeptOrphanSession>,
+) -> anyhow::Result<OrphanSessionOutcome> {
+    apply_with_terminal_snapshot(state, plan, kept, crate::tmux::LiveSessionSnapshot::new)
+}
+
+pub(in crate::server) fn apply_with_terminal_snapshot(
     state: &Arc<AppState>,
     mut plan: Plan,
     kept: Vec<KeptOrphanSession>,
+    snapshot: impl FnOnce() -> crate::tmux::LiveSessionSnapshot,
 ) -> anyhow::Result<OrphanSessionOutcome> {
     let store = NativeSessionStore::open(state.clone(), &plan.profile, None)
         .map_err(|error| error.context(crate::session::NativeStoreUnavailable))?;
@@ -518,7 +550,7 @@ fn apply(
             }
         },
     );
-    lock_result?;
+    lock_result.map_err(|error| error.context(crate::session::NativeStoreUnavailable))?;
     if plan.rows.is_empty() {
         return Ok(outcome);
     }
@@ -527,7 +559,7 @@ fn apply(
         .keys()
         .map(|id| state.acp_supervisor.fence_spawn_admission(id))
         .collect();
-    let panes = crate::tmux::LiveSessionSnapshot::new();
+    let panes = snapshot();
     let mut retained = HashMap::new();
     let result = store.commit(&mut |rows, _| {
         check_profile()?;
@@ -600,7 +632,7 @@ mod tests {
             .map(|i| orphan(&format!("row-{i}"), &missing))
             .collect();
         rows.push(rows[0].clone());
-        assert!(select_candidates(&rows, 0).is_err());
+        assert!(select_candidates(&rows, 0, MAX_CANDIDATES).is_err());
     }
 
     #[tokio::test]

@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -15,7 +11,7 @@ use axum::{
 use crate::{
     daemon::{
         ApiErrorCode, ApplyMaintenancePlanBody, CleanupCheckout, CleanupCheckoutResult,
-        CleanupCheckoutStatus, OrphanSessionCandidate, WorktreeCleanupOutcome, WorktreeCleanupPlan,
+        CleanupCheckoutStatus, WorktreeCleanupOutcome, WorktreeCleanupPlan,
         WorktreeCleanupPlanBody,
     },
     git::{
@@ -24,25 +20,25 @@ use crate::{
     },
     server::{
         api::{api_error_with_code_header, cityhall_block, read_only_block, read_only_response},
-        orphan_session_cleanup::RowIdentity,
+        orphan_session_cleanup,
         principal::Principal,
-        session_store::NativeSessionStore,
         AppState,
     },
     session::{
         anchored_fs::AnchoredDir,
         deletion::{scan_paths_in_use, PathsInUse},
-        orphans::{find_orphaned_worktrees, is_orphaned_session},
-        DirectoryIdentity, Instance, SessionStore, Storage,
+        orphans::find_orphaned_worktrees,
+        DirectoryIdentity, Instance, Storage,
     },
 };
 
-use super::maintenance::{self, BoundProfile};
+use super::maintenance;
+#[cfg(test)]
+use std::collections::HashSet;
 use CleanupCheckoutStatus as CheckoutStatus;
 
 pub(in crate::server) struct CleanupPlan {
-    profile: BoundProfile,
-    rows: BTreeMap<String, RowIdentity>,
+    sessions: orphan_session_cleanup::Plan,
     checkouts: Option<CheckoutPlan>,
     worktrees_unchecked: bool,
 }
@@ -103,16 +99,19 @@ pub async fn plan_worktree_cleanup(
         Ok(profile) => profile,
         Err(response) => return response,
     };
-    let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let store = NativeSessionStore::open(worker, &profile, None)?;
-        preview_cleanup(&store, &body.directory)
+        let storage = Storage::open_unwatched(&profile).context(maintenance::ProfileReadFailed)?;
+        preview_cleanup(&storage, &body.directory)
     })
     .await;
     let (plan, mut preview) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return maintenance::preview_failed(error),
+        Err(error) => return maintenance::preview_failed(error.into()),
+    };
+    let snapshot = match state.runtime.publish(&state).await {
+        Ok(snapshot) => snapshot,
         Err(error) => return maintenance::preview_failed(error),
     };
     if body.prepare_apply && (!preview.sessions.is_empty() || !preview.worktrees.is_empty()) {
@@ -121,7 +120,7 @@ pub async fn plan_worktree_cleanup(
         };
         preview.plan_id = Some(id);
     }
-    maintenance::receipt(&state, preview).await
+    crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(preview))
 }
 
 pub async fn apply_worktree_cleanup(
@@ -145,27 +144,14 @@ pub async fn apply_worktree_cleanup(
         return maintenance::stale_plan();
     };
     let namespace = state.profile_namespace.clone().read_owned().await;
-    if let Err(response) = maintenance::profile(&state, Some(plan.profile.name.clone())).await {
+    if let Err(response) = maintenance::profile(&state, Some(plan.sessions.profile.clone())).await {
         return response;
     }
-    let mut guards = Vec::new();
-    let mut busy_sessions = Vec::new();
-    for id in plan.rows.keys() {
-        match state.instance_lock(id).await.try_lock_owned() {
-            Ok(guard) => guards.push(guard),
-            Err(_) => busy_sessions.push(id.clone()),
-        }
-    }
-    for id in &busy_sessions {
-        plan.rows.remove(id);
-    }
+    let (guards, kept) = plan.sessions.lock_rows(&state).await;
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let store = NativeSessionStore::open(worker, &plan.profile.name, None)?;
-        plan.profile.verify(store.storage())?;
-        let removed_sessions =
-            remove_orphaned_sessions(&store, &plan.profile, plan.rows, &mut busy_sessions)?;
+        let sessions = orphan_session_cleanup::apply(&worker, plan.sessions, kept)?;
         drop(guards);
 
         let mut worktrees_unchecked = plan.worktrees_unchecked;
@@ -182,9 +168,19 @@ pub async fn apply_worktree_cleanup(
                 Vec::new()
             }
         };
+        let mut busy_sessions = Vec::new();
+        let mut kept_sessions = Vec::new();
+        for row in sessions.kept {
+            if matches!(row.reason, crate::daemon::OrphanSessionKeepReason::Busy) {
+                busy_sessions.push(row.id);
+            } else {
+                kept_sessions.push(row);
+            }
+        }
         Ok(WorktreeCleanupOutcome {
-            removed_sessions,
+            removed_sessions: sessions.removed.len(),
             busy_sessions,
+            kept_sessions,
             removed_worktrees: worktrees
                 .iter()
                 .filter(|row| matches!(row.status, CheckoutStatus::Removed))
@@ -202,33 +198,20 @@ pub async fn apply_worktree_cleanup(
 }
 
 fn preview_cleanup(
-    store: &dyn SessionStore,
+    storage: &Storage,
     directory: &Path,
 ) -> Result<(CleanupPlan, WorktreeCleanupPlan)> {
-    let profile = BoundProfile::from_storage(store.storage())?;
-    let now = crate::time::Timestamp::now();
-    let mut rows = BTreeMap::new();
+    let (sessions, candidates) = orphan_session_cleanup::Plan::preview(storage, 0, usize::MAX)
+        .context(maintenance::ProfileReadFailed)?;
     let mut preview = WorktreeCleanupPlan {
         plan_id: None,
-        sessions: Vec::new(),
+        sessions: candidates.display,
+        unchecked_sessions: candidates.unchecked,
+        more_unchecked_sessions: candidates.more_unchecked,
         worktrees: Vec::new(),
         protected: Vec::new(),
         worktrees_unchecked: false,
     };
-    for row in store.load()? {
-        if is_orphaned_session(&row, now) {
-            let identity = RowIdentity::of(&row).expect("orphaned rows have a checkout");
-            anyhow::ensure!(
-                rows.insert(row.id.clone(), identity).is_none(),
-                "Duplicate Session ID"
-            );
-            preview.sessions.push(OrphanSessionCandidate {
-                id: row.id,
-                title: row.title,
-                missing_path: row.project_path,
-            });
-        }
-    }
     let mut checkouts = None;
     if GitWorktree::is_git_repo(directory) {
         let git = GitWorktree::new(GitWorktree::find_main_repo(directory)?)?;
@@ -274,71 +257,16 @@ fn preview_cleanup(
             }
         }
     }
-    profile.verify(store.storage())?;
+    storage.verify_bound_profile()?;
     let worktrees_unchecked = preview.worktrees_unchecked;
     Ok((
         CleanupPlan {
-            profile,
-            rows,
+            sessions,
             checkouts,
             worktrees_unchecked,
         },
         preview,
     ))
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("no confirmed orphaned Sessions remain")]
-struct NoOrphans;
-
-fn remove_orphaned_sessions(
-    store: &dyn SessionStore,
-    profile: &BoundProfile,
-    mut orphans: BTreeMap<String, RowIdentity>,
-    busy: &mut Vec<String>,
-) -> Result<usize> {
-    let storage = store.storage();
-    let mut guards = Vec::new();
-    let mut locked = Vec::new();
-    for id in orphans.keys() {
-        match storage.try_acquire_instance_lifecycle_lock(id)? {
-            Some(guard) => guards.push(guard),
-            None => locked.push(id.clone()),
-        }
-    }
-    for id in &locked {
-        orphans.remove(id);
-    }
-    busy.extend(locked);
-    if orphans.is_empty() {
-        return Ok(0);
-    }
-    let mut removed = 0;
-    let result = store.commit_metadata(&mut |rows, _| {
-        profile.verify(storage)?;
-        let now = crate::time::Timestamp::now();
-        let mut seen = HashSet::new();
-        for row in rows.iter().filter(|row| orphans.contains_key(&row.id)) {
-            anyhow::ensure!(seen.insert(row.id.as_str()), "Duplicate Session ID");
-        }
-        let before = rows.len();
-        rows.retain(|row| {
-            !orphans.get(&row.id).is_some_and(|identity| {
-                RowIdentity::of(row).as_ref() == Some(identity) && is_orphaned_session(row, now)
-            })
-        });
-        removed = before - rows.len();
-        if removed == 0 {
-            return Err(NoOrphans.into());
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
-        if !error.is::<NoOrphans>() {
-            return Err(error);
-        }
-    }
-    Ok(removed)
 }
 
 fn remove_checkout(git: &GitWorktree, target: &CheckoutTarget) -> CheckoutStatus {
@@ -450,14 +378,30 @@ mod tests {
     use crate::session::orphans::find_orphaned_sessions;
     use std::path::PathBuf;
 
-    fn remove_orphaned_sessions(storage: &Storage, orphans: &[Instance]) -> Result<usize> {
+    async fn remove_orphaned_sessions(storage: &Storage, orphans: &[Instance]) -> Result<usize> {
         let storage = Storage::open_unwatched(storage.profile())?;
-        let profile = BoundProfile::from_storage(&storage)?;
-        let rows = orphans
-            .iter()
-            .map(|row| (row.id.clone(), RowIdentity::of(row).unwrap()))
-            .collect();
-        super::remove_orphaned_sessions(&storage, &profile, rows, &mut Vec::new())
+        let plan = orphan_session_cleanup::Plan {
+            profile: storage.profile().into(),
+            identity: storage.bound_profile_identity()?,
+            rows: orphans
+                .iter()
+                .map(|row| {
+                    (
+                        row.id.clone(),
+                        orphan_session_cleanup::RowIdentity::of(row).unwrap(),
+                    )
+                })
+                .collect(),
+        };
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        tokio::task::spawn_blocking(move || {
+            orphan_session_cleanup::apply_with_terminal_snapshot(&state, plan, Vec::new(), || {
+                crate::tmux::LiveSessionSnapshot::from_parts(Some(Vec::new()), None)
+            })
+            .map(|outcome| outcome.removed.len())
+        })
+        .await?
     }
 
     fn checkout_targets(
@@ -566,9 +510,9 @@ mod tests {
 
     /// Cleanup lists rows, then removes them only if they are still orphaned: a purge may restore a
     /// checkout in between, or hold the row while it runs.
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn cleanup_removes_only_rows_still_orphaned() {
+    async fn cleanup_removes_only_rows_still_orphaned() {
         let tmp = tempfile::TempDir::new().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
         let storage = Storage::new_unwatched("cleanup").unwrap();
@@ -606,7 +550,10 @@ mod tests {
 
         std::fs::create_dir(&restored.project_path).unwrap();
         let _purging = storage.acquire_instance_lifecycle_lock(&locked.id).unwrap();
-        assert_eq!(remove_orphaned_sessions(&storage, &orphans).unwrap(), 1);
+        assert_eq!(
+            remove_orphaned_sessions(&storage, &orphans).await.unwrap(),
+            1
+        );
         let left = storage.load().unwrap();
         assert_eq!(ids(&left), ["restored", "locked", "reserved"]);
     }
@@ -849,9 +796,9 @@ mod tests {
         assert_eq!(creator_blocked.get(), Some(true));
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn cleanup_keeps_unfinished_trash_row_and_moved_checkout() {
+    async fn cleanup_keeps_unfinished_trash_row_and_moved_checkout() {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main");
@@ -899,7 +846,9 @@ mod tests {
         let before = std::fs::read(storage.sessions_path()).unwrap();
         assert!(find_orphaned_sessions(std::slice::from_ref(&row)).is_empty());
         assert_eq!(
-            remove_orphaned_sessions(&storage, std::slice::from_ref(&row)).unwrap(),
+            remove_orphaned_sessions(&storage, std::slice::from_ref(&row))
+                .await
+                .unwrap(),
             0
         );
         let (orphans, _) = find_orphaned_worktrees(std::slice::from_ref(&row), &git).unwrap();

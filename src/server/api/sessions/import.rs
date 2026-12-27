@@ -21,7 +21,7 @@ use crate::{
         AppState,
     },
     session::{
-        claude_import::{scan_sessions_in, sessions_under_paths, ClaudeSessionSummary},
+        claude_import::{scan_sessions_in_checked, sessions_under_paths, ClaudeSessionSummary},
         import::{worktree_dir_markers, Owned, MAX_SESSIONS},
         GroupTree, Instance, ResumeIntent, SessionStore,
     },
@@ -86,13 +86,18 @@ pub async fn plan_session_import(
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let store = NativeSessionStore::open(worker, &profile, None)?;
+        let store = NativeSessionStore::open(worker, &profile, None)
+            .context(maintenance::ProfileReadFailed)?;
         preview_import(&store, body)
     })
     .await;
     let (plan, mut preview) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return maintenance::preview_failed(error),
+        Err(error) => return maintenance::preview_failed(error.into()),
+    };
+    let snapshot = match state.runtime.publish(&state).await {
+        Ok(snapshot) => snapshot,
         Err(error) => return maintenance::preview_failed(error),
     };
     if prepare_apply && !plan.candidates.is_empty() {
@@ -101,7 +106,7 @@ pub async fn plan_session_import(
         };
         preview.plan_id = Some(id);
     }
-    maintenance::receipt(&state, preview).await
+    crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(preview))
 }
 
 pub async fn apply_session_import(
@@ -138,7 +143,8 @@ pub async fn apply_session_import(
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let store = NativeSessionStore::open(worker, &plan.profile.name, None)?;
+        let store = NativeSessionStore::open(worker, &plan.profile.name, None)
+            .context(maintenance::ProfileReadFailed)?;
         apply_import(&store, plan)
     })
     .await;
@@ -272,7 +278,8 @@ fn preview_import(
     let profile = BoundProfile::from_storage(store.storage())?;
     let existing = store.load()?;
     let provisioned = Owned::new(&[], worktree_dir_markers());
-    let mut discovered = scan_sessions_in(&body.claude_config_dir);
+    let mut discovered = scan_sessions_in_checked(&body.claude_config_dir)
+        .context(maintenance::ImportInventoryFailed)?;
     discovered.retain(|row| !provisioned.excludes(&row.session_id, &row.cwd));
     if let Some(roots) = body.roots {
         let roots: Vec<_> = roots
@@ -330,7 +337,8 @@ fn apply_import(
     use std::path::Path;
 
     plan.profile.verify(store.storage())?;
-    let discovered = scan_sessions_in(&plan.config_dir);
+    let discovered =
+        scan_sessions_in_checked(&plan.config_dir).context(maintenance::ImportInventoryFailed)?;
     let sources: HashSet<_> = discovered
         .iter()
         .filter(|row| row.cwd_exists)

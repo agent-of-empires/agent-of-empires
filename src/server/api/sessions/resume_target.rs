@@ -96,7 +96,8 @@ pub async fn set_resume_target(
     let result = tokio::task::spawn_blocking(move || {
         let _guards = (namespace, submission, guard, driver);
         let store =
-            NativeSessionStore::open_for_resume_target(worker, &body.expected_profile, local_peer)?;
+            NativeSessionStore::open_for_resume_target(worker, &body.expected_profile, local_peer)
+                .context(maintenance::ProfileReadFailed)?;
         identity
             .verify_storage(store.storage())
             .context(maintenance::StalePlan)?;
@@ -106,7 +107,15 @@ pub async fn set_resume_target(
     match result {
         Ok(Ok(())) => maintenance::receipt(&state, ()).await,
         Ok(Err(error)) if error.is::<TargetBusy>() => busy(),
-        Ok(Err(error)) if error.is::<maintenance::StalePlan>() => stale_selection(),
+        Ok(Err(error))
+            if error.is::<maintenance::StalePlan>()
+                || matches!(
+                    error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                    Some(crate::session::LifecycleReservationError::Superseded)
+                ) =>
+        {
+            stale_selection()
+        }
         Ok(Err(error)) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;

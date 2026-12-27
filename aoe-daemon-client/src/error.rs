@@ -84,6 +84,7 @@ pub enum ApiErrorCode {
     PinNamespaceBusy,
     OutcomeUnconfirmed,
     CleanupInventoryUnavailable,
+    MaintenanceUnavailable,
     CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
@@ -256,6 +257,7 @@ impl ApiErrorCode {
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::MaintenanceUnavailable => "maintenance_unavailable",
             Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
@@ -487,6 +489,7 @@ impl ApiErrorCode {
             }
             Self::OutcomeUnconfirmed
             | Self::CleanupInventoryUnavailable
+            | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
             | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
@@ -560,6 +563,7 @@ impl ApiErrorCode {
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"maintenance_unavailable" => Self::MaintenanceUnavailable,
             b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
@@ -1117,6 +1121,7 @@ mod tests {
             OutcomeUnconfirmed,
             AcpWorkerRetirementPending,
             CleanupInventoryUnavailable,
+            MaintenanceUnavailable,
             CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,

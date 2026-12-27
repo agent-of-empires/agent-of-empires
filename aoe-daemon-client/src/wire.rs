@@ -558,6 +558,10 @@ pub struct CleanupCheckout {
 pub struct WorktreeCleanupPlan {
     pub plan_id: Option<String>,
     pub sessions: Vec<OrphanSessionCandidate>,
+    #[serde(default)]
+    pub unchecked_sessions: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked_sessions: usize,
     pub worktrees: Vec<CleanupCheckout>,
     pub protected: Vec<CleanupCheckout>,
     pub worktrees_unchecked: bool,
@@ -567,6 +571,8 @@ pub struct WorktreeCleanupPlan {
 pub struct WorktreeCleanupOutcome {
     pub removed_sessions: usize,
     pub busy_sessions: Vec<String>,
+    #[serde(default)]
+    pub kept_sessions: Vec<KeptOrphanSession>,
     pub removed_worktrees: usize,
     pub worktrees: Vec<CleanupCheckoutResult>,
     pub worktrees_unchecked: bool,

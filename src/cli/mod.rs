@@ -141,19 +141,33 @@ async fn maintenance_client(
     Ok((client, info))
 }
 
+fn maintenance_preview_error(error: crate::daemon::DaemonClientError) -> anyhow::Error {
+    if matches!(error, crate::daemon::DaemonClientError::Timeout) {
+        anyhow::anyhow!("Preview timed out. No Sessions or worktrees were changed.")
+    } else {
+        anyhow::anyhow!("{}", terminal_text(&error.to_string()))
+    }
+}
+
+fn maintenance_outcome_uncertain(error: &crate::daemon::DaemonClientError) -> bool {
+    use crate::daemon::{ApiErrorCode, DaemonClientError};
+    match error {
+        DaemonClientError::Status {
+            code: Some(code), ..
+        } => *code == ApiErrorCode::OutcomeUnconfirmed,
+        DaemonClientError::Status { status, .. } => {
+            !status.is_client_error() || *status == reqwest::StatusCode::REQUEST_TIMEOUT
+        }
+        _ => true,
+    }
+}
+
 fn maintenance_apply_error(error: crate::daemon::DaemonClientError) -> anyhow::Error {
-    use crate::daemon::DaemonClientError;
-    match &error {
-        DaemonClientError::Status { code: Some(_), .. } => {
-            anyhow::anyhow!("{}", terminal_text(&error.to_string()))
-        }
-        DaemonClientError::Status { status, .. }
-            if status.is_client_error() && *status != reqwest::StatusCode::REQUEST_TIMEOUT =>
-        {
-            anyhow::anyhow!("{}", terminal_text(&error.to_string()))
-        }
-        _ => anyhow::anyhow!("{}", terminal_text(&error.to_string()))
-            .context("Outcome unconfirmed; inspect the same Daemon before trying again"),
+    let message = anyhow::anyhow!("{}", terminal_text(&error.to_string()));
+    if maintenance_outcome_uncertain(&error) {
+        message.context("Outcome unconfirmed; inspect the same Daemon before trying again")
+    } else {
+        message
     }
 }
 

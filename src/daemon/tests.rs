@@ -24,7 +24,7 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         cli_orphan_session_cleanup: true,
         cli_session_import_per_target: true,
         cli_set_session_id: true,
-        cli_worktree_cleanup: true,
+        cli_worktree_cleanup_guarded: true,
         epoch: "native-epoch".into(),
         namespace: root.path().to_str().unwrap().into(),
         tmux_socket: None,

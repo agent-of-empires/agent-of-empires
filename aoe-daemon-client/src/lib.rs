@@ -49,6 +49,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
 const EMPTY_TRASH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAINTENANCE_PREVIEW_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_SUCCESS_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -187,6 +188,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Session import refused; check the paths and import mode on the Daemon host.".into()),
         Some(ApiErrorCode::StaleTarget) => rejection_message(body)
             .unwrap_or_else(|| "The selection is stale; run a fresh preview or reselect the Session.".into()),
+        Some(ApiErrorCode::MaintenanceUnavailable) => rejection_message(body)
+            .unwrap_or_else(|| "Nothing was changed. Check Daemon health and logs before retrying.".into()),
         Some(ApiErrorCode::CleanupInventoryUnavailable) =>
             "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
         Some(ApiErrorCode::CleanupPlanCapacity) =>
@@ -1353,7 +1356,7 @@ impl DaemonClient {
         epoch: &str,
     ) -> Result<MutationReceipt<SessionImportPlan>, DaemonClientError> {
         let url = format!("{}/import/plan", self.sessions_url);
-        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+        self.request_maintenance_preview(self.http.post(url).json(body), epoch)
             .await
     }
 
@@ -1383,7 +1386,7 @@ impl DaemonClient {
         epoch: &str,
     ) -> Result<MutationReceipt<WorktreeCleanupPlan>, DaemonClientError> {
         let url = format!("{}/worktree-cleanup/plan", self.sessions_url);
-        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+        self.request_maintenance_preview(self.http.post(url).json(body), epoch)
             .await
     }
 
@@ -1403,7 +1406,7 @@ impl DaemonClient {
         epoch: &str,
     ) -> Result<MutationReceipt<OrphanSessionPlan>, DaemonClientError> {
         let url = format!("{}/orphan-cleanup/plan", self.sessions_url);
-        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+        self.request_maintenance_preview(self.http.post(url).json(body), epoch)
             .await
     }
 
@@ -1493,6 +1496,15 @@ impl DaemonClient {
         Ok(cursor)
     }
 
+    async fn request_maintenance_preview<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        epoch: &str,
+    ) -> Result<MutationReceipt<T>, DaemonClientError> {
+        self.request_mutation_with_outcome(request.timeout(MAINTENANCE_PREVIEW_TIMEOUT), epoch)
+            .await
+    }
+
     async fn request_committed_outcome<T: serde::de::DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
@@ -1541,6 +1553,7 @@ impl DaemonClient {
                             | ApiErrorCode::ResumeTargetRefused
                             | ApiErrorCode::ImportRefused
                             | ApiErrorCode::StaleTarget
+                            | ApiErrorCode::MaintenanceUnavailable
                     )
                 ))
     }
