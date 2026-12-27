@@ -89,7 +89,12 @@ async function passedOnHead(github, context, sha) {
   return runs.length > 0 && runs.every(r => r.conclusion === 'success');
 }
 
-module.exports = async function macosGate({ github, context, core, queueRef }) {
+// Workflow edits can change what a green check means, and a truncated diff may hide them.
+const mayTouchCi = files => files.length >= FILE_LIMIT ||
+  files.some(f => [f.filename, f.previous_filename].some(n => n?.startsWith('.github/')));
+
+// `runner` is what macos-runner.cjs picked for a queue run.
+module.exports = async function macosGate({ github, context, core, queueRef, runner }) {
   const run = reason => { core.notice(`macOS runs: ${reason}`); core.setOutput('run', 'true'); };
   const pr = context.payload.pull_request;
   const queue = context.payload.merge_group;
@@ -108,9 +113,13 @@ module.exports = async function macosGate({ github, context, core, queueRef }) {
     if (current.labels.some(l => l.name === 'ci-macos')) return run('ci-macos label');
   } else {
     // An entry stacked behind others also holds their changes, so only the
-    // first skips. Main still runs macOS after the merge.
-    if (await aloneInQueue(github, context, queue) &&
-        await passedOnHead(github, context, current.head.sha)) {
+    // first skips. So does any entry whose group must use GitHub's Macs: they are
+    // scarce, and a job that gets none fails the merge. Main still runs macOS
+    // after the merge.
+    const passed = () => passedOnHead(github, context, current.head.sha);
+    const hosted = runner === 'macos-latest' && !mayTouchCi(diff.files);
+    if ((await aloneInQueue(github, context, queue) && await passed()) ||
+        (hosted && await passed().catch(() => false))) {
       core.notice(`macOS skipped: #${number} passed it on ${current.head.sha.slice(0, 7)}; runs post-merge on main.`);
       return core.setOutput('run', 'false');
     }

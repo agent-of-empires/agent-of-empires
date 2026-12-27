@@ -4,7 +4,7 @@ const gate = require('./macos-gate.cjs');
 
 const queueRef = `refs/heads/gh-readonly-queue/main/pr-42-${'a'.repeat(40)}`;
 
-async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prChecks = [], contents = {} } = {}) {
+async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prChecks = [], checksHead = 'p'.repeat(40), checksFail = false, contents = {}, runner } = {}) {
   const notices = [];
   let output;
   const payload = event === 'pr'
@@ -32,13 +32,14 @@ async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prCh
         listForRef: async ({ ref, check_name }) => {
           assert.equal(ref, 'p'.repeat(40));
           assert.equal(check_name, 'Cargo Test (macos)');
-          return { data: { check_runs: prChecks.map(conclusion => ({ conclusion, app: { slug: 'github-actions' } })) } };
+          if (checksFail) throw new Error('502');
+          return { data: { check_runs: (ref === checksHead ? prChecks : []).map(conclusion => ({ conclusion, app: { slug: 'github-actions' } })) } };
         },
       },
     },
   };
   const core = { notice: m => notices.push(m), setOutput: (k, v) => { output = v; } };
-  await gate({ github, context: { repo: {}, payload }, core, queueRef: event === 'pr' ? '' : queueRef });
+  await gate({ github, context: { repo: {}, payload }, core, queueRef: event === 'pr' ? '' : queueRef, runner });
   return { run: output, notice: notices.at(-1) };
 }
 
@@ -137,6 +138,32 @@ test('the queue skips macOS only for a lone PR that passed it', async () => {
   for (const [name, opts, run] of cases) {
     assert.equal((await decide({ event: 'queue', files: sensitive, ...opts })).run, run, name);
   }
+});
+
+test('an entry in a group on GitHub Macs does not repeat a macOS test its PR passed', async () => {
+  const sensitive = { filename: 'src/git/a.rs', patch: '+x' };
+  const many = Array.from({ length: 299 }, (_, i) => ({ filename: `web/${i}.ts`, patch: '+x' }));
+  const cases = [
+    ['green', {}, 'false'],
+    ['green, with the label', { labels: ['ci-macos'] }, 'false'],
+    ['red', { prChecks: ['failure'] }, 'true'],
+    ['skipped', { prChecks: ['skipped'] }, 'true'],
+    ['missing', { prChecks: [] }, 'true'],
+    ['still running', { prChecks: [null] }, 'true'],
+    ['green on an older head', { checksHead: 'o'.repeat(40) }, 'true'],
+    ['changes .github', { files: [sensitive, { filename: '.github/workflows/tests.yml', patch: '+x' }] }, 'true'],
+    ['moves a file out of .github', { files: [sensitive, { filename: 'a.cjs', previous_filename: '.github/scripts/a.cjs', patch: '+x' }] }, 'true'],
+    ['diff too large to inspect', { files: [sensitive, ...many] }, 'true'],
+    ['failing request', { checksFail: true }, 'true'],
+    ['failing request, nothing macOS-sensitive', { checksFail: true, files: [{ filename: 'web/a.ts', patch: '+x' }] }, 'false'],
+    ['group on the mini', { runner: 'aoe-mini' }, 'true'],
+    ['runner not known', { runner: '' }, 'true'],
+  ];
+  for (const [name, opts, run] of cases) {
+    const got = await decide({ event: 'queue', files: [sensitive], aheadBy: 3, prChecks: ['success'], runner: 'macos-latest', ...opts });
+    assert.equal(got.run, run, name);
+  }
+  assert.equal((await decide({ files: [sensitive], prChecks: ['success'], runner: 'macos-latest' })).run, 'true', 'a PR run');
 });
 
 test('an exempt module is read at the tested head', async () => {

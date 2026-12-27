@@ -113,7 +113,10 @@ macOS and the queue runs it, unless the PR already passed macOS on that head.
 When adding macOS-specific code or tests outside its covered paths, extend the sensitive-file list in
 [macos-gate.cjs](.github/scripts/macos-gate.cjs). To force a run, add
 `ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
-macOS when its PR already passed it on the same head, label or not.
+macOS when its PR already passed it on the same head, label or not. So does an
+entry whose group must use GitHub's Macs, because a fork or Dependabot PR is in
+it, unless the PR changes `.github/`. A fault that shows only on macOS and only
+together with the PRs ahead is then found on `main`.
 
 On pushes to `main` one commit at a time runs macOS and only the newest waits;
 the commits in between show it as skipped
