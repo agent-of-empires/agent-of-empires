@@ -769,7 +769,7 @@ export interface AcpState {
   sessionAssigned: boolean;
   /** This dashboard restarted a start still in progress; its own stop doesn't read as a stopped Worker. Not persisted. */
   restartInFlight: boolean;
-  /** Counts restarts ended by assignment, startup error or another stop, so a late acknowledgement is ignored. */
+  /** Advances at startup/agent boundaries so late restart acknowledgements cannot affect a new start. */
   restartEpoch: number;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
@@ -1680,8 +1680,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.rateLimit = null;
     }
     next.promptFailed ||= event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
-    // A restart stops the old Worker as `user_stopped`; any other stop ends the restart.
-    if (event.Stopped.reason !== "user_stopped") endRestart(next);
+    // A restart stops its old Worker as `user_stopped`. Force-end before assignment drops the turn,
+    // not the ongoing start (a Retry can follow a historic assignment).
+    const awaitingAssignment = !state.sessionAssigned || (state.restartInFlight && state.retriedError !== null);
+    if (event.Stopped.reason !== "user_stopped" && !(event.Stopped.reason === "user_forced" && awaitingAssignment)) {
+      endRestart(next);
+    }
     if (event.Stopped.reason === "user_stopped") {
       next.workerStopped = !state.restartInFlight;
       next.workerRestarting = false;
@@ -1881,7 +1885,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.lastErrorEvidence = null;
     next.interactionError = null;
     next.integrationLost = null;
-    next.retriedError = null;
+    endRestart(next);
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
     next.workerStopped = false;
