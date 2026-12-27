@@ -633,16 +633,26 @@ export async function pasteImage(
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
- *  from the web UI (the server rejects it); closing that tab only hides it. The home terminal's work alike, except
- *  that one which ended needs no request. */
-export async function killTerminal(id: string, index: number): Promise<boolean> {
+ *  from the web UI (the server rejects it); closing that tab only hides it. */
+export function killTerminal(id: string, index: number): Promise<boolean> {
+  if (id !== HOME_OWNER) return fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+  const kill = homeKills.get(index) ?? killHomeTerminal(index).finally(() => homeKills.delete(index));
+  homeKills.set(index, kill);
+  return kill;
+}
+
+// Closes without an answer yet. A second one shares it: a later answer of its own could close a new tab with the number.
+const homeKills = new Map<number, Promise<boolean>>();
+
+/** Ends shell `index` of the home terminal. One that ended needs no request. */
+async function killHomeTerminal(index: number): Promise<boolean> {
   try {
-    if (id !== HOME_OWNER) return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
     await homeStarts.get(index);
     const pane = homeShellPane(index);
     if (pane !== null) {
-      const body = { input_pane: JSON.parse(pane) as unknown };
-      if (!(await fetchOk(`/api/home-terminal?index=${index}`, jsonInit("DELETE", body)))) return false;
+      const init = jsonInit("DELETE", { input_pane: JSON.parse(pane) as unknown });
+      const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, { ...init, signal }))) return false;
     }
     homeShellClosed(index);
     return true;
@@ -5117,20 +5127,45 @@ async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords)
 
 let lastAsked: Promise<unknown> = Promise.resolve();
 /** One at a time: each answer is the whole list, so a late one would bring an old list back. */
-function askWordsInTurn(init: RequestInit) {
+function askWordsInTurn(init: RequestInit, deadline = SETUP_REQUEST_TIMEOUT_MS) {
   // With a deadline, so that one without an answer cannot hold back the rest.
-  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) }));
+  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(deadline) }));
   lastAsked = asked;
   return asked;
 }
 
 export const fetchSpeechWords = () => askWordsInTurn({});
 
+/** Without an answer a change may still be saved, so `saved` looks for it in the list. */
+async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await askWordsInTurn(init);
+  if (answer.ok || answer.code !== null) return answer;
+  // Shorter, since the user has waited for one deadline already.
+  const now = await askWordsInTurn({}, 5_000);
+  return now.ok && saved(now.words) ? now : answer;
+}
+
+/** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
+const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+const sameText = (a: string, b: string) => lower(a) === lower(b);
+
+/** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
+export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
+
 /** `replaces` is the word as it was before an edit. */
 export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  askWordsInTurn(jsonInit("PUT", { ...entry, replaces }));
+  changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
+    // The Daemon drops extra spaces, repeats and the word itself.
+    const word = cleanSpeechWord(entry.word);
+    const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
+    const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
+    // The new name can also be another word of the list, and then the rename was not saved.
+    if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
+    return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
+  });
 
-export const deleteSpeechWord = (word: string) => askWordsInTurn(jsonInit("DELETE", { word }));
+export const deleteSpeechWord = (word: string) =>
+  changeWords(jsonInit("DELETE", { word }), (words) => !words.some((known) => sameText(known.word, word)));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
@@ -5163,9 +5198,17 @@ export function transcribeSpeech(wav: Blob, hints: string[], provider: string): 
 async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
     const reply = await fetch(url, init);
-    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    const body = await reply.json().catch((error: Error) => {
+      // By name, since Safari's error for a body that is not JSON is no `SyntaxError` object.
+      if (error.name === "SyntaxError" || !reply.ok) return null;
+      // The deadline passed or the connection broke while the body was read.
+      throw error;
+    });
+    const payload = (body as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
-    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    // A 4xx is a refusal, whatever became of its body. A 5xx can come from a proxy after the Daemon did the work.
+    const unnamed = reply.status < 500 ? "refused" : null;
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? unnamed;
     return { ok: false, code, message: stringField(payload, "message") ?? null };
   } catch {
     return { ok: false, code: null, message: null };

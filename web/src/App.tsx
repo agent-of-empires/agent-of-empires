@@ -2219,13 +2219,8 @@ function AppContent({
     [rightDockSheet, setDockCollapsed],
   );
 
-  // Open a local file reference cited in an acp transcript (Codex
-  // `path:line` markdown links). Resolve the absolute path back to a
-  // repo-relative path for the active session and open it in the in-app
-  // diff/file viewer, keeping the current session route. A path outside
-  // the session's known repo roots surfaces a non-destructive toast
-  // rather than navigating away. The parsed line is threaded through so the
-  // viewer scrolls it into view. See #1718, #1809.
+  // Opens a local file cited in a transcript at its line, on the same Session. A phone shows an open file only in its
+  // Diff view, so the link switches to that. See #1718, #1809.
   const handleOpenFileRef = useCallback(
     (ref: FileRef) => {
       if (!activeSession) return;
@@ -2242,6 +2237,7 @@ function AppContent({
           line: ref.line,
           cited: true,
         });
+        if (singlePane) setRightPanelView("diff");
         return;
       }
       if (resolved || isAbsolutePath(ref.path)) {
@@ -2252,17 +2248,24 @@ function AppContent({
           cited: true,
           external: true,
         });
+        if (singlePane) setRightPanelView("diff");
         return;
       }
       toastBus.handler?.error(`Could not open ${ref.path}: not inside this session's repo`);
     },
-    [activeSession],
+    [activeSession, singlePane],
   );
 
-  const handleCloseFile = useCallback(() => {
-    if (!confirmFileEditPanes([null])) return;
+  const readSelectedFile = useLatestReader(selectedFile);
+  // On a phone, a file opened from the conversation closes back to it, one from the Diff list to that list.
+  const closeFile = useCallback(() => {
+    if (readSelectedFile()?.cited) setRightPanelView((view) => (view === "diff" ? "agent" : view));
     setSelectedFile(null);
-  }, []);
+  }, [readSelectedFile]);
+
+  const handleCloseFile = useCallback(() => {
+    if (confirmFileEditPanes([null])) closeFile();
+  }, [closeFile]);
 
   const handleGoDashboard = useCallback(() => {
     navigate("/");
@@ -2454,16 +2457,13 @@ function AppContent({
     homeTerminal.running,
   );
   const pickShell = (shell: PairedShell) => {
-    if (!activeSessionId) {
-      setShellMode(shell.sessionId, shell.index, shell.mode);
-      homeTerminal.open(terminalTabId(shell.sessionId, shell.index));
-      return;
-    }
-    revealShell(shell, () => {
+    const setMode = () => {
       const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
       setShellMode(shell.sessionId, shell.index, shell.mode);
       return remounts;
-    });
+    };
+    if (activeSessionId) revealShell(shell, setMode);
+    else homeTerminal.open(terminalTabId(shell.sessionId, shell.index), setMode());
   };
   // A new shell skips the indices the Daemon sees alive, which another browser may have opened.
   const newTerminal = useCallback(
@@ -2588,7 +2588,7 @@ function AppContent({
           // Settings dialogs handle Escape after this capture-phase shortcut.
           if (showSettings && shownModals().length === 0) handleCloseSettings();
           setShowAbout(false);
-          if (!isFileEditorOpen()) setSelectedFile(null);
+          if (!isFileEditorOpen()) closeFile();
         },
         onHelp: () => setShowHelp((h) => !h),
         onSettings: () => (showSettings ? handleCloseSettings() : handleOpenSettings()),
@@ -2613,6 +2613,7 @@ function AppContent({
         deletingSessions,
         stoppingSessionId,
         showSettings,
+        closeFile,
         handleCloseSettings,
         handleOpenSettings,
         handleToggleTerminalFocus,
@@ -3135,7 +3136,7 @@ function AppContent({
               setSendDialogOpen(false);
               // Close the diff viewer to show the agent transcript or terminal
               // after dispatching feedback. The file remains in the diff list.
-              setSelectedFile(null);
+              closeFile();
               toastBus.handler?.info("Comments sent to agent");
             }}
           />
@@ -3577,7 +3578,7 @@ function AppContent({
       onOpenPalette={() => setShowPalette(true)}
       terminal={
         pageTerminals
-          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle() }
+          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle(), buttonRef: homeTerminal.toggleRef }
           : caps.canUseTerminal && activeWorkspace && activeSession
             ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") }
             : undefined

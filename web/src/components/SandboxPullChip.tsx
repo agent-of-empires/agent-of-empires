@@ -1,5 +1,5 @@
 import { Spinner } from "./SandboxImageBanner";
-import { useSandboxImage } from "../hooks/useSandboxImage";
+import { sandboxNoticeRef, useSandboxImage } from "../hooks/useSandboxImage";
 
 /**
  * The running sandbox image pull while its banner is off screen: hidden with ×, or covered by a higher
@@ -15,6 +15,7 @@ export function SandboxPullChip() {
   const what = counted ? `Downloading sandbox image, ${done} of ${known} layers` : "Downloading sandbox image";
   return (
     <button
+      ref={sandboxNoticeRef}
       type="button"
       onClick={canShow ? running.onShow : undefined}
       aria-disabled={!canShow}
