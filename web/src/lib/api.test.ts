@@ -1547,6 +1547,26 @@ describe("createSession errors", () => {
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
+  it("preserves the failed image-pull stage from the Daemon", async () => {
+    const message = "Couldn't download the sandbox image: no network connection.";
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "sandbox_image_update_failed",
+          message,
+          stage: "pulling_image",
+          reference: "creation-ref",
+        }),
+        { status: 400 },
+      ),
+    );
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: message,
+      failure: { code: "sandbox_image_update_failed", message, stage: "pulling_image", reference: "creation-ref" },
+    });
+  });
+
   it("maps plain JSON, text, and network errors", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: "create_failed", message: "nope", stage: "__proto__" }), { status: 400 }),
