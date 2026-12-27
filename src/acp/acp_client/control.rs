@@ -498,6 +498,7 @@ pub(super) async fn connect_runner_control_v3(
     let write_half = Arc::new(Mutex::new(write_half));
 
     let reader_prompt_in_flight = prompt_in_flight.clone();
+    let attached_in_flight = prompt_in_flight.load(AtomicOrdering::Relaxed);
     let (hs_tx, hs_rx) = mpsc::channel::<ControlBody>(8);
     let completion = Arc::new(std::sync::Mutex::new(PromptCompletion::Adopted));
     let reader_completion = completion.clone();
@@ -609,6 +610,11 @@ pub(super) async fn connect_runner_control_v3(
                                 }
                                 PromptCompletion::Adopted => {
                                     if !reader_prompt_in_flight.load(AtomicOrdering::Relaxed) {
+                                        // The adopted turn already closed here; the kept
+                                        // windows may belong to a newer unprompted turn.
+                                        if attached_in_flight {
+                                            continue;
+                                        }
                                         CompletionDelivery::Dropped
                                     } else if terminal_claim.claimed() {
                                         // The claimer already cleared the kept windows.
@@ -1077,12 +1083,16 @@ mod tests {
 
     impl PromptControlPeer {
         async fn new() -> Self {
+            Self::attached(true).await
+        }
+
+        async fn attached(turn_in_flight: bool) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let (socket, listener) = bind(&tmp);
             let state = Arc::new(super::super::SessionState::default());
             let terminal = state.terminal_claim.clone();
             let (event_tx, events) = mpsc::channel(64);
-            let in_flight = Arc::new(AtomicBool::new(true));
+            let in_flight = Arc::new(AtomicBool::new(turn_in_flight));
             let (client, peer) = tokio::join!(
                 connect_runner_control_v3(
                     &socket,
@@ -1400,18 +1410,20 @@ mod tests {
         .expect("adopted completion must settle under event backpressure");
     }
 
-    /// A daemon with no turn in flight drops the completion, and with it the
-    /// windows captured from the kept frames ahead of it.
+    /// Only a daemon that attached with no turn in flight drops the windows captured
+    /// ahead of the completion. One whose adopted turn closed early keeps them.
     #[tokio::test]
     async fn a_dropped_completion_drops_the_kept_windows() {
-        let mut peer = PromptControlPeer::new().await;
-        peer.in_flight.store(false, AtomicOrdering::Relaxed);
-        peer.consumer().await;
-        let captures = peer.state.rate_limit_rejections.clone();
-        captures.lock().unwrap().insert(String::new(), None);
-        peer.completed(7, "end_turn").await;
-        assert_eq!(peer.drain().await, 1);
-        assert!(captures.lock().unwrap().is_empty());
+        for attached_in_flight in [false, true] {
+            let mut peer = PromptControlPeer::attached(attached_in_flight).await;
+            peer.in_flight.store(false, AtomicOrdering::Relaxed);
+            peer.consumer().await;
+            let captures = peer.state.rate_limit_rejections.clone();
+            captures.lock().unwrap().insert(String::new(), None);
+            peer.completed(7, "end_turn").await;
+            assert_eq!(peer.drain().await, usize::from(!attached_in_flight));
+            assert_eq!(captures.lock().unwrap().is_empty(), !attached_in_flight);
+        }
     }
 
     /// An adopted turn that fails on a missing login ends the connection, as a local one does.
