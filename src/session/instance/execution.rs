@@ -788,6 +788,40 @@ fn host_launch_environment_from(
     (environment, raw_environment)
 }
 
+/// Resolves an absolute host path, whose tail may not exist yet.
+fn canonical_host_path(path: &std::path::Path) -> Result<PathBuf> {
+    let mut ancestor = path;
+    loop {
+        match ancestor.canonicalize() {
+            Ok(mut resolved) => {
+                for component in path.strip_prefix(ancestor)?.components() {
+                    match component {
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        component => resolved.push(component.as_os_str()),
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(_) => {
+                        bail!("native path cannot be resolved: {}", ancestor.display())
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                ancestor = ancestor
+                    .parent()
+                    .context("native path has no existing ancestor")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 pub(super) struct NativeLaunchInputs {
     pub(super) launch_id: String,
     pub environment: std::collections::HashMap<String, String>,
@@ -1379,38 +1413,7 @@ impl NativeLaunchInputs {
         };
         match &self.container {
             Some(container) => container.runtime.canonical_path(&container.id, &path),
-            None => {
-                let mut ancestor = path.as_path();
-                loop {
-                    match ancestor.canonicalize() {
-                        Ok(mut resolved) => {
-                            for component in path.strip_prefix(ancestor)?.components() {
-                                match component {
-                                    std::path::Component::ParentDir => {
-                                        resolved.pop();
-                                    }
-                                    std::path::Component::CurDir => {}
-                                    component => resolved.push(component.as_os_str()),
-                                }
-                            }
-                            return Ok(resolved);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            match std::fs::symlink_metadata(ancestor) {
-                                Ok(_) => {
-                                    bail!("native path cannot be resolved: {}", ancestor.display())
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(error) => return Err(error.into()),
-                            }
-                            ancestor = ancestor
-                                .parent()
-                                .context("native path has no existing ancestor")?;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
+            None => canonical_host_path(&path),
         }
     }
 
@@ -2101,8 +2104,8 @@ impl Instance {
     }
 
     /// Whether `binding`'s recorded store, not the configured one, holds the conversation. A
-    /// reserved Claude id counts unless certainly unwritten, or, under a plugin's capture, only
-    /// once its transcript is found.
+    /// reserved Claude id counts unless certainly unwritten or its store no longer resolves, or,
+    /// under a plugin's capture, only once its transcript is found.
     pub(crate) fn recorded_store_decides(&self, binding: &ConversationBinding) -> bool {
         if binding.is_known() {
             return true;
@@ -2118,7 +2121,9 @@ impl Instance {
                             &binding.session_id,
                         );
                         found == Some(true)
-                            || (found.is_none() && !self.plugin_captures_last_launch())
+                            || (found.is_none()
+                                && canonical_host_path(store).is_ok()
+                                && !self.plugin_captures_last_launch())
                     })
             })
     }
