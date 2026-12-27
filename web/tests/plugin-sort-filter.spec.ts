@@ -153,6 +153,7 @@ test.describe("Plugin sort-key and filter-facet slots (#2401)", () => {
     await expect(page.getByRole("button", { name: "Remove filter: Status Failed" })).toBeVisible();
     options.pop();
     await page.reload();
-    await expect.poll(() => readWorkspaceTitles(page), { timeout: 4000 }).toHaveLength(3);
+    // The plugin's order shows that its entries are there.
+    await expect.poll(() => readWorkspaceTitles(page), { timeout: 4000 }).toEqual(["high-ws", "mid-ws", "low-ws"]);
   });
 });

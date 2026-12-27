@@ -377,7 +377,7 @@ export function WorkspaceSidebar(props: Props) {
     : props.canArrangeView === false
       ? "Managed by CityHall."
       : null;
-  const pluginDecides = pluginSortActive || facets.activeFacets.length > 0;
+  const pluginDecides = pluginSortActive || (menuOn && facets.activeFacets.length > 0);
   const rowsDisabled = viewLocked || pluginDecides;
   const drag: DragOptions = {
     rowsDisabled,
