@@ -1548,6 +1548,9 @@ pub async fn attach_session_project(
                     attach_project_refusal(ApiErrorCode::SessionNotFound)
                 }
                 AttachError::NotFound => session_not_found(),
+                AttachError::Refused(ApiErrorCode::SwitchInProgress) => {
+                    crate::server::api::switch_in_progress_response()
+                }
                 AttachError::Refused(code) => attach_project_refusal(*code),
                 AttachError::SandboxPolicy(cause) => {
                     crate::server::api::sandbox_policy_response(cause)

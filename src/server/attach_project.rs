@@ -70,6 +70,12 @@ pub(crate) async fn attach_project(
     };
     let lock = state.instance_lock(id).await;
     let _guard = lock.lock().await;
+    // The switch owns the worker and may still restore the row.
+    if state.acp_supervisor.agent_switch_in_progress(id) {
+        return Err(AttachError::Refused(
+            crate::daemon::ApiErrorCode::SwitchInProgress,
+        ));
+    }
     let profile = {
         use crate::daemon::ApiErrorCode;
         let rows = state.instances.read().await;
@@ -524,6 +530,37 @@ mod tests {
             panic!("attachment was not refused");
         };
         assert!(error.is::<crate::session::config::SandboxRequired>());
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attachment_is_refused_while_an_agent_switch_runs() {
+        use axum::{extract::Path, extract::State, response::IntoResponse, Json};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        let _claim = state.acp_supervisor.begin_agent_switch_request(&row.id);
+
+        let body = serde_json::from_value(serde_json::json!({"project": added.path()})).unwrap();
+        let (state_, id) = (State(state.clone()), Path(row.id.clone()));
+        let response = crate::server::api::attach_session_project(state_, id, None, Ok(Json(body)))
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"], crate::daemon::SWITCH_IN_PROGRESS_MESSAGE);
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
