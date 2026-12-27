@@ -1,21 +1,44 @@
-//! Install the native event schema on both main and ACP histories.
+//! Install native ACP metadata without granting authority to historical rows.
+
+mod budget_knowledge;
+mod establishment;
+mod event_scope;
+mod prompt_publication;
 
 use std::path::Path;
 
+use crate::acp::event_store::EventStore;
+
 pub fn run() -> anyhow::Result<()> {
-    super::v054_acp_establishment::run()?;
-    migrate_database(&crate::session::get_app_dir()?.join("acp_events.db"))?;
-    tracing::info!(target: "migrations.v089", "Reconciled native ACP history");
+    let app = crate::session::get_app_dir()?;
+    establishment::validate_session_authority(&app)?;
+    migrate_database(&app.join("acp_events.db"))?;
+    tracing::info!(target: "migrations.v089", "Migrated native ACP history");
     Ok(())
 }
 
 pub(super) fn migrate_database(path: &Path) -> anyhow::Result<()> {
-    super::v055_acp_event_scope::migrate_with_snapshot(path, |tx| {
-        super::v055_acp_event_scope::apply(tx)?;
-        super::v056_native_prompt_publication::apply(tx)?;
-        super::v057_acp_budget_knowledge::apply(tx)?;
-        super::v068_reconcile_acp_lineages::apply_autonomous_metadata(tx)
+    event_scope::migrate_with_snapshot(path, |tx| {
+        event_scope::apply(tx)?;
+        prompt_publication::apply(tx)?;
+        budget_knowledge::apply(tx)?;
+        apply_autonomous_metadata(tx)
     })
+}
+
+fn apply_autonomous_metadata(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('acp_establishment_commit')
+         WHERE name='autonomous_commit_json')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        conn.execute_batch(
+            "ALTER TABLE acp_establishment_commit ADD COLUMN autonomous_commit_json TEXT;",
+        )?;
+    }
+    EventStore::validate_autonomous_commit_schema(conn)
 }
 
 #[cfg(all(test, unix))]
@@ -26,67 +49,78 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn both_v88_histories_keep_suggestion_links_and_acp_history() -> anyhow::Result<()> {
+    fn main_v88_retains_history_identity_without_granting_authority() -> anyhow::Result<()> {
         use super::super::{get_current_version, run_migrations, set_version};
 
-        for upstream in [false, true] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let app = crate::session::get_app_dir()?;
-            fs::create_dir_all(&app)?;
-            let acp = app.join("acp_events.db");
-            let suggestions = app.join(crate::plugin::host_api::EVENTS_DB);
-            let original = serde_json::to_string(&crate::acp::Event::ThinkingStarted)?;
-            {
-                let conn = Connection::open(&acp)?;
-                conn.execute_batch(
-                    "CREATE TABLE acp_events (
-                        session_id TEXT NOT NULL, seq INTEGER NOT NULL,
-                        event_json TEXT NOT NULL, created_at INTEGER NOT NULL,
-                        discriminant TEXT, PRIMARY KEY(session_id, seq)
-                    );",
-                )?;
-                conn.execute(
-                    "INSERT INTO acp_events VALUES ('session', 1, ?1, 1000, 'ThinkingStarted')",
-                    [&original],
-                )?;
-            }
-            Connection::open(&suggestions)?.execute_batch(
-                "CREATE TABLE suggestion_links (
-                    profile TEXT NOT NULL, provider_id TEXT NOT NULL, item_id TEXT NOT NULL,
-                    holder TEXT NOT NULL, pending INTEGER NOT NULL,
-                    started_via TEXT NOT NULL, started_prompt TEXT,
-                    PRIMARY KEY (profile, provider_id, item_id)
-                );
-                INSERT INTO suggestion_links VALUES ('default', 'provider', 'item', 'session', 0, 'start', NULL);",
-            )?;
-            if upstream {
-                super::super::v088_suggestion_link_displaced::run()?;
-            } else {
-                run()?;
-            }
-            set_version(88)?;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir()?;
+        let sessions = app.join("profiles/main/sessions.json");
+        fs::create_dir_all(sessions.parent().unwrap())?;
+        let original = br#" [{"id":"session","agent_session_id":"native","acp_session_id":"alias","default_instructions_sent":true}] "#;
+        fs::write(&sessions, original)?;
+        let conn = Connection::open(app.join("acp_events.db"))?;
+        let event = r#" { "FutureDiagnostic" : {"detail":"preserve bytes"} } "#;
+        conn.execute_batch(
+            "CREATE TABLE acp_events (
+                session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                event_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+                discriminant TEXT, transcript_grouping TEXT, PRIMARY KEY(session_id, seq)
+            );",
+        )?;
+        conn.execute(
+            "INSERT INTO acp_events VALUES ('session', 1, ?1, 1000, 'FutureDiagnostic', NULL)",
+            [event],
+        )?;
+        super::super::v054_retained_history_identity::run()?;
+        let identity = || -> rusqlite::Result<(String, String)> {
+            conn.query_row(
+                "SELECT incarnation, version FROM acp_history_store, acp_history_versions
+                 WHERE id = 1 AND session_id = 'session'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        };
+        let before = identity()?;
+        set_version(88)?;
 
-            for _ in 0..2 {
-                run_migrations()?;
-                assert_eq!(
-                    get_current_version(),
-                    super::super::current_schema_version()
-                );
-                let (payload, scope): (String, i64) = Connection::open(&acp)?.query_row(
-                    "SELECT event_json, scope FROM acp_events WHERE session_id = 'session' AND seq = 1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                assert_eq!(payload, original);
-                assert_eq!(scope, 0);
-                let stored: (String, Option<String>) = Connection::open(&suggestions)?.query_row(
-                    "SELECT holder, displaced_holder FROM suggestion_links WHERE item_id = 'item'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                assert_eq!(stored, ("session".into(), None));
-            }
+        for _ in 0..2 {
+            run_migrations()?;
+            assert_eq!(get_current_version(), 89);
+            assert_eq!(fs::read(&sessions)?, original.as_slice());
+            assert_eq!(identity()?, before);
+            let retained: (String, i64, Option<String>) = conn.query_row(
+                "SELECT event_json, scope, qualification_json FROM acp_events
+                 WHERE session_id = 'session' AND seq = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(retained, (event.to_owned(), 0, None));
+            let authoritative_commits: i64 =
+                conn.query_row("SELECT COUNT(*) FROM acp_establishment_commit", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(authoritative_commits, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn malformed_establishment_evidence_prevents_schema_stamp() -> anyhow::Result<()> {
+        use super::super::{get_current_version, run_migrations, set_version};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir()?;
+        let sessions = app.join("profiles/main/sessions.json");
+        fs::create_dir_all(sessions.parent().unwrap())?;
+        let original = br#"[{"id":"session","acp_establishment":{"version":999}}]"#;
+        fs::write(&sessions, original)?;
+        set_version(88)?;
+
+        let err = run_migrations().unwrap_err();
+        assert!(format!("{err:#}").contains("existing ACP establishment authority is malformed"));
+        assert_eq!(get_current_version(), 88);
+        assert_eq!(fs::read(&sessions)?, original.as_slice());
         Ok(())
     }
 

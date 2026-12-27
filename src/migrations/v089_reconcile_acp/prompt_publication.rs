@@ -5,13 +5,13 @@ use crate::acp::event_store::{EventStore, EventTableShape};
 
 #[cfg(test)]
 pub(super) fn migrate(path: &std::path::Path) -> Result<()> {
-    super::v055_acp_event_scope::migrate_with_snapshot(path, |tx| apply(tx))
+    super::event_scope::migrate_with_snapshot(path, |tx| apply(tx))
 }
 
 pub(super) fn apply(conn: &Connection) -> Result<()> {
     anyhow::ensure!(
         EventStore::event_table_shape(conn)? == EventTableShape::Scoped,
-        "ACP publication metadata requires completed migration55"
+        "ACP publication metadata requires scoped history"
     );
     EventStore::validate_auxiliary_tables(conn)?;
     let present: bool = conn.query_row(
@@ -25,7 +25,6 @@ pub(super) fn apply(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch("ALTER TABLE acp_establishment_commit ADD COLUMN prompt_commit_json TEXT;")?;
     EventStore::validate_prompt_commit_schema(conn)?;
-    tracing::info!(target: "migrations.v056", "Native prompt publication metadata migrated to56");
     Ok(())
 }
 

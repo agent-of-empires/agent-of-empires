@@ -2,11 +2,10 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
 
-pub fn run() -> Result<()> {
-    for path in super::sessions_file::session_files(&crate::session::get_app_dir()?)? {
+pub(super) fn validate_session_authority(app: &Path) -> Result<()> {
+    for path in super::super::sessions_file::session_files(app)? {
         validate_file(&path)?;
     }
-    tracing::info!(target: "migrations.v054", "Validated retained ACP establishment authority");
     Ok(())
 }
 
@@ -28,12 +27,12 @@ fn validate_file(path: &Path) -> Result<()> {
     let document: Value = match serde_json::from_slice(&bytes) {
         Ok(document) => document,
         Err(error) => {
-            tracing::warn!(target: "migrations.v054", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
+            tracing::warn!(target: "migrations.v089", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
             return Ok(());
         }
     };
     let Some(rows) = document.as_array() else {
-        tracing::warn!(target: "migrations.v054", path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
+        tracing::warn!(target: "migrations.v089", path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
         return Ok(());
     };
     for (index, row) in rows.iter().enumerate() {

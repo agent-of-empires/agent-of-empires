@@ -41,7 +41,7 @@ pub(super) fn apply(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     }
     let schema = crate::events::Schema::new("acp")?;
     crate::events::initialize_schema(tx, &schema)?;
-    // Freeze migration55's schema; publication metadata belongs to migration56.
+    // The following metadata steps add nullable columns without inventing evidence.
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS acp_establishment_commit (
             session_id TEXT PRIMARY KEY NOT NULL, seal_json TEXT NOT NULL
@@ -50,11 +50,11 @@ pub(super) fn apply(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     EventStore::validate_scope_rows(tx)?;
     EventStore::validate_auxiliary_tables(tx)?;
     EventStore::preserve_legacy_budgets(tx, &schema)?;
-    tracing::info!(target: "migrations.v055", "ACP event scope migrated to55; historical rows remain unqualified");
+    tracing::info!(target: "migrations.v089", "Historical ACP events remain unqualified");
     Ok(())
 }
 
-pub(super) fn resolve_database_path(path: &Path) -> Result<Option<PathBuf>> {
+fn resolve_database_path(path: &Path) -> Result<Option<PathBuf>> {
     let path = match path.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

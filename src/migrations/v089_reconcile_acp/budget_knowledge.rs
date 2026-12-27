@@ -5,13 +5,13 @@ use crate::acp::event_store::{EventStore, EventTableShape};
 
 #[cfg(test)]
 pub(super) fn migrate(path: &std::path::Path) -> Result<()> {
-    super::v055_acp_event_scope::migrate_with_snapshot(path, |tx| apply(tx))
+    super::event_scope::migrate_with_snapshot(path, |tx| apply(tx))
 }
 
 pub(super) fn apply(conn: &Connection) -> Result<()> {
     anyhow::ensure!(
         EventStore::event_table_shape(conn)? == EventTableShape::Scoped,
-        "ACP budget knowledge requires completed migration55"
+        "ACP budget knowledge requires scoped history"
     );
     EventStore::validate_auxiliary_tables(conn)?;
     EventStore::validate_prompt_commit_schema(conn)?;
@@ -37,7 +37,6 @@ pub(super) fn apply(conn: &Connection) -> Result<()> {
          ADD COLUMN known INTEGER NOT NULL DEFAULT 1 CHECK (known IN (0,1));",
     )?;
     EventStore::validate_budget_knowledge(conn)?;
-    tracing::info!(target: "migrations.v057", "ACP budget knowledge migrated to57");
     Ok(())
 }
 

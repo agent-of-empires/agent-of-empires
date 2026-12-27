@@ -65,13 +65,9 @@ mod v050_sound_volume_split;
 mod v051_structured_view;
 mod v052_runtime_filter_acp_target;
 mod v053_runtime_filter_reset;
-mod v054_acp_establishment;
 mod v054_retained_history_identity;
-mod v055_acp_event_scope;
 mod v055_global_max_concurrent_workers;
 mod v056_launch_resolved_executable;
-mod v056_native_prompt_publication;
-mod v057_acp_budget_knowledge;
 mod v057_worker_launch_executable;
 mod v058_account_limits_window_shape;
 mod v059_owner_only_event_logs;
@@ -83,7 +79,6 @@ mod v064_builtin_sounds;
 mod v065_account_limit_estimate_rows;
 mod v066_retire_agent_update_fields;
 mod v067_retire_restart_wake;
-mod v068_reconcile_acp_lineages;
 mod v068_shared_sidebar_view;
 mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
@@ -425,6 +420,7 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (89, "reconcile_acp", v089_reconcile_acp::run),
 ];
+
 /// The data-schema version this build targets, i.e. the version every install
 /// converges to after a successful startup (migration failures abort boot, so a
 /// running install is always at this version). Surfaced in telemetry as a coarse
@@ -435,10 +431,7 @@ pub fn current_schema_version() -> u32 {
 
 /// Check whether there are any pending migrations to run.
 pub fn has_pending_migrations() -> bool {
-    let current = get_current_version();
-    current < CURRENT_VERSION
-        || (current == CURRENT_VERSION
-            && v068_reconcile_acp_lineages::autonomous_pending().unwrap_or(true))
+    get_current_version() < CURRENT_VERSION
 }
 
 /// Check compatibility before changing or stopping a managed daemon.
@@ -456,7 +449,7 @@ pub fn ensure_schema_supported() -> Result<u32> {
 pub fn assert_schema_current() -> Result<()> {
     let current = ensure_schema_supported()?;
     anyhow::ensure!(
-        current == CURRENT_VERSION && !v068_reconcile_acp_lineages::autonomous_pending()?,
+        current == CURRENT_VERSION,
         "data schema version {current} is behind this build ({CURRENT_VERSION}); \
          the parent `aoe serve` must migrate before launching the daemon child"
     );
@@ -554,16 +547,10 @@ fn run_migrations_inner(
     let _installed = progress::install(reporter);
     let _announced = progress::install_announced(announce);
     let current = ensure_schema_supported()?;
-    let needs_exclusion = |current| -> Result<bool> {
-        Ok(announce
-            || current < CURRENT_VERSION
-            || v068_reconcile_acp_lineages::autonomous_pending()?)
-    };
-    let requires_exclusion = needs_exclusion(current)?;
     // Older daemons know serve.lock but not the lifecycle transaction. Hold
     // both before the first schema write; standalone callers include the TUI.
     let owned_transaction;
-    let transaction = if requires_exclusion && transaction.is_none() {
+    let transaction = if (current < CURRENT_VERSION || announce) && transaction.is_none() {
         // A concurrent migrator holds this through its migration and the daemon
         // start it hands off to; match the async acquire bound.
         owned_transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
@@ -575,9 +562,8 @@ fn run_migrations_inner(
     };
     // Another migrator may have completed while we acquired its transaction.
     let current = ensure_schema_supported()?;
-    let requires_exclusion = requires_exclusion && needs_exclusion(current)?;
     let owned_serve;
-    let serve = if requires_exclusion && serve.is_none() {
+    let serve = if (current < CURRENT_VERSION || announce) && serve.is_none() {
         owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or(DaemonBlocksMigration(
             "A daemon or migration is starting or running",
         ))?;
@@ -585,7 +571,7 @@ fn run_migrations_inner(
     } else {
         serve
     };
-    if requires_exclusion {
+    if current < CURRENT_VERSION || announce {
         let transaction = transaction.context("Missing migration lifecycle transaction")?;
         // Drop this probe before v044 and explicit recovery take nested lifetime
         // and state exclusions. The held transaction and serve lock exclude starts.
@@ -599,9 +585,7 @@ fn run_migrations_inner(
         }
     }
     debug!("Current schema version: {}", current);
-    if current == CURRENT_VERSION {
-        v068_reconcile_acp_lineages::reconcile_autonomous_metadata()?;
-    } else {
+    if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -618,20 +602,6 @@ fn run_migrations_inner(
             match (*version, transaction) {
                 (44, Some(transaction)) => {
                     v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)
-                }
-                (69, _) if current == 68 => {
-                    v068_shared_sidebar_view::reconcile().and_then(|()| run())
-                }
-                // Validate authority before v072 rewrites session rows.
-                (72, _) => v068_reconcile_acp_lineages::run().and_then(|()| run()),
-                (74, _) if current >= 70 => {
-                    v068_reconcile_acp_lineages::reconcile_favorites(current).and_then(|()| run())
-                }
-                // The ACP bridge also stamped 74, without migrating the attach default.
-                (75, _) if current == 74 => v074_live_attach_default::run().and_then(|()| run()),
-                // The ACP branch also stamped 88 without migrating suggestion links.
-                (89, _) if current == 88 => {
-                    v088_suggestion_link_displaced::run().and_then(|()| run())
                 }
                 _ => run(),
             }
@@ -797,48 +767,6 @@ mod tests {
             prev = *version;
         }
         assert_eq!(prev, CURRENT_VERSION);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn both_version_70_histories_keep_their_favorite_semantics() -> Result<()> {
-        const FAVORITE: &str = "2026-01-01T00:00:00Z";
-        let legacy_rows = serde_json::json!([{"id": "favorite", "favorited_at": FAVORITE}]);
-        for upstream_deferred in [false, true] {
-            let temp = tempfile::tempdir()?;
-            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-            let app = crate::session::get_app_dir()?;
-            let rows = app.join("profiles/main/sessions.json");
-            fs::create_dir_all(rows.parent().unwrap())?;
-            set_version(70)?;
-            if upstream_deferred {
-                fs::write(app.join(".v070_favorites_pending"), "drop")?;
-            } else {
-                fs::write(
-                    app.join("config.toml"),
-                    "[session]\nfavorites_first = true\n",
-                )?;
-            }
-            fs::write(&rows, legacy_rows.to_string())?;
-
-            run_migrations()?;
-            assert_eq!(get_current_version(), CURRENT_VERSION);
-            let migrated: serde_json::Value = serde_json::from_slice(&fs::read(&rows)?)?;
-            if upstream_deferred {
-                let mut expected = legacy_rows.clone();
-                expected[0]["default_instructions_sent"] = serde_json::json!(true);
-                assert_eq!(migrated, expected);
-                assert_eq!(
-                    fs::read_to_string(app.join(".v070_favorites_pending"))?,
-                    "drop"
-                );
-            } else {
-                assert_eq!(migrated[0]["pinned_at"], FAVORITE);
-                assert!(migrated[0].get("favorited_at").is_none());
-                assert!(!fs::read_to_string(app.join("config.toml"))?.contains("favorites_first"));
-            }
-        }
-        Ok(())
     }
 
     #[test]
