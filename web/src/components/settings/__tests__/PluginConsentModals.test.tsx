@@ -84,6 +84,7 @@ describe("plugin agent consent", () => {
     const rows = view.getByTestId(`plugin-${mode}-agent-integrations`).querySelectorAll("li");
     expect(rows).toHaveLength(2);
     expect(rows[0].textContent).not.toContain("sandbox reports:");
+    expect(rows[0].textContent).not.toContain("sandbox report mount eligibility unavailable");
     expect(rows[1].textContent).toContain("sandbox reports: /tmp/aoe-hooks/<session id>");
   });
 

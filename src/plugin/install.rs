@@ -1369,6 +1369,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
         } else {
             confirm_capabilities(
                 &prepared.id,
+                prepared.fetched.manifest.api_version,
                 &prepared.capabilities,
                 &prepared.fetched.manifest.ui,
                 build,
@@ -1408,6 +1409,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let p = prepare_install(input, dev, Some(operation)).await?;
     let sandbox_report_tools = super::agent_integration::sandbox_report_tools(
         &p.id,
+        p.fetched.manifest.api_version,
         &p.fetched.manifest.agent_integrations,
         &p.capabilities,
     );
@@ -1983,6 +1985,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
             if mode == ConsentMode::AssumeYes
                 || confirm_capabilities(
                     id,
+                    prepared.fetched.manifest.api_version,
                     &prepared.capabilities,
                     &prepared.fetched.manifest.ui,
                     build_steps(&prepared.fetched.manifest),
@@ -2094,6 +2097,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
         sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
             &p.id,
+            p.fetched.manifest.api_version,
             &p.fetched.manifest.agent_integrations,
             &p.capabilities,
         )),
@@ -2284,6 +2288,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
             id,
+            plugin.manifest.api_version,
             &plugin.manifest.agent_integrations,
             &grant.capabilities,
         )),
@@ -2777,6 +2782,7 @@ fn install_needs_consent(
 
 fn confirm_capabilities(
     id: &str,
+    api_version: u32,
     capabilities: &[String],
     ui: &[UiContribution],
     build: &[BuildStep],
@@ -2813,8 +2819,12 @@ fn confirm_capabilities(
     }
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
-        let report_tools =
-            super::agent_integration::sandbox_report_tools(id, integrations, capabilities);
+        let report_tools = super::agent_integration::sandbox_report_tools(
+            id,
+            api_version,
+            integrations,
+            capabilities,
+        );
         for integration in integrations {
             for line in super::agent_integration::consent_lines_with_report_eligibility(
                 id,
@@ -5152,9 +5162,10 @@ sandbox = "{capture}"
 name = "Report Preview"
 version = "{version}"
 api_version = 34
-{}{}"#,
+{}{}{}"#,
                 integration("helper-host", host_capture),
                 integration("helper-sandbox", sandbox_capture),
+                integration("claude", "pane_scoped"),
             );
             std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
         };
