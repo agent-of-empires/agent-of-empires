@@ -12525,6 +12525,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "unsaved move, then moved out",
         "moved out",
         "moved back",
+        "moved back after an unsaved move",
     ] {
         // Only a default branch goes back to its original path.
         let branch = match case {
@@ -12581,6 +12582,10 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             }
             "moved out" => std::fs::rename(&holding, &moved_out)?,
             "moved back" => std::fs::rename(&holding, &original)?,
+            "moved back after an unsaved move" => {
+                row.project_path = row.pre_trash_project_path.take().unwrap();
+                std::fs::rename(&holding, &original)?;
+            }
             _ => {}
         }
         let unrelated = original.join("unrelated");
@@ -12646,7 +12651,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
         assert!(git.branch_exists(branch)?, "{case}");
         let moved_to = match case {
-            "moved back" => &original,
+            _ if case.starts_with("moved back") => &original,
             _ if case.ends_with("moved out") => &moved_out,
             _ => continue,
         };

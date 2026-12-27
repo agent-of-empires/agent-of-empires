@@ -377,14 +377,19 @@ pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     .then_some(holding)
 }
 
-/// Whether the checkout is gone from the holding area while git still records it there: something
-/// other than git moved or deleted it.
-pub(crate) fn left_holding_without_git(inst: &Instance) -> bool {
+/// The holding path that git still records for a checkout that something other than git moved or
+/// deleted. After a crash lost the holding path, the row can name the place it was moved back to.
+pub(crate) fn left_holding_without_git(inst: &Instance) -> Option<PathBuf> {
     let current = Path::new(&inst.project_path);
-    is_managed_single_worktree(inst)
-        && is_holding_path(current, &inst.id)
-        && matches!(current.try_exists(), Ok(false))
-        && holding_record(inst).is_some()
+    let left = if is_holding_path(current, &inst.id) {
+        matches!(current.try_exists(), Ok(false))
+    } else {
+        is_moved_back_by_hand(inst, current)
+    };
+    if !left || !is_managed_single_worktree(inst) {
+        return None;
+    }
+    recorded_path(&holding_record(inst)?)
 }
 
 /// The admin directory that the `.git` file at `original` names, if it is in the session's repository.
