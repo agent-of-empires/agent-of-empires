@@ -347,12 +347,8 @@ pub(super) async fn resolve_canonical_fork_seed(
         let compatible = tokio::task::spawn_blocking(move || {
             sandboxed
                 || crate::session::fork::structured_fork_profile_compatible(
-                    crate::session::fork::ForkSide {
-                        profile: &parent.source_profile,
-                        tool: &parent.tool,
-                        agent_name: parent.agent_name.as_deref(),
-                    },
-                    crate::session::fork::ForkSide {
+                    &parent,
+                    crate::session::fork::ForkTarget {
                         profile: &profile,
                         tool: &tool,
                         agent_name: agent_name.as_deref(),
@@ -443,12 +439,8 @@ pub(super) fn structured_fork_agent_name(
     if !parents.iter().all(|row| {
         row.is_sandboxed()
             || crate::session::fork::structured_fork_profile_compatible(
-                crate::session::fork::ForkSide {
-                    profile: &row.source_profile,
-                    tool: &row.tool,
-                    agent_name: row.agent_name.as_deref(),
-                },
-                crate::session::fork::ForkSide {
+                row,
+                crate::session::fork::ForkTarget {
                     profile,
                     tool,
                     agent_name: agent_name.as_deref(),
