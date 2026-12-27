@@ -5976,6 +5976,7 @@ impl HomeView {
                     let approved = page.state != TerminalPageState::NeedsApproval;
                     ContextMenuDialog::for_plugin_page(anchor, approved)
                 };
+                self.unfocus_suggestions();
                 self.exit_live_send_if_active();
                 self.context_menu = Some(menu);
                 return true;

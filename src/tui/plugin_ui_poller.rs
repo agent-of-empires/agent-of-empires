@@ -155,6 +155,8 @@ impl PluginUiPoller {
 /// and its runtime spawn lazily on the first refresh, so a test fixture never spawns one.
 pub(crate) struct PluginUiState {
     pub(crate) snapshot: UiSnapshot,
+    /// The Daemon's last answer was that it has no home terminal; false before its first one.
+    terminal_unavailable: bool,
     poller: Option<PluginUiPoller>,
     pending: bool,
     stopped: bool,
@@ -185,7 +187,10 @@ impl PluginUiState {
                         mut snapshot,
                         terminal_checked,
                     } => {
-                        if !terminal_checked {
+                        if terminal_checked {
+                            let mut pages = snapshot.terminal_pages.iter();
+                            self.terminal_unavailable = !pages.any(|page| page.is_home_terminal());
+                        } else if !self.terminal_unavailable {
                             let mut shown = self.snapshot.terminal_pages.iter();
                             let row = shown.find(|page| page.is_home_terminal()).cloned();
                             let row = row.unwrap_or_else(|| TerminalPage::home_terminal(None));
@@ -205,6 +210,7 @@ impl PluginUiState {
                         let shown = !self.snapshot.entries.is_empty()
                             || !self.snapshot.terminal_pages.is_empty();
                         self.snapshot = UiSnapshot::default();
+                        self.terminal_unavailable = false;
                         shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
@@ -219,6 +225,7 @@ impl PluginUiState {
             Err(TryRecvError::Disconnected) => {
                 tracing::error!(target: "tui.plugin_ui", "plugin UI worker gone; respawning");
                 self.snapshot = UiSnapshot::default();
+                self.terminal_unavailable = false;
                 self.poller = Some(PluginUiPoller::new());
                 self.stopped = false;
                 self.pending = false;
@@ -232,6 +239,7 @@ impl Default for PluginUiState {
     fn default() -> Self {
         Self {
             snapshot: UiSnapshot::default(),
+            terminal_unavailable: false,
             poller: None,
             pending: false,
             stopped: false,
@@ -273,12 +281,17 @@ mod tests {
         snapshot
     }
 
+    fn answering(update: PluginUiUpdate) -> Option<PluginUiPoller> {
+        Some(PluginUiPoller {
+            worker: Worker::seeded_for_test("aoe-plugin-ui-poller-test", update),
+        })
+    }
+
     fn state(current: UiSnapshot, update: PluginUiUpdate) -> PluginUiState {
         PluginUiState {
             snapshot: current,
-            poller: Some(PluginUiPoller {
-                worker: Worker::seeded_for_test("aoe-plugin-ui-poller-test", update),
-            }),
+            terminal_unavailable: false,
+            poller: answering(update),
             pending: true,
             stopped: false,
             last_refresh: Instant::now(),
@@ -314,6 +327,23 @@ mod tests {
                 assert_eq!(state.snapshot.entries, plugins.entries);
                 assert_eq!(state.snapshot.terminal_pages, std::slice::from_ref(&row));
             }
+        }
+    }
+
+    /// A failed check must not offer the row on a Daemon that said it has none.
+    #[test]
+    fn a_failed_terminal_check_adds_the_row_only_before_the_daemons_first_answer() {
+        let answer = |checked| PluginUiUpdate::snapshot(UiSnapshot::default(), checked);
+        let mut state = PluginUiState::default();
+        for (step, update, rows) in [
+            ("no terminal", answer(true), 0),
+            ("failed check", answer(false), 0),
+            ("Daemon gone", PluginUiUpdate::no_daemon(), 0),
+            ("failed check on the next Daemon", answer(false), 1),
+        ] {
+            state.poller = answering(update);
+            state.apply_pending();
+            assert_eq!(state.snapshot.terminal_pages.len(), rows, "{step}");
         }
     }
 
