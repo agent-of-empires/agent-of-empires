@@ -1,5 +1,6 @@
 //! Process utilities for tmux session management
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::Path;
@@ -182,8 +183,13 @@ mod platform {
 
     pub(super) fn try_wait_status_hook(
         child: &mut std::process::Child,
+        kill_group: impl FnOnce() -> bool,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
-        child.try_wait()
+        let status = child.try_wait()?;
+        if status.is_some() {
+            kill_group();
+        }
+        Ok(status)
     }
     pub(super) fn restore_environment_value(
         _: super::FrozenEnvironmentValue<String, Vec<u8>>,
@@ -1011,34 +1017,37 @@ pub fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<Option<ExitStatus>> {
-    wait_with_timeout_inner(child, timeout, false, false, None)
+    wait_with_timeout_inner(child, timeout, false, None, None)
 }
 
 fn wait_with_timeout_inner(
     child: &mut Child,
     timeout: Duration,
     kill_process_group: bool,
-    cleanup_on_exit: bool,
+    on_exit: Option<&mut dyn FnMut() -> bool>,
     cancel: Option<&CancellationToken>,
 ) -> std::io::Result<Option<ExitStatus>> {
     wait_with_timeout_inner_with_clock(
         child,
         timeout,
         kill_process_group,
-        cleanup_on_exit,
+        on_exit,
         cancel,
         Instant::now,
         std::thread::sleep,
     )
 }
 
+/// `on_exit` runs once `child` has exited, before it is reaped, and says whether to kill the
+/// members its group still has.
+///
 /// Group signals require `child` to be its process-group leader.
 /// Injected time keeps deadline tests independent of child scheduling.
 fn wait_with_timeout_inner_with_clock(
     child: &mut Child,
     timeout: Duration,
     kill_process_group: bool,
-    cleanup_on_exit: bool,
+    mut on_exit: Option<&mut dyn FnMut() -> bool>,
     cancel: Option<&CancellationToken>,
     mut now: impl FnMut() -> Instant,
     mut sleep: impl FnMut(Duration),
@@ -1050,10 +1059,11 @@ fn wait_with_timeout_inner_with_clock(
     let mut poll = Duration::from_millis(1);
     loop {
         if !termination_requested {
-            let status = if cleanup_on_exit {
-                platform::try_wait_status_hook(child)?
-            } else {
-                child.try_wait()?
+            let status = match on_exit.as_mut() {
+                Some(on_exit) => {
+                    platform::try_wait_status_hook(child, || on_exit() && kill_process_group)?
+                }
+                None => child.try_wait()?,
             };
             if let Some(status) = status {
                 return Ok(Some(status));
@@ -1174,7 +1184,7 @@ pub fn run_status_with_timeout_process_group(
         &mut child,
         timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
-        true,
+        Some(&mut || true),
         cancel,
     )
 }
@@ -1288,6 +1298,17 @@ impl StreamCapture {
         })
     }
 
+    /// Bytes written and not read yet.
+    fn queued(&self) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd as _;
+        let mut queued: libc::c_int = 0;
+        // SAFETY: the descriptor is open and `queued` outlives the call.
+        if unsafe { libc::ioctl(self.reader.as_raw_fd(), libc::FIONREAD, &mut queued) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(queued as usize)
+    }
+
     /// Reads what is there, up to `pass_limit` bytes.
     fn read_available(
         &mut self,
@@ -1326,10 +1347,12 @@ impl StreamCapture {
 }
 
 /// Waits until one of `streams` has output, or for `timeout`.
-fn wait_readable(streams: [&StreamCapture; 2], timeout: Duration) {
+fn wait_readable(streams: &[StreamCapture; 2], timeout: Duration) {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use std::os::fd::AsFd as _;
-    let mut fds = streams.map(|stream| PollFd::new(stream.reader.as_fd(), PollFlags::POLLIN));
+    let mut fds = streams
+        .each_ref()
+        .map(|stream| PollFd::new(stream.reader.as_fd(), PollFlags::POLLIN));
     // Rounded up, so a wait under a millisecond doesn't spin.
     let millis = timeout.as_micros().div_ceil(1000);
     if poll(
@@ -1356,40 +1379,53 @@ fn run_with_timeout_inner(
     if cancelled() {
         return Ok(None);
     }
-    let mut stdout = StreamCapture::new(retain)?;
-    let mut stderr = StreamCapture::new(retain)?;
-    cmd.stdout(Stdio::from(stdout.writer.try_clone()?));
-    cmd.stderr(Stdio::from(stderr.writer.try_clone()?));
+    let streams = [StreamCapture::new(retain)?, StreamCapture::new(retain)?];
+    cmd.stdout(Stdio::from(streams[0].writer.try_clone()?));
+    cmd.stderr(Stdio::from(streams[1].writer.try_clone()?));
     if cancelled() {
         return Ok(None);
     }
     let mut child = cmd.spawn()?;
 
-    let mut read = |stdout: &mut StreamCapture, stderr: &mut StreamCapture, pass_limit| {
+    let read = |[stdout, stderr]: &mut [StreamCapture; 2], limits: [usize; 2]| {
         let mut forward = |stream, bytes: &[u8]| {
             if let Some(on_output) = on_output.as_mut() {
                 on_output(stream, bytes);
             }
         };
-        stdout.read_available(pass_limit, |bytes| forward(OutputStream::Stdout, bytes))?;
-        stderr.read_available(pass_limit, |bytes| forward(OutputStream::Stderr, bytes))
+        stdout.read_available(limits[0], |bytes| forward(OutputStream::Stdout, bytes))?;
+        stderr.read_available(limits[1], |bytes| forward(OutputStream::Stderr, bytes))
     };
     // Also ends a child whose capture failed, by the same path as a cancel.
     let kill = cancel.map_or_else(CancellationToken::new, CancellationToken::child_token);
-    let mut failure = None;
+    // Shared by the two callbacks, which never run at the same time.
+    let state = RefCell::new((streams, read, None));
     let waited = wait_with_timeout_inner_with_clock(
         &mut child,
         timeout,
         kill_process_group,
-        cleanup_on_exit,
+        Some(&mut || {
+            let (streams, read, failure) = &mut *state.borrow_mut();
+            if failure.is_none() {
+                // All the exited child wrote, however large its pipe is. A descendant that writes
+                // on can't hold up the return.
+                *failure = streams[0]
+                    .queued()
+                    .and_then(|stdout| Ok([stdout, streams[1].queued()?]))
+                    .and_then(|queued| read(streams, queued))
+                    .err();
+            }
+            cleanup_on_exit || failure.is_some() || kill.is_cancelled()
+        }),
         Some(&kill),
         Instant::now,
         |pause| {
+            let (streams, read, failure) = &mut *state.borrow_mut();
             // Reads for the whole pause, so output doesn't change how often the child is checked.
             let until = Instant::now() + pause;
             loop {
                 if failure.is_none() {
-                    failure = read(&mut stdout, &mut stderr, READ_PASS_LIMIT).err();
+                    *failure = read(streams, [READ_PASS_LIMIT; 2]).err();
                 }
                 let left = until.saturating_duration_since(Instant::now());
                 if failure.is_some() {
@@ -1400,20 +1436,15 @@ fn run_with_timeout_inner(
                 if left.is_zero() {
                     return;
                 }
-                wait_readable([&stdout, &stderr], left);
+                wait_readable(streams, left);
             }
         },
     )?;
+    let ([stdout, stderr], _, failure) = state.into_inner();
     if let Some(error) = failure {
         return if cancelled() { Ok(None) } else { Err(error) };
     }
-    let Some(status) = waited else {
-        return Ok(None);
-    };
-    // No pipe holds more than this, so all the exited child wrote is read, and a descendant that
-    // writes on can't hold up the return.
-    read(&mut stdout, &mut stderr, OUTPUT_TAIL)?;
-    Ok(Some(Output {
+    Ok(waited.map(|status| Output {
         status,
         stdout: stdout.kept.into(),
         stderr: stderr.kept.into(),
@@ -4488,7 +4519,7 @@ mod tests {
                 &mut group.child,
                 timeout,
                 true,
-                status_hook,
+                status_hook.then_some(&mut || true),
                 status_hook.then_some(&token),
                 || initial.take().unwrap_or_else(|| clock.get()),
                 |duration| {
@@ -4586,7 +4617,7 @@ mod tests {
         // `sleep 10` outlives the 4s assertion, so waiting for its inherited handles would fail.
         for run in [run_with_timeout, run_with_timeout_keeping_tail] {
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", "sleep 10 & printf done"]);
+            cmd.args(["-c", "sleep 10 & printf $!"]);
 
             let start = Instant::now();
             let output = run(&mut cmd, Duration::from_millis(500))
@@ -4597,7 +4628,12 @@ mod tests {
                 "output capture must not wait on a descendant that still holds the handle"
             );
             assert!(output.status.success());
-            assert_eq!(output.stdout, b"done");
+            let descendant = String::from_utf8(output.stdout).unwrap().parse().unwrap();
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(descendant),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+            .unwrap();
         }
     }
 
@@ -4648,6 +4684,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn output_over_the_limit_ends_the_group_of_a_leader_that_exits() {
+        use std::io::Read;
+        let (mut alive, held) = std::os::unix::net::UnixStream::pair().unwrap();
+        alive
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut cmd = Command::new("sh");
+        // The descendant holds descriptor 3 and none of the captured streams.
+        cmd.args([
+            "-c",
+            "exec 3<&0; sleep 60 >/dev/null 2>&1 & head -c 8192 /dev/zero",
+        ])
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(held)));
+        platform::configure_process_group(&mut cmd);
+        let error = run_with_timeout_inner(
+            &mut cmd,
+            Duration::from_secs(30),
+            true,
+            false,
+            None,
+            Retain::All(4096),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+        drop(cmd);
+        // End of file, once the last process that holds the other end is gone.
+        assert_eq!(alive.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
