@@ -1520,6 +1520,7 @@ async fn switch_acp_agent_inner(
         return refused;
     }
 
+    let lags = crate::server::acp_events::listener_lags(&state);
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -1537,7 +1538,7 @@ async fn switch_acp_agent_inner(
     let supervisor = state.acp_supervisor.clone();
     let flushed = tokio::task::spawn_blocking(move || supervisor.flush_events()).await;
     let caught_up = match flushed {
-        Ok(()) => crate::server::acp_events::listener_catch_up(&state).await,
+        Ok(()) => crate::server::acp_events::listener_catch_up(&state, lags).await,
         Err(error) => Err(error.into()),
     };
     if let Err(error) = caught_up {

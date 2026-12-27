@@ -372,6 +372,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         status_tx: broadcast::channel(STATUS_CHANNEL_CAPACITY).0,
         lifecycle: crate::server::lifecycle_feed::LifecycleFeed::new(),
         acp_events_tx,
+        acp_listener_lags: Default::default(),
         acp_listener_barrier: Default::default(),
         acp_event_store: event_store,
         acp_control_cache,

@@ -106,9 +106,17 @@ async fn pause_assignment_for_test(
 
 const LISTENER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Waits until the listener has applied every frame broadcast before this call. The caller must
-/// hold no session lock: applying a frame can take it. Without a listener nothing applies.
-pub(crate) async fn listener_catch_up(state: &AppState) -> anyhow::Result<()> {
+/// How often the listener has skipped frames. Read it before the work a catch-up covers.
+pub(crate) fn listener_lags(state: &AppState) -> u64 {
+    state
+        .acp_listener_lags
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits until the listener has applied every frame broadcast before this call, and fails if it
+/// skipped any since `lags_before`. The caller must hold no session lock: applying a frame can
+/// take it. Without a listener nothing applies.
+pub(crate) async fn listener_catch_up(state: &AppState, lags_before: u64) -> anyhow::Result<()> {
     let Some(listener) = state.acp_listener_barrier.get() else {
         return Ok(());
     };
@@ -116,6 +124,10 @@ pub(crate) async fn listener_catch_up(state: &AppState) -> anyhow::Result<()> {
     listener.send(ack)?;
     // A dropped `ack` means the listener skipped frames.
     tokio::time::timeout(LISTENER_CATCH_UP, applied).await??;
+    anyhow::ensure!(
+        listener_lags(state) == lags_before,
+        "the event listener skipped frames"
+    );
     Ok(())
 }
 
@@ -431,6 +443,9 @@ async fn listen_to_acp_events(
             }
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                state
+                    .acp_listener_lags
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 waiting.clear();
                 recover_after_lag(&state, skipped).await;
                 continue;
@@ -2901,12 +2916,20 @@ mod tests {
             };
             state.acp_events_tx.send(frame).unwrap();
         }
+        let lags = listener_lags(&state);
         let waiter = state.clone();
-        let caught_up = tokio::spawn(async move { listener_catch_up(&waiter).await });
+        let caught_up = tokio::spawn(async move { listener_catch_up(&waiter, lags).await });
         tokio::task::yield_now().await;
         let listener = tokio::spawn(listener);
 
         assert!(caught_up.await.unwrap().is_err());
+        assert!(
+            listener_catch_up(&state, lags).await.is_err(),
+            "a lag the barrier did not see"
+        );
+        listener_catch_up(&state, listener_lags(&state))
+            .await
+            .expect("no lag since");
         listener.abort();
     }
 
