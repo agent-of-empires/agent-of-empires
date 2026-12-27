@@ -365,16 +365,16 @@ pub(super) async fn daemon_startup_recovery_cascade(
             };
             // #2994.
             let generation = match recheck_inst {
-                Some(inst) if !inst_state.shutdown.is_cancelled() => {
+                Some(inst) => {
                     let generation = inst.lifecycle_generation;
                     let alive = tokio::task::spawn_blocking(move || {
                         crate::session::recovery::orphaned_agent_process_alive(&inst)
                     })
                     .await
                     .unwrap_or(true);
-                    (!alive).then_some(generation)
+                    (!alive && !inst_state.shutdown.is_cancelled()).then_some(generation)
                 }
-                _ => None,
+                None => None,
             };
             let Some(generation) = generation else {
                 crate::session::recovery::drain_recovery_pending(
