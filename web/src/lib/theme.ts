@@ -70,6 +70,12 @@ export function setPageSurface(surface: PageSurface): void {
 }
 
 const BADGE_TEXT = "--color-status-unread-badge-text";
+// Written out in full: a Rust test looks up every colour variable this source names.
+const COUNT_VARS = [
+  ["--color-status-error", "--color-status-error-count", "--color-status-error-count-text"],
+  ["--color-status-unread", "--color-status-unread-count", "--color-status-unread-count-text"],
+  ["--color-status-waiting", "--color-status-waiting-count", "--color-status-waiting-count-text"],
+] as const;
 
 /** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else. */
 function blackReads(color: string | undefined): boolean | null {
@@ -97,13 +103,12 @@ export function withCountFallbacks(vars: Record<string, string>): Record<string,
   const out = { ...vars };
   const badge = readableOn(vars["--color-surface-900"]);
   if (!(BADGE_TEXT in vars) && badge) out[BADGE_TEXT] = badge;
-  for (const role of ["error", "unread", "waiting"]) {
-    const fill = `--color-status-${role}-count`;
-    const hue = vars[`--color-status-${role}`];
+  for (const [hueVar, fill, fillText] of COUNT_VARS) {
+    const hue = vars[hueVar];
     const text = readableOn(hue);
-    if (fill in vars || `${fill}-text` in vars || !hue || !text) continue;
+    if (fill in vars || fillText in vars || !hue || !text) continue;
     out[fill] = hue;
-    out[`${fill}-text`] = text;
+    out[fillText] = text;
   }
   return out;
 }
