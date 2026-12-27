@@ -66,7 +66,7 @@ export function useRespawnSession(
     /** Restart the worker. Recovery requires its own success and displays plain-language failures. */
     restart?: boolean | "recovery";
     /** Called with the failure's HTTP status, or null when the request never got one, and its full detail. */
-    onFailed?: (status: number | null, error: string, detail: string) => void;
+    onFailed?: (status: number | null, error: string, detail: string, code?: string) => void;
   } = {},
 ) {
   const [snapshot, setSnapshot] = useState<RespawnSnapshot>({
@@ -116,7 +116,7 @@ export function useRespawnSession(
           ? recoveryFailure(body, code)
           : `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
       settle("failed", error, body);
-      onFailed?.(res.status, error, body || error);
+      onFailed?.(res.status, error, body || error, code);
       return false;
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);

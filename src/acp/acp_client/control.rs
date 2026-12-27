@@ -2343,11 +2343,17 @@ fn adopted_prompt_completion(
     match prompt_outcome_to_response(outcome) {
         Ok(_) => (None, reason.into()),
         Err(error) => {
-            let needs_auth = error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-                && super::is_authentication_failure(&error.message);
-            if let Some(info) = (!needs_auth)
-                .then(|| classify_rate_limit_error(&error, None, crate::time::Timestamp::now()))
-                .flatten()
+            if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                && super::is_authentication_failure(&error.message)
+            {
+                (
+                    control_protocol::AdoptedPromptDiagnostic::new(Event::auth_required(
+                        super::errors::public_error_message(&error),
+                    )),
+                    reason.into(),
+                )
+            } else if let Some(info) =
+                classify_rate_limit_error(&error, None, crate::time::Timestamp::now())
             {
                 (
                     control_protocol::AdoptedPromptDiagnostic::new(Event::RateLimit { info }),
@@ -2510,7 +2516,10 @@ pub async fn publish_adopted_completion(
         if let Some(error) = &signals.error {
             let previous = diagnostic.take().map(|diagnostic| diagnostic.into_event());
             let message = match previous.as_ref() {
-                Some(Event::PromptRuntimeError { message, .. }) => message.as_str(),
+                Some(
+                    Event::PromptRuntimeError { message, .. }
+                    | Event::AgentStartupError { message, .. },
+                ) => message.as_str(),
                 Some(Event::RateLimit { info }) => info.status.as_str(),
                 _ => "Prompt failed",
             };

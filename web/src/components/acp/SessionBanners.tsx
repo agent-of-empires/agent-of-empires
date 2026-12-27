@@ -48,7 +48,7 @@ export function SessionBanners({
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
-  onRestartFailed?: (epoch: number, message: string) => void;
+  onRestartFailed?: (epoch: number, message: string, code?: string) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
   trashedAt: string | null;
   archivedAt: string | null;
@@ -106,8 +106,9 @@ export function SessionBanners({
             restartFailed={state.restartFailedStart}
             restartEpoch={state.restartEpoch}
             onRetryStarted={(epoch, message) => onRestarted?.(epoch, message)}
-            onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message)}
+            onRetryFailed={onRestartFailed}
             cause={state.startupCause}
+            refusalCode={state.startupRefusalCode}
             onSwitchToTerminal={onSwitchToTerminal}
           />
         )}

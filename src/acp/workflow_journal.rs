@@ -24,6 +24,44 @@ use crate::acp::task_transcript::{
     TaskReadOwner, FALLBACK_POLL, MAX_LINE_BYTES, READ_CHUNK_BYTES, SAFETY_REREAD, WATCH_DEBOUNCE,
 };
 use crate::file_watch::{FileMatcher, FileWatchService, WatchSpec};
+use crate::process::worker_registry::RegistryBusy;
+
+async fn blocking_with_retry<T, F>(
+    owner: &TaskReadOwner,
+    #[cfg(debug_assertions)] agents: &ActiveAgents,
+    effect: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    let mut pending = Some(effect);
+    loop {
+        let access = owner.clone();
+        let (remaining, result) = tokio::task::spawn_blocking(move || {
+            let result = access.effect(|| pending.take().expect("pending journal effect")());
+            (pending, result)
+        })
+        .await?;
+        match remaining {
+            // Only retry failed admission, never an effect that already ran.
+            Some(effect)
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<RegistryBusy>()) =>
+            {
+                #[cfg(debug_assertions)]
+                if let Some(observed) = agents.test_journal_registry_busy.lock().unwrap().take() {
+                    let _ = observed.send(());
+                }
+                owner.with_owner(|| Ok(()))?;
+                pending = Some(effect);
+                tokio::time::sleep(FALLBACK_POLL).await;
+            }
+            _ => return result,
+        }
+    }
+}
 
 pub struct WorkflowJournal {
     pub launch: WorkflowLaunch,
@@ -57,9 +95,13 @@ impl WorkflowJournal {
         let dir = loop {
             let home = Arc::clone(&home);
             let requested = Arc::clone(&requested);
-            let resolved = owner
-                .blocking(move || Ok(resolve_dir(&home, &requested)))
-                .await;
+            let resolved = blocking_with_retry(
+                &owner,
+                #[cfg(debug_assertions)]
+                &self.bg_agents,
+                move || Ok(resolve_dir(&home, &requested)),
+            )
+            .await;
             match resolved {
                 Err(_) => return,
                 Ok(dir) => match dir {
@@ -85,16 +127,25 @@ impl WorkflowJournal {
             return;
         }
         let journal = Arc::new(dir.join("journal.jsonl"));
-        let subscription = owner.effect(|| {
-            Ok(self.watch.subscribe_channel(
-                WatchSpec {
-                    dir: dir.clone(),
-                    matcher: FileMatcher::Exact(journal.as_ref().clone()),
-                    debounce: Some(WATCH_DEBOUNCE),
-                },
-                16,
-            ))
-        });
+        let watch = Arc::clone(&self.watch);
+        let watch_dir = dir.clone();
+        let watch_journal = Arc::clone(&journal);
+        let subscription = blocking_with_retry(
+            &owner,
+            #[cfg(debug_assertions)]
+            &self.bg_agents,
+            move || {
+                Ok(watch.subscribe_channel(
+                    WatchSpec {
+                        dir: watch_dir,
+                        matcher: FileMatcher::Exact(watch_journal.as_ref().clone()),
+                        debounce: Some(WATCH_DEBOUNCE),
+                    },
+                    16,
+                ))
+            },
+        )
+        .await;
         let Ok(subscription) = subscription else {
             return;
         };
@@ -233,9 +284,11 @@ impl Follower {
     async fn read_new(&mut self, journal: &Arc<PathBuf>) -> bool {
         let path = Arc::clone(journal);
         let offset = self.offset;
-        let opened = self
-            .owner
-            .blocking(move || {
+        let opened = blocking_with_retry(
+            &self.owner,
+            #[cfg(debug_assertions)]
+            &self.journal.bg_agents,
+            move || {
                 let Ok(mut file) = std::fs::File::open(path.as_ref()) else {
                     return Ok(None);
                 };
@@ -245,8 +298,9 @@ impl Follower {
                     return Ok(None);
                 }
                 Ok(Some((file, len, start)))
-            })
-            .await;
+            },
+        )
+        .await;
         let (mut file, len, start) = match opened {
             Ok(Some(opened)) => opened,
             Ok(None) => return true,
@@ -259,13 +313,16 @@ impl Follower {
         self.offset = start;
         let mut chunk = vec![0; READ_CHUNK_BYTES];
         loop {
-            let read = self
-                .owner
-                .blocking(move || {
+            let read = blocking_with_retry(
+                &self.owner,
+                #[cfg(debug_assertions)]
+                &self.journal.bg_agents,
+                move || {
                     let read = file.read(&mut chunk);
                     Ok((file, chunk, read))
-                })
-                .await;
+                },
+            )
+            .await;
             let (returned_file, returned_chunk, read) = match read {
                 Ok(read) => read,
                 Err(_) => return false,
@@ -282,6 +339,11 @@ impl Follower {
                     return false;
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::acp::background_agent::wait_for_test_phase(
+                &self.journal.bg_agents.test_journal_chunk,
+            )
+            .await;
         }
     }
 

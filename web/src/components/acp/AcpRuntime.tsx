@@ -103,7 +103,7 @@ export interface AcpContext {
   /** After this dashboard's restart of a start in progress succeeds. */
   markRestartStarted: (epoch: number, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
-  markRestartFailed: (epoch: number, message: string) => void;
+  markRestartFailed: (epoch: number, message: string, code?: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
   editQueuedPrompt: Session["editQueuedPrompt"];

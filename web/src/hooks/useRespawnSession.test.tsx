@@ -33,12 +33,12 @@ describe("useRespawnSession recovery refusals", () => {
   const unknown = "Could not confirm the agent restarted. Check the session before trying again.";
 
   it.each([
-    [409, "sandbox_required", "sandbox.required is on in the global config, so a session cannot run outside a sandbox"],
+    [409, "sandbox_required", "This server only runs agents in a sandbox. Create a session with the sandbox enabled."],
     [503, "worker_capacity_full", "Too many agents are running. Stop another session, then try again."],
     [
       403,
       "agent_not_allowed",
-      'agent "claude" is not permitted by [acp] allowed_agents; ask the operator to allow it or pick a permitted agent',
+      'This server does not allow the agent "claude". Switch to another agent, or ask the person who runs the server to allow it.',
     ],
     [503, "registry_busy", "The session is busy. Try again in a moment."],
   ])("shows the daemon's %s %s message", async (status, error, message) => {

@@ -252,13 +252,32 @@ async fn progress_tailer_reports_progress_but_never_completes() {
             f.append_journal(STARTED_A1);
             #[cfg(debug_assertions)]
             let task = {
+                use crate::process::worker_registry::{try_registry_lock, RegistryBusy};
+                use tokio::sync::oneshot;
+
                 let witness = f.authority.witness().unwrap();
-                let contend = contend_at_tailer_phases(&f.agents, witness.session_id.as_str());
+                let session_id = witness.session_id.as_str();
+                let contend = contend_at_tailer_phases(&f.agents, session_id);
+                let (ready, ready_wait) = oneshot::channel();
+                let (release, release_wait) = oneshot::channel();
+                *f.agents.test_journal_chunk.lock().unwrap() = Some((ready, release_wait));
                 let (task, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    tokio::join!(f.start(), contend)
+                    tokio::join!(f.start(), async {
+                        contend.await;
+                        ready_wait.await.expect("journal handled its launch chunk");
+                        let exclusion = fixture::retry_registry_busy(async || {
+                            try_registry_lock(session_id)?.ok_or_else(|| RegistryBusy.into())
+                        })
+                        .await;
+                        let (busy, observed_busy) = oneshot::channel();
+                        *f.agents.test_journal_registry_busy.lock().unwrap() = Some(busy);
+                        release.send(()).unwrap();
+                        observed_busy.await.expect("journal next chunk observed RegistryBusy");
+                        drop(exclusion);
+                    })
                 })
                 .await
-                .expect("one workflow child spawn retries registration and both reads");
+                .expect("workflow registration, progress reads and journal chunk retry contention");
                 task
             };
             #[cfg(not(debug_assertions))]
@@ -273,8 +292,38 @@ async fn progress_tailer_reports_progress_but_never_completes() {
             fixture::append(&f.dir.join("agent-a1.jsonl"),
                 "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Read\"}]}}\n");
             f.append_journal(RESULT_A1);
+            #[cfg(debug_assertions)]
+            let settled = {
+                use crate::process::worker_registry::{try_registry_lock, RegistryBusy};
+                use tokio::sync::oneshot;
+
+                let witness = f.authority.witness().unwrap();
+                let agents = Arc::clone(&f.agents);
+                let (ready, ready_wait) = oneshot::channel();
+                let (release, release_wait) = oneshot::channel();
+                *agents.test_final_progress_read.lock().unwrap() = Some((ready, release_wait));
+                let (settled, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(f.finish(task), async {
+                        ready_wait.await.expect("journal requested final progress");
+                        let exclusion = fixture::retry_registry_busy(async || {
+                            try_registry_lock(witness.session_id.as_str())?.ok_or_else(|| RegistryBusy.into())
+                        })
+                        .await;
+                        let (busy, observed_busy) = oneshot::channel();
+                        *agents.test_registry_busy.lock().unwrap() = Some(busy);
+                        release.send(()).unwrap();
+                        observed_busy.await.expect("final progress read observed RegistryBusy");
+                        drop(exclusion);
+                    })
+                })
+                .await
+                .expect("settlement retries final progress read contention");
+                settled
+            };
+            #[cfg(not(debug_assertions))]
+            let settled = f.finish(task).await;
             let mut data = vec![launched, first];
-            data.extend(f.finish(task).await);
+            data.extend(settled);
             let completed: Vec<_> = data.iter().enumerate().filter(|(_, d)|
                 matches!(d.event.as_ref(), Event::BackgroundAgentCompleted { .. })).collect();
             assert_eq!(completed.len(), 1, "only journal publishes child completion");

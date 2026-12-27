@@ -826,6 +826,8 @@ export interface AcpState {
   integrationLostSnapshotSeq: number | null;
   /** Why `startupError` happened, when the Daemon said; set and cleared with it. */
   startupCause: StartupCause | null;
+  /** Error code from a refused dashboard Retry, not a Daemon startup event. */
+  startupRefusalCode?: string;
   /** Counts the events that cleared the startup error; a late blocked launch from before one is stale. */
   startupRecoveries: number;
   /** `startupRecoveries` as each in-flight prompt was sent, for the refused-launch guard. */
@@ -1616,6 +1618,7 @@ export const QUEUED_ATTACHMENTS_EXPIRED = "queued_attachments_expired";
 function applyNewTurnResets(next: AcpState): void {
   next.startupError = null;
   next.startupCause = null;
+  next.startupRefusalCode = undefined;
   if (!next.restartInFlight) next.retriedError = null;
   next.lastError = null;
   next.lastErrorEvidence = null;
@@ -1967,6 +1970,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.preparedRetry = false;
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
+    next.startupRefusalCode = undefined;
     // Missing sign-in still compares Retry errors. Unreadable config can precede the Retry's HTTP error.
     const comparable = !diagnosed || diagnosed.kind === "auth_required";
     const retried =
@@ -2109,6 +2113,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.usageBaseline = null;
     next.startupError = null;
     next.startupCause = null;
+    next.startupRefusalCode = undefined;
     next.lastError = null;
     next.lastErrorEvidence = null;
     next.interactionError = null;
@@ -2536,6 +2541,7 @@ export function applyReducedState(
       if (next.startupCause?.kind !== "auth_required") {
         next.startupError = null;
         next.startupCause = null;
+        next.startupRefusalCode = undefined;
       }
     }
     next.sessionAssigned = true;

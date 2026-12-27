@@ -793,11 +793,18 @@ async fn declared_native_turn_error_controls_quota_parking() {
         const HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["ephemeral","turn_error"]}}}"#;
         for (reported_session, signal, raw_kind, parks) in [
             ("s-qualified-signal", "rate_limit", "overloaded", true),
+            ("s-qualified-signal", "rate_limit", "auth_required", true),
             ("s-qualified-signal", "overloaded", "rate_limit", false),
             ("s-unrelated", "rate_limit", "overloaded", false),
+            ("s-unrelated", "rate_limit", "auth_required", false),
         ] {
             let (ready, mut fake) = spawn_fake_connection_raw(
                 scope, "s-qualified-signal", None, false, HELLO, (None, None), move |id| {
+                    let (code, message) = if raw_kind == "auth_required" {
+                        (-32000, "Authentication required")
+                    } else {
+                        (-32603, "prompt failed")
+                    };
                     vec![
                         serde_json::json!({
                             "jsonrpc": "2.0", "method": "session/update", "params": {
@@ -811,7 +818,7 @@ async fn declared_native_turn_error_controls_quota_parking() {
                         }).to_string(),
                         serde_json::json!({
                             "jsonrpc": "2.0", "id": id, "error": {
-                                "code": -32603, "message": "prompt failed",
+                                "code": code, "message": message,
                                 "data": {"errorKind": raw_kind},
                             },
                         }).to_string(),
@@ -825,6 +832,12 @@ async fn declared_native_turn_error_controls_quota_parking() {
                 events.iter().any(|event| matches!(event, Event::RateLimit { .. })),
                 parks,
                 "{reported_session}/{signal}/{raw_kind}: {events:?}",
+            );
+            assert!(
+                !events.iter().any(|event| matches!(event, Event::AgentStartupError {
+                    cause: Some(crate::acp::state::StartupCause::AuthRequired), ..
+                })),
+                "claimed turn errors suppress raw auth: {events:?}",
             );
             assert_eq!(
                 matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "rate_limited"),

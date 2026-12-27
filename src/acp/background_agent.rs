@@ -154,6 +154,12 @@ pub struct ActiveAgents {
     #[cfg(debug_assertions)]
     pub test_recurring_read: Mutex<Option<TestTailerGate>>,
     #[cfg(debug_assertions)]
+    pub(crate) test_final_progress_read: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub(crate) test_journal_chunk: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub(crate) test_journal_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(debug_assertions)]
     pub test_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -164,7 +170,7 @@ pub type TestTailerGate = (
 );
 
 #[cfg(debug_assertions)]
-async fn wait_for_test_phase(gate: &Mutex<Option<TestTailerGate>>) {
+pub(crate) async fn wait_for_test_phase(gate: &Mutex<Option<TestTailerGate>>) {
     let gate = gate.lock().unwrap().take();
     if let Some((ready, release)) = gate {
         let _ = ready.send(());
@@ -533,7 +539,12 @@ async fn run_progress_tailer(
     loop {
         let stopping = stop.is_cancelled();
         #[cfg(debug_assertions)]
-        wait_for_test_phase(&tracking.active.test_recurring_read).await;
+        wait_for_test_phase(if stopping {
+            &tracking.active.test_final_progress_read
+        } else {
+            &tracking.active.test_recurring_read
+        })
+        .await;
         let read = async {
             if source.exists(&output_file, &tracking.owner).await? {
                 read_new_lines(
@@ -551,13 +562,13 @@ async fn run_progress_tailer(
         };
         let grew = match read.await {
             Ok(grew) => grew,
-            Err(error) if tracking.active.registry_busy(&error) && !stopping => {
+            Err(error) if tracking.active.registry_busy(&error) => {
                 if event_tx.upgrade().is_none_or(|tx| tx.is_closed()) {
                     return;
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(POLL_INTERVAL) => {}
-                    _ = stop.cancelled() => {}
+                    _ = stop.cancelled(), if !stopping => {}
                 }
                 continue;
             }

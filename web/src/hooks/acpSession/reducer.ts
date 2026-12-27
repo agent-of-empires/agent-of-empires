@@ -143,6 +143,7 @@ export type Action =
       kind: "restart_failed";
       epoch: number;
       message: string;
+      code?: string;
     }
   | { kind: "dismiss_compaction_reminder" }
   | { kind: "dismiss_rejected_prompt"; id: string }
@@ -438,6 +439,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         promptRecoveries,
         startupError: action.message,
         startupCause: action.cause,
+        startupRefusalCode: undefined,
       };
     }
     case "prompt_answered": {
@@ -502,6 +504,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...(!action.keepErrors && {
           startupError: null,
           startupCause: null,
+          startupRefusalCode: undefined,
           // A Retry still running keeps its line.
           retriedError: state.restartInFlight ? state.retriedError : null,
           restartFailure: null,
@@ -660,6 +663,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...(action.retriedError !== undefined && {
           startupError: null,
           startupCause: null,
+          startupRefusalCode: undefined,
           retriedError: action.retriedError,
         }),
       };
@@ -676,6 +680,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
           restartInFlight: false,
           restartEpoch: state.restartEpoch + 1,
           startupError: action.message,
+          startupRefusalCode: action.code,
         };
       return { ...state, restartFailure: action.message };
     case "dismiss_compaction_reminder":

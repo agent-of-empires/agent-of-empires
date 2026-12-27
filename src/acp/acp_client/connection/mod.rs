@@ -1593,7 +1593,7 @@ async fn report_connection_error(
     let established = shared.connection_state.phase.load(Ordering::Acquire) >= 2;
     let public_message = super::errors::public_error_message(e);
     let needs_auth = if shared.control.is_some() {
-        super::errors::is_authentication_failure(&e.message)
+        super::errors::is_authentication_failure(&public_message)
     } else if established {
         shared.prompt_needs_auth(e)
     } else {

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
@@ -13,6 +14,8 @@ use crate::acp::establishment::NativeRequestContext;
 use crate::containers::container_interface::{
     docker_env_args, EnvEntry, RuntimeEnvArgs, TargetEnvFile,
 };
+use crate::process::worker_registry::{RegistryBusy, RegistryGuard};
+use crate::session::StorageFlock;
 
 /// Routing target for a terminal command.
 #[derive(Debug, Clone)]
@@ -30,6 +33,30 @@ pub enum TerminalError {
     UnknownTerminal(String),
     #[error("terminal authority refused: {0}")]
     Authority(String),
+}
+
+/// Wait for lifecycle/registry contention before starting a terminal effect.
+/// Each attempt checks the same captured source; a refusal is never retried.
+pub(super) async fn terminal_authority<'a>(
+    source: Option<&'a NativeRequestContext>,
+    acquire: impl Fn(&'a NativeRequestContext) -> anyhow::Result<(StorageFlock, RegistryGuard<'a>)>,
+) -> Result<Option<(StorageFlock, RegistryGuard<'a>)>, TerminalError> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match acquire(source) {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(error) if error.is::<RegistryBusy>() => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(error) => return Err(TerminalError::Authority(error.to_string())),
+            }
+        }
+    })
+    .await
+    .map_err(|_| TerminalError::Authority(RegistryBusy.to_string()))?
 }
 
 /// Identifier returned to the agent on `terminal/create`.
@@ -68,17 +95,15 @@ pub(crate) struct CapturedTerminal {
 }
 
 impl CapturedTerminal {
-    pub(crate) fn with_output<T>(
+    pub(crate) async fn with_output<T>(
         &self,
         read: impl FnOnce(&TerminalOutput) -> T,
     ) -> Result<T, TerminalError> {
-        let _source = self
-            .entry
-            .source
-            .as_deref()
-            .map(NativeRequestContext::try_owned_resource_guard)
-            .transpose()
-            .map_err(|error| TerminalError::Authority(error.to_string()))?;
+        let _source = terminal_authority(
+            self.entry.source.as_deref(),
+            NativeRequestContext::try_owned_resource_guard,
+        )
+        .await?;
         Ok(read(&self.entry.output))
     }
 }
@@ -136,11 +161,6 @@ impl TerminalManager {
         );
 
         let mut child = {
-            let _current = source
-                .as_deref()
-                .map(NativeRequestContext::try_original_io_guard)
-                .transpose()
-                .map_err(|error| TerminalError::Authority(error.to_string()))?;
             let mut command = match sandbox {
                 Some(s) => {
                     let runtime = crate::containers::get_container_runtime();
@@ -245,14 +265,12 @@ impl TerminalManager {
     }
 
     /// Remove only the captured allocation. Repeated cleanup stays idempotent.
-    pub(crate) fn release(&self, terminal: &CapturedTerminal) -> Result<(), TerminalError> {
-        let _source = terminal
-            .entry
-            .source
-            .as_deref()
-            .map(NativeRequestContext::try_owned_resource_guard)
-            .transpose()
-            .map_err(|error| TerminalError::Authority(error.to_string()))?;
+    pub(crate) async fn release(&self, terminal: &CapturedTerminal) -> Result<(), TerminalError> {
+        let _source = terminal_authority(
+            terminal.entry.source.as_deref(),
+            NativeRequestContext::try_owned_resource_guard,
+        )
+        .await?;
         let mut inner = self.inner.lock().expect("terminal manager lock");
         if inner
             .outputs
@@ -308,10 +326,11 @@ mod tests {
                 assert!(out.stdout.contains("hello"));
                 assert_eq!(out.exit_code, Some(0));
             })
+            .await
             .unwrap();
 
-        mgr.release(&terminal).unwrap();
-        mgr.release(&terminal).unwrap();
+        mgr.release(&terminal).await.unwrap();
+        mgr.release(&terminal).await.unwrap();
         assert!(matches!(
             mgr.capture("never-existed", None),
             Err(TerminalError::UnknownTerminal(_))
@@ -463,6 +482,7 @@ mod tests {
                     assert_eq!(out.stderr.len(), stderr_len, "{session}");
                     assert_eq!(out.exit_code, Some(0), "{session}");
                 })
+                .await
                 .unwrap();
         }
     }

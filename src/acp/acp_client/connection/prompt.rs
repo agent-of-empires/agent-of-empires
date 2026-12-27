@@ -765,12 +765,29 @@ impl Session {
         };
 
         let cancelled = turn.flags.cancelling || turn.flags.orphan_cancel_sent;
+        let claims_turn_error = native
+            && self
+                .shared
+                .aoe
+                .handles(crate::acp::aoe_meta::Primitive::TurnError);
+        let native_sign_in = native
+            && correlated
+            && turn.result_current
+            && result.as_ref().err().is_some_and(|error| {
+                original_signals.error.as_ref().map_or_else(
+                    || {
+                        !claims_turn_error
+                            && error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                            && crate::acp::acp_client::is_authentication_failure(&error.message)
+                    },
+                    |signal| signal.kind == crate::acp::aoe_meta::TurnErrorKind::AuthRequired,
+                )
+            });
         let rate_limit = if !correlated || cancelled {
             None
         } else if !native && turn.result_current {
             self.shared.completion_rate_limit(&result, false)
         } else if native && evidence_matches {
-            use crate::acp::aoe_meta::Primitive;
             let reset = original_signals.reset;
             match &result {
                 Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => None,
@@ -779,13 +796,9 @@ impl Session {
                 }
                 Ok(_) => None,
                 Err(error) => {
-                    let claims_turn_error = self.shared.aoe.handles(Primitive::TurnError);
-                    let raw_auth = !claims_turn_error
-                        && error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-                        && crate::acp::acp_client::is_authentication_failure(&error.message);
                     if let Some(signal) = &original_signals.error {
                         turn_error_limit(signal, &error.message, reset.as_ref())
-                    } else if raw_auth {
+                    } else if native_sign_in {
                         None
                     } else {
                         let typed = (!claims_turn_error)
@@ -821,12 +834,6 @@ impl Session {
             Err(error) => error,
         };
 
-        let native_sign_in = correlated
-            && turn.result_current
-            && native
-            && original_signals.error.as_ref().is_some_and(|error| {
-                error.kind == crate::acp::aoe_meta::TurnErrorKind::AuthRequired
-            });
         if correlated
             && turn.result_current
             && !native

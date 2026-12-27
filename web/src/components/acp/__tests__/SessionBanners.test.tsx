@@ -756,7 +756,7 @@ describe("SessionBanners Retry", () => {
           startingAgent={isNewSessionStarting(state, connection, "running", true) ? "Claude Code" : null}
           canRestart
           onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
-          onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
+          onRestartFailed={(epoch, message, code) => send({ kind: "restart_failed", epoch, message, code })}
           acpWorkerState="running"
           trashedAt={null}
           archivedAt={null}
@@ -825,6 +825,20 @@ describe("SessionBanners Retry", () => {
     }
     expect(screen.getByRole("heading").textContent).toMatch(/still couldn't start$/);
     expect(screen.getByTestId("startup-error-banner-changed").textContent).toBe(changed);
+  });
+
+  it.each([
+    [503, "worker_capacity_full", "Too many agents are running. Stop another session, then try again."],
+    [409, "sandbox_required", "This server only runs agents in a sandbox. Create a session with the sandbox enabled."],
+    [403, "agent_not_allowed", 'This server does not allow the agent "claude". Switch to another agent.'],
+  ])("shows %s %s without install advice", async (status, error, message) => {
+    const owner = renderFailed();
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    await owner.respond(status, JSON.stringify({ error, message }));
+    expect(line()).toBeNull();
+    expect(banner()?.textContent).toContain(message);
+    expect(banner()?.textContent).not.toContain("connector");
+    expect(screen.queryByTestId("startup-error-banner-install")).toBeNull();
   });
 });
 

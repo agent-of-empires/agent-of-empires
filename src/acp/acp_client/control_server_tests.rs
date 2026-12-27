@@ -107,6 +107,115 @@ impl ManagedControlFixture {
 }
 use std::future::Future;
 
+#[tokio::test]
+#[serial_test::serial]
+async fn managed_raw_prompt_auth_overrides_quota_before_and_after_adoption() {
+    use crate::acp::state::StartupCause;
+    use crate::server::managed::with_managed;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            for adopt in [false, true] {
+                let mut fixture = ManagedControlFixture::new(scope).await;
+                let request = fixture.start_prompt("prompt while signed out").await;
+                let mut fixture = if adopt {
+                    fixture.adopt_in_flight(scope).await
+                } else {
+                    fixture
+                };
+                fixture
+                    .native
+                    .send(serde_json::json!({
+                        "jsonrpc": "2.0", "id": request["id"], "error": {
+                            "code": -32000, "message": "Authentication required",
+                            "data": {"details": "Sign in to continue", "errorKind": "rate_limit"}
+                        }
+                    }))
+                    .await;
+                real_control_deadline(async {
+                    let mut saw_auth = false;
+                    loop {
+                        match fixture.next_event().await {
+                            Event::AgentStartupError {
+                                cause: Some(StartupCause::AuthRequired),
+                                message,
+                                ..
+                            } => {
+                                assert!(message.contains("Sign in to continue"), "{message}");
+                                saw_auth = true;
+                            }
+                            Event::RateLimit { .. } | Event::PromptRuntimeError { .. } => {
+                                panic!("sign-in error rendered as quota or generic prompt failure");
+                            }
+                            Event::Stopped { reason, .. } => {
+                                assert!(saw_auth, "prompt stopped without a sign-in diagnosis");
+                                assert_eq!(
+                                    reason,
+                                    if adopt {
+                                        "prompt_failed"
+                                    } else {
+                                        "prompt_rejected"
+                                    }
+                                );
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await;
+                fixture.client.shutdown().await.unwrap();
+            }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn managed_initialize_auth_details_override_quota() {
+    use crate::acp::state::StartupCause;
+    use crate::server::managed::with_managed;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let directory = scope.tempdir();
+            let (config, _native) =
+                scope.native_peer(directory.path().into(), "codex", "codex", |request| {
+                    let id = request.get("id")?;
+                    assert_eq!(request["method"], "initialize");
+                    Some(serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "error": {
+                            "code": -32603, "message": "Internal error",
+                            "data": {"details": "Authentication required", "errorKind": "rate_limit"}
+                        }
+                    }))
+                });
+            let (session, mut events) = scope.create_observed(config, "startup-auth-details").await;
+            real_control_deadline(async {
+                loop {
+                    let frame = events.recv().await.expect("observer remains live");
+                    if frame.session_id != session {
+                        continue;
+                    }
+                    match frame.event.as_ref() {
+                        Event::AgentStartupError { cause, message, .. } => {
+                            assert_eq!(cause.as_ref(), Some(&StartupCause::AuthRequired), "{message}");
+                            assert!(message.contains("Authentication required"), "{message}");
+                            break;
+                        }
+                        Event::RateLimit { .. } | Event::AcpSessionAssigned { .. } => {
+                            panic!("startup refusal misclassified: {:?}", frame.event);
+                        }
+                        _ => {}
+                    }
+                }
+            }).await;
+        })
+    })
+    .await;
+}
+
 async fn real_control_deadline<F: Future>(future: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(15), future)
         .await

@@ -532,11 +532,16 @@ pub(in crate::server::api) fn restart_supervisor_error_response(
             "worker_capacity_full",
             "Too many agents are running. Stop another session, then try again.",
         ),
-        SupervisorError::AgentNotAllowed(_) => crate::server::api::api_error(
-            StatusCode::FORBIDDEN,
-            "agent_not_allowed",
-            error.to_string(),
-        ),
+        SupervisorError::AgentNotAllowed(agent) => {
+            tracing::debug!(target: "http.api.acp", context, %error, "agent policy refused a restart");
+            crate::server::api::api_error(
+                StatusCode::FORBIDDEN,
+                "agent_not_allowed",
+                format!(
+                    "This server does not allow the agent {agent:?}. Switch to another agent, or ask the person who runs the server to allow it."
+                ),
+            )
+        }
         error if error.is_registry_busy() => restart_busy_response(),
         _ => supervisor_error_response(context, error),
     }
@@ -4900,6 +4905,17 @@ mod tests {
             .await
             .into_response();
             assert_eq!(response.status(), expected, "agent={agent}");
+            if restrict {
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "agent_not_allowed");
+                assert!(body["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("This server does not allow the agent \"codex\"."));
+            }
             assert_eq!(
                 state.acp_supervisor.worker_state(&id).await,
                 crate::daemon::AcpWorkerState::Running,
@@ -4971,6 +4987,15 @@ mod tests {
             response.headers()[crate::daemon::ERROR_CODE_HEADER],
             "sandbox_required"
         );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "sandbox_required");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Create a session with the sandbox enabled."));
         let stored = crate::session::Storage::open_unwatched("default")
             .unwrap()
             .load()

@@ -135,9 +135,8 @@ function specificRemediation(
     return (
       <>
         All structured view worker slots are in use. Either raise <Code>[acp] max_concurrent_workers</Code> in{" "}
-        <Code>config.toml</Code> and restart <Code>aoe serve</Code>, or free a slot by deleting an existing structured
-        view session or switching one to the tmux view. Reinstalling the connector won't help; the connector is fine,
-        the cap is the limit.
+        <Code>config.toml</Code> and restart <Code>aoe serve</Code>, or stop another Structured view session, then
+        retry.
       </>
     );
   }
@@ -209,6 +208,7 @@ export function StartupErrorBanner({
   onRetryStarted,
   onRetryFailed,
   cause,
+  refusalCode,
   onSwitchToTerminal,
 }: {
   sessionId: string;
@@ -226,7 +226,8 @@ export function StartupErrorBanner({
   /** Hands the Retry to the startup line, which replaces this banner until the Agent starts or fails again. */
   onRetryStarted?: (epoch: number, message: string) => void;
   /** The Retry's request failed: its full detail, which becomes the next startup error. */
-  onRetryFailed?: (epoch: number, detail: string) => void;
+  onRetryFailed?: (epoch: number, detail: string, code?: string) => void;
+  refusalCode?: string;
   /** Why the Daemon says the start failed. A login-required cause names the `command` and `profile` (a session outside the daemon's profile) the login runs for; the message already shows the whole recovery line. */
   cause?: StartupCause | null;
   /** Opens the switch-view confirmation; omitted where the Session can't switch. */
@@ -247,7 +248,7 @@ export function StartupErrorBanner({
   // A Worker still present would refuse a spawn, so Retry replaces it instead.
   const { state: retryState, respawn } = useRespawnSession(sessionId, null, {
     restart: acpWorkerState !== "absent",
-    onFailed: (_status, _error, detail) => onRetryFailed?.(restartEpoch, detail),
+    onFailed: (_status, _error, detail, code) => onRetryFailed?.(restartEpoch, detail, code),
   });
   // Install and retry also ends here, once its install succeeds.
   const respawnOrShow = async () => {
@@ -286,9 +287,12 @@ export function StartupErrorBanner({
     ) : cause?.kind === "sandbox_config_unreadable" ? (
       unreadableConfigRemediation(cause.path, cause.repair)
     ) : null;
+  const launchRefused =
+    refusalCode === "worker_capacity_full" || refusalCode === "agent_not_allowed" || refusalCode === "sandbox_required";
   const specific = loginCase
     ? null
     : (pinned ??
+      (launchRefused ? message : null) ??
       specificRemediation(
         message,
         profile,
@@ -348,7 +352,9 @@ export function StartupErrorBanner({
       ? null
       : errorLine === startupErrorCause(retriedError)
         ? "Same error as before."
-        : `It failed differently this time: ${firstLine}`;
+        : launchRefused
+          ? null
+          : `It failed differently this time: ${firstLine}`;
   // The changed line already shows a new error.
   const showsError = Boolean(firstLine) && !changed?.endsWith(`: ${firstLine}`);
   const copy = async () => {
