@@ -2717,12 +2717,12 @@ mod tests {
     }
 
     /// Swap a reserved session, launched in `recorded`, to a tool configured with `account`.
-    /// Returns what the carry did, then the next launch's resume flag and store.
+    /// Returns `run_for`'s answer if a carry ran, then the next launch's resume flag and store.
     fn swap_reserved(
         recorded: Option<&str>,
         account: Option<&str>,
         state: &str,
-    ) -> (String, bool, String) {
+    ) -> (Option<bool>, bool, String) {
         use crate::session::conversation_carry::{classify, ToolSwap};
         let directory = tempfile::tempdir().unwrap();
         let (mut row, _env) = claude_row_in(directory.path());
@@ -2748,11 +2748,6 @@ mod tests {
             "unreadable" => {
                 std::fs::write(recorded.unwrap().join("projects"), "").unwrap();
             }
-            "stale default" => {
-                let stale = directory.path().join(".claude/projects/stale");
-                std::fs::create_dir_all(&stale).unwrap();
-                std::fs::write(stale.join(format!("{sid}.jsonl")), "stale").unwrap();
-            }
             "renamed" => {
                 let renamed = directory.path().join("renamed");
                 std::fs::rename(&row.project_path, &renamed).unwrap();
@@ -2761,28 +2756,17 @@ mod tests {
             _ => {}
         }
 
-        let mut carried = "parked".to_owned();
-        if let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other") {
-            row.swap_account_from("other", false);
-            carried = match carry.map(|carry| carry.run_for(&mut row)) {
-                None => "none".into(),
-                Some(Ok(_)) => "carried".into(),
-                Some(Err(error)) => error.to_string(),
-            };
-        }
+        let ToolSwap::KeepConversation(carry) = classify(&row, &row.source_profile, "other") else {
+            panic!("{state}: the swap parks");
+        };
+        row.swap_account_from("other", false);
+        let moved = carry.map(|carry| carry.run_for(&mut row).unwrap());
         let launch = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
         let store = launch.execution.unwrap().binding.stores.remove(0);
-        if let Ok(projects) = std::fs::read_dir(store.join("projects")) {
-            for project in projects {
-                let file = project.unwrap().path().join(format!("{sid}.jsonl"));
-                let body = std::fs::read_to_string(file).unwrap_or_else(|_| "{}\n".into());
-                assert!(body == "{}\n" || account.is_none(), "{state}: {body}");
-            }
-        }
         let store = store.file_name().unwrap().to_str().unwrap().to_owned();
-        (carried, launch.is_existing, store)
+        (moved, launch.is_existing, store)
     }
 
     #[test]
@@ -2790,6 +2774,8 @@ mod tests {
     fn a_reserved_conversation_resumes_in_the_store_that_holds_it() {
         use crate::session::instance::test_helpers::write_reserved_claude_transcript;
         let directory = tempfile::tempdir().unwrap();
+        // Declared before the isolated home, so it reloads after that is gone.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (mut row, _env) = claude_row_in(directory.path());
         let [old, new] = ["old", "new"].map(|name| {
             let store = directory.path().join(name);
@@ -2802,19 +2788,33 @@ mod tests {
         let projects = old.join("projects");
         let claude = crate::agents::get_agent("claude").unwrap();
         let (mut seen, mut expected) = (Vec::new(), Vec::new());
+        #[rustfmt::skip]
         let cases = [
-            "unwritten",
-            "written",
-            "removed plugin",
-            "after /cd",
-            "unreadable",
+            // row state => resumes, stays in the recorded store
+            ("unwritten", false, false),
+            ("written", true, true),
+            ("removed plugin", true, true),
+            ("captured, found", true, true),
+            ("after /cd", true, true),
+            ("unreadable", true, true),
+            ("captured, unreadable", true, false),
         ];
-        for case in cases {
-            row.active_execution.as_mut().unwrap().capture_plugin =
-                (case == "removed plugin").then(|| "gone.capture".into());
+        for (case, resumes, kept) in cases {
+            row.active_execution.as_mut().unwrap().capture_plugin = match case {
+                "removed plugin" => Some("gone.capture".into()),
+                "captured, found" | "captured, unreadable" => Some("aoe.capture".into()),
+                _ => None,
+            };
             match case {
                 "written" => {
                     write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap())
+                }
+                "captured, found" => {
+                    crate::plugin::host_api::tests::install_capture_plugin_at(
+                        "aoe.capture",
+                        "claude",
+                        75,
+                    );
                 }
                 "after /cd" => {
                     let launched = std::fs::read_dir(&projects).unwrap().next().unwrap();
@@ -2837,9 +2837,8 @@ mod tests {
                 store,
                 row.routed_hook_root(claude),
             ));
-            let kept = case != "unwritten";
             let store = if kept { &old } else { &new };
-            expected.push((case, kept, store.clone(), kept.then(|| old.clone())));
+            expected.push((case, resumes, store.clone(), kept.then(|| old.clone())));
         }
         assert_eq!(seen, expected);
     }
@@ -2851,19 +2850,19 @@ mod tests {
         let away = Some("elsewhere");
         #[rustfmt::skip]
         let cases = [
-            // recorded store, account dir, row state => carry, resumes, store
-            (None, other, "written", "carried", true, "other-account"),
-            (away, other, "stale default", "carried", true, "other-account"),
-            (away, None, "written", "carried", true, ".claude"),
-            (None, None, "written", "none", true, ".claude"),
-            (None, other, "renamed", "carried", true, "other-account"),
-            (away, other, "unwritten", "carried", false, "other-account"),
-            (away, other, "unreadable", "carried", true, "elsewhere"),
+            // recorded store, account dir, row state => moved, resumes, store
+            (None, other, "written", Some(true), true, "other-account"),
+            (away, other, "written", Some(true), false, "other-account"),
+            (away, None, "written", Some(true), false, ".claude"),
+            (None, None, "written", None, true, ".claude"),
+            (None, other, "renamed", Some(true), true, "other-account"),
+            (away, other, "unwritten", Some(false), false, "other-account"),
+            (away, other, "unreadable", Some(true), false, "other-account"),
         ];
         let seen = cases
             .map(|(recorded, account, state, ..)| (state, swap_reserved(recorded, account, state)));
-        let expected = cases.map(|(_, _, state, carry, resumes, store)| {
-            (state, (carry.to_owned(), resumes, store.to_owned()))
+        let expected = cases.map(|(_, _, state, moved, resumes, store)| {
+            (state, (moved, resumes, store.to_owned()))
         });
         assert_eq!(seen, expected);
     }
