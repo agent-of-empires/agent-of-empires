@@ -2727,7 +2727,16 @@ mod tests {
         let projects = old.join("projects");
         let claude = crate::agents::get_agent("claude").unwrap();
         let (mut seen, mut expected) = (Vec::new(), Vec::new());
-        for case in ["unwritten", "written", "after /cd", "unreadable"] {
+        let cases = [
+            "unwritten",
+            "written",
+            "removed plugin",
+            "after /cd",
+            "unreadable",
+        ];
+        for case in cases {
+            row.active_execution.as_mut().unwrap().capture_plugin =
+                (case == "removed plugin").then(|| "gone.capture".into());
             match case {
                 "written" => {
                     write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap())
