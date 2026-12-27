@@ -154,14 +154,19 @@ pub(crate) fn file_uri(path: &Path) -> String {
     )
 }
 
-/// For the agent, in place of files that could not be saved. Unless told not to, Codex took
-/// another file. The names can't pass for more of the prompt.
-pub fn missing_note(files: &[AttachmentBlob]) -> String {
+/// The files' names as saved, which can't pass for a link or for more of a prompt.
+pub(crate) fn names(files: &[AttachmentBlob]) -> String {
     let names = files.iter().map(|file| file_name(file.name.as_deref()));
-    let names = names.collect::<Vec<_>>().join(", ");
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// For the agent, in place of files that could not be saved. Unless told not to, Codex took
+/// another file.
+pub fn missing_note(files: &[AttachmentBlob]) -> String {
     format!(
-        "\n\n[Attached, but not readable for you, because saving failed: {names}. \
-         Tell the user, and don't use another file instead.]"
+        "\n\n[Attached, but not readable for you, because saving failed: {}. \
+         Tell the user, and don't use another file instead.]",
+        names(files)
     )
 }
 

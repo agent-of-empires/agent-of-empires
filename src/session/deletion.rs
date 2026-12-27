@@ -1745,10 +1745,15 @@ fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<Strin
     checkouts.extend(instance.pre_workspace_project_path.iter().map(PathBuf::from));
     let repos = instance.all_repos().iter();
     checkouts.extend(repos.map(|repo| PathBuf::from(&repo.worktree_path)));
-    // Where a Session that adopted it after an interrupted purge keeps the checkout.
-    checkouts.extend(aside_paths(request).map(|(_, aside)| aside));
     for checkout in checkouts {
         remove_attached_files(request, &checkout, errors);
+    }
+    // A shared checkout can have moved with another Session. An error in a folder that never held
+    // these files must not keep this one.
+    if let PathsInUse::Known(checkouts) = paths_in_use_except(&[&request.session_id]) {
+        for checkout in checkouts {
+            remove_attached_files(request, &checkout, &mut Vec::new());
+        }
     }
 }
 
