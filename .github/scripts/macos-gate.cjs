@@ -93,8 +93,9 @@ async function passedOnHead(github, context, sha) {
 const mayTouchCi = files => files.length >= FILE_LIMIT ||
   files.some(f => [f.filename, f.previous_filename].some(n => n?.startsWith('.github/')));
 
-// `runner` is what macos-runner.cjs picked for a queue run.
-module.exports = async function macosGate({ github, context, core, queueRef, runner }) {
+// `untrusted` is 'true' if macos-runner.cjs found a fork or Dependabot PR in the
+// group. Empty means none or not known.
+module.exports = async function macosGate({ github, context, core, queueRef, untrusted }) {
   const run = reason => { core.notice(`macOS runs: ${reason}`); core.setOutput('run', 'true'); };
   const pr = context.payload.pull_request;
   const queue = context.payload.merge_group;
@@ -112,18 +113,18 @@ module.exports = async function macosGate({ github, context, core, queueRef, run
   if (pr) {
     if (current.labels.some(l => l.name === 'ci-macos')) return run('ci-macos label');
   } else {
-    // An entry stacked behind others also holds their changes, so only the
-    // first skips. So does any entry whose group must use GitHub's Macs: they are
-    // scarce, and a job that gets none fails the merge. Main still runs macOS
-    // after the merge.
     const passed = () => passedOnHead(github, context, current.head.sha);
-    const hosted = runner === 'macos-latest' && !mayTouchCi(diff.files);
-    if ((await aloneInQueue(github, context, queue) && await passed()) ||
-        (hosted && await passed().catch(() => false))) {
+    const skip = () => {
       core.notice(`macOS skipped: #${number} passed it on ${current.head.sha.slice(0, 7)}; runs post-merge on main.`);
-      return core.setOutput('run', 'false');
-    }
+      core.setOutput('run', 'false');
+    };
+    // An entry stacked behind others also holds their changes, so only the
+    // first skips. Main still runs macOS after the merge.
+    if (await aloneInQueue(github, context, queue) && await passed()) return skip();
     if (current.labels.some(l => l.name === 'ci-macos')) return run('ci-macos label');
+    // A group with a fork or Dependabot PR must use GitHub's Macs. They are
+    // scarce, and a job that gets none fails the merge, so a stacked entry skips too.
+    if (untrusted === 'true' && !mayTouchCi(diff.files) && await passed().catch(() => false)) return skip();
   }
   if (diff.files.length >= FILE_LIMIT) return run('diff too large to inspect');
   const hit = sensitiveFile(diff.files, !pr);
