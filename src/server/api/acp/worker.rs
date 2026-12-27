@@ -1434,14 +1434,21 @@ fn failed_launch_response(id: &str, error: &SupervisorError, outcome: String) ->
     response
 }
 
-/// Edit the row after the target's launch, under a new exclusion.
-async fn edit_switched_row(
+/// Undo the switch commit after a failed launch, while the row is still as the
+/// commit left it. The switch claim keeps other launches out.
+async fn restore_previous_agent(
     state: &Arc<AppState>,
     launched: &crate::session::Instance,
-    mut edit: impl FnMut(&mut crate::session::Instance) -> bool + Send + 'static,
+    target: &str,
+    saved: SwitchCommit,
 ) -> anyhow::Result<bool> {
     use crate::session::SessionStore;
     let id = launched.id.clone();
+    let target = target.to_owned();
+    let (left_name, left_session) = match &saved.resumed {
+        Some(row) => (row.agent_name.clone(), row.acp_session_id.clone()),
+        None => (Some(target), None),
+    };
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
     let profile = launched.source_profile.clone();
@@ -1454,42 +1461,23 @@ async fn edit_switched_row(
             &profile,
             Some(id.clone()),
         )?;
-        let mut edited = false;
+        let mut restored = false;
         store.commit(&mut |rows, _| {
-            if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                edited = edit(row);
+            if let Some(row) = rows.iter_mut().find(|row| {
+                row.id == id
+                    && row.agent_name == left_name
+                    && row.acp_session_id == left_session
+                    && row.is_structured()
+            }) {
+                saved.previous.apply(row);
+                row.agent_switch_undo = saved.older.clone();
+                restored = true;
             }
             Ok(())
         })?;
-        Ok(edited)
+        Ok(restored)
     })
     .await?
-}
-
-/// Undo the switch commit after a failed launch, while the row is still as the
-/// commit left it. The switch claim keeps other launches out.
-async fn restore_previous_agent(
-    state: &Arc<AppState>,
-    launched: &crate::session::Instance,
-    target: &str,
-    saved: SwitchCommit,
-) -> anyhow::Result<bool> {
-    let target = target.to_owned();
-    let (left_name, left_session) = match &saved.resumed {
-        Some(row) => (row.agent_name.clone(), row.acp_session_id.clone()),
-        None => (Some(target), None),
-    };
-    edit_switched_row(state, launched, move |row| {
-        let untouched = row.agent_name == left_name
-            && row.acp_session_id == left_session
-            && row.is_structured();
-        if untouched {
-            saved.previous.apply(row);
-            row.agent_switch_undo = saved.older.clone();
-        }
-        untouched
-    })
-    .await
 }
 
 /// Move a structured session to another ACP backend, keeping the transcript.
@@ -1753,9 +1741,6 @@ async fn switch_acp_agent_inner(
         };
     }
     let had_conversation = saved.previous.acp_session_id.is_some();
-    let link = had_conversation
-        .then(|| saved.previous.clone())
-        .or_else(|| saved.older.clone());
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         return match restore_previous_agent(&state, &instance, &target, saved).await {
             Ok(true) => {
@@ -1800,21 +1785,6 @@ async fn switch_acp_agent_inner(
                 )
             }
         };
-    }
-    // The target launched, so the switch is no longer undone.
-    if link.is_some() {
-        let cleared = edit_switched_row(&state, &instance, move |row| {
-            let same = row.agent_switch_undo == link;
-            if same {
-                row.agent_switch_undo = None;
-            }
-            same
-        })
-        .await;
-        if let Err(error) = cleared {
-            tracing::warn!(target: "acp.switch", session = %id,
-                error = %format_args!("{error:#}"), "the switch link was not cleared");
-        }
     }
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
@@ -3864,7 +3834,7 @@ mod tests {
         // A new Daemon: one failed switch back, which keeps the link, then one that launches.
         let resumed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = resumed.clone();
-        let succeed = crate::server::test_support::succeeding_launcher();
+        let (succeed, senders) = crate::server::test_support::succeeding_launcher_with_senders();
         let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
             let mut seen = seen.lock().unwrap();
             seen.push(config.stored_acp_session_id.clone());
@@ -3884,9 +3854,25 @@ mod tests {
             *resumed.lock().unwrap(),
             vec![Some("acp-old".to_string()); 2]
         );
-        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
-        assert!(!rows[0].terminal_rebind_pending);
-        assert!(serde_json::to_value(&rows[0]).unwrap()["agent_switch_undo"].is_null());
+        let link = || {
+            let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+            assert!(!rows[0].terminal_rebind_pending);
+            rows[0].agent_switch_undo.clone()
+        };
+        // The launch returns before session/new: only an established session drops the link.
+        assert!(link().is_some(), "after spawn");
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        let sender = senders.lock().unwrap()[0].clone();
+        let acp_session_id = "acp-old".into();
+        let assigned = crate::acp::Event::AcpSessionAssigned { acp_session_id };
+        sender.send(assigned).await.unwrap();
+        within("the established session drops the link", async {
+            while link().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        listener.abort();
     }
 
     /// A launch refused by the switch fence must not consume a Stop first.

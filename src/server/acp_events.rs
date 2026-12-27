@@ -2593,6 +2593,8 @@ pub(super) fn apply_acp_session_change(
                     return None;
                 }
             }
+            // The session is established: an agent switch is no longer undone.
+            let dropped_undo = inst.agent_switch_undo.take().is_some();
             // #2276.
             let cleared_import_pending = if assignment_scoped && same_acp_session {
                 inst.import_pending.take().unwrap_or(false)
@@ -2610,7 +2612,7 @@ pub(super) fn apply_acp_session_change(
                     );
                     return Some(inst.source_profile.clone());
                 }
-                return None;
+                return dropped_undo.then(|| inst.source_profile.clone());
             }
             tracing::info!(
                 target: "acp.event_listener",

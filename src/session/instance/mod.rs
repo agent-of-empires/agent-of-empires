@@ -684,7 +684,7 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
-/// What an agent switch overwrote. The row keeps it until the target launches, so a
+/// What an agent switch overwrote. The row keeps it until an agent session is established, so a
 /// switch back to `agent` resumes the conversation even after the Daemon died mid-switch.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentSwitchUndo {
@@ -1309,7 +1309,7 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_rebind_pending: bool,
 
-    /// Set while an agent switch has not launched its target yet.
+    /// Set until an agent switch's target establishes its session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_switch_undo: Option<AgentSwitchUndo>,
 
