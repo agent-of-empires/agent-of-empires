@@ -71,12 +71,12 @@ async fn spawn_tailer_is_a_noop_when_the_agent_id_is_already_active() {
 async fn tailer_completes_after_initial_and_recurring_registry_contention() {
     with_managed(|scope| {
         Box::pin(async move {
+            use crate::process::worker_registry::{try_registry_lock, RegistryBusy};
             use std::time::Duration;
             use tokio::sync::oneshot;
 
             let f = AgentFixture::new(scope).await;
             let witness = f.authority.witness().unwrap();
-            let storage = crate::session::Storage::open_reference(&witness.profile).unwrap();
             std::fs::write(
                 &f.path,
                 concat!(
@@ -87,11 +87,14 @@ async fn tailer_completes_after_initial_and_recurring_registry_contention() {
             .unwrap();
             let active = Arc::<ActiveAgents>::default();
             let mut gates = Vec::new();
-            for hook in [&active.test_initial_read, &active.test_recurring_read] {
+            for (phase, hook) in [
+                ("initial", &active.test_initial_read),
+                ("recurring", &active.test_recurring_read),
+            ] {
                 let (ready, ready_wait) = oneshot::channel();
                 let (release, release_wait) = oneshot::channel();
                 *hook.lock().unwrap() = Some((ready, release_wait));
-                gates.push((ready_wait, release));
+                gates.push((phase, ready_wait, release));
             }
             let (tx, mut rx) = tokio::sync::mpsc::channel::<SdkEvent>(8);
             let events: EventSender = tx.into();
@@ -120,15 +123,23 @@ async fn tailer_completes_after_initial_and_recurring_registry_contention() {
                 .await
             };
             let contend = async {
-                for (ready, release) in gates {
-                    ready.await.expect("tailer reached guarded read");
-                    let exclusion = storage
-                        .acquire_instance_lifecycle_lock(&witness.session_id)
-                        .unwrap();
+                let session_id = witness.session_id.as_str();
+                for (phase, ready, release) in gates {
+                    ready
+                        .await
+                        .unwrap_or_else(|_| panic!("tailer never reached {phase} read"));
+                    // Adopted tailers block on lifecycle first, then try the registry.
+                    // Hold only the registry or the read cannot report RegistryBusy.
+                    let exclusion = fixture::retry_registry_busy(async || {
+                        try_registry_lock(session_id)?.ok_or_else(|| RegistryBusy.into())
+                    })
+                    .await;
                     let (busy, observed_busy) = oneshot::channel();
                     *active.test_read_busy.lock().unwrap() = Some(busy);
                     release.send(()).unwrap();
-                    observed_busy.await.expect("read observed real RegistryBusy");
+                    observed_busy
+                        .await
+                        .unwrap_or_else(|_| panic!("{phase} read never observed RegistryBusy"));
                     drop(exclusion);
                 }
             };
