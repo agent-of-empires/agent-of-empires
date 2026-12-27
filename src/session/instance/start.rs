@@ -2734,54 +2734,127 @@ mod tests {
         row.apply_prepared_launch_state(&mut prepared, None);
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn hooks_land_in_the_store_the_prepared_command_opens() {
-        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
-        if !tmux_available() {
+    /// An isolated tmux server with host hooks approved, or `None` without tmux.
+    fn hook_launch_env(root: &std::path::Path) -> Option<impl Sized> {
+        if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
-            return;
+            return None;
         }
-        let directory = tempfile::tempdir().unwrap();
-        let (mut row, _env) = claude_row_in(directory.path());
-        let _tmux = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
-            .and_set("AOE_TMUX_SOCKET", directory.path().join("tmux.sock"));
+        let tmux = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
+            .and_set("AOE_TMUX_SOCKET", root.join("tmux.sock"));
         crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
         crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
             .unwrap();
-        let [old, new] = ["old", "new"].map(|name| {
+        Some(tmux)
+    }
+
+    /// One launch in the real order: approval check, preparation, spawn. Returns which of
+    /// `stores` got hooks.
+    fn hooked_by_launch(
+        row: &mut Instance,
+        stores: [&std::path::Path; 2],
+        after_check: impl FnOnce(&mut Instance),
+        after_prepare: impl FnOnce(),
+    ) -> [bool; 2] {
+        for store in stores {
+            let _ = std::fs::remove_file(store.join("settings.json"));
+        }
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let generation = row
+            .acquire_lifecycle_reservation(
+                &storage,
+                crate::session::LifecycleOperation::Launch,
+                Some(Status::Starting),
+            )
+            .unwrap();
+        row.run_agent_launch_hooks(true, &storage, None, Some(generation))
+            .unwrap();
+        let _locks = row
+            .reacquire_launch_locks_after_hooks(&storage, generation, Ok(()))
+            .unwrap();
+        after_check(row);
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        let name = row.tmux_session().unwrap().name().to_owned();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        after_prepare();
+        let _ = row
+            .spawn_prepared_launch(None, &storage, prepared)
+            .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+        row.commit_lifecycle_launch(&storage, generation, false, None)
+            .unwrap();
+        stores.map(|store| store.join("settings.json").exists())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hooks_land_in_the_store_the_prepared_command_opens() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let [old, new, redirect] = ["old", "new", "redirect"].map(|name| {
             let store = directory.path().join(name);
             std::fs::create_dir(&store).unwrap();
             store.canonicalize().unwrap()
         });
         launch_in(&mut row, Some(&old));
-        super::super::test_helpers::write_reserved_claude_transcript(
-            &row,
-            row.agent_session_id.as_deref().unwrap(),
-        );
+        let sid = row.agent_session_id.clone().unwrap();
+        super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         let _store =
             crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", new.clone())]);
         super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
-        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
-        row.acquire_lifecycle_reservation(
-            &storage,
-            crate::session::LifecycleOperation::Launch,
-            Some(Status::Starting),
-        )
-        .unwrap();
-        let mut prepared = row
-            .prepare_launch_command(row.conversation_state())
-            .unwrap();
-        prepared.command = Some("exec sleep 60".into());
-        let _pane = TmuxTestSession::from_name(row.tmux_session().unwrap().name());
 
-        // The recorded transcript vanishes before the hooks are installed.
-        std::fs::remove_dir_all(old.join("projects")).unwrap();
-        let _ = row
-            .spawn_prepared_launch(None, &storage, prepared)
-            .unwrap_or_else(|failure| panic!("{:#}", failure.error));
-        let hooked = [&old, &new].map(|store| store.join("settings.json").exists());
+        // The recorded transcript vanishes after preparation: the command still opens `old`.
+        let vanish = || std::fs::remove_dir_all(old.join("projects")).unwrap();
+        let hooked = hooked_by_launch(&mut row, [&old, &new], |_| {}, vanish);
         assert_eq!(hooked, [true, false], "[prepared store, other store]");
+
+        // It vanishes between check and preparation, under a redirect the check never compared.
+        super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+        let redirected = |row: &mut Instance| {
+            vanish();
+            let store = redirect.display().to_string();
+            row.pending_host_env = vec![("CLAUDE_CONFIG_DIR".into(), store)];
+        };
+        let hooked = hooked_by_launch(&mut row, [&redirect, &old], redirected, || {});
+        assert_eq!(hooked, [false, false], "[unchecked redirect, old store]");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hooks_reach_a_command_named_store_only_once_the_check_has_seen_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let _store = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let [named, default] = ["named", ".claude"].map(|name| {
+            let store = directory.path().join(name);
+            std::fs::create_dir_all(&store).unwrap();
+            store.canonicalize().unwrap()
+        });
+        row.command = format!("CLAUDE_CONFIG_DIR={} claude", named.display());
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+
+        let hooked = hooked_by_launch(&mut row, [&named, &default], |_| {}, || {});
+        assert_eq!(hooked, [false, true], "first launch");
+
+        // Once the id is recorded as known there, the check compares that store.
+        crate::session::Storage::new_unwatched(&row.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                let binding = rows[0].agent_session_binding.as_mut().unwrap();
+                binding.provenance = ConversationProvenance::Observed;
+                Ok(())
+            })
+            .unwrap();
+        let hooked = hooked_by_launch(&mut row, [&named, &default], |_| {}, || {});
+        assert_eq!(hooked, [true, false], "recorded launch");
     }
 
     /// Swap a reserved session, launched in `recorded`, to a tool configured with `account`.
