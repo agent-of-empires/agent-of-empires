@@ -688,6 +688,11 @@ async fn spawn_fake_connection_for(
                 Some("initialize") => vec![format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}{init_extra}}}}}"#
                 )],
+                Some("session/new") if new_sessions > 0 && session_id == "s-reset-fails" => {
+                    vec![format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                    )]
+                }
                 Some("session/new") => {
                     let native = if new_sessions == 0 {
                         session_id.to_string()
@@ -922,56 +927,67 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
     }
 }
 
-/// A rejected window with no reset never expires, so a reset must drop it.
+/// A rejected window with no reset never expires, so a reset must drop it,
+/// whether or not the new session starts.
 #[tokio::test]
 async fn a_reset_drops_the_rejected_window_of_the_old_conversation() {
-    let mut fake = spawn_fake_connection("s-clear", None, false, |_| Vec::new()).await;
-    let update = |session_id: &str, fields: &str| {
-        format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session_id}","update":{{"sessionUpdate":"usage_update","used":10,"size":100,{fields}}}}}}}"#
-        )
-    };
-    // Without a cost it is captured and arms no turn, so the idle tick cannot race the reset.
-    let window = r#""_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected"}}}"#;
-    // Updates sent before the session commits are replayed, which captures nothing.
-    let mut seen = Vec::new();
-    collect_connection_events_until(&mut fake, &mut seen, |e| {
-        matches!(e, Event::AcpSessionAssigned { .. })
-    })
-    .await;
-    write_line(&fake.agent_write, &update("s-clear", window)).await;
-    collect_connection_events_until(&mut fake, &mut seen, |e| {
-        matches!(e, Event::UsageUpdated { .. })
-    })
-    .await;
-
-    let (respond_to, reset) = oneshot::channel();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    fake.cmd_tx
-        .send(ClientCmd::ResetSession {
-            text: "/clear".into(),
-            deadline,
-            respond_to,
+    // (session, the id after the reset, its terminal)
+    for (session, after, terminal) in [
+        ("s-clear", "s-clear-reset-1", "session_reset"),
+        ("s-reset-fails", "s-reset-fails", "session_reset_failed"),
+    ] {
+        let mut fake = spawn_fake_connection(session, None, false, |_| Vec::new()).await;
+        let update = |session_id: &str, fields: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session_id}","update":{{"sessionUpdate":"usage_update","used":10,"size":100,{fields}}}}}}}"#
+            )
+        };
+        // Without a cost it is captured and arms no turn, so the idle tick cannot race the reset.
+        let window = r#""_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected"}}}"#;
+        // Updates sent before the session commits are replayed, which captures nothing.
+        let mut seen = Vec::new();
+        collect_connection_events_until(&mut fake, &mut seen, |e| {
+            matches!(e, Event::AcpSessionAssigned { .. })
         })
-        .await
-        .unwrap();
-    assert!(matches!(reset.await, Ok(ResetSessionOutcome::Reset { .. })));
-    collect_connection_events_until(
-        &mut fake,
-        &mut seen,
-        |e| matches!(e, Event::Stopped { reason, .. } if reason == "session_reset"),
-    )
-    .await;
+        .await;
+        write_line(&fake.agent_write, &update(session, window)).await;
+        collect_connection_events_until(&mut fake, &mut seen, |e| {
+            matches!(e, Event::UsageUpdated { .. })
+        })
+        .await;
 
-    let cost = r#""cost":{"amount":0.1,"currency":"USD"}"#;
-    write_line(&fake.agent_write, &update("s-clear-reset-1", cost)).await;
-    let events = collect_terminal(&mut fake).await;
-    assert!(
-        matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason != "rate_limited"),
-        "{events:?}"
-    );
-    fake.agent.abort();
-    let _ = fake.agent.await;
+        let (respond_to, reset) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        fake.cmd_tx
+            .send(ClientCmd::ResetSession {
+                text: "/clear".into(),
+                deadline,
+                respond_to,
+            })
+            .await
+            .unwrap();
+        let reset = reset.await.unwrap();
+        assert_eq!(
+            matches!(reset, ResetSessionOutcome::Reset { .. }),
+            session == "s-clear"
+        );
+        collect_connection_events_until(
+            &mut fake,
+            &mut seen,
+            |e| matches!(e, Event::Stopped { reason, .. } if reason == terminal),
+        )
+        .await;
+
+        let cost = r#""cost":{"amount":0.1,"currency":"USD"}"#;
+        write_line(&fake.agent_write, &update(after, cost)).await;
+        let events = collect_terminal(&mut fake).await;
+        assert!(
+            matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason != "rate_limited"),
+            "{events:?}"
+        );
+        fake.agent.abort();
+        let _ = fake.agent.await;
+    }
 }
 
 const MODE_OPTIONS: &str = r#"[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"default","name":"Manual"}]}]"#;

@@ -642,7 +642,7 @@ impl Session {
                 self.shared.turns.end(owner);
                 // Before the replay below, which may arm the new conversation.
                 clear_captured_rejections(&self.shared.rate_limit_rejections);
-                self.shared.between_prompt.deactivate();
+                self.shared.between_prompt.reset_for_prompt();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -716,6 +716,7 @@ impl Session {
         if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
             self.shared.between_prompt.deactivate();
         }
+        clear_captured_rejections(&self.shared.rate_limit_rejections);
         self.shared
             .publish_terminal(
                 retained_owner,
