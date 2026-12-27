@@ -113,6 +113,10 @@ pub(crate) fn listener_lags(state: &AppState) -> u64 {
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Signalled when a barrier is queued, for a test that must know a catch-up is waiting.
+#[cfg(test)]
+pub(crate) static BARRIER_QUEUED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Queues a barrier that resolves once the listener has applied the frames broadcast so far.
 fn request_barrier(state: &AppState) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<()>>> {
     let Some(listener) = state.acp_listener_barrier.get() else {
@@ -120,6 +124,8 @@ fn request_barrier(state: &AppState) -> anyhow::Result<Option<tokio::sync::onesh
     };
     let (ack, applied) = tokio::sync::oneshot::channel();
     listener.send(ack)?;
+    #[cfg(test)]
+    BARRIER_QUEUED.notify_one();
     Ok(Some(applied))
 }
 

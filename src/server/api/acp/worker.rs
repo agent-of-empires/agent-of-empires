@@ -4090,6 +4090,11 @@ mod tests {
                 .unwrap();
 
             let mut switch = tokio::spawn(switch_to_codex(state, id));
+            within(
+                "the switch asks for a catch-up",
+                crate::server::acp_events::BARRIER_QUEUED.notified(),
+            )
+            .await;
             let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut switch);
             assert!(early.await.is_err(), "the switch waits for the listener");
             gate.release.send(()).unwrap();
