@@ -127,19 +127,17 @@ fn unread_is_a_choice_of_its_own_and_idle_leaves_it_out() {
     let mut env = seeded_env(test_home(), &[unread, read], true);
 
     env.view.handle_key(key(KeyCode::Char('F')), None);
-    env.view.handle_key(key(KeyCode::Char('u')), None);
-    assert_eq!(titles(&env), vec!["unread"]);
-
-    env.view.handle_key(key(KeyCode::Char('u')), None);
     env.view.handle_key(key(KeyCode::Char('i')), None);
     assert_eq!(titles(&env), vec!["read"]);
 
-    // Turned off meanwhile, for example in the dashboard.
+    env.view.handle_key(key(KeyCode::Char('i')), None);
     env.view.handle_key(key(KeyCode::Char('u')), None);
+    assert_eq!(titles(&env), vec!["unread"]);
+
+    // Turned off meanwhile, for example in the dashboard: the pick goes, and both rows are back.
     update_config(|config| config.session.unread_indicator = false).unwrap();
     env.view.try_refresh_from_config_watcher().unwrap();
-    let idle = [StatusPick::Is(Status::Idle)];
-    assert_eq!(env.view.sessions_filter.statuses, idle);
+    assert!(!env.view.sessions_filter.is_active());
     assert_eq!(titles(&env).len(), 2);
     let screen = render_home_to_string(&mut env.view, 100, 30);
     assert!(!screen.contains("Unread"), "{screen}");

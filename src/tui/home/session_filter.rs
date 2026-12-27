@@ -216,7 +216,7 @@ impl HomeView {
         ));
     }
 
-    /// Unread is a choice only while the indicator is on, and its rows are Idle ones otherwise.
+    /// Unread is a choice only while the indicator is on.
     pub(super) fn unread_indicator_changed(&mut self) {
         let statuses = &mut self.sessions_filter.statuses;
         statuses.retain(|pick| *pick != StatusPick::Unread);
