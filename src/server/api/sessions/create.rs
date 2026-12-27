@@ -81,6 +81,9 @@ pub(super) fn resolve_create_fork_seed(
     if structured {
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
+            origin: fork_parent(parent_id, true, parents)
+                .and_then(|row| row.acp_origin_of(parent_id))
+                .cloned(),
         });
     }
     let (index, parent) = elect_fork_parent(parent_id, parents)?;
@@ -2309,7 +2312,11 @@ pub(crate) async fn create_session_with(
                 );
             }
             let parents = if structured {
-                Vec::new()
+                let rows = state.instances.read().await;
+                rows.iter()
+                    .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+                    .cloned()
+                    .collect()
             } else {
                 let profile = validation_profile.to_string();
                 let file_watch = state.file_watch.clone();
@@ -2333,19 +2340,12 @@ pub(crate) async fn create_session_with(
                     let inherited = |row: &crate::session::Instance| {
                         (row.mcp_toggles.clone(), row.workspace_info.clone())
                     };
-                    (fork_toggles, fork_workspace) = if structured {
-                        let rows = state.instances.read().await;
-                        source_sandboxed = rows
-                            .iter()
-                            .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
-                            .map(|row| row.is_sandboxed())
-                            .reduce(|a, b| a && b)
-                            .unwrap_or_default();
-                        fork_parent(parent_id, true, &rows).map(inherited)
-                    } else {
-                        fork_parent(parent_id, false, &parents).map(inherited)
-                    }
-                    .unwrap_or_default();
+                    source_sandboxed = structured
+                        && !parents.is_empty()
+                        && parents.iter().all(|row| row.is_sandboxed());
+                    (fork_toggles, fork_workspace) = fork_parent(parent_id, structured, &parents)
+                        .map(inherited)
+                        .unwrap_or_default();
                     Some(seed)
                 }
                 // The remedy carries the id of the row the refusal is about, so

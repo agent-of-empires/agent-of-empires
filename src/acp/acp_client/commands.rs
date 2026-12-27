@@ -157,6 +157,7 @@ pub(super) enum ConnectMode {
         /// advertises the fork capability, the handshake sends
         /// `session/fork` instead of `session/new` / `session/load`.
         fork_from: Option<String>,
+        fork_check: Option<ForkCheck>,
         /// A conversation existed before this launch, even without a stored id.
         prior_conversation: bool,
         logged_subagents: std::collections::HashSet<String>,
@@ -168,4 +169,12 @@ pub(super) enum ConnectMode {
         /// Once confirmed, replay and silence belong to the runner's live turn.
         live_recovery: Option<tokio::time::Instant>,
     },
+}
+
+/// What a fork must match before it is sent.
+#[derive(Debug, Clone)]
+pub(super) struct ForkCheck {
+    pub(super) parent: crate::session::AcpOrigin,
+    /// The store this process was launched with.
+    pub(super) store: Option<std::path::PathBuf>,
 }

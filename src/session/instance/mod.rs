@@ -1258,6 +1258,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
 
+    /// What made the conversation its `session_id` names: this row's own, or the parent's
+    /// while `fork_pending` is set. Any other id makes it stale. Additive: no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_origin: Option<crate::session::AcpOrigin>,
+
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when
     /// the agent has no terminal tool.

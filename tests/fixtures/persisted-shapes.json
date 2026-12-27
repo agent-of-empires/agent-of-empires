@@ -415,6 +415,11 @@
       "acp_model_config": {
         "k": "string"
       },
+      "acp_origin": {
+        "adapter": "string",
+        "session_id": "string",
+        "store": "string"
+      },
       "acp_session_id": "string",
       "active_execution": {
         "binding": {

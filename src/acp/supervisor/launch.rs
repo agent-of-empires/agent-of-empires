@@ -740,6 +740,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 },
             );
 
+        let store_agent = native_store_agent(&resolved_cfg, &req.tool, target, native).to_owned();
+
         let mut provider_env = req.provider_env.clone();
         if let Some(model) = model.clone() {
             provider_env.push(("AOE_AGENT_MODEL".into(), model));
@@ -856,6 +858,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 socket_path: Some(socket_path),
                 stored_acp_session_id,
                 fork_from,
+                fork_origin: req.fork_origin.clone(),
+                store_agent,
                 sandbox_info: req.sandbox_info.clone(),
                 workspace_info: req.workspace_info.clone(),
                 source_profile,
@@ -2162,10 +2166,7 @@ pub(super) fn apply_declared_config_dir(
     let session = &cfg.session;
     let native_of = |name: &str| crate::acp::agent_profiles::resolve(name).native_config_agent;
     let key = declared_config_key(session, tool, target, native);
-    let native = session
-        .agent_execution_as
-        .get(key)
-        .map_or(native, String::as_str);
+    let native = native_store_agent(cfg, tool, target, native);
     let variable = match native_of(native)? {
         "claude" => "CLAUDE_CONFIG_DIR",
         "codex" => "CODEX_HOME",
@@ -2214,6 +2215,20 @@ pub(super) fn apply_declared_config_dir(
         vec![(variable.into(), dir.to_string_lossy().into_owned())],
     );
     matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
+}
+
+/// The agent whose native store a launch uses: what `agent_execution_as` declares for it, else
+/// the backend it resolves to.
+pub(super) fn native_store_agent<'a>(
+    cfg: &'a crate::session::Config,
+    tool: &str,
+    target: &str,
+    native: &'a str,
+) -> &'a str {
+    cfg.session
+        .agent_execution_as
+        .get(declared_config_key(&cfg.session, tool, target, native))
+        .map_or(native, String::as_str)
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
@@ -3054,6 +3069,25 @@ time.sleep(60)
                 _ => "unknown",
             })
             .collect()
+    }
+
+    #[test]
+    fn a_wrapper_names_the_agent_whose_store_it_uses() {
+        let mut cfg = crate::session::Config::default();
+        let wrapper = |cfg: &crate::session::Config| {
+            native_store_agent(cfg, "claude-b", "claude-b", "claude-b").to_owned()
+        };
+        assert_eq!(wrapper(&cfg), "claude-b");
+        cfg.session
+            .agent_execution_as
+            .insert("claude-b".into(), "claude".into());
+        assert_eq!(wrapper(&cfg), "claude");
+        cfg.session.agent_execution_as.clear();
+        assert_eq!(
+            native_store_agent(&cfg, "claude-b", "claude-b", "claude"),
+            "claude",
+            "an agent_detect_as wrapper runs its base"
+        );
     }
 
     #[tokio::test]

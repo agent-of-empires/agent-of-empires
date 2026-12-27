@@ -72,7 +72,7 @@ pub use config::{
 };
 pub use environment::user_shell;
 pub use environment::{validate_env_entries, validate_env_entry};
-pub use fork::{ForkDenied, ForkParentRef, ForkSeed};
+pub use fork::{AcpOrigin, ForkDenied, ForkParentRef, ForkSeed};
 pub use groups::{
     append_archived_section, append_archived_section_by_project, append_hidden_section,
     append_trash_section, archived_project_sub_path, flatten_tree, flatten_tree_all_profiles,

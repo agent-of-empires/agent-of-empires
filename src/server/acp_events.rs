@@ -1093,6 +1093,10 @@ async fn persist_assigned_observation(
         .acp_supervisor
         .native_handoff_store(&frame.session_id, &assigned_id)
         .await;
+    let origin = state
+        .acp_supervisor
+        .conversation_origin(&frame.session_id, &assigned_id)
+        .await;
     let projected = if matches!(cached_status, Status::Error | Status::Starting) {
         match frame.sidebar_status {
             Some(projected) => Some(projected),
@@ -1205,6 +1209,9 @@ async fn persist_assigned_observation(
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
                         row.record_observed_acp_store(assigned, observed.as_ref());
+                    }
+                    if let Some(origin) = &origin {
+                        row.record_acp_origin(origin.clone());
                     }
                 }
                 Ok(())
@@ -4271,6 +4278,15 @@ mod tests {
                 tagged && !stale,
                 "{case:?}: only a scoped current observation may attest the store"
             );
+            for candidate in [&row, &durable] {
+                assert_eq!(
+                    candidate
+                        .acp_origin_of("attested-acp-id")
+                        .and_then(|origin| origin.store.as_ref()),
+                    (tagged && !stale).then_some(&store),
+                    "{case:?}: the same observation records what made the conversation"
+                );
+            }
             if pinned {
                 for candidate in [&row, &durable] {
                     assert_eq!(

@@ -4369,6 +4369,8 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                // The Daemon reads it from the parent's stored row.
+                origin: None,
             }
         } else {
             let child_id = crate::session::capture::generate_session_uuid();

@@ -924,6 +924,98 @@ done
         );
     }
 
+    /// A fork reaches the agent only on the adapter and store that made the parent, read from
+    /// the launch itself; a refused one opens no empty session.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_is_held_to_the_adapter_and_store_of_its_parent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let script = home.join("agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"adapter","version":"2.0.0"},"agentCapabilities":{"sessionCapabilities":{"fork":{}}}}}\n' "$id" ;;
+    *'"method":"session/fork"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"forked"}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"empty"}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let used = home.join("used");
+        let other = home.join("other");
+        let parent = |adapter: Option<&str>, store: Option<&std::path::PathBuf>| {
+            Some(crate::session::AcpOrigin {
+                session_id: "parent".into(),
+                adapter: adapter.map(Into::into),
+                store: store.cloned(),
+            })
+        };
+        // (case, the parent's record, the agent whose store the launch uses, refusal)
+        for (case, origin, store_agent, refusal) in [
+            ("no record", None, "claude", None),
+            ("same", parent(Some("adapter"), Some(&used)), "claude", None),
+            (
+                "adapter",
+                parent(Some("omp"), Some(&used)),
+                "claude",
+                Some("different agent"),
+            ),
+            (
+                "store",
+                parent(Some("adapter"), Some(&other)),
+                "claude",
+                Some("/other"),
+            ),
+            (
+                "unknown store",
+                parent(None, Some(&used)),
+                "custom",
+                Some("folder is unknown"),
+            ),
+        ] {
+            let mut config = reset_fake_spawn_config(&script, &home);
+            config.host_environment =
+                vec![("CLAUDE_CONFIG_DIR".into(), used.display().to_string())];
+            config.store_agent = store_agent.into();
+            config.fork_from = Some("parent".into());
+            config.fork_origin = origin;
+            let mut client = AcpClient::spawn(config, AcpSessionId(case.into()))
+                .await
+                .unwrap();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match client.next_event().await.expect(case) {
+                        Event::AcpSessionAssigned { acp_session_id } => return Ok(acp_session_id),
+                        Event::AgentStartupError { message, .. } => return Err(message),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect(case);
+            match refusal {
+                None => {
+                    assert_eq!(outcome.as_deref(), Ok("forked"), "{case}");
+                    let made = client.origin_of("parent");
+                    assert_eq!(Some(made), parent(Some("adapter"), Some(&used)), "{case}");
+                }
+                Some(text) => {
+                    let message = outcome.expect_err(case);
+                    assert!(message.contains(text), "{case}: {message}");
+                }
+            }
+            client.shutdown().await.unwrap();
+        }
+    }
+
     /// The deadline starts before enqueueing, so an expired command never
     /// sends the stateful session/new, and the loop keeps serving commands.
     #[tokio::test]

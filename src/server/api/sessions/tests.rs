@@ -5073,6 +5073,12 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     parent.source_profile = "work".into();
     parent.tool = "claude".into();
     parent.agent_name = Some("claude-acct".into());
+    let origin = Some(crate::session::AcpOrigin {
+        session_id: acp_id.into(),
+        adapter: Some("adapter".into()),
+        store: Some("/store".into()),
+    });
+    parent.acp_origin.clone_from(&origin);
     parent.view = crate::session::View::Structured;
     parent.acp_session_id = Some(acp_id.into());
     let parent_id = parent.id.clone();
@@ -5124,6 +5130,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         seed,
         crate::session::ForkSeed::Structured {
             parent_acp_session_id: acp_id.into(),
+            origin,
         }
     );
 }

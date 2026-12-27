@@ -25,7 +25,7 @@ use super::super::spawn::ProxySpec;
 use super::command_loop::Session;
 use super::notifications::{now_ms, Shared};
 use super::ReadyTx;
-use crate::acp::acp_client::commands::{ClientCmd, ConnectMode};
+use crate::acp::acp_client::commands::{ClientCmd, ConnectMode, ForkCheck};
 use crate::acp::acp_client::config_options::{
     apply_config_default, config_option_failure_event, config_options_event, mode_config_id,
     model_config_values, modes_available_event, thought_level_config_id,
@@ -108,6 +108,7 @@ pub(super) struct EstablishCtx {
     pub(super) cmd_rx: mpsc::Receiver<ClientCmd>,
     pub(super) lifecycle_rx: mpsc::Receiver<LifecycleEnvelope>,
     pub(super) carried_prompts: CarriedPrompts,
+    pub(super) adapter_name: Arc<std::sync::OnceLock<String>>,
 }
 
 /// The hello of a proxied agent, or why it is unacceptable. A launched proxy
@@ -180,6 +181,27 @@ fn vet_initialize(
     Ok(hello)
 }
 
+/// Refuses a fork whose parent another adapter or store made. No reset event, so the pending
+/// fork survives and the next start compares again.
+fn refuse_foreign_fork(
+    check: &ForkCheck,
+    adapter: Option<&str>,
+    label: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    let Some(message) = check.parent.refusal(adapter, check.store.as_deref()) else {
+        return Ok(());
+    };
+    warn!(
+        target: "acp.protocol",
+        session = %label,
+        parent = ?check.parent,
+        adapter,
+        store = ?check.store,
+        "fork source does not match this worker; failing spawn (no session/new fallback)"
+    );
+    Err(acp_internal_error(message))
+}
+
 /// `Ok(None)` when the agent failed the compatibility check; the typed error
 /// already went out on `ready_tx`.
 pub(super) async fn establish(
@@ -227,6 +249,10 @@ pub(super) async fn establish(
             return Ok(None);
         }
     };
+    let adapter_name = init.agent_info.as_ref().map(|info| info.name.clone());
+    if let Some(name) = &adapter_name {
+        let _ = ctx.adapter_name.set(name.clone());
+    }
     let proxied = hello.is_some();
     let handled = hello
         .map(|hello| hello.handles.into_iter().collect())
@@ -326,6 +352,7 @@ pub(super) async fn establish(
             stored_acp_session_id,
             seed_history_replay,
             fork_from,
+            fork_check,
             prior_conversation,
             logged_subagents,
         } => {
@@ -334,6 +361,9 @@ pub(super) async fn establish(
                 .logged_subagents
                 .lock()
                 .expect("logged subagents mutex poisoned") = logged_subagents;
+            if let Some(check) = fork_check {
+                refuse_foreign_fork(&check, adapter_name.as_deref(), &label)?;
+            }
             let fork_capable = init.agent_capabilities.session_capabilities.fork.is_some();
             session
                 .fresh(

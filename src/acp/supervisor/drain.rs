@@ -13,9 +13,9 @@ use super::agents::{launch_keys, log_wrapper_substitution};
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
     await_resume_to_completion, before_session_env, discovery_key, fall_back_after_failure,
-    overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
-    resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
-    McpSandboxScope, Readmission,
+    native_store_agent, overlay_env, proxy_degraded_notice, publish_rejection,
+    refresh_spawn_model_effort, resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent,
+    McpHostEnv, McpPaths, McpSandboxScope, Readmission,
 };
 use super::sink::DrainWriteError;
 use super::teardown::{
@@ -1614,6 +1614,10 @@ impl<S: BroadcastSink> Drain<S> {
                     });
             config.host_environment = host_environment;
         }
+        let store_agent = resolved
+            .as_ref()
+            .ok()
+            .map(|cfg| native_store_agent(cfg, &config.tool, target, native).to_owned());
 
         let resolved_mcp = resolve_mcp_servers(
             McpAgent {
@@ -1642,6 +1646,9 @@ impl<S: BroadcastSink> Drain<S> {
         let notices = resolved_mcp.notices();
         config.mcp_servers = resolved_mcp.servers;
         config.mcp_credentials = resolved_mcp.credentials;
+        if let Some(store_agent) = store_agent {
+            config.store_agent = store_agent;
+        }
         notices
     }
 

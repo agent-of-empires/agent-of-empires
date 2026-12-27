@@ -3,6 +3,7 @@
 
 use crate::agents::{native_definition, ForkStrategy};
 use crate::session::ConversationProvenance;
+use std::path::{Path, PathBuf};
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +22,52 @@ pub enum ForkSeed {
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
-    Structured { parent_acp_session_id: String },
+    Structured {
+        parent_acp_session_id: String,
+        /// What made the parent conversation; `None` when no worker recorded it.
+        origin: Option<AcpOrigin>,
+    },
+}
+
+/// The adapter and store a running worker used for an ACP conversation. A row whose
+/// `fork_pending` names `session_id` holds its parent's.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AcpOrigin {
+    pub session_id: String,
+    /// The name the adapter reports at `initialize`, which an upgrade or a proxy keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    /// The canonical native store of the launch environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<PathBuf>,
+}
+
+impl AcpOrigin {
+    /// Why a worker on `adapter` and `store` cannot fork this conversation, for the user. What
+    /// was not recorded is not compared; what this worker cannot show counts as different.
+    pub fn refusal(&self, adapter: Option<&str>, store: Option<&Path>) -> Option<String> {
+        if self.adapter.is_some() && self.adapter.as_deref() != adapter {
+            return Some(
+                "This fork did not start because it runs a different agent than the original \
+                 conversation. The original session is unchanged. Set the agent back to the one \
+                 the original used, then start this session again."
+                    .into(),
+            );
+        }
+        let recorded = self.store.as_deref()?;
+        (Some(recorded) != store).then(|| {
+            let used = store.map_or_else(
+                || "its folder is unknown".to_owned(),
+                |store| format!("it uses {}", store.display()),
+            );
+            format!(
+                "This fork did not start because the original conversation is stored in {}, but \
+                 {used}. The original session is unchanged. Set the agent's folder back to the \
+                 original one, then start this session again.",
+                recorded.display()
+            )
+        })
+    }
 }
 
 // Each sandbox has its own agent store, so ACP `session/fork` cannot cross one.

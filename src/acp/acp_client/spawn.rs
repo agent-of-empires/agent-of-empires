@@ -80,6 +80,11 @@ pub struct SpawnConfig {
     pub stored_acp_session_id: Option<String>,
     /// Parent id for a structured `session/fork` (`Instance.fork_pending`).
     pub fork_from: Option<String>,
+    /// What made a conversation of the session's row; a fork is held to it when it names
+    /// `fork_from`.
+    pub fork_origin: Option<crate::session::AcpOrigin>,
+    /// The agent whose native store the launch uses, which a custom `agent_key` does not name.
+    pub store_agent: String,
     pub sandbox_info: Option<SandboxInfo>,
     /// Selects the workspace mount layout when re-resolving MCP servers on respawn.
     pub workspace_info: Option<crate::session::WorkspaceInfo>,
@@ -416,15 +421,39 @@ fn apply_stdio_env(
     keys
 }
 
-pub(super) fn native_store_snapshot(
+/// The stores a launch reads, from its final environment.
+#[derive(Default)]
+pub(super) struct LaunchedStore {
+    /// A built-in agent's store, which a terminal handoff continues on.
+    pub(super) native: Option<crate::session::ExecutionBinding>,
+    /// The store of the conversation, for a custom agent too.
+    pub(super) conversation: Option<PathBuf>,
+}
+
+impl LaunchedStore {
+    pub(super) fn of(
+        config: &SpawnConfig,
+        command: &std::process::Command,
+        overrides: &[(String, String)],
+    ) -> Self {
+        Self {
+            native: native_store_snapshot(config, &config.agent_key, command, overrides),
+            conversation: native_store_snapshot(config, &config.store_agent, command, overrides)
+                .and_then(|binding| binding.stores.into_iter().next()),
+        }
+    }
+}
+
+fn native_store_snapshot(
     config: &SpawnConfig,
+    agent: &str,
     command: &std::process::Command,
     overrides: &[(String, String)],
 ) -> Option<crate::session::ExecutionBinding> {
     if config.sandbox_info.is_some() {
         return None;
     }
-    let store = crate::session::capture::store::declared_store(&config.agent_key)?;
+    let store = crate::session::capture::store::declared_store(agent)?;
     let value = |name: &str| {
         overrides
             .iter()
@@ -453,9 +482,9 @@ pub(super) fn native_store_snapshot(
                 .is_some_and(|home| crate::session::capture::store::is_default(store, &dir, home)),
     );
     Some(crate::session::ExecutionBinding {
-        agent: crate::acp::agent_profiles::resolve(&config.agent_key)
+        agent: crate::acp::agent_profiles::resolve(agent)
             .native_config_agent
-            .unwrap_or(&config.agent_key)
+            .unwrap_or(agent)
             .into(),
         stores: vec![dir],
         configuration: Vec::new(),
@@ -566,7 +595,7 @@ pub(super) fn spawn_subprocess(
 ) -> Result<
     (
         tokio::process::Child,
-        Option<crate::session::ExecutionBinding>,
+        LaunchedStore,
         Option<crate::process::prime::PrimeCleanupGuard>,
         Option<std::fs::File>,
     ),
@@ -642,7 +671,7 @@ pub(super) fn spawn_subprocess(
         "spawning ACP agent subprocess"
     );
 
-    let native_store = native_store_snapshot(config, cmd.as_std(), &[]);
+    let launched_store = LaunchedStore::of(config, cmd.as_std(), &[]);
     let prime_runtime = prime_runtime_for_spawn(config, &spawn_command, cmd.as_std(), &[], None)?;
     if let Some(runtime) = &prime_runtime {
         let environment: Vec<_> = cmd
@@ -706,7 +735,7 @@ pub(super) fn spawn_subprocess(
     }
     Ok((
         child,
-        native_store,
+        launched_store,
         prime_runtime.map(|runtime| crate::process::prime::PrimeCleanupGuard(Some(runtime), None)),
         adapter_lease,
     ))
@@ -1051,6 +1080,7 @@ mod tests {
         let command = std::process::Command::new("/bin/true");
         let snapshot = native_store_snapshot(
             &config,
+            "claude",
             &command,
             &[("HOME".into(), home.display().to_string())],
         )
@@ -1059,6 +1089,7 @@ mod tests {
 
         let snapshot = native_store_snapshot(
             &config,
+            "claude",
             &command,
             &[
                 ("HOME".into(), home.display().to_string()),
@@ -1074,6 +1105,7 @@ mod tests {
         let custom = home.join("custom");
         let snapshot = native_store_snapshot(
             &config,
+            "claude",
             &command,
             &[
                 ("HOME".into(), home.display().to_string()),

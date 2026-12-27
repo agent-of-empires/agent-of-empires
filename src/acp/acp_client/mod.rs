@@ -90,7 +90,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::Instrument;
 
-use self::commands::{ClientCmd, ConnectMode, ModeFailure};
+use self::commands::{ClientCmd, ConnectMode, ForkCheck, ModeFailure};
 use self::connection::{run_connection_task, ConnectionParams, RunnerLink};
 use self::control::{connect_runner_control_v3, ShutdownControlOnDrop};
 use self::delete::ACP_SESSION_DELETE_TIMEOUT;
@@ -142,6 +142,9 @@ pub struct AcpClient {
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub native_store: Option<crate::session::ExecutionBinding>,
+    /// Unknown on a client that attached to a runner another Daemon launched.
+    pub(crate) conversation_store: Option<PathBuf>,
+    adapter_name: Arc<std::sync::OnceLock<String>>,
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
@@ -191,6 +194,8 @@ struct SessionState {
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     turns: Arc<TurnTracker>,
+    /// `agent_info.name` from `initialize`.
+    adapter_name: Arc<std::sync::OnceLock<String>>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
@@ -256,6 +261,7 @@ impl Default for SessionState {
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
             turns: Arc::default(),
+            adapter_name: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
@@ -431,6 +437,8 @@ impl Launch {
             _adapter_lease: None,
             runner_pid: None,
             native_store: None,
+            conversation_store: None,
+            adapter_name: self.state.adapter_name.clone(),
             connection_shutdown: shutdown,
             connection_task: std::sync::Mutex::new(Some(task)),
             _prime_runtime: None,
@@ -459,6 +467,8 @@ impl AcpClient {
             _adapter_lease: None,
             runner_pid: None,
             native_store: None,
+            conversation_store: None,
+            adapter_name: Arc::default(),
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
             connection_task: std::sync::Mutex::new(None),
             _prime_runtime: None,
@@ -744,11 +754,19 @@ impl AcpClient {
         if cancellation.is_cancelled() {
             return Err(AcpError::Spawn("launch cancelled before spawning".into()));
         }
-        let launch = |sandbox, native_store: &Option<crate::session::ExecutionBinding>| Launch {
+        let launch = |sandbox, launched_store: &spawn::LaunchedStore| Launch {
             mode: ConnectMode::Fresh {
                 stored_acp_session_id: config.stored_acp_session_id.clone(),
                 seed_history_replay: config.seed_history_replay,
                 fork_from: config.fork_from.clone(),
+                fork_check: config
+                    .fork_origin
+                    .clone()
+                    .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref())
+                    .map(|parent| ForkCheck {
+                        parent,
+                        store: launched_store.conversation.clone(),
+                    }),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
             },
@@ -766,7 +784,8 @@ impl AcpClient {
             default_mode: config.default_mode.clone(),
             default_model: config.default_model.clone(),
             mcp_servers: config.mcp_servers.clone(),
-            claude_home: native_store
+            claude_home: launched_store
+                .native
                 .as_ref()
                 .filter(|binding| binding.agent == "claude" && binding.filesystem == "host")
                 .and_then(|binding| binding.stores.first())
@@ -790,10 +809,10 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_pid, native_store, runner_exit) =
+            let (runner_pid, launched_store, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
-            let launch = launch(sandbox, &native_store);
+            let launch = launch(sandbox, &launched_store);
             let reattach = ReattachSpec {
                 socket_path: socket_path.clone(),
                 cwd: launch.cwd.clone(),
@@ -810,12 +829,13 @@ impl AcpClient {
             let mut client =
                 Self::connect_via_socket(socket_path, launch, None, Some(runner_exit)).await?;
             client.runner_pid = Some(runner_pid);
-            client.native_store = native_store;
+            client.native_store = launched_store.native;
+            client.conversation_store = launched_store.conversation;
             client.reattach = Some(Box::new(reattach));
             return Ok(client);
         }
 
-        let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
+        let (mut child, launched_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
         let stdin = child
             .stdin
             .take()
@@ -825,7 +845,7 @@ impl AcpClient {
             .take()
             .ok_or_else(|| AcpError::Spawn("no stdout handle".into()))?;
         let child = Arc::new(Mutex::new(child));
-        let launch = launch(sandbox, &native_store);
+        let launch = launch(sandbox, &launched_store);
         let (label, install_binary) = (launch.session_id.0.clone(), launch.install_binary.clone());
         let (read_half, write_half) = tokio::io::split(batch::wrap(stdout, stdin));
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
@@ -842,7 +862,8 @@ impl AcpClient {
             let _ = client.shutdown().await;
             return Err(error);
         }
-        client.native_store = native_store;
+        client.native_store = launched_store.native;
+        client.conversation_store = launched_store.conversation;
         Ok(client)
     }
 
@@ -1076,7 +1097,19 @@ impl AcpClient {
         .await?;
         client.runner_pid = self.runner_pid;
         client.native_store = self.native_store.clone();
+        client
+            .conversation_store
+            .clone_from(&self.conversation_store);
         Ok(client)
+    }
+
+    /// What this worker makes the conversation `acp_session_id` with.
+    pub(crate) fn origin_of(&self, acp_session_id: &str) -> crate::session::AcpOrigin {
+        crate::session::AcpOrigin {
+            session_id: acp_session_id.to_owned(),
+            adapter: self.adapter_name.get().cloned(),
+            store: self.conversation_store.clone(),
+        }
     }
 
     async fn send_cmd(&self, cmd: ClientCmd) -> Result<(), AcpError> {

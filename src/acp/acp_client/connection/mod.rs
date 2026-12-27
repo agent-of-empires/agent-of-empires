@@ -335,6 +335,7 @@ pub(super) async fn run_connection_task<W, R>(
     if control.is_some() && matches!(&mode, ConnectMode::Resume { .. }) {
         ingress.begin();
     }
+    let adapter_name = state.adapter_name.clone();
     let shared = Arc::new(Shared::new(
         event_tx.clone(),
         label.clone(),
@@ -620,6 +621,7 @@ pub(super) async fn run_connection_task<W, R>(
         cmd_rx,
         lifecycle_rx,
         carried_prompts: carried_prompts.clone(),
+        adapter_name,
     };
     let result = builder
         .connect_with(

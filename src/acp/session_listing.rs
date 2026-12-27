@@ -81,6 +81,8 @@ async fn list_with_spec(
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
+        fork_origin: None,
+        store_agent: agent.to_string(),
         sandbox_info: None,
         workspace_info: None,
         source_profile: Some(profile.to_string()),

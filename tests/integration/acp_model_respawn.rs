@@ -59,6 +59,8 @@ fn spawn_config(
         socket_path: None,
         stored_acp_session_id,
         fork_from: None,
+        fork_origin: None,
+        store_agent: Default::default(),
         seed_history_replay: false,
         prior_conversation: false,
         logged_subagents: Default::default(),

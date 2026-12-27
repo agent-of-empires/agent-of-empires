@@ -599,6 +599,8 @@ pub struct SpawnRequest {
     pub stored_acp_session_id: Option<String>,
     /// Parent ACP session id to `session/fork` from.
     pub fork_from: Option<String>,
+    /// `Instance.acp_origin`; compared only when it names `fork_from`.
+    pub fork_origin: Option<crate::session::AcpOrigin>,
     pub sandbox_continuation: SandboxContinuation,
     pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.
@@ -1016,6 +1018,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             return None;
         }
         handle.client.native_store.clone()
+    }
+
+    /// What the current worker made `acp_session_id` with, only while it still owns that id.
+    pub async fn conversation_origin(
+        &self,
+        session_id: &str,
+        acp_session_id: &str,
+    ) -> Option<crate::session::AcpOrigin> {
+        let workers = self.workers.lock().await;
+        let handle = workers.get(session_id)?;
+        (lock_recover(&self.lifecycle).is_running(session_id)
+            && handle.native_session_id.as_deref() == Some(acp_session_id))
+        .then(|| handle.client.origin_of(acp_session_id))
     }
 
     /// Whether this daemon holds the session's lease in any phase, including stopping.

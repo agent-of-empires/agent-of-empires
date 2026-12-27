@@ -195,6 +195,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         store: Option<crate::session::ExecutionBinding>,
     ) -> u64 {
         let (mut client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
+        client.conversation_store = store.as_ref().map(|store| store.stores[0].clone());
         client.native_store = store;
         let lease = self
             .test_install_handle(session_id, client, WorkerKind::Stdio, None)
@@ -678,6 +679,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_origin: None,
         sandbox_continuation: super::SandboxContinuation::Persisted,
         seed_history_replay: false,
         prior_conversation: false,
@@ -723,6 +725,8 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         socket_path: Some(socket_path),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_origin: None,
+        store_agent: "claude".into(),
         seed_history_replay: false,
         prior_conversation: false,
         logged_subagents: Default::default(),

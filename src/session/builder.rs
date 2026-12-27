@@ -1179,12 +1179,14 @@ pub fn plan_instance(
             )?,
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                origin,
             } => {
                 // Structured fork: force the structured view, seed the parent for the ACP
                 // session/fork handshake, and replay history into the (empty) event store on first
                 // connect.
                 instance.view = crate::session::View::Structured;
                 instance.fork_pending = Some(parent_acp_session_id);
+                instance.acp_origin = origin;
                 instance.import_pending = Some(true);
             }
         }
@@ -2887,6 +2889,11 @@ mod tests {
     fn build_instance_applies_structured_fork_seed() {
         use crate::session::ForkSeed;
         let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        let origin = crate::session::AcpOrigin {
+            session_id: "parent-acp-id".into(),
+            adapter: Some("adapter".into()),
+            store: Some("/store".into()),
+        };
         let params = InstanceParams {
             title: "Forked".into(),
             title_typed: false,
@@ -2911,6 +2918,7 @@ mod tests {
             scratch: false,
             fork_seed: Some(ForkSeed::Structured {
                 parent_acp_session_id: "parent-acp-id".into(),
+                origin: Some(origin.clone()),
             }),
             generated_name: false,
             no_submodules: false,
@@ -2928,6 +2936,7 @@ mod tests {
         // aggregate structured e2e.
         assert_eq!(inst.view, crate::session::View::Structured);
         assert_eq!(inst.fork_pending.as_deref(), Some("parent-acp-id"));
+        assert_eq!(inst.acp_origin, Some(origin));
         assert_eq!(inst.import_pending, Some(true));
         // Structured fork does not pre-pin an agent id (the adapter mints the
         // child id at handshake) and leaves the terminal Fork intent unset.

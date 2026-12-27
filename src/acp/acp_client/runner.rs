@@ -7,7 +7,7 @@ use super::resolve_command::{on_agent_path, resolve_agent_command, Unresolved};
 use super::session_sandbox::{build_sandbox_docker_argv, SessionSandbox};
 use super::spawn::{
     apply_claude_store_route, apply_env_filter, host_environment_denyreason, prepend_path_dirs,
-    ProxySpec, SpawnConfig,
+    LaunchedStore, ProxySpec, SpawnConfig,
 };
 
 /// Deadline for the runner socket to appear. 10s suffices in production, but
@@ -274,7 +274,7 @@ pub(super) async fn spawn_runner_detached(
 ) -> Result<
     (
         u32,
-        Option<crate::session::ExecutionBinding>,
+        LaunchedStore,
         tokio::sync::watch::Receiver<Option<String>>,
     ),
     AcpError,
@@ -578,7 +578,7 @@ pub(super) async fn spawn_runner_detached(
     }
 
     // Reads the runner env, so it runs before the scope wrapper adds its own.
-    let native_store = super::spawn::native_store_snapshot(config, cmd.as_std(), &host_environment);
+    let launched_store = LaunchedStore::of(config, cmd.as_std(), &host_environment);
     let mut cmd = match &prefix {
         Some(prefix) => wrap_in_scope(cmd, prefix),
         None => cmd,
@@ -676,7 +676,7 @@ pub(super) async fn spawn_runner_detached(
     })
     .await
     .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    Ok((pid, native_store, exited_rx))
+    Ok((pid, launched_store, exited_rx))
 }
 
 #[cfg(test)]
