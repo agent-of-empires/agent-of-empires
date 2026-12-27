@@ -1245,14 +1245,19 @@ fn assert_reopens_with_hello(
     unknown: bool,
 ) {
     let message = env.view.info_dialog.as_ref().unwrap().message();
-    if unknown {
-        assert!(message.starts_with(refusal), "{case}: refusal is first");
+    if refusal == crate::tui::home::send::NATIVE_UNAVAILABLE {
         assert!(
-            message.contains("Runtime change:"),
-            "{case}: diagnostics are retained"
+            message.contains("was not sent: aoe cannot type into the agent right now."),
+            "{case}: {message}"
         );
     } else {
         assert_eq!(message, refusal, "{case}: the refusal shows");
+    }
+    if unknown {
+        assert!(
+            !message.contains("outcome unknown"),
+            "{case}: confirmation owns the uncertainty"
+        );
     }
     assert!(
         env.view.send_message_dialog.is_none(),
@@ -1334,7 +1339,6 @@ fn assert_reopens_with_hello(
 fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     use crate::daemon::SessionMutation;
     use crate::tui::home::live_send::LiveSendTarget;
-    use crate::tui::home::send::NATIVE_UNAVAILABLE;
     let (mut env, native, ids) = a_pending_send(2, "hello");
     env.view
         .session_feed
@@ -1369,10 +1373,13 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     env.view.apply_session_feed();
     let refusal = env.view.info_dialog.as_ref().unwrap();
     assert_eq!(refusal.title(), "Send Failed");
-    assert!(refusal.message().starts_with(NATIVE_UNAVAILABLE));
+    assert!(refusal
+        .message()
+        .contains("was not sent: aoe cannot type into the agent right now."));
     for id in &ids {
-        assert!(refusal.message().contains(id));
+        assert!(!refusal.message().contains(id), "no internal row id");
     }
+    assert!(!refusal.message().contains("outcome unknown"));
     assert!(env.view.confirm_dialog.is_none());
     // Dismissed refusal now draws the first confirmation before any Send dialog.
     env.view.handle_key(key(KeyCode::Enter), None);
@@ -1437,7 +1444,6 @@ fn default_keep_blocked_preserves_unknown_outcome_and_refused_draft() {
 #[test]
 #[serial]
 fn deferred_refusal_reason_survives_when_its_draft_row_is_gone_or_trashed() {
-    use crate::tui::home::send::NATIVE_UNAVAILABLE;
     use crate::tui::session_feed::SessionFeedResult;
     for gone in [true, false] {
         let (mut env, native, ids) = a_pending_send(1, "hello");
@@ -1470,7 +1476,9 @@ fn deferred_refusal_reason_survives_when_its_draft_row_is_gone_or_trashed() {
         env.view.apply_session_feed();
         let refusal = env.view.info_dialog.as_ref().unwrap();
         assert_eq!(refusal.title(), "Send Failed");
-        assert!(refusal.message().starts_with(NATIVE_UNAVAILABLE));
+        assert!(refusal
+            .message()
+            .contains("was not sent: aoe cannot type into the agent right now."));
         env.view.handle_key(key(KeyCode::Enter), None);
         assert!(env.view.send_message_dialog.is_none());
         assert!(env.view.send_drafts.is_empty());
@@ -1479,52 +1487,8 @@ fn deferred_refusal_reason_survives_when_its_draft_row_is_gone_or_trashed() {
 
 #[test]
 #[serial]
-fn multiple_deferred_refusals_retain_reasons_and_separate_drafts() {
-    use crate::tui::home::live_send::LiveSendTarget;
-    let mut env = create_test_env_with_sessions(2);
-    let ids = [
-        env.view.instance_at(0).id.clone(),
-        env.view.instance_at(1).id.clone(),
-    ];
-    // Two refusal callbacks in one pre-input feed pass. The original implementation
-    // only had one reopen slot, but the pending visible diagnostic must not disappear.
-    env.view.defer_runtime_dialogs = true;
-    env.view.refuse_send(
-        &ids[0],
-        LiveSendTarget::Agent,
-        "one",
-        "draft one",
-        "first refusal",
-    );
-    env.view.refuse_send(
-        &ids[1],
-        LiveSendTarget::Agent,
-        "two",
-        "draft two",
-        "second refusal",
-    );
-    assert!(env.view.info_dialog.is_none());
-    env.view.defer_runtime_dialogs = false;
-    env.view.apply_session_feed();
-    let message = env.view.info_dialog.as_ref().unwrap().message();
-    assert!(message.contains("first refusal"));
-    assert!(message.contains("second refusal"));
-    for (id, text) in ids.iter().zip(["draft one", "draft two"]) {
-        assert_eq!(
-            env.view
-                .send_drafts
-                .get(&(id.clone(), LiveSendTarget::Agent))
-                .map(String::as_str),
-            Some(text)
-        );
-    }
-}
-
-#[test]
-#[serial]
 fn deferred_refusal_waits_for_an_already_visible_confirmation() {
     use crate::tui::home::live_send::LiveSendTarget;
-    use crate::tui::home::send::NATIVE_UNAVAILABLE;
     let (mut env, native, ids) = a_pending_send(1, "hello");
     let id = &ids[0];
     env.view.confirm_dialog = Some(crate::tui::dialogs::ConfirmDialog::new(
@@ -1556,9 +1520,55 @@ fn deferred_refusal_waits_for_an_already_visible_confirmation() {
     env.view.apply_session_feed();
     let refusal = env.view.info_dialog.as_ref().unwrap();
     assert_eq!(refusal.title(), "Send Failed");
-    assert!(refusal.message().starts_with(NATIVE_UNAVAILABLE));
+    assert!(refusal
+        .message()
+        .contains("was not sent: aoe cannot type into the agent right now."));
     assert!(env.view.confirm_dialog.is_none());
     assert!(!env.view.session_feed.can_submit(id));
+}
+
+#[test]
+#[serial]
+fn an_admitted_resend_clears_its_unshown_refusal() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let (mut env, mut native, ids) = a_pending_send(1, "hello");
+    let id = &ids[0];
+    // The Daemon has refused the first preparation, and native interaction is
+    // revoked before the feed pass that wakes input observes the refusal.
+    assert!(native(Err("preparation refused".into()), None).is_some());
+    env.view.session_feed.set_native_permission_for_test(false);
+    env.view.apply_session_feed_before_input();
+    assert!(env.view.info_dialog.is_none());
+    assert!(!env.view.deferred_refusal_dialog.is_empty());
+    assert!(env.view.session_feed.can_submit(id));
+    // The same composer entry used by m after its live-pane existence check;
+    // this fixture uses a real queued preparation, not a local agent process.
+    let title = env.view.instance_at(0).title.clone();
+    env.view
+        .open_send_dialog_for(id.clone(), &title, LiveSendTarget::Agent, None);
+    assert!(env
+        .view
+        .send_message_dialog
+        .as_ref()
+        .is_some_and(|dialog| !dialog.is_empty()));
+
+    env.view.session_feed.set_native_permission_for_test(true);
+    let Some(Action::SendMessage(session, text)) = env.view.handle_key(key(KeyCode::Enter), None)
+    else {
+        panic!("resubmit the draft");
+    };
+    assert_eq!(session, *id);
+    assert_eq!(text, "hello");
+    env.view
+        .prepare_send_target(id, LiveSendTarget::Agent, text, None)
+        .unwrap();
+    assert!(env.view.deferred_refusal_dialog.is_empty());
+    env.view.apply_session_feed();
+    assert!(
+        env.view.info_dialog.is_none(),
+        "old diagnostic cannot interrupt the new send"
+    );
+    assert!(env.view.pending_native_attachment.is_some());
 }
 
 /// A send the person's own action supersedes keeps its text without a dialog: the next send

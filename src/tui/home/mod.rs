@@ -598,9 +598,11 @@ pub struct HomeView {
     runtime_outcome_messages: Vec<String>,
     // Feed application before input records these without opening an unseen modal.
     defer_runtime_dialogs: bool,
-    deferred_refusal_dialog: Option<String>,
+    deferred_refusal_dialog: Vec<(String, live_send::LiveSendTarget, String)>,
     runtime_command_diagnostics: Vec<String>,
-    runtime_command_prompt: bool,
+    runtime_command_prompt: Option<String>,
+    attach_project_progress: Option<String>,
+    attach_project_failed: bool,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Pending approvals for pane runtimes, which answer through the integration
     /// dialog and need its `accepted_decision`/`retry` metadata.

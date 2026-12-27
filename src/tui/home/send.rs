@@ -141,17 +141,31 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
+        let refusal = if refusal == NATIVE_UNAVAILABLE {
+            format!(
+                "Your message to {title} was not sent: aoe cannot type into the agent right now."
+            )
+        } else {
+            refusal.to_owned()
+        };
+        let refusal = refusal.as_str();
         if self.defer_runtime_dialogs
-            || self.deferred_refusal_dialog.is_some()
+            || !self.deferred_refusal_dialog.is_empty()
             || self.confirm_dialog.is_some()
         {
             // Refusal diagnostics survive even if a later snapshot removes the draft's row.
-            let reason = self
+            if !self
                 .deferred_refusal_dialog
-                .get_or_insert_with(|| refusal.to_owned());
-            if reason.as_str() != refusal {
-                reason.push_str("\n\n");
-                reason.push_str(refusal);
+                .iter()
+                .any(|(id, queued_target, reason)| {
+                    id == session_id && queued_target == &target && reason == refusal
+                })
+            {
+                self.deferred_refusal_dialog.push((
+                    session_id.to_owned(),
+                    target.clone(),
+                    refusal.to_owned(),
+                ));
             }
             if !self.defer_runtime_dialogs {
                 self.promote_deferred_refusal();
@@ -255,14 +269,18 @@ impl HomeView {
     /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
-        if self.deferred_refusal_dialog.is_some() {
+        self.attach_project_progress = None;
+        self.attach_project_failed = false;
+        if !self.deferred_refusal_dialog.is_empty() {
             return;
         }
         if self.refused_send.is_some() && self.send_message_dialog.is_none() {
             // A confirmation waiting behind this refusal must be visible before the
             // send reopens; otherwise Enter could unlock the row through the send.
             self.promote_runtime_command_dialogs();
-            if self.runtime_command_prompt || self.pending_indeterminate_resolution.is_some() {
+            if self.runtime_command_prompt.is_some()
+                || self.pending_indeterminate_resolution.is_some()
+            {
                 return;
             }
         }
@@ -274,7 +292,12 @@ impl HomeView {
         if self.has_non_live_send_overlay() {
             return false;
         }
-        if let Some(refusal) = self.deferred_refusal_dialog.take() {
+        if !self.deferred_refusal_dialog.is_empty() {
+            let refusal = std::mem::take(&mut self.deferred_refusal_dialog)
+                .into_iter()
+                .map(|(_, _, reason)| reason)
+                .collect::<Vec<_>>()
+                .join("\n\n");
             self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", &refusal));
             true
         } else {
@@ -283,7 +306,7 @@ impl HomeView {
     }
 
     pub(super) fn keep_refused_send_as_draft(&mut self) {
-        if self.deferred_refusal_dialog.is_some() {
+        if !self.deferred_refusal_dialog.is_empty() {
             return;
         }
         if let Some((session_id, target, title, _, _)) = self.refused_send.take() {
@@ -296,7 +319,7 @@ impl HomeView {
     }
 
     pub(super) fn reopen_refused_send(&mut self) {
-        if self.deferred_refusal_dialog.is_some() || self.info_dialog.is_some() {
+        if !self.deferred_refusal_dialog.is_empty() || self.info_dialog.is_some() {
             return;
         }
         if self.confirm_dialog.is_some() {

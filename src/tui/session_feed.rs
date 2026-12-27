@@ -180,6 +180,21 @@ pub(crate) enum SessionRequest {
 }
 
 impl SessionRequest {
+    fn operation_label(&self) -> &'static str {
+        match self {
+            Self::Mutation(mutation) => mutation_label(mutation),
+            Self::Trash { .. } => "Move to Trash",
+            Self::Purge(_) => "Delete permanently",
+            Self::Restore => "Restore",
+            Self::Rename(_) | Self::SmartRename => "Rename",
+            Self::SetWorktreeName(_) => "Rename worktree",
+            Self::AttachProject(_) => "Attach Project",
+            Self::EnsureAuxiliary { .. } | Self::EnsureAgent { .. } => "Prepare terminal",
+            Self::StartAgent { .. } => "Start agent",
+            Self::CancelCreation => "Cancel creation",
+        }
+    }
+
     /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
     fn changes_nothing(&self) -> bool {
         matches!(
@@ -193,6 +208,26 @@ impl SessionRequest {
                 ..
             }
         )
+    }
+}
+
+fn mutation_label(mutation: &SessionMutation) -> &'static str {
+    match mutation {
+        SessionMutation::Start(_) => "Start",
+        SessionMutation::Restart(_) => "Restart",
+        SessionMutation::Stop => "Stop",
+        SessionMutation::StopAuxiliary(_) => "Stop terminal",
+        SessionMutation::AbandonPurge(_) => "Abandon deletion",
+        SessionMutation::Archive(_) => "Change archive state",
+        SessionMutation::Access => "Record access",
+        SessionMutation::Pin(_) => "Change pin",
+        SessionMutation::Hidden(_) => "Change visibility",
+        SessionMutation::Group(_) => "Change group",
+        SessionMutation::McpAccess(_) => "Change MCP access",
+        SessionMutation::Notifications(_) => "Change notifications",
+        SessionMutation::Snooze(_) => "Change snooze",
+        SessionMutation::Unread(_) => "Change unread status",
+        SessionMutation::DiffBase(_) => "Change diff base",
     }
 }
 
@@ -594,6 +629,7 @@ impl DeferredNativePreparation {
 }
 
 struct PendingCommand {
+    operation: &'static str,
     grant: Arc<AtomicU64>,
     lease: u64,
     result: tokio::sync::oneshot::Receiver<Result<CommandReply, CommandFailure>>,
@@ -663,6 +699,7 @@ impl PendingCommand {
         errors.push(SessionCommandError {
             id: id.into(),
             message,
+            operation: self.operation,
             marks_unread: self.marks_unread,
             outcome_unknown: unknown,
         });
@@ -671,6 +708,7 @@ impl PendingCommand {
 
 pub(crate) struct SessionCommandError {
     pub id: String,
+    pub operation: &'static str,
     pub message: String,
     pub marks_unread: bool,
     pub(crate) outcome_unknown: bool,
@@ -1773,6 +1811,7 @@ impl SessionFeed {
             if !self.mutations_available() {
                 self.bulk_errors.push(SessionCommandError {
                     id,
+                    operation: mutation_label(&mutation),
                     message: "Runtime permission revoked before bulk submission".into(),
                     marks_unread: false,
                     outcome_unknown: false,
@@ -1781,8 +1820,9 @@ impl SessionFeed {
                     .extend(
                         self.bulk_queue
                             .drain(..)
-                            .map(|(id, _)| SessionCommandError {
+                            .map(|(id, mutation)| SessionCommandError {
                                 id,
+                                operation: mutation_label(&mutation),
                                 message: "Runtime permission revoked before bulk submission".into(),
                                 marks_unread: false,
                                 outcome_unknown: false,
@@ -1798,9 +1838,11 @@ impl SessionFeed {
                 self.bulk_queue.push_front((id, mutation));
                 break;
             }
+            let operation = mutation_label(&mutation);
             if let Err(error) = self.enqueue(id.clone(), mutation, None, None) {
                 self.bulk_errors.push(SessionCommandError {
                     id,
+                    operation,
                     message: error.to_string(),
                     marks_unread: false,
                     outcome_unknown: false,
@@ -2332,6 +2374,7 @@ impl SessionFeed {
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
         let changes_nothing = request.changes_nothing();
+        let operation = request.operation_label();
         let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
             || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
@@ -2350,6 +2393,7 @@ impl SessionFeed {
         self.pending.insert(
             id,
             PendingCommand {
+                operation,
                 grant,
                 lease,
                 result: receiver,

@@ -238,6 +238,23 @@ impl HomeView {
                 only_if_running,
             )?,
         };
+        // An admitted resend supersedes only the unshown refusal for this target.
+        // A legacy-tool confirmation or failed preparation is not an admission.
+        if let PaneIntent::Send { target, .. } = &intent {
+            let previous_refusals = self.deferred_refusal_dialog.len();
+            self.deferred_refusal_dialog
+                .retain(|(session, refused_target, _)| session != id || refused_target != target);
+            if self.deferred_refusal_dialog.len() != previous_refusals
+                && self
+                    .refused_send
+                    .as_ref()
+                    .is_some_and(|(session, refused_target, ..)| {
+                        session == id && refused_target == target
+                    })
+            {
+                self.refused_send = None;
+            }
+        }
         self.pending_native_attachment = Some(PendingNativeAttachment {
             id: id.into(),
             pane,

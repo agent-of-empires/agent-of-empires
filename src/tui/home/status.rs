@@ -261,8 +261,8 @@ impl HomeView {
             && self.pending_creation.is_none()
             && self.runtime_outcome_messages.is_empty()
             && self.runtime_command_diagnostics.is_empty()
-            && !self.runtime_command_prompt
-            && self.deferred_refusal_dialog.is_none()
+            && self.runtime_command_prompt.is_none()
+            && self.deferred_refusal_dialog.is_empty()
             && self
                 .info_dialog
                 .as_ref()
@@ -470,7 +470,19 @@ impl HomeView {
             if error.marks_unread && self.manual_unread_hold.as_deref() == Some(&error.id) {
                 self.manual_unread_hold = None;
             }
+            tracing::warn!(target: "tui.home", session_id = %error.id, operation = error.operation,
+                cause = %error.message, outcome_unknown = error.outcome_unknown, "runtime command failed");
+            if error.operation == "Attach Project"
+                && self.attach_project_progress.as_deref() == Some(&error.id)
+            {
+                self.attach_project_failed = true;
+            }
             if !error.outcome_unknown {
+                let title = self.runtime_error_title(&error.id);
+                self.runtime_command_diagnostics.push(format!(
+                    "Change to {title} failed: {} was refused.",
+                    error.operation
+                ));
                 continue;
             }
             let known = self
@@ -483,31 +495,54 @@ impl HomeView {
                     .any(|(id, _)| *id == error.id);
             if !known {
                 self.pending_indeterminate_queue
-                    .push((error.id.clone(), error.message.clone()));
+                    .push((error.id.clone(), error.operation.to_owned()));
+                if self.pending_indeterminate_resolution.is_none()
+                    && self.runtime_command_prompt.is_none()
+                {
+                    self.runtime_command_prompt = Some(error.id.clone());
+                }
             }
         }
 
-        if had_errors {
-            self.runtime_command_diagnostics.extend(
-                errors
-                    .iter()
-                    .map(|error| format!("{}: {}", error.id, error.message)),
-            );
-            self.runtime_command_prompt |= !self.pending_indeterminate_queue.is_empty();
-        }
         // Quarantines and other bookkeeping are immediate; modal presentation is not.
         had_errors | (!self.defer_runtime_dialogs && self.promote_runtime_command_dialogs())
     }
 
+    fn runtime_error_title(&self, id: &str) -> String {
+        self.get_instance(id)
+            .map(|instance| instance.title.clone())
+            .or_else(|| {
+                self.session_feed
+                    .applied_session(id)
+                    .map(|row| row.title.clone())
+            })
+            .unwrap_or_else(|| "the Session".to_owned())
+    }
+
     pub(super) fn promote_runtime_command_dialogs(&mut self) -> bool {
-        let mut changed = self.promote_deferred_refusal();
-        if self.deferred_refusal_dialog.is_some() {
+        let mut changed = false;
+        if std::mem::take(&mut self.attach_project_failed) {
+            self.attach_project_progress = None;
+            if self
+                .info_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.title() == "Attaching Project")
+            {
+                self.info_dialog = None;
+                changed = true;
+            }
+        }
+        changed |= self.promote_deferred_refusal();
+        if !self.deferred_refusal_dialog.is_empty() {
             return changed;
         }
         if let Some(dialog) = &self.info_dialog {
             if dialog.title() == "Send Failed" && !self.runtime_command_diagnostics.is_empty() {
                 let diagnostics = std::mem::take(&mut self.runtime_command_diagnostics).join("\n");
-                let message = format!("{}\n\nRuntime change:\n{diagnostics}", dialog.message());
+                let message = format!(
+                    "{}\n\nAnother runtime change failed:\n{diagnostics}",
+                    dialog.message()
+                );
                 self.info_dialog = Some(
                     InfoDialog::sized_to_fit("Send Failed", &message)
                         .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top),
@@ -521,39 +556,36 @@ impl HomeView {
             return changed;
         }
         let diagnostics = std::mem::take(&mut self.runtime_command_diagnostics);
-        let prompt = std::mem::take(&mut self.runtime_command_prompt);
-        if prompt {
-            if let Some((id, message)) = self.pending_indeterminate_queue.first().cloned() {
-                if !diagnostics.is_empty() && diagnostics.as_slice() != [format!("{id}: {message}")]
-                {
-                    self.info_dialog = Some(InfoDialog::sized_to_fit(
-                        "Runtime change",
-                        &diagnostics.join("\n"),
-                    ));
-                    self.runtime_command_prompt = true;
-                } else {
-                    self.open_indeterminate_dialog(&id, &message);
-                }
-                return true;
-            }
-        }
         if !diagnostics.is_empty() {
             self.info_dialog = Some(InfoDialog::sized_to_fit(
                 "Runtime change",
                 &diagnostics.join("\n"),
             ));
-            changed = true;
+            return true;
+        }
+        if let Some(id) = self.runtime_command_prompt.take() {
+            if let Some((id, operation)) = self
+                .pending_indeterminate_queue
+                .iter()
+                .find(|(queued, _)| *queued == id)
+                .cloned()
+            {
+                self.open_indeterminate_dialog(&id, &operation);
+                return true;
+            }
         }
         changed
     }
 
-    fn open_indeterminate_dialog(&mut self, id: &str, message: &str) {
+    fn open_indeterminate_dialog(&mut self, id: &str, operation: &str) {
+        self.runtime_command_prompt = None;
         self.pending_indeterminate_resolution = Some(id.to_string());
+        let title = self.runtime_error_title(id);
         self.confirm_dialog = Some(
             ConfirmDialog::new(
                 "Resolve Unknown Outcome",
                 &format!(
-                    "The previous runtime change for '{id}' has an unknown outcome: {message}\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
+                    "The previous change to {title} has an unknown outcome: {operation}.\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
                 ),
                 "resolve_indeterminate",
             )
@@ -1444,7 +1476,9 @@ impl HomeView {
                         .info_dialog
                         .as_ref()
                         .is_some_and(|dialog| dialog.title() == "Attaching Project")
+                        && self.attach_project_progress.as_deref() == Some(&id)
                     {
+                        self.attach_project_progress = None;
                         self.info_dialog = None;
                     }
                     let attached = receipt.outcome.attached;

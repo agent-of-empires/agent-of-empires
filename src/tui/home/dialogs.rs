@@ -321,16 +321,21 @@ impl HomeView {
         id: &str,
         project: &crate::session::Project,
     ) {
+        self.attach_project_progress = None;
+        self.attach_project_failed = false;
         self.info_dialog = Some(
             match self.add_project_to_session(id, std::path::Path::new(&project.path)) {
-                Ok(()) => InfoDialog::new(
-                    "Attaching Project",
-                    &format!(
-                        "Attaching '{}'. Creating the worktree can take a moment; this dialog \
+                Ok(()) => {
+                    self.attach_project_progress = Some(id.to_owned());
+                    InfoDialog::new(
+                        "Attaching Project",
+                        &format!(
+                            "Attaching '{}'. Creating the worktree can take a moment; this dialog \
                      updates when it finishes.",
-                        project.name,
-                    ),
-                ),
+                            project.name,
+                        ),
+                    )
+                }
                 Err(e) => InfoDialog::new("Could Not Attach Project", &format!("{e:#}")),
             },
         );
