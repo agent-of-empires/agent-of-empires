@@ -325,7 +325,7 @@ export function useTranscriptScroll({
     const vpRo = repinOnResize({ target: vp, readHeight: () => vp.clientHeight, wasAtBottom, repin });
     // Growth with a pending anchor came from older rows at the top: keep the
     // read position. Otherwise it grew at the bottom: follow if pinned.
-    const contentRo = new ResizeObserver(() => {
+    const onContentResize = () => {
       // Hidden under an open file or a maximized dock, the viewport measures 0 and would read as pinned.
       if (vp.clientHeight === 0) {
         pendingScrollAnchorRef.current = null;
@@ -421,17 +421,24 @@ export function useTranscriptScroll({
       }
       sample();
       resample();
+    };
+    const contentRo = new ResizeObserver(onContentResize);
+    // Turned while the keyboard left the viewport no height, the content does not change again once it is back.
+    const shownRo = new ResizeObserver(() => {
+      if (content && content.clientWidth !== contentWidthRef.current) onContentResize();
     });
     // After `contentRo`, which first puts the reader back where a new width calls for it.
     const placeRo = new ResizeObserver(samplePlace);
     if (content) {
       contentRo.observe(content);
+      shownRo.observe(vp);
       placeRo.observe(content);
     }
     return () => {
       ro.disconnect();
       vpRo.disconnect();
       contentRo.disconnect();
+      shownRo.disconnect();
       placeRo.disconnect();
       vp.removeEventListener("scroll", onScroll);
       vp.removeEventListener("wheel", markGesture);

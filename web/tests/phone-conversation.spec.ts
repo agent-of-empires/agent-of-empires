@@ -125,11 +125,28 @@ for (const landscape of [
     await staysThroughTurns(`Paragraph ${LAST}.`);
   });
 
+test("the reader can still scroll up after the phone turned with the keyboard open", async ({ page }) => {
+  // An Android phone, whose keyboard shrinks the page; on its side that leaves the conversation no height.
+  await page.setViewportSize({ width: 360, height: 380 });
+  const mock = await openConversation(page);
+  const view = page.getByTestId("acp-viewport");
+  await page.setViewportSize({ width: 740, height: 150 });
+  await expect(view).toHaveJSProperty("clientHeight", 0);
+  await page.setViewportSize({ width: 740, height: 320 });
+  await expect(view).not.toHaveJSProperty("clientHeight", 0);
+
+  await readAt(page, "Paragraph 29.");
+  mock.pushEvents([agentMessageChunk("New text."), stopped()]);
+  await expect(page.getByText("New text.")).toBeAttached();
+  await nextFrame(page);
+  await expect(page.getByText("Paragraph 29.")).toBeInViewport();
+});
+
 for (const then of ["coming back", "a turn"])
   test(`an answer that grew keeps the text being read after ${then}`, async ({ page }) => {
-    // One paragraph, so that the block at the top edge itself grows.
-    const answer = `The answer. ${LINE.repeat(40)}`;
-    const mock = await openConversation(page, [prompt(9), agentMessageChunk(answer)], "Question 9");
+    // One paragraph, so that the block at the top edge itself grows. It is typed out, so wait for its last words.
+    const answer = `The answer. ${LINE.repeat(40)}So far.`;
+    const mock = await openConversation(page, [prompt(9), agentMessageChunk(answer)], "So far.");
     const reading = page.getByText("The answer.");
     const view = page.getByTestId("acp-viewport");
     /** How much of the answer is above the top edge, as a share of it. */
@@ -143,11 +160,21 @@ for (const then of ["coming back", "a turn"])
     await nextFrame(page);
     mock.pushEvents([agentMessageChunk(` ${LINE.repeat(80)}The end.`), stopped()]);
     await expect(reading).toContainText("The end.");
+    await nextFrame(page);
     const share = await shareAbove();
 
-    if (then === "coming back") await page.reload();
-    else await page.setViewportSize({ width: 844, height: 390 });
-    await expect(view).toHaveJSProperty("clientWidth", then === "coming back" ? 390 : 830);
+    if (then === "coming back") {
+      // Not a reload: Playwright ends its touch mode before the page is gone, and that changes the sizes being saved.
+      await page.evaluate(() => {
+        history.pushState(null, "", "/");
+        dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await expect(view).toHaveCount(0);
+      await page.goBack();
+    } else {
+      await page.setViewportSize({ width: 844, height: 390 });
+      await expect(view).toHaveJSProperty("clientWidth", 830);
+    }
     await expect(reading).toContainText("The end.");
     await expect.poll(async () => Math.abs((await shareAbove()) - share)).toBeLessThan(0.01);
   });
