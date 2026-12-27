@@ -51,8 +51,8 @@ impl StartBlocked {
 /// always named so a daemon serving another one logs in the right file; the CLI line leaves
 /// it out when it is the default one, which the CLI runs under unless `-p` says otherwise.
 /// `command` is the session's own command for the tool, set only when `--tool` alone would
-/// log in another file than the one the launch waits for and `--command` with it reaches
-/// that file.
+/// log in another file than the one the launch waits for, or run another login command, and
+/// `--command` with it reaches both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxLoginRequired {
     pub tool: String,
