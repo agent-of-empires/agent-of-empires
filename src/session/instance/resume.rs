@@ -1383,6 +1383,7 @@ impl Instance {
                     return Err(error);
                 }
             };
+            self.recheck_hook_path_after_carry();
             let excluded = original
                 .filter(|binding| self.retroactive_capture_excludes.insert(binding.clone()));
             let mut prepared =

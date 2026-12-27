@@ -667,6 +667,19 @@ impl Instance {
         Ok(true)
     }
 
+    /// Checks again once an account carry has moved the binding. A failure keeps the earlier
+    /// result, so it refuses nothing and the installer still skips a path no check saw.
+    pub(super) fn recheck_hook_path_after_carry(&mut self) {
+        let checked = self.checked_hook_root.clone();
+        if let Err(error) =
+            self.with_hook_agent(|this, agent| this.ensure_disclosed_host_hook_path(agent))
+        {
+            tracing::warn!(target: "hooks.install", instance = %self.id,
+                error = %format_args!("{error:#}"), "could not check the carried hook path");
+            self.checked_hook_root = checked;
+        }
+    }
+
     fn ensure_disclosed_host_hook_path(
         &mut self,
         agent: Option<&crate::agents::AgentDef<'_>>,
