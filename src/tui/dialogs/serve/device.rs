@@ -161,9 +161,8 @@ struct LocalDaemon {
 
 impl LocalDaemon {
     async fn call(&self, method: Method, path: &str) -> Result<serde_json::Value, Failure> {
-        // Without a socket, no Daemon here makes codes.
-        let socket = self.socket.clone().filter(|socket| socket.exists());
-        let socket = socket.ok_or(Failure::Refused)?;
+        // A missing socket file is no refusal: a Daemon that restarts has none for a moment.
+        let socket = self.socket.clone().ok_or(Failure::Refused)?;
         let client = HttpClient::new(crate::daemon::local_unix_endpoint(socket, None))
             .map_err(|_| Failure::Other)?;
         Ok(client
@@ -587,6 +586,14 @@ mod tests {
             .await;
         *view.daemon.makes.lock().unwrap() = Ok(());
         view.shows_code("2").await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_socket_file_is_no_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = Some(dir.path().join("api.sock"));
+        let made = LocalDaemon { socket }.make().await;
+        assert_eq!(made.err(), Some(Failure::Other));
     }
 
     #[cfg(feature = "web")]
