@@ -16472,8 +16472,15 @@ async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Resul
     assert_eq!(body["terminal"], serde_json::Value::Null, "{body}");
     assert_eq!(body["structured"]["approvals"], "control", "{body}");
 
-    let (status, _) = surfaces_body(&state, "missing".into()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let response = session_surfaces(State(state.clone()), Path("missing".into()))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "session_not_found",
+        "the surfaces refusal names the missing Session in its error code",
+    );
     Ok(())
 }
 

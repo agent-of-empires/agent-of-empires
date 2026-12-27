@@ -474,9 +474,9 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
-            | Self::SpeechAddressRefused => StatusCode::BAD_REQUEST,
+            | Self::SpeechAddressRefused
+            | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
-            | Self::SurfaceUnavailable
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound

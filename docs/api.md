@@ -1719,7 +1719,7 @@ the approval.
 | --- | --- | --- |
 | `200` | the document above | Session found |
 | `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
-| `404` | `{"error": "not_found", "message": "Session not found"}` | Outside CityHall mode, and no session has that id |
+| `404` | `{"error": "not_found", "message": "Session not found"}` with `AoE-Error-Code: session_not_found` | Outside CityHall mode, and no session has that id |
 
 `surfaces` does not require write access, so it works under `--read-only`.
 
