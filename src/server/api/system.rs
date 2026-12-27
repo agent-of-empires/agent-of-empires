@@ -1936,9 +1936,9 @@ pub struct DismissAgentPluginNoticeBody {
     pub tool: String,
 }
 
-/// Keeps one plugin's notice for one agent dismissed on every Client. Like [`dismiss_update`], exempt from
-/// the elevation wall and blocked by `read_only`. Only an agent a featured plugin provides has a
-/// notice.
+/// Keeps one plugin's notice for one agent dismissed on every Client. Like [`dismiss_update`],
+/// exempt from the elevation wall and blocked by `read_only`. Only an agent a featured plugin
+/// provides has a notice.
 pub async fn dismiss_agent_plugin_notice(
     State(state): State<Arc<AppState>>,
     body: Result<Json<DismissAgentPluginNoticeBody>, axum::extract::rejection::JsonRejection>,
