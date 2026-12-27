@@ -1087,6 +1087,13 @@ pub fn reconcile_trashed_transition(
         let Some(stored) = instances.iter_mut().find(|candidate| candidate.id == id) else {
             anyhow::bail!("session disappeared before trash reconciliation");
         };
+        // The caller chose `inst`, so a row that changed since is not its to move.
+        anyhow::ensure!(
+            stored.lifecycle_generation == inst.lifecycle_generation
+                && stored.group_path == inst.group_path
+                && stored.is_structured() == inst.is_structured(),
+            crate::session::LifecycleReservationError::Superseded
+        );
         if stored.lifecycle_reservation_is_owned(
             crate::session::LifecycleOperation::Trash,
             stored.lifecycle_generation,

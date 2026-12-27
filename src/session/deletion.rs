@@ -166,6 +166,10 @@ impl PurgeSelection {
     fn matches_location(&self, row: &Instance, profile: &str) -> bool {
         self.profile == profile && self.group_path == row.group_path
     }
+
+    pub fn matches(&self, row: &Instance, profile: &str) -> bool {
+        self.matches_location(row, profile) && self.lifecycle_generation == row.lifecycle_generation
+    }
 }
 
 /// Owned purge transition. The durable reservation spans hooks, teardown, and
@@ -421,8 +425,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                 }
                 if stored.is_structured() != request.instance.is_structured()
                     || selection.as_ref().is_some_and(|selection| {
-                        !selection.matches_location(stored, store.storage().profile())
-                            || selection.lifecycle_generation != stored.lifecycle_generation
+                        !selection.matches(stored, store.storage().profile())
                     })
                     || creation_generation
                         .is_some_and(|generation| !stored.creation_rollback_is_owned(generation))

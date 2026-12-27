@@ -12518,6 +12518,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "returned",
         "repair fails",
         "stale consent",
+        "row changed",
         "path reused",
         "checked out again",
         "unsaved move",
@@ -12526,7 +12527,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
     ] {
         // Only a default branch goes back to its original path.
         let branch = match case {
-            "returned" | "repair fails" | "stale consent" => "main",
+            "returned" | "repair fails" | "stale consent" | "row changed" => "main",
             _ => "feature",
         };
         let root = tempfile::tempdir()?;
@@ -12581,7 +12582,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             _ => {}
         }
         let unrelated = original.join("unrelated");
-        if !matches!(case, "returned" | "stale consent") {
+        if !matches!(case, "returned" | "stale consent" | "row changed") {
             std::fs::create_dir_all(&original)?;
             std::fs::write(&unrelated, b"keep me")?;
         }
@@ -12595,7 +12596,9 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 "{refused:?}"
             );
         }
-        crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![row.clone()]);
+        let mut stored = row.clone();
+        stored.lifecycle_generation += u64::from(case == "row changed");
+        crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![stored]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
@@ -12614,6 +12617,17 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         };
         let storage = Storage::open_unwatched(profile)?;
         let before = std::fs::read(storage.sessions_path())?;
+        if case == "row changed" {
+            // Another writer got in after the caller read the row.
+            let id = row.id.clone();
+            let kept =
+                super::delete::purge_session_artifacts(&state, &id, row, &body, None, None, None)
+                    .await?;
+            assert!(matches!(kept, crate::daemon::PurgeOutcome::Kept { .. }));
+            assert_eq!(std::fs::read(storage.sessions_path())?, before);
+            assert!(holding.exists() && !original.exists());
+            continue;
+        }
         let response = delete_session(State(state), Path(row.id), Some(Json(body)))
             .await
             .into_response();

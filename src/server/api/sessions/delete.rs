@@ -156,7 +156,10 @@ async fn purge_session_artifacts_inner(
     // A purge that will be refused must not move anything.
     let admitted = consent
         .as_ref()
-        .is_none_or(|consent| consent.matches(&instance));
+        .is_none_or(|consent| consent.matches(&instance))
+        && selection
+            .as_ref()
+            .is_none_or(|selection| selection.matches(&instance, &profile));
     if admitted && repair_before_purge(state, &mut instance).await {
         // The repair took the next generation; what the caller chose is still this row.
         let chosen = consent
