@@ -2277,6 +2277,57 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
     }
 }
 
+#[tokio::test]
+async fn missing_agent_info_reports_the_launched_adapters_minimum() {
+    use crate::acp::agent_compat::{CLAUDE_AGENT_ACP_MIN_VERSION, OPENCODE_MIN_VERSION};
+    use crate::acp::agent_profiles::{CLAUDE, OPENCODE};
+    for (profile, agent, package, minimum, empty_version) in [
+        (
+            &CLAUDE,
+            ExpectedAgent::ClaudeAgentAcp,
+            "@agentclientprotocol/claude-agent-acp",
+            CLAUDE_AGENT_ACP_MIN_VERSION,
+            r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"  "}"#,
+        ),
+        (
+            &OPENCODE,
+            ExpectedAgent::OpenCode,
+            "OpenCode",
+            OPENCODE_MIN_VERSION,
+            r#","agentInfo":{"name":"OpenCode","version":"  "}"#,
+        ),
+    ] {
+        for init_extra in ["", empty_version] {
+            let (ready, fake) = spawn_fake_connection_for(
+                profile,
+                agent,
+                "s-v",
+                None,
+                false,
+                init_extra,
+                None,
+                None,
+                None,
+                None,
+                |_| vec![],
+            )
+            .await;
+            fake.agent.abort();
+            fake.connection.abort();
+            let _ = tokio::join!(fake.agent, fake.connection);
+            let Err(AcpError::IncompatibleAgent(error)) = ready else {
+                panic!("expected incompatibility, got {ready:?}");
+            };
+            assert_eq!(error.detail.kind(), "missing_agent_info");
+            assert!(
+                error.message.contains(&format!("{package} >={minimum}")),
+                "{agent:?}: {}",
+                error.message
+            );
+        }
+    }
+}
+
 fn tool_call_frame(id: &str, aoe: &str) -> String {
     let meta = if aoe.is_empty() {
         String::new()
