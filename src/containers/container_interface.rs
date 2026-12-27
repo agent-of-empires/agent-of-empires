@@ -1141,7 +1141,8 @@ mod tests {
     fn a_mount_is_told_by_its_source_not_its_name_or_a_local_file() {
         use HostFiles::{Same, Shared, SharedHome, Unseen};
         use RuntimeKind::{AppleContainer as Apple, Docker, Podman};
-        let dir = tempfile::tempdir().unwrap();
+        // `SharedHome` needs files outside the home directory, where `TMPDIR` may be.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         for file in ["a/key", "b/key", "empty/other", "void/other"] {
             let file = dir.path().join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
