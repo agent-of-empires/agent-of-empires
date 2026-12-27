@@ -2101,22 +2101,24 @@ impl Instance {
     }
 
     /// Whether `binding`'s recorded store, not the configured one, holds the conversation. A
-    /// reserved Claude id counts unless a plugin captured it or it is certainly unwritten.
+    /// reserved Claude id counts unless certainly unwritten, or, under a plugin's capture, only
+    /// once its transcript is found.
     pub(crate) fn recorded_store_decides(&self, binding: &ConversationBinding) -> bool {
         if binding.is_known() {
             return true;
         }
-        !self.plugin_captures_last_launch()
-            && binding.provenance == ConversationProvenance::Preallocated
+        binding.provenance == ConversationProvenance::Preallocated
             && binding.execution.as_ref().is_some_and(|execution| {
                 execution.agent == "claude"
                     && execution.filesystem == "host"
                     && single_store(&execution.stores).is_some_and(|store| {
-                        crate::session::capture::claude_transcript_lookup_in_store(
+                        let found = crate::session::capture::claude_transcript_lookup_in_store(
                             store,
                             &execution.cwd.to_string_lossy(),
                             &binding.session_id,
-                        ) != Some(false)
+                        );
+                        found == Some(true)
+                            || (found.is_none() && !self.plugin_captures_last_launch())
                     })
             })
     }

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::agents::{AgentDef, SessionCaptureBackend};
-use crate::session::capture::{claude_transcript_lookup_in_store, is_valid_session_id};
+use crate::session::capture::is_valid_session_id;
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
 use crate::session::{
@@ -169,7 +169,6 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
         .into_iter()
         .flatten()
         .any(|binding| {
-            // A reserved id recorded outside the shared root has to move into it.
             binding.is_known()
                 || (instance.recorded_store_decides(binding)
                     && binding
@@ -600,6 +599,13 @@ impl ConversationCarry {
     }
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
+        let bindings = [&instance.agent_session_binding, &instance.resume_binding];
+        let known = bindings.into_iter().flatten().any(|b| b.is_known());
+        // One shared root and only a reserved id: nothing to attest or copy, so nothing refuses.
+        if self.source_root == self.target_root && !known {
+            let unwritten_fork = instance.unwritten_fork_parent().is_some();
+            return Ok(!unwritten_fork && self.move_reserved(instance));
+        }
         let destination = instance.attested_carry_destination()?;
         let fork_parent = instance.unwritten_fork_parent();
         let unwritten_fork = fork_parent.is_some();
@@ -636,53 +642,34 @@ impl ConversationCarry {
                     "could not carry the fork's parent conversation {} to the new account",
                     parent.session_id
                 );
+            } else if self.required && !self.session_ids.is_empty() {
+                self.execute()
+                    .context("could not carry the conversation to the new account")?;
             } else {
-                // A written reserved id travels from its recorded store, without the context
-                // checks a known binding needs.
-                let written = instance.agent_session_binding.as_ref().and_then(|binding| {
-                    let execution = binding.execution.as_ref()?;
-                    let store = execution.stores.first()?;
-                    (binding.provenance == ConversationProvenance::Preallocated
-                        && instance.recorded_store_decides(binding)
-                        && claude_transcript_lookup_in_store(
-                            store,
-                            &execution.cwd.to_string_lossy(),
-                            &binding.session_id,
-                        ) == Some(true))
-                    .then(|| (binding.session_id.clone(), store.clone()))
-                });
-                let mut configured = self.clone();
-                if let Some((sid, _)) = &written {
-                    configured.session_ids.retain(|id| id != sid);
-                }
-                if configured.required && !configured.session_ids.is_empty() {
-                    configured
-                        .execute()
-                        .context("could not carry the conversation to the new account")?;
-                } else {
-                    configured.run();
-                }
-                if let (Some((sid, store)), Some(target)) = (written, destination.stores.first()) {
-                    let mut recorded = self.clone();
-                    recorded.source_root = store;
-                    recorded.target_root.clone_from(target);
-                    recorded.session_ids = vec![sid.clone()];
-                    anyhow::ensure!(
-                        recorded.execute()?.contains(&sid),
-                        "could not carry the conversation {sid} to the new account"
-                    );
-                    if let Some(execution) = instance
-                        .agent_session_binding
-                        .as_mut()
-                        .and_then(|binding| binding.execution.as_mut())
-                    {
-                        execution.stores = vec![target.clone()];
-                        execution.exported_default_store = None;
-                    }
-                }
+                self.run();
             }
         }
-        Ok(relocated)
+        Ok((!unwritten_fork && self.move_reserved(instance)) || relocated)
+    }
+
+    /// Points a reserved id that its recorded store would keep at the incoming account's.
+    fn move_reserved(&self, instance: &mut Instance) -> bool {
+        let decides = instance
+            .agent_session_binding
+            .as_ref()
+            .is_some_and(|binding| {
+                binding.provenance == ConversationProvenance::Preallocated
+                    && instance.recorded_store_decides(binding)
+            });
+        let binding = instance.agent_session_binding.as_mut();
+        match binding.and_then(|binding| binding.execution.as_mut()) {
+            Some(execution) if decides && execution.stores[0] != self.target_root => {
+                execution.stores = vec![self.target_root.clone()];
+                execution.exported_default_store = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Best-effort legacy path: copy what is there, log failures, confirm
