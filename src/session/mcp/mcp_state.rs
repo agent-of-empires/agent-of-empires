@@ -275,6 +275,11 @@ pub fn resolve_conflict(
         return Ok(ResolveStatus::Stale);
     }
 
+    // Refuse before the snapshot moves; the rollback below only covers races.
+    if winner == ConflictWinner::Aoe {
+        super::mcp_overrides::check_global_promotion(&conflict.previous)?;
+    }
+
     // Recheck and rebaseline under the sidecar lock. None is stale; Some(None)
     // means a native win, while Some(Some(def)) promotes the previous AoE value.
     let decision = with_locked_state(|state| {
