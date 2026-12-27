@@ -478,6 +478,37 @@ describe("pending queued rows", () => {
     expect(loadPersistedState("pr-race")).toBeUndefined();
   });
 
+  it("keeps a transcript when another tab saves in the middle of a save, whichever has an only copy", async () => {
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    const { setItem, removeItem } = Storage.prototype;
+    const [plain, unique] = [withRows(), withRows(row("a"))];
+    for (const [mine, theirs] of [
+      [plain, unique],
+      [unique, plain],
+    ]) {
+      localStorage.clear();
+      vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, k, value) {
+        setItem.call(this, k, value);
+        otherTab.persistState("pr-both", theirs!);
+      });
+      persistState("pr-both", mine!);
+      expect(loadedIds("pr-both")).toEqual(theirs === unique ? ["a"] : []);
+      vi.restoreAllMocks();
+    }
+
+    // Storage is full, and another tab takes the room that the old state leaves.
+    localStorage.clear();
+    persistState("pr-full", plain);
+    leaveRoom(JSON.stringify(row("a")).length + 5);
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
+      removeItem.call(this, k);
+      otherTab.persistState("pr-other", plain);
+    });
+    persistState("pr-full", unique);
+    expect(loadedIds("pr-full")).toEqual(["a"]);
+  });
+
   it("removes a transcript that is never evicted with its Session, and once it expired", async () => {
     const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again", reason: "", rejectedAt: "" }] };
     persistState("pr-kept", rejected);

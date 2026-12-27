@@ -29,7 +29,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
+import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -545,12 +545,25 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   // On a quota failure evict one entry, never this Session's own, and retry once; the cache is best effort.
   const write = (key: string) =>
     safeSetItem(key, body) || (evictOldestPersistedAcpState(evictable) && safeSetItem(key, body));
-  const [key, other] = holdsOnlyCopy(sessionId, entry) ? [kept, evictable] : [evictable, kept];
-  if (write(key)) safeRemoveItem(other);
-  // Without room for both, the new state replaces the old one and then moves. A refusal leaves the old one.
-  else if (safeSetItem(other, body)) {
-    safeRemoveItem(other);
-    if (!safeSetItem(key, body)) safeSetItem(other, body);
+  // Another tab may save this Session meanwhile. Each branch leaves alone what that tab may have just written, so that
+  // at least one state stays, and never removes an only copy before a newer state has replaced it.
+  if (holdsOnlyCopy(sessionId, entry)) {
+    // An older state under the other key does no harm: the one saved last counts.
+    if (write(kept)) return;
+    const old = parseEntry(safeGetItem(evictable));
+    if (old && holdsOnlyCopy(sessionId, old)) return void safeSetItem(evictable, body);
+    // The Daemon can replay the old state, so it makes room.
+    safeRemoveItem(evictable);
+    write(kept);
+  } else {
+    const replaces = safeGetItem(kept) !== null;
+    if (write(evictable)) {
+      if (replaces) safeRemoveItem(kept);
+    } else if (replaces && safeSetItem(kept, body)) {
+      // Nothing in it is unique any more, so it can move to where it can be evicted.
+      safeRemoveItem(kept);
+      write(evictable);
+    }
   }
 }
 
