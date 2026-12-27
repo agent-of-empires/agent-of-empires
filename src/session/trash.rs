@@ -542,7 +542,8 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
                 Err(error) => RestoreOutcome::Failed {
                     reason: format!(
                         "the checkout is back at {}, but git could not repair its link to the \
-                         repository: {error}",
+                         repository. The session is still in the trash; restore it again. Detail: \
+                         {error}",
                         original.display()
                     ),
                 },
