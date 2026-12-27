@@ -1,6 +1,6 @@
 // New-session wizard: TUI-style rows, detail panels, agents, progress, and the create payload.
 
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import {
   MOCK_AGENT,
@@ -514,6 +514,57 @@ test.describe("View row", () => {
     await expect.poll(() => created[0]?.view).toBe("terminal");
   });
 });
+
+for (const width of [1280, 375]) {
+  test(`at ${width}px focus follows the pull box and the Sandbox image choice as they swap (#6112)`, async ({
+    page,
+  }) => {
+    let running = false;
+    await page.route("**/api/sandbox/image-status**", (r) =>
+      r.fulfill({
+        json: {
+          image: "ghcr.io/example/sandbox:latest",
+          state: "available",
+          dismissed: false,
+          pull_blocked: null,
+          pull_command: "",
+          pull: running
+            ? { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 }
+            : { state: "idle" },
+        },
+      }),
+    );
+    await page.clock.install();
+    await startWizard(page, { docker: true, settings: { sandbox: { enabled_by_default: true } } });
+    await page.setViewportSize({ width, height: 812 });
+    await showMoreOptions(page);
+    const box = wizard(page).getByRole("checkbox", { name: "Pull latest image first" });
+    const choice = (name: string) => wizard(page).getByRole("radio", { name });
+    const swapTo = async (row: Locator, download: boolean) => {
+      running = download;
+      // Past the wizard's 10 s between checks.
+      await page.clock.runFor(10_000);
+      await expect(row).toBeVisible();
+    };
+
+    await box.focus();
+    await swapTo(choice("Wait for the update"), true);
+    await expect(choice("Wait for the update")).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(choice("Start now on the current image")).toBeChecked();
+    await swapTo(box, false);
+    await expect(box).toBeFocused();
+    await swapTo(choice("Start now on the current image"), true);
+    await expect(choice("Start now on the current image")).toBeFocused();
+
+    // With focus elsewhere, neither swap moves it.
+    const title = wizard(page).locator("#wizard-title");
+    await title.focus();
+    await swapTo(box, false);
+    await swapTo(choice("Start now on the current image"), true);
+    await expect(title).toBeFocused();
+  });
+}
 
 test.describe("create failure", () => {
   for (const width of [1280, 375]) {

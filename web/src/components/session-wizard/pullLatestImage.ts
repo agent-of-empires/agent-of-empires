@@ -1,9 +1,14 @@
 import type { SandboxImageStatus } from "../../lib/api";
 import { pullProgress, type SandboxPullProgress } from "../../hooks/useSandboxImageBanner";
+import { focusHandoffRef } from "../../lib/focusHandoff";
 
 export const PULL_LATEST_HINT =
   "Your image is out of date; Structured view Sessions may stop with an adapter error without it.";
 export const PULL_GATED_HINT = "Run this on the Daemon's machine, then reopen this dialog.";
+
+/** Ref for the "Pull latest image first" box and the checked "Sandbox image" choice, which replace each other as a
+ *  download starts or ends. */
+export const pullChoiceRef = focusHandoffRef<HTMLInputElement>();
 
 export interface PullLatestOffer {
   /** Unchecked once the user has dismissed this update. */
