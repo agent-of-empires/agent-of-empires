@@ -679,7 +679,7 @@ pub(crate) enum SendTurnError {
     /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
     /// Pre-publish: a file for the agent could not be saved where it can read it. The log has why.
-    /// An automatic prompt goes out instead, with a note for the agent.
+    /// An automatic prompt goes out without it instead.
     AttachmentNotSaved,
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
@@ -1871,7 +1871,7 @@ impl SessionService {
         };
         // Saved first, because publishing the prompt opens a turn that only the agent ends.
         let saved = match self.save_files(id, Arc::clone(&files)).await {
-            // Nobody waits for the answer to this one, so the agent has to tell.
+            // Nobody waits for the answer to this one, so it goes out without them.
             Err(SendTurnError::AttachmentNotSaved)
                 if resume_authority
                     == crate::process::worker_registry::ResumeAuthority::Automatic =>
@@ -1880,6 +1880,7 @@ impl SessionService {
             }
             saved => saved?,
         };
+        let not_saved = saved.is_none() && !files.is_empty();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
             self.flush_prompt_outcome(id)
@@ -1975,10 +1976,17 @@ impl SessionService {
             }
         });
         // Only a panic in the claim task fails the join; deliver nothing.
-        let (receiver_ready, forwarded) = claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        let (receiver_ready, mut forwarded) =
+            claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        if not_saved {
+            forwarded += &crate::session::attached_files::missing_note(&files);
+        }
         let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
+        } else if not_saved && !journaled {
+            // Only the queue has the files, and it drops what was delivered.
+            Err(crate::acp::supervisor::SupervisorError::EventStoreUnavailable(id.into()))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
@@ -2016,6 +2024,10 @@ impl SessionService {
         if !journaled && outcome.is_ok() {
             self.consume_default_instructions_after_acceptance(id, submission)
                 .await;
+        }
+        // After the handoff: the stop below lands only while the prompt is the latest event.
+        if not_saved && outcome.is_ok() {
+            self.acp_supervisor.publish_sent_without_files(id, &files);
         }
         if receiver.is_some() && outcome.is_err() {
             if let Some(seq) = published.last_seq {
@@ -9360,10 +9372,11 @@ ready_markers = ["ask anything"]
         crate::process::worker_registry::delete(id).ok();
     }
 
-    /// Nobody waits for the answer to a queued prompt, so the agent has to tell.
+    /// Nobody waits for the answer to a queued prompt, so it goes out without the file. The queue
+    /// keeps that file until the transcript has it.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_queued_prompt_goes_out_with_a_note_when_its_file_cannot_be_saved() {
+    async fn a_queued_prompt_goes_out_without_a_file_that_cannot_be_saved() {
         let home = crate::session::test_support::isolate_app_dir();
         let id = "session-file-not-saved";
         let mut row = structured_idle_row(id, "claude");
@@ -9385,11 +9398,23 @@ ready_markers = ["ask anything"]
         let queued = service.enqueue_prompt(id, "a".into(), "".into(), files, None, sender);
         queued.await.unwrap();
 
+        store.test_set_writes_failing(true);
+        service.drain_queued_prompts_once(id).await;
+        store.test_set_writes_failing(false);
+        assert_eq!(service.queued_prompts_snapshot(id).await.len(), 1);
+        assert_eq!(store.load_pending_attachments_for_ref(id, "a").len(), 1);
+
         service.drain_queued_prompts_once(id).await;
         assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        supervisor.test_flush_worker_commands(id).await;
         let prompts = prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 1);
-        assert!(prompts[0].contains("You can't read logs.zip"), "{prompts:?}");
+        // The agent gets a line with the file's name and nothing else of it, the user a notice.
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("logs.zip"), "{prompts:?}");
+        let events = store.replay_from(id, 0);
+        assert!(events.iter().any(|(_, event)| {
+            matches!(event, crate::acp::Event::SessionNotice { title, .. } if title.contains("logs.zip"))
+        }));
         crate::process::worker_registry::delete(id).ok();
     }
 

@@ -154,6 +154,17 @@ pub(crate) fn file_uri(path: &Path) -> String {
     )
 }
 
+/// For the agent, in place of files that could not be saved. Unless told not to, Codex took
+/// another file. The names can't pass for more of the prompt.
+pub fn missing_note(files: &[AttachmentBlob]) -> String {
+    let names = files.iter().map(|file| file_name(file.name.as_deref()));
+    let names = names.collect::<Vec<_>>().join(", ");
+    format!(
+        "\n\n[Attached, but not readable for you, because saving failed: {names}. \
+         Tell the user, and don't use another file instead.]"
+    )
+}
+
 /// Removes the files that the Session saved in `worktree`, and nothing else that was put there.
 pub(crate) fn remove(worktree: &Path, session_id: &str) -> Result<()> {
     let worktree = match worktree.canonicalize() {

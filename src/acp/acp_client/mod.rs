@@ -600,7 +600,7 @@ impl AcpClient {
         Self::fake_for_test_cmd_recording_with_prompts(session_id, Arc::default())
     }
 
-    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's text to `prompts`.
+    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's blocks to `prompts`.
     #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cmd_recording_with_prompts(
         session_id: AcpSessionId,
@@ -615,10 +615,11 @@ impl AcpClient {
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             let name = match cmd {
                 ClientCmd::Prompt(input) => {
-                    prompts
-                        .lock()
-                        .expect("prompt record mutex")
-                        .push(steer::first_text_block(&input.blocks));
+                    let blocks = input.blocks.into_iter().map(|block| match block {
+                        ContentBlock::Text(text) => text.text,
+                        _ => "not text".into(),
+                    });
+                    prompts.lock().expect("prompt record mutex").extend(blocks);
                     "prompt"
                 }
                 ClientCmd::Cancel { respond_to, .. } => {
@@ -1098,7 +1099,7 @@ impl AcpClient {
 
     /// Sends `text` to the agent while a refusal hands back `original`, so
     /// text added to the prompt never reaches the transcript or Retry.
-    /// An attachment whose id is in `paths` goes as a link, or without a path as a note.
+    /// An attachment whose id is in `paths` goes as a link, or stays out if it has no path.
     pub async fn send_prompt_as(
         &self,
         text: &str,
@@ -1117,18 +1118,13 @@ impl AcpClient {
         for att in attachments {
             let mime = att.mime_type.clone();
             if let Some(path) = paths.get(&att.id) {
-                let name = att.name.as_deref().unwrap_or("file");
-                blocks.push(match path {
-                    Some(path) => ContentBlock::ResourceLink(
-                        ResourceLink::new(name, attached_files::file_uri(path))
-                            .mime_type(mime)
-                            .size(att.data.len() as i64),
-                    ),
-                    None => ContentBlock::Text(TextContent::new(format!(
-                        "[You can't read {name}. Tell the user: {}]",
-                        attached_files::NOT_SAVED
-                    ))),
-                });
+                if let Some(path) = path {
+                    let name = att.name.as_deref().unwrap_or("file");
+                    let link = ResourceLink::new(name, attached_files::file_uri(path))
+                        .mime_type(mime)
+                        .size(att.data.len() as i64);
+                    blocks.push(ContentBlock::ResourceLink(link));
+                }
                 continue;
             }
             let data = base64::engine::general_purpose::STANDARD.encode(&att.data);
@@ -1145,14 +1141,13 @@ impl AcpClient {
                 }
             });
         }
-        let original = (original != steer::first_text_block(&blocks)).then(|| original.to_string());
         // Behind carried prompts it must keep their order and survive a second
         // restart that takes the carrier. A carried prompt has no token, and is
         // never registered, so a restart cannot take it from both lists.
         let prompt = match self.carried_prompts.append_if_queued(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
-            original,
+            original: (original != text).then(|| original.to_string()),
             token: 0,
         }) {
             Ok(()) => return Ok(()),
