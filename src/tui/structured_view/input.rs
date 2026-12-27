@@ -124,6 +124,8 @@ pub struct InputContext {
     /// Composer caret is at row 0, col 0. Gates ArrowUp entry into queue-recall
     /// so multi-line caret movement keeps working until the top-left.
     pub caret_at_origin: bool,
+    /// A row at the top shows the prompt being answered.
+    pub prompt_above: bool,
     /// A queue-recall browse is already active; while browsing, ArrowUp /
     /// ArrowDown navigate the queue regardless of caret position.
     pub browsing_queue: bool,
@@ -208,7 +210,7 @@ const WHEEL_SCROLL_LINES: i32 = 3;
 
 /// Transcript lines scrolled per `PageUp`/`PageDown`, from either the
 /// transcript or the composer.
-const PAGE_SCROLL_LINES: i32 = 10;
+pub(super) const PAGE_SCROLL_LINES: i32 = 10;
 
 /// Translate a mouse event into an [`Intent`]. The wheel always scrolls the
 /// focused scrollback, whatever pane the pointer is over. A left click on a
@@ -409,7 +411,7 @@ fn transcript_keys(key: &KeyEvent, ctx: InputContext) -> Intent {
         (m, KeyCode::PageUp) if m.is_empty() => Intent::Scroll(-PAGE_SCROLL_LINES),
         (m, KeyCode::Char('g')) if m.is_empty() => Intent::Scroll(i32::MIN),
         (m, KeyCode::Char('G')) if m.contains(KeyModifiers::SHIFT) => Intent::Scroll(i32::MAX),
-        (m, KeyCode::Char('u')) if m.is_empty() => Intent::GoToPrompt,
+        (m, KeyCode::Char('u')) if m.is_empty() && ctx.prompt_above => Intent::GoToPrompt,
         // Plain 'o' opens browser only when transcript is focused.
         (m, KeyCode::Char('o')) if m.is_empty() => Intent::OpenInBrowser,
         // Plain 'p' opens the plugin pane panel. Transcript-only (like 'o'),

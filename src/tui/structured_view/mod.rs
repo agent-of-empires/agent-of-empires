@@ -718,6 +718,7 @@ async fn handle_terminal_event(
                 slash_picker_open: state.slash_picker_open(),
                 mention_picker_open: state.mention.is_some(),
                 caret_at_origin: state.caret_at_origin(),
+                prompt_above: state.prompt_above.get().is_some(),
                 browsing_queue: state.browsing_queue(),
                 queue_len: state.queue.len(),
                 choice_picker_open: state.choice.is_some(),

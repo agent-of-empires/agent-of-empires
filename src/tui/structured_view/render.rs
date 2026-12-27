@@ -18,7 +18,7 @@ use aoe_plugin_api::UiSlot;
 use ansi_to_tui::IntoText;
 use rattles::presets::prelude as spinners;
 
-use super::input::{Focus, Intent};
+use super::input::{Focus, Intent, PAGE_SCROLL_LINES};
 use super::reducer::{
     AcpTranscript, NoteKind, PendingApproval, ToolCallRow, ToolCompletion, ToolOutcome,
 };
@@ -34,6 +34,7 @@ use crate::acp::state::{
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
+use crate::tui::components::text::truncate_to_width;
 use crate::tui::message_time::MessageClock;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
@@ -536,10 +537,7 @@ fn integration_lost_lines(
             .map(|span| span.content.as_ref())
             .collect();
         lines.truncate(INTEGRATION_LOST_MAX_ROWS);
-        let clipped = crate::tui::components::text::truncate_to_width(
-            &format!("{last}\u{2026}"),
-            width as usize,
-        );
+        let clipped = truncate_to_width(&format!("{last}\u{2026}"), width as usize);
         lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(clipped, hint));
     }
     lines
@@ -1180,8 +1178,9 @@ fn render_transcript(
         pane_top_row(&text.lines, &groups, first as usize, height),
         pane_top_row(&text.lines, &groups, 0, height),
     );
+    // In a lower pane, a page scrolls by more lines than would show below the prompt.
     let prompt = prompt_above(state.transcript.rows(), &text.lines, &groups, first)
-        .filter(|_| text_area.height > 1);
+        .filter(|_| i32::from(text_area.height) > PAGE_SCROLL_LINES);
     state
         .prompt_above
         .set(prompt.as_ref().map(|(line, _)| *line));
@@ -1193,7 +1192,7 @@ fn render_transcript(
         let marker = Style::default()
             .fg(theme.title)
             .add_modifier(Modifier::BOLD);
-        let prompt = fit_display(&prompt, row.width.saturating_sub(2) as usize);
+        let prompt = truncate_to_width(&prompt, row.width.saturating_sub(2) as usize);
         let line = Line::from(vec![
             Span::styled("› ", marker),
             Span::styled(prompt, Style::default().fg(theme.hint)),
@@ -1221,11 +1220,16 @@ fn prompt_above(
     groups: &[Option<String>],
     first: u16,
 ) -> Option<(u16, String)> {
-    let prompts: HashMap<&str, &TranscriptRow> = rows
-        .iter()
-        .filter(|row| is_prompt(row))
-        .map(|row| (row.id.as_str(), row))
-        .collect();
+    let covered = groups.get(first as usize)?.as_deref();
+    let mut prompts: HashMap<&str, &TranscriptRow> = HashMap::new();
+    for row in rows.iter().filter(|row| is_prompt(row)) {
+        if !was_refused(row) {
+            prompts.insert(&row.id, row);
+        } else if covered == Some(row.id.as_str()) {
+            // The rest of it would seem to belong to the prompt in the row.
+            return None;
+        }
+    }
     // The prompt's row covers the line at `first`, so the next one says which Turn that is.
     let id = groups
         .iter()
@@ -1242,16 +1246,19 @@ fn prompt_above(
     Some((start as u16, text.to_string()))
 }
 
-/// A prompt that the agent works on, so not one it never got, nor an answer to its own question.
+/// A prompt, but not an answer to the agent's own question.
 fn is_prompt(row: &TranscriptRow) -> bool {
-    let refused = row
-        .handoff_failure
-        .as_ref()
-        .is_some_and(|failure| failure.outcome == PromptHandoffOutcome::Refused);
     matches!(
         row.kind,
         TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
-    ) && !refused
+    )
+}
+
+/// Whether the agent never got the prompt.
+fn was_refused(row: &TranscriptRow) -> bool {
+    row.handoff_failure
+        .as_ref()
+        .is_some_and(|failure| failure.outcome == PromptHandoffOutcome::Refused)
 }
 
 /// The topmost row with content in a pane starting at `first`: a blank separator
@@ -3542,13 +3549,13 @@ mod tests {
 
         // The row right above the transcript, each time that it changes on the way down.
         let mut above = Vec::new();
-        render_geometry(&state, 60, 20);
+        render_geometry(&state, 60, 24);
         for line in 0..=state.last_scroll_max.get() {
             state.scroll_offset.set(line);
-            let view = render_geometry(&state, 60, 20);
+            let view = render_geometry(&state, 60, 24);
             let top = view.text_area.y as usize;
             assert_eq!(view.first_line - line as usize, top - 7, "a line moved");
-            let row = render_rows(&state, 60, 20, true).swap_remove(top - 1);
+            let row = render_rows(&state, 60, 24, true).swap_remove(top - 1);
             if above.last().is_none_or(|(_, last)| *last != row) {
                 above.push((line, row));
             }
@@ -3557,6 +3564,9 @@ mod tests {
         let want = [
             (0, ""),
             (2, "› Fix the build"),
+            // Else "Not sent" would stand below that.
+            (23, ""),
+            (26, "› Fix the build"),
             (45, ""),
             (47, "› Write it down"),
         ];
