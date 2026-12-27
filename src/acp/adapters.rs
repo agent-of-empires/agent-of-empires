@@ -596,6 +596,8 @@ fn install_with_cancel(
         } else {
             &[][..]
         },
+        #[cfg(test)]
+        before_install_lock: None,
     };
     let installed = build_version(
         &build,
@@ -689,6 +691,8 @@ fn install_plugin_with_cancel(
         } else {
             &["--ignore-scripts"][..]
         },
+        #[cfg(test)]
+        before_install_lock: None,
     };
     let final_dir = build.parent.join(&build.digest[..16]);
     build_version(
@@ -734,6 +738,8 @@ struct VersionBuild<'a> {
     digest: String,
     files: Vec<(&'a str, &'a [u8])>,
     npm_flags: &'a [&'a str],
+    #[cfg(test)]
+    before_install_lock: Option<std::sync::mpsc::Sender<()>>,
 }
 
 pub(crate) const GRANT_LOCK: &str = ".plugin-grant.lock";
@@ -792,13 +798,29 @@ fn build_version(
     verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
 ) -> Result<bool, AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
+    build_version_with_mutex(&INSTALLING, build, node, timeout, cancel, installed, verify)
+}
+
+fn build_version_with_mutex(
+    installing: &std::sync::Mutex<()>,
+    build: &VersionBuild<'_>,
+    node: &ResolvedNode,
+    timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+    installed: impl Fn() -> bool,
+    verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
+) -> Result<bool, AdapterError> {
+    let _serialized = installing.lock().unwrap_or_else(|p| p.into_inner());
     if cancel.is_cancelled() {
         return Err(AdapterError::Cancelled);
     }
     let (binary, parent) = (build.binary, &build.parent);
     let final_dir = parent.join(&build.digest[..build.digest.len().min(16)]);
     // `aoe acp doctor --fix` and the Daemon can install at once.
+    #[cfg(test)]
+    if let Some(entered) = &build.before_install_lock {
+        let _ = entered.send(());
+    }
     let _install_lock = lock_install(parent)?;
     if cancel.is_cancelled() {
         return Err(AdapterError::Cancelled);
@@ -1916,6 +1938,189 @@ chmod +x node_modules/.bin/codex-acp
             .unwrap()
             .flatten()
             .all(|entry| !entry.file_name().to_string_lossy().starts_with(".tmp.")));
+    }
+
+    #[cfg(unix)]
+    fn lock_test_node(root: &Path) -> ResolvedNode {
+        use std::os::unix::fs::PermissionsExt;
+        let node_bin = root.join("bin/node");
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &node_bin,
+            "#!/bin/sh\nset -eu\nmkdir -p node_modules/.bin\nprintf '#!/bin/sh\\nexit 0\\n' > node_modules/.bin/codex-acp\nchmod +x node_modules/.bin/codex-acp\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(npm_cli, b"").unwrap();
+        ResolvedNode {
+            path: node_bin,
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        }
+    }
+
+    #[cfg(unix)]
+    fn lock_test_build(parent: PathBuf) -> VersionBuild<'static> {
+        VersionBuild {
+            binary: "codex-acp",
+            parent,
+            digest: "0123456789abcdef".into(),
+            files: vec![],
+            npm_flags: &[],
+            before_install_lock: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn install_lock_test_version(
+        installing: &std::sync::Mutex<()>,
+        build: &VersionBuild<'_>,
+        node: &ResolvedNode,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AdapterError> {
+        build_version_with_mutex(
+            installing,
+            build,
+            node,
+            Some(std::time::Duration::from_secs(10)),
+            cancel,
+            || false,
+            |staged| {
+                if staged.join("node_modules/.bin/codex-acp").is_file() {
+                    Ok(None)
+                } else {
+                    Err(AdapterError::BinaryMissing(build.binary.into()))
+                }
+            },
+        )
+    }
+
+    /// The abandoned build holds the local serial gate while another open file
+    /// description owns its install lock. Cancelling it must let a wanted build
+    /// for a different directory publish without releasing that external lock.
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_install_releases_serial_gate_while_install_file_is_locked() {
+        use std::sync::{mpsc, Mutex, TryLockError};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let node = lock_test_node(&temp.path().join("node"));
+        let mut abandoned = lock_test_build(temp.path().join("abandoned"));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        abandoned.before_install_lock = Some(entered_tx);
+        let wanted = lock_test_build(temp.path().join("wanted"));
+        let installing = Mutex::new(());
+        let cancel = CancellationToken::new();
+        let wanted_cancel = CancellationToken::new();
+
+        std::thread::scope(|scope| {
+            let held = lock_install(&abandoned.parent).unwrap();
+            let probe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(abandoned.parent.join(".install.lock"))
+                .unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            let (abandoned_tx, abandoned_rx) = mpsc::channel();
+            let (serial, first_build, node_ref, first_cancel) =
+                (&installing, &abandoned, &node, &cancel);
+            let first = scope.spawn(move || {
+                let _ = abandoned_tx.send(install_lock_test_version(
+                    serial,
+                    first_build,
+                    node_ref,
+                    first_cancel,
+                ));
+            });
+            // The marker is after the local gate and cancellation check.
+            // At that point the real file lock is still held by our fixture.
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+            let held_serial = matches!(installing.try_lock(), Err(TryLockError::WouldBlock));
+
+            cancel.cancel();
+            let abandoned_before_release = abandoned_rx.recv_timeout(Duration::from_secs(3));
+            let (wanted_tx, wanted_rx) = mpsc::channel();
+            let (wanted_build, wanted_token) = (&wanted, &wanted_cancel);
+            let second = scope.spawn(move || {
+                let _ = wanted_tx.send(install_lock_test_version(
+                    serial,
+                    wanted_build,
+                    node_ref,
+                    wanted_token,
+                ));
+            });
+            let wanted_before_release = wanted_rx.recv_timeout(Duration::from_secs(5));
+            let published_before_release = wanted
+                .parent
+                .join(&wanted.digest)
+                .join("node_modules/.bin/codex-acp")
+                .is_file();
+
+            // Release and join even on red before asserting, so a failed
+            // regression cannot strand an installer or hang the test runtime.
+            drop(held);
+            first.join().unwrap();
+            second.join().unwrap();
+            assert!(
+                entered.is_ok() && held_serial,
+                "the owner did not reach the contended lock"
+            );
+            assert!(
+                matches!(abandoned_before_release, Ok(Err(AdapterError::Cancelled))),
+                "abandoned install did not cancel before external lock release: {abandoned_before_release:?}"
+            );
+            assert!(
+                matches!(wanted_before_release, Ok(Ok(true))) && published_before_release,
+                "wanted install did not publish before external lock release: {wanted_before_release:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_install_does_not_wait_for_the_serial_gate() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let node = lock_test_node(&temp.path().join("node"));
+        let build = lock_test_build(temp.path().join("abandoned"));
+        let installing = Mutex::new(());
+        let cancel = CancellationToken::new();
+
+        std::thread::scope(|scope| {
+            let held = installing.lock().unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let (serial, build_ref, node_ref, token) = (&installing, &build, &node, &cancel);
+            let worker = scope.spawn(move || {
+                let _ = entered_tx.send(());
+                let _ = result_tx.send(install_lock_test_version(
+                    serial, build_ref, node_ref, token,
+                ));
+            });
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+            let before_cancel = result_rx.recv_timeout(Duration::from_millis(100));
+            cancel.cancel();
+            let before_release = result_rx.recv_timeout(Duration::from_secs(3));
+
+            drop(held);
+            worker.join().unwrap();
+            assert!(entered.is_ok(), "installer did not enter");
+            assert!(matches!(
+                before_cancel,
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(
+                matches!(before_release, Ok(Err(AdapterError::Cancelled))),
+                "installer waited for serial gate after cancellation: {before_release:?}"
+            );
+        });
     }
 
     /// An install removes an old version only once no runner holds its lease,
