@@ -399,7 +399,7 @@ pub struct CreateSessionBody {
     pub cli: Option<CliCreationOptions>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RenameSessionBody {
     #[serde(default)]
     pub title: Option<String>,
@@ -411,9 +411,14 @@ pub struct RenameSessionBody {
     pub rename_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<CliRenameOptions>,
+    /// Delete the session's stopped sandbox container when it is in the way of moving the
+    /// session's folder. Without it, such an edit is refused with
+    /// [`crate::ApiErrorCode::ContainerRemovalRequired`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CliRenameOptions {
     pub expected_profile: String,
@@ -439,13 +444,16 @@ pub struct CliRenameOutcome {
     pub new_branch: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SetWorktreeNameBody {
     pub name: String,
     #[serde(default)]
     pub rename_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
+    /// See [`RenameSessionBody::remove_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -470,13 +478,16 @@ pub enum StopTerminalOutcome {
     Stopped,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AttachProjectBody {
     pub project: String,
     #[serde(default)]
     pub attach_existing_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
+    /// See [`RenameSessionBody::remove_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1438,6 +1449,11 @@ pub struct TrashSessionBody {
     pub expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
+    /// Delete the session's stopped sandbox container when it is in the way of moving the
+    /// worktree out. On a session already in the trash, this moves the worktree that an earlier
+    /// call left in place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1456,6 +1472,9 @@ pub enum TrashRelocationOutcome {
     },
     Failed {
         reason: String,
+        /// The worktree moves once the session's sandbox container is removed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        container_removal_required: bool,
     },
     /// The session is trashed but its tmux sessions may still be running.
     TeardownFailed {
@@ -1473,6 +1492,7 @@ impl Default for TrashSessionBody {
             kill_pane: default_kill_pane(),
             expected_generation: None,
             expected_profile: None,
+            remove_container: false,
         }
     }
 }

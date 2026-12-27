@@ -101,6 +101,7 @@ async fn rename(daemon: &DaemonClient, epoch: &str, id: &str, title: &str) {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
             },
             epoch,
         )

@@ -912,13 +912,19 @@ pub async fn trash_session(
                 return Err(crate::session::LifecycleReservationError::Superseded.into());
             }
             super::delete::release_orphaned_launch(&worker_state, row);
-            let retrying = row.is_trashed();
+            let mut retrying = row.is_trashed();
             if retrying {
                 if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
                     return Err(LifecycleTargetError::Busy.into());
                 }
                 if !row.lifecycle_reservation_is_owned(LifecycleOperation::Trash, row.lifecycle_generation) {
-                    return Ok(None);
+                    // An earlier trash left the worktree in place, because of its container.
+                    let left_in_place = row.lifecycle_reservation.is_none()
+                        && row.pre_trash_project_path.is_none();
+                    if !(body.remove_container && left_in_place) {
+                        return Ok(None);
+                    }
+                    retrying = false;
                 }
             }
             row.try_acquire_lifecycle_reservation(
@@ -964,7 +970,7 @@ pub async fn trash_session(
         instance.file_watch = Some(worker_state.file_watch.clone());
         let outcome = match &stopped {
             Ok(()) => {
-                let outcome = crate::session::trash::prepare_trashed_worktree(&mut instance);
+                let outcome = crate::session::trash::prepare_trashed_worktree(&mut instance, body.remove_container);
                 if retrying && !matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. }) {
                     crate::session::trash::recover_trashed_worktree_move(&mut instance).unwrap_or(outcome)
                 } else {
@@ -1048,7 +1054,17 @@ pub async fn trash_session(
         }
         Ok((crate::session::trash::RelocateOutcome::Failed { reason }, None)) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %reason, "trash worktree relocation skipped");
-            crate::daemon::TrashRelocationOutcome::Failed { reason }
+            crate::daemon::TrashRelocationOutcome::Failed {
+                reason,
+                container_removal_required: false,
+            }
+        }
+        Ok((crate::session::trash::RelocateOutcome::ContainerRemovalRequired { reason }, None)) => {
+            tracing::warn!(target: "http.api.sessions", session = %id, %reason, "trash worktree relocation needs the container removed");
+            crate::daemon::TrashRelocationOutcome::Failed {
+                reason,
+                container_removal_required: true,
+            }
         }
         Ok((crate::session::trash::RelocateOutcome::Skipped, None)) => {
             crate::daemon::TrashRelocationOutcome::Skipped

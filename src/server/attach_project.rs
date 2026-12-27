@@ -32,6 +32,8 @@ pub(crate) enum AttachError {
     TurnInFlight,
     /// `sandbox.required` refuses the restart, or the global config could not be read.
     SandboxPolicy(anyhow::Error),
+    /// The session's folder moves only once its container is removed; says why.
+    ContainerRemovalRequired(String),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -41,6 +43,7 @@ impl std::fmt::Display for AttachError {
         match self {
             AttachError::NotFound => write!(f, "session not found"),
             AttachError::Refused(code) => f.write_str(code.as_str()),
+            AttachError::ContainerRemovalRequired(reason) => f.write_str(reason),
             AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
@@ -53,13 +56,15 @@ impl std::fmt::Display for AttachError {
 }
 
 /// Attach `repo_path` to session `id`, stopping and starting it around the
-/// conversion when the conversion moves it.
+/// conversion when the conversion moves it. `remove_container` deletes the
+/// session's sandbox container then, instead of keeping it until a new one runs.
 pub(crate) async fn attach_project(
     state: &Arc<AppState>,
     id: &str,
     repo_path: &Path,
     on_existing: ExistingBranch,
     strict: bool,
+    remove_container: bool,
 ) -> Result<(AttachOutcome, WorkerOutcome), AttachError> {
     let Some(_submission) = state
         .session_service
@@ -117,7 +122,7 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-            if restarts && instance.is_sandboxed() {
+            if restarts && instance.is_sandboxed() && !remove_container {
                 // Before anything is stopped.
                 crate::containers::DockerContainer::from_session_id(&plan_id)
                     .ensure_mounts_can_change()?;
@@ -134,10 +139,15 @@ pub(crate) async fn attach_project(
         })
         .await
         .map_err(|error| {
+            use crate::containers::error::DockerError;
             if error.is::<crate::session::SessionGone>() {
-                AttachError::NotFound
-            } else {
-                AttachError::Rejected(error)
+                return AttachError::NotFound;
+            }
+            match error.downcast_ref() {
+                Some(DockerError::ContainerRemovalRequired(reason)) => {
+                    AttachError::ContainerRemovalRequired(reason.clone())
+                }
+                _ => AttachError::Rejected(error),
             }
         })?;
     // `sandbox.required` would refuse the restart after the move.
@@ -175,6 +185,7 @@ pub(crate) async fn attach_project(
                 storage,
                 &instance,
                 original_identity,
+                remove_container,
             )
             .map(Some)
         })
@@ -194,6 +205,7 @@ pub(crate) async fn attach_project(
     };
     let attach_id = id.to_owned();
     let original_path = PathBuf::from(&instance.project_path);
+    let container_stopped = restarts && instance.is_sandboxed();
     let result = run_blocking(state, &profile, id, move |storage| {
         if let Some(identity) = original_identity {
             let path = Path::new(&instance.project_path);
@@ -211,11 +223,17 @@ pub(crate) async fn attach_project(
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(mut error) => {
-            if quiesced.container_aside {
-                let container = crate::containers::DockerContainer::from_session_id(id);
-                if let Some(hint) = container.still_holds_folder(&format!("{error:#}")) {
-                    error = error.context(hint);
-                }
+            let held = container_stopped
+                .then(|| {
+                    crate::containers::DockerContainer::from_session_id(id)
+                        .still_holds_folder(&format!("{error:#}"))
+                })
+                .flatten();
+            if container_stopped && remove_container {
+                error = error.context(
+                    "The session's sandbox container had already been removed; the next start \
+                     creates a new one",
+                );
             }
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));
@@ -238,12 +256,15 @@ pub(crate) async fn attach_project(
                     original_path,
                 )
                 .await;
-                if strict
-                    && warnings.is_empty()
+                let undone = warnings.is_empty()
                     && (error.is::<AttachRolledBack>()
                         || error.is::<AttachReplanRefused>()
-                        || error.is::<AttachRefusedWithRetainedPaths>())
-                {
+                        || error.is::<AttachRefusedWithRetainedPaths>());
+                if let Some(reason) = held.filter(|_| undone) {
+                    tracing::warn!(target: "session.attach", session = %id, error = %format!("{error:#}"), "attach needs the sandbox container removed");
+                    return Err(AttachError::ContainerRemovalRequired(reason));
+                }
+                if strict && undone {
                     return Err(AttachError::Rejected(error));
                 }
                 if !warnings.is_empty() && !strict {
@@ -529,8 +550,15 @@ mod tests {
         state.acp_supervisor.test_insert_worker(&row.id).await;
         crate::session::update_config(|config| config.sandbox.required = true).unwrap();
 
-        let result =
-            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let result = attach_project(
+            &state,
+            &row.id,
+            added.path(),
+            ExistingBranch::Refuse,
+            false,
+            false,
+        )
+        .await;
         let Err(AttachError::SandboxPolicy(error)) = result else {
             panic!("attachment was not refused");
         };

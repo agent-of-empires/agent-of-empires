@@ -1,3 +1,4 @@
+import { confirmContainerRemoval } from "./containerRemoval";
 import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
 import { reportError } from "./logger";
@@ -3478,6 +3479,19 @@ export async function logout(): Promise<void> {
   }
 }
 
+const CONTAINER_KEPT = "Container kept, so nothing changed.";
+
+/** Sends an edit that may move the Session's folder. When its container is in the way, asks, and with the person's
+ *  consent sends the edit again. */
+async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Response>): Promise<Response> {
+  const response = await send({});
+  if (response.ok || response.headers.get("AoE-Error-Code") !== "container_removal_required") return response;
+  const reason = stringField((await response.json().catch(() => null)) as Payload | null, "message") ?? "";
+  return (await confirmContainerRemoval({ reason, sessions: 1 }))
+    ? send({ remove_container: true })
+    : Response.json({ message: CONTAINER_KEPT }, { status: 409 });
+}
+
 /**
  * Rename a session's title. When the session is a tied aoe-managed worktree
  * (session.tie_workdir_to_name), the server also moves the worktree directory
@@ -3490,7 +3504,9 @@ export type SessionEditResult =
 
 export async function renameSession(id: string, title: string): Promise<SessionEditResult> {
   try {
-    const res = await fetch("/api/sessions/" + id, jsonInit("PATCH", { title }));
+    const res = await sendAskingAboutContainer((consent) =>
+      fetch("/api/sessions/" + id, jsonInit("PATCH", { title, ...consent })),
+    );
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as Payload | null;
       return { ok: false, message: stringField(payload, "message") };
@@ -3589,9 +3605,11 @@ export async function switchSessionAccount(id: string, tool: string): Promise<{ 
  */
 export async function setWorktreeName(id: string, name: string, renameBranch: boolean): Promise<SessionEditResult> {
   try {
-    const res = await fetch(
-      "/api/sessions/" + id + "/worktree-name",
-      jsonInit("PATCH", { name, rename_branch: renameBranch }),
+    const res = await sendAskingAboutContainer((consent) =>
+      fetch(
+        "/api/sessions/" + id + "/worktree-name",
+        jsonInit("PATCH", { name, rename_branch: renameBranch, ...consent }),
+      ),
     );
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as Payload | null;
@@ -3650,12 +3668,14 @@ export async function attachSessionProject(
   opts: { epoch: string; attachExistingBranch?: boolean },
 ): Promise<AttachProjectResult> {
   try {
-    const res = await fetch(
-      "/api/sessions/" + id + "/projects",
-      jsonInit(
-        "POST",
-        { project, attach_existing_branch: opts.attachExistingBranch ?? false },
-        { "aoe-runtime-epoch": opts.epoch },
+    const res = await sendAskingAboutContainer((consent) =>
+      fetch(
+        "/api/sessions/" + id + "/projects",
+        jsonInit(
+          "POST",
+          { project, attach_existing_branch: opts.attachExistingBranch ?? false, ...consent },
+          { "aoe-runtime-epoch": opts.epoch },
+        ),
       ),
     );
     if (!res.ok) {
@@ -3871,13 +3891,39 @@ export async function setSessionArchive(
  *  and hides it from the normal list while keeping every durable artifact so
  *  it can be restored. NOT a permanent delete; use `deleteWorkspace` for that. */
 export async function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
+  return postTrash(id, { kill_pane: killPane });
+}
+
+async function postTrash(id: string, body: Payload): Promise<SessionResponse | null> {
   try {
-    return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })), (o) =>
+    return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", body)), (o) =>
       stringField(o.relocation as Payload | undefined, "warning"),
     );
   } catch {
     return null;
   }
+}
+
+/** Why the reply to a trash says the Session's worktree stayed in place, null when it does not. */
+export function worktreeLeftInPlace(session: SessionResponse): { reason: string; heldByContainer: boolean } | null {
+  const outcome = (session as SessionResponse & { outcome?: Payload }).outcome;
+  const relocation = outcome?.relocation as Payload | undefined;
+  if (relocation?.status !== "failed" && relocation?.status !== "teardown_failed") return null;
+  return {
+    reason: stringField(relocation, "reason") ?? "",
+    heldByContainer: relocation.container_removal_required === true,
+  };
+}
+
+/** Moves the worktree that `trashed`, the reply to an earlier trash, left in place, removing the container that held
+ *  it. The Daemon refuses once the Session has changed since, such as by a restore. */
+export async function trashRemovingContainer(trashed: SessionResponse): Promise<SessionResponse | null> {
+  return postTrash(trashed.id, {
+    kill_pane: true,
+    expected_profile: trashed.profile,
+    expected_generation: trashed.lifecycle_generation,
+    remove_container: true,
+  });
 }
 
 export interface TrashRetryConsent {

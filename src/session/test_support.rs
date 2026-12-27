@@ -294,7 +294,7 @@ pub fn container_files_runtime(root: &Path, refusal: &str) -> (EnvGuard, PathBuf
          case \"$*\" in rm\\ *|delete\\ *) {refusal}; rm \"$target\";; \
          stop\\ *) printf false > \"$target\";; *.Id*) echo \"$target\";; \
          inspect\\ *) grep -q true \"$target\" && s=running || s=stopped; \
-         echo \"[{{\\\"status\\\":\\\"$s\\\"}}]\";; \
+         echo \"[{{\\\"id\\\":\\\"$target\\\",\\\"status\\\":\\\"$s\\\"}}]\";; \
          container\\ *) cat \"$target\";; esac\n",
         containers.display()
     );

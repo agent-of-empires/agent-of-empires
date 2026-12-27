@@ -130,6 +130,8 @@ import {
   deleteWorkspaceSessions,
   restoreSessions,
   trashedWorkspaceRestoreIds,
+  moveWorktreesHeldByContainers,
+  trashAskingAboutContainers,
   trashSessions,
   sessionsSharingWorktree,
   workspaceCleanupDefaults,
@@ -158,7 +160,6 @@ import {
   setSessionPin,
   setSessionArchive,
   setSessionSnooze,
-  trashSession,
   retryTrashSession,
   fetchPlugins,
   fetchSessions,
@@ -385,6 +386,7 @@ import { useConversationSearch } from "./hooks/useConversationSearch";
 import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
+import { ContainerRemovalPrompt } from "./components/ContainerRemovalPrompt";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
 /** The shown app ⋯: a phone hides one layout's while the other shows its own. */
@@ -533,6 +535,7 @@ export default function App() {
                   </SidebarCountsShownContext.Provider>
                 </PluginUiProvider>
                 <ElevationPrompt />
+                <ContainerRemovalPrompt />
               </MobileKeyBarContext.Provider>
             </PanelDefaultsContext.Provider>
           </SystemHealthEnabledContext.Provider>
@@ -1796,7 +1799,9 @@ function AppContent({
         return;
       }
       applySessionMutation(result.mutation);
-      if (hasPendingTrash(result.mutation.session)) {
+      const [session] = await moveWorktreesHeldByContainers([result.mutation.session], applySession);
+      if (session !== result.mutation.session) return;
+      if (hasPendingTrash(session)) {
         toastBus.handler?.error(
           result.message ?? "Trash remains unfinished. Its files and cleanup ownership are preserved.",
         );
@@ -1804,7 +1809,7 @@ function AppContent({
         toastBus.handler?.info(result.message);
       }
     },
-    [caps.readOnly, sessions, runtimeEpoch, applySessionMutation, refreshSessions],
+    [caps.readOnly, sessions, runtimeEpoch, applySessionMutation, refreshSessions, applySession],
   );
 
   const stoppingSession = stoppingSessionId ? (sessions.find((s) => s.id === stoppingSessionId) ?? null) : null;
@@ -2588,7 +2593,7 @@ function AppContent({
         archive: () => setSessionArchive(id, true),
         unarchive: () => setSessionArchive(id, false),
         unsnooze: () => setSessionSnooze(id, null),
-        trash: () => trashSession(id),
+        trash: async () => (await trashAskingAboutContainers([id], applySession))[0] ?? null,
       };
       const feature = SESSION_STATE_FEATURE[action];
       if (feature) reportFeatureUse(feature);

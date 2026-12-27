@@ -119,24 +119,25 @@ pub(super) fn two_containers(container: &str, asides: &[String]) -> DockerError 
     ))
 }
 
-/// What a refusal offers when a new container would only block again. Recreate makes one, so
-/// this names the runtime's own command.
-pub(super) fn remove_by_hand(runtime: &ContainerRuntime, name: &str) -> String {
-    let base = &runtime.base;
-    format!(
-        "Stop the session, remove its sandbox container with `{} {} {name}`, then try again. That \
-         deletes the files the session wrote outside its mounts",
-        base.binary, base.remove_subcommand
-    )
-}
+const REMOVAL_LOSS: &str = "That deletes the files the session wrote outside its mounted \
+                            folders, including anything installed in the container.";
 
 /// The refusal of a runtime that cannot keep the container while its mounts change.
-pub(super) fn cannot_keep(runtime: &ContainerRuntime, name: &str) -> DockerError {
-    DockerError::ContainerKept(format!(
-        "{} cannot keep this session's sandbox container while its folders change, so AoE \
-         changed nothing. {}",
+pub(super) fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
+    DockerError::ContainerRemovalRequired(format!(
+        "{} cannot keep this session's sandbox container while the session's folders change, so \
+         AoE left the folders as they are. To go on, AoE has to remove the container. \
+         {REMOVAL_LOSS}",
         runtime.base.name,
-        remove_by_hand(runtime, name)
+    ))
+}
+
+/// [`two_containers`] for a change to the session's folders.
+pub(super) fn cannot_keep_several() -> DockerError {
+    DockerError::ContainerRemovalRequired(format!(
+        "An earlier start left this session with more than one sandbox container, so AoE left \
+         the session's folders as they are. To go on, AoE has to remove these containers. \
+         {REMOVAL_LOSS}"
     ))
 }
 
@@ -196,20 +197,30 @@ impl DockerContainer {
         Ok(())
     }
 
-    /// [`Self::ensure_replaceable`] for a change to the session's folders.
+    /// Refuses a change to the session's folders when the container cannot be kept.
     pub fn ensure_mounts_can_change(&self) -> Result<()> {
         if !self.exists()? {
             return Ok(());
         }
         if !self.runtime.supports_rename() {
-            return Err(cannot_keep(&self.runtime, &self.name));
+            return Err(cannot_keep(&self.runtime));
         }
-        self.ensure_replaceable()
+        if !self.asides()?.is_empty() {
+            return Err(cannot_keep_several());
+        }
+        Ok(())
     }
 
     /// Sets the stopped container aside for a change to the session's folders, after which it
-    /// must not run again. `false` when there is none.
-    pub(crate) fn set_aside_for_new_mounts(&mut self) -> Result<bool> {
+    /// must not run again. `false` when there is none, also because `remove` asked to delete it.
+    /// The runtime refuses to delete one that came up meanwhile.
+    pub(crate) fn set_aside_for_new_mounts(&mut self, remove: bool) -> Result<bool> {
+        if remove {
+            return match self.remove_every_name(false) {
+                Teardown::Failed(error) => Err(error),
+                Teardown::Removed | Teardown::AlreadyGone => Ok(false),
+            };
+        }
         self.recover_aside(None)?;
         if !self.exists()? {
             return Ok(false);
@@ -230,16 +241,16 @@ impl DockerContainer {
     /// What to do when moving a folder failed with `error` because the engine still shares it.
     /// Docker Desktop does so for a stopped container, until the container is removed.
     pub fn still_holds_folder(&self, error: &str) -> Option<String> {
-        ["Permission denied", "resource busy"]
+        let held = ["Permission denied", "resource busy"]
             .iter()
-            .any(|cause| error.contains(cause))
-            .then(|| {
-                format!(
-                    "The folder could not be moved, probably because the stopped sandbox container \
-                     still holds it. AoE kept both. {}",
-                    remove_by_hand(&self.runtime, &self.name)
-                )
-            })
+            .any(|cause| error.contains(cause));
+        (held && self.exists_under_any_name().unwrap_or(false)).then(|| {
+            format!(
+                "The session's folder could not be moved, probably because its stopped sandbox \
+                 container still holds it. AoE kept both. To go on, AoE has to remove the \
+                 container. {REMOVAL_LOSS}"
+            )
+        })
     }
 
     /// Puts the containers in order at the start of a launch, whatever an earlier one left.

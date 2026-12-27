@@ -92,7 +92,7 @@ Moving a session's worktree (renaming it, or moving it to or from the trash) and
 - **Docker and Podman:** AoE renames the stopped container to `moved-<name>` and removes it once a later start sees a new one running. If the move or attach fails and the folder is still where it was, AoE gives the container its name back. Docker Desktop can keep hold of a stopped container's folder, and then the move fails.
 - **Apple Container:** AoE refuses a rename or an attach before it changes anything, and leaves a trashed worktree where it is.
 
-Where AoE refuses, or the container holds the folder, stop the session and remove the container with the command the message shows, then try again. Recreating the container does not help, because the new one blocks too.
+Where AoE refuses, or the container holds the folder, AoE offers to remove the container and go on. The web dashboard and the TUI ask first; in the CLI, run the command again with `--remove-container`. Files the session wrote outside its mounted folders are lost. If you keep the container, a rename or an attach does not happen, and a trashed session's worktree stays where it is. AoE removes only a stopped container this way. Recreating the container does not help, because the new one blocks too.
 
 To recreate a container, choose **More > Recreate container** in the session's context menu in the web dashboard. The TUI and the CLI have no such action: there, remove the container with the runtime's own command and start the session again. Either way, what was written outside its mounts is lost.
 
