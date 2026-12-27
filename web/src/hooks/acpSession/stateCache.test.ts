@@ -435,6 +435,14 @@ describe("pending queued rows", () => {
     while (evictOldestPersistedAcpState(""));
     const left = Object.keys(localStorage).filter((k) => k.startsWith("aoe:acp-state"));
     expect(left.sort()).toEqual([kept, ...["pr-label", "pr-outlives", "pr-rejected", "pr-row"].map(key)]);
+    // Nor is one lost when storage has no room for it under the kept key.
+    const { setItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
+      if (k.startsWith(KEPT_STATE_KEY_PREFIX)) throw quotaError();
+      setItem.call(this, k, value);
+    });
+    persistState("pr-rejected", { ...emptyAcpState(), ...rejected });
+    expect(localStorage.getItem(key("pr-rejected"))).toContain("again");
   });
 
   it("keeps the only copy that another tab saves while its transcript is evicted", async () => {
