@@ -891,6 +891,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_trash_project_path: Option<String>,
 
+    /// Where the Session worked until attaching a project moved it into a workspace. Files
+    /// attached before that can still lie there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_workspace_project_path: Option<String>,
+
     /// Current-generation lifecycle owner. Only that generation may perform
     /// irreversible effects, commit, or release this reservation. A pending
     /// terminal handoff retains recovery debt after its reservation releases.

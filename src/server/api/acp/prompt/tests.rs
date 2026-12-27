@@ -2494,7 +2494,7 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
 }
 
 /// A published prompt opens a turn that only the agent ends, so a prompt whose file cannot be
-/// saved is refused before that. A reset keeps no file, because the agent never gets it.
+/// saved is refused before that. A reset saves none, because the agent never gets it.
 #[tokio::test]
 async fn a_prompt_is_published_once_its_file_is_saved() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -2526,16 +2526,19 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
         let (session, headers) = (Path(id.to_string()), axum::http::HeaderMap::new());
         let response = acp_prompt(State(state.clone()), session, headers, Ok(request)).await;
         assert_eq!(response.into_response().status(), status);
-        let sent = published(&state, id, |e| matches!(e, Event::UserPromptSent { .. }));
+        let sent = published(&state, id, |e| {
+            matches!(e, Event::UserPromptSent { text: sent, .. } if sent == text)
+        });
         assert_eq!(sent, status == StatusCode::ACCEPTED);
-        std::fs::create_dir_all(&project).unwrap();
-        // The fake agent does not end the turn that the reset opened.
-        let supervisor = &state.acp_supervisor;
-        supervisor.publish_stopped_if_seq(id, "session_reset", 2);
+        if text == "/clear" {
+            // The fake agent does not end the turn that the reset opened.
+            let supervisor = &state.acp_supervisor;
+            supervisor.publish_stopped_if_seq(id, "session_reset", 2);
+            std::fs::create_dir(&project).unwrap();
+        }
     }
-    let files = project.join(".aoe-attachments");
-    assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
-    assert!(!files.join("2").exists());
+    let file = project.join(".aoe-attachments/1/cells.zip");
+    assert_eq!(std::fs::read(file).unwrap(), b"cells");
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {

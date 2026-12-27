@@ -1866,8 +1866,13 @@ impl SessionService {
             (None, _) => self.acp_supervisor.execution_for_session(id, text).await,
         };
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
-        // First, because publishing the prompt opens a turn that only the agent ends.
-        let saved = self.save_files_for_agent(id, attachments).await?;
+        // A reset drops every attachment. For the rest this comes first, because publishing the
+        // prompt opens a turn that only the agent ends.
+        let saved = if execution.drives_reset(text) {
+            None
+        } else {
+            self.save_files_for_agent(id, attachments).await?
+        };
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
             self.flush_prompt_outcome(id)
@@ -1922,21 +1927,17 @@ impl SessionService {
                 },
             )
             .await;
-        let forward = matches!(
-            published.disposition,
-            crate::acp::supervisor::PromptDisposition::Forward
-        );
-        // A reset drops the files, as it drops what goes inline.
-        let saved = saved
-            .filter(|_| forward)
-            .map(SavedFiles::keep)
-            .unwrap_or_default();
+        let saved = saved.map(SavedFiles::keep).unwrap_or_default();
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
             let service = Arc::clone(self);
             let (id, text) = (id.to_string(), text.to_string());
             let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
+            let forward = matches!(
+                published.disposition,
+                crate::acp::supervisor::PromptDisposition::Forward
+            );
             let submission = submission.clone();
             async move {
                 let _submission = submission;

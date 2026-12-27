@@ -12,7 +12,7 @@ use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use super::AnchoredDir;
 use crate::acp::event_store::AttachmentBlob;
 
-pub const DIR: &str = ".aoe-attachments";
+pub(crate) const DIR: &str = ".aoe-attachments";
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
 
@@ -25,6 +25,12 @@ pub struct SavedFiles {
 }
 
 impl SavedFiles {
+    /// Where each file is, for the host and for the agent.
+    pub fn places(&self) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+        let paths = self.paths.values();
+        paths.map(|path| (self.worktree.path().join(path), self.agent_root.join(path)))
+    }
+
     /// Keeps the files until the Session is deleted. Returns where the agent finds each, by
     /// attachment id.
     pub fn keep(mut self) -> HashMap<String, PathBuf> {
@@ -195,6 +201,13 @@ pub(crate) mod tests {
     fn a_saved_file_stays_out_of_git() {
         let repo = tempfile::tempdir().unwrap();
         let git = git2::Repository::init(repo.path()).unwrap();
+        // Not what the developer's own configuration ignores.
+        let none = repo.path().join(".git/none");
+        std::fs::write(&none, "").unwrap();
+        let mut config = git.config().unwrap();
+        config
+            .set_str("core.excludesFile", none.to_str().unwrap())
+            .unwrap();
         for (name, expected) in [
             (Some("../../Q3 (final).xlsx"), "1/Q3--final-.xlsx"),
             (Some(MARKER), "2/gitignore"),

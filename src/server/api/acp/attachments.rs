@@ -1,6 +1,5 @@
 //! Prompt attachment validation, and the files an agent cannot take inline.
 
-use std::ffi::OsStr;
 use std::path::Path;
 
 use axum::http::StatusCode;
@@ -8,7 +7,7 @@ use axum::http::StatusCode;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::PromptAttachmentUpload;
 use crate::daemon::PromptAttachmentKind;
-use crate::server::api::sessions::sandbox_reason;
+use crate::server::api::sessions::inspect_sandbox;
 use crate::server::AppState;
 use crate::session::attached_files::{self, SavedFiles};
 use crate::session::{AnchoredDir, Instance};
@@ -55,18 +54,24 @@ pub(crate) fn save_attachments(
     instance: &Instance,
     files: &[AttachmentBlob],
 ) -> anyhow::Result<SavedFiles> {
-    let root = Path::new(&instance.project_path).canonicalize()?;
-    let dir = Some(OsStr::new(attached_files::DIR));
-    if let Some(reason) = sandbox_reason(instance, &root, false, dir) {
-        anyhow::bail!(reason);
+    let project = Path::new(&instance.project_path);
+    let worktree = AnchoredDir::open(&project.canonicalize()?)?;
+    if !instance.is_sandboxed() {
+        return attached_files::save(worktree, project.into(), &instance.id, files);
     }
-    let agent_root = if instance.is_sandboxed() {
-        instance.container_workdir()
-    } else {
-        instance.project_path.clone()
-    };
-    let worktree = AnchoredDir::open(&root)?;
-    attached_files::save(worktree, agent_root.into(), &instance.id, files)
+    let sandbox = inspect_sandbox(instance, false).map_err(anyhow::Error::msg)?;
+    let agent_root = instance.container_workdir().into();
+    let saved = attached_files::save(worktree, agent_root, &instance.id, files)?;
+    for (host, agent) in saved.places() {
+        let shared = sandbox.host_path(&agent, false);
+        let shared = shared.and_then(|path| path.canonicalize().ok());
+        let path = agent.display();
+        anyhow::ensure!(
+            shared == Some(host),
+            "the Sandbox has something else at {path}"
+        );
+    }
+    Ok(saved)
 }
 
 /// `mime` if a browser may show it under the dashboard's origin. Everything else is a download.
@@ -232,8 +237,10 @@ mod tests {
         };
         let path = "/workspace/repo/.aoe-attachments/1/a.zip";
         assert_eq!(save(&container), Some(path.into()));
+        // A second mount of the checkout is not where the agent works.
         let hiding = mount(&other, "/workspace/repo/.aoe-attachments");
-        container.bind_mounts.push(hiding);
+        let mirror = mount(&repo, "/mirror");
+        container.bind_mounts.extend([hiding, mirror]);
         assert_eq!(save(&container), None);
     }
 

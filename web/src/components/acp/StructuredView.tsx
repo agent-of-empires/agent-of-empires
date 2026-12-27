@@ -390,7 +390,12 @@ function AcpChrome({
         {view.initialPromptError && (
           <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
             <PromptBlockedNote
-              label="Initial prompt not sent"
+              // Only a prompt sent again after a usage limit has files.
+              label={
+                view.initialPromptErrorCode === "attachment_not_saved"
+                  ? "Could not resume the interrupted prompt"
+                  : "Initial prompt not sent"
+              }
               code={view.initialPromptErrorCode}
               message={view.initialPromptError}
             />

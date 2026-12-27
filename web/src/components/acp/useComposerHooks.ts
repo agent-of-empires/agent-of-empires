@@ -285,9 +285,7 @@ export function useAttachments(
           continue;
         }
         const mimeType = file.type || "application/octet-stream";
-        // A name from a Mac can spell "ü" as two characters, and the saved copy's name would lose one.
-        const name = file.name.normalize() || undefined;
-        accepted.push({ kind: mimeToKind(mimeType), mimeType, name, dataB64 });
+        accepted.push({ kind: mimeToKind(mimeType), mimeType, name: file.name || undefined, dataB64 });
       }
       if (accepted.length === 0) return;
       setPendingAttachments((prev) => prev.concat(accepted).slice(0, MAX_ATTACHMENTS));

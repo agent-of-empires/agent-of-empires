@@ -1,6 +1,6 @@
 //! Shared session deletion logic used by CLI, TUI, and web server.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::time::Timestamp;
@@ -1741,21 +1741,14 @@ fn perform_deletion_core(
 /// The files sent with the Session's prompts, also in a checkout that stays, like the user's own.
 fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
     let instance = &request.instance;
-    let mut checkouts = BTreeSet::from([PathBuf::from(&instance.project_path)]);
-    let mut others = BTreeSet::new();
-    for repo in instance.all_repos() {
-        checkouts.extend([&repo.main_repo_path, &repo.worktree_path].map(PathBuf::from));
-        let git = GitWorktree::new(PathBuf::from(&repo.main_repo_path));
-        let listed = git.and_then(|git| git.list_worktrees()).unwrap_or_default();
-        others.extend(listed.into_iter().map(|entry| entry.path));
-    }
-    for checkout in &checkouts {
-        remove_attached_files(request, checkout, errors);
-    }
-    // Attaching a repo can move a Session out of a worktree of the user's. Nothing records which,
-    // so one that cannot be read is no reason to refuse the purge.
-    for checkout in others.difference(&checkouts) {
-        remove_attached_files(request, checkout, &mut Vec::new());
+    let mut checkouts = vec![PathBuf::from(&instance.project_path)];
+    checkouts.extend(instance.pre_workspace_project_path.iter().map(PathBuf::from));
+    let repos = instance.all_repos().iter();
+    checkouts.extend(repos.map(|repo| PathBuf::from(&repo.worktree_path)));
+    // Where a Session that adopted it after an interrupted purge keeps the checkout.
+    checkouts.extend(aside_paths(request).map(|(_, aside)| aside));
+    for checkout in checkouts {
+        remove_attached_files(request, &checkout, errors);
     }
 }
 
@@ -4414,6 +4407,10 @@ mod tests {
             if after_hide {
                 drop(GitWorktree::mark_purging(&aside).unwrap());
             }
+            let attached = kept_aside.then(|| {
+                let saved = crate::session::attached_files::tests::save_in(&aside, &owner.id, None);
+                saved.keep()["id"].clone()
+            });
             if case == Case::UnreadableProfileAfterHide {
                 let other = Storage::new_unwatched("other").unwrap();
                 std::fs::write(other.sessions_path(), "not json").unwrap();
@@ -4568,6 +4565,7 @@ mod tests {
                 Case::AdoptedBeforeHide | Case::AdoptedAfterHide => {
                     assert_eq!(result.disposition, DeletionDisposition::Removed, "{label}");
                     assert!(aside.exists(), "{label}: kept checkout was removed");
+                    assert!(!attached.unwrap().exists(), "{label}: attached file kept");
                     assert!(test_branch_exists(&main_repo, "feature/slow"), "{label}");
                     assert!(listed(), "{label}: kept checkout is still hidden");
                     assert_eq!(rows.len(), 1, "{label}");
@@ -5528,6 +5526,7 @@ mod tests {
                 let row = |title: &str, profile: &str| {
                     let mut row = Instance::new(title, workspace.to_str().unwrap());
                     row.source_profile = profile.into();
+                    row.pre_workspace_project_path = Some(repos[0].main_repo_path.clone());
                     row.workspace_info = Some(crate::session::WorkspaceInfo {
                         branch: "work".into(),
                         workspace_dir: workspace.to_string_lossy().into_owned(),
@@ -5552,20 +5551,10 @@ mod tests {
                 } else {
                     (fork, parent)
                 };
-                let (main, member) = (&repos[0].main_repo_path, &repos[0].worktree_path);
-                // One that the user made, and a Session left when a repo was attached.
-                let left = tmp.path().join("left");
-                let git = git2::Repository::open(main).unwrap();
-                git.worktree("left", &left, None).unwrap();
-                let checkouts = [
-                    workspace.as_path(),
-                    Path::new(main),
-                    Path::new(member),
-                    &left,
-                ];
                 let attached = [&first, &second].map(|(_, row)| {
-                    checkouts.map(|checkout| {
-                        let saved = save_in(checkout, &row.id, None).keep();
+                    let left = row.pre_workspace_project_path.as_ref().unwrap();
+                    [&row.project_path, left, &repos[0].worktree_path].map(|checkout| {
+                        let saved = save_in(Path::new(checkout), &row.id, None).keep();
                         saved["id"].clone()
                     })
                 });

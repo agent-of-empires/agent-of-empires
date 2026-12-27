@@ -495,10 +495,12 @@ impl HomeView {
         if !self.prompt_failures_announced.insert(row.id.clone()) || !self.prompt_failures_seeded {
             return;
         }
-        let message = format!(
-            "{} was created, but its first prompt was not delivered: {error}",
-            row.title
-        );
+        let what = match row.initial_prompt_error_code.as_deref() {
+            // Only a prompt sent again after a usage limit has files.
+            Some("attachment_not_saved") => "could not resume its interrupted prompt",
+            _ => "was created, but its first prompt was not delivered",
+        };
+        let message = format!("{} {what}: {error}", row.title);
         self.prompt_failure_queue.push((row.id.clone(), message));
     }
 

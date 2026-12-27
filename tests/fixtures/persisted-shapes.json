@@ -937,6 +937,7 @@
         }
       },
       "pre_trash_project_path": "string",
+      "pre_workspace_project_path": "string",
       "prior_tool_session_ids": {
         "claude": {
           "acp_session_id": "string",
