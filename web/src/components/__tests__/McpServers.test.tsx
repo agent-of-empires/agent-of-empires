@@ -7,8 +7,8 @@ import type { McpMutationResult, McpServerInput, McpServersResponse, McpResolveR
 
 const fetchMcpServers = vi.fn<[string?], Promise<McpServersResponse | null>>();
 const resolveMcpConflict = vi.fn<[string, string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
-const keepMcpServer = vi.fn<[string, string, string], Promise<boolean | "elevation" | { refused: string }>>();
-const dropMcpServer = vi.fn<[string, string, string], Promise<boolean>>();
+const keepMcpServer = vi.fn<[string, string, string], Promise<McpResolveResult>>();
+const dropMcpServer = vi.fn<[string, string, string], Promise<McpResolveResult>>();
 const createMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const updateMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const deleteMcpServer = vi.fn<[string], Promise<McpMutationResult>>();
@@ -156,12 +156,26 @@ describe("McpServers keep / drop", () => {
     ["drop", dropMcpServer],
   ] as [string, typeof keepMcpServer][])("%s applies to the server and reloads on success", async (action, call) => {
     fetchMcpServers.mockResolvedValue(keptResponse());
-    call.mockResolvedValue(true);
+    call.mockResolvedValue("applied");
     render(<McpServers />);
     const button = await screen.findByLabelText(`${action} gone`);
     fetchMcpServers.mockResolvedValue(response());
     fireEvent.click(button);
     await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude", "/h/.claude.json"));
+    await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
+  });
+
+  it.each([
+    ["keep", keepMcpServer],
+    ["drop", dropMcpServer],
+  ] as [string, typeof keepMcpServer][])("a stale %s says so and reloads the list", async (action, call) => {
+    fetchMcpServers.mockResolvedValue(keptResponse());
+    call.mockResolvedValue("stale");
+    render(<McpServers />);
+    const button = await screen.findByLabelText(`${action} gone`);
+    fetchMcpServers.mockResolvedValue(response());
+    fireEvent.click(button);
+    expect(await screen.findByText(/"gone" changed since this list was loaded\. Nothing was applied\./)).toBeTruthy();
     await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
   });
 

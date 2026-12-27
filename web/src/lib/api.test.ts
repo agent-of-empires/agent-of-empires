@@ -641,12 +641,12 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/mcp/servers/fs/keep",
     () => api.keepMcpServer("fs", "claude", "/s"),
-    { body: { agent: "claude", store: "/s" }, result: true },
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/drop",
     () => api.dropMcpServer("fs", "claude", "/s"),
-    { body: { agent: "claude", store: "/s" }, result: true },
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers",
@@ -2188,7 +2188,8 @@ describe("closing a home tab after another page started a newer shell with its n
 it.each([
   ["mcp_server_exists", 409, { refused: "taken" }],
   ["elevation_required", 403, "elevation"],
-])("MCP promotions report a %s refusal", async (code, status, expected) => {
+  ["", 409, "stale"],
+])("MCP drift actions report a %s %s refusal", async (code, status, expected) => {
   const headers = { "AoE-Error-Code": code };
   vi.stubGlobal(
     "fetch",
@@ -2196,5 +2197,6 @@ it.each([
   );
   expect(await api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")).toEqual(expected);
   expect(await api.keepMcpServer("n", "a", "/s")).toEqual(expected);
+  expect(await api.dropMcpServer("n", "a", "/s")).toEqual(expected);
   vi.unstubAllGlobals();
 });

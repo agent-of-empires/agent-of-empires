@@ -4197,16 +4197,10 @@ async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | nul
 
 export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
 
-export async function resolveMcpConflict(
-  name: string,
-  agent: string,
-  store: string,
-  winner: "aoe" | "native",
-  fingerprint: string,
-): Promise<McpResolveResult> {
-  const url = mcpPath(name, "resolve");
+/** Resolve, keep and drop answer alike: a 409 without a code means the list is out of date. */
+async function mcpDriftAction(url: string, body: unknown): Promise<McpResolveResult> {
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, store, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", body));
     if (res.ok) return "applied";
     return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
@@ -4214,21 +4208,22 @@ export async function resolveMcpConflict(
   }
 }
 
-export async function keepMcpServer(
+export function resolveMcpConflict(
   name: string,
   agent: string,
   store: string,
-): Promise<boolean | "elevation" | McpRefusal> {
-  try {
-    const res = await fetch(mcpPath(name, "keep"), jsonInit("POST", { agent, store }));
-    return res.ok || ((await mcpRefusal(res)) ?? false);
-  } catch {
-    return false;
-  }
+  winner: "aoe" | "native",
+  fingerprint: string,
+): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "resolve"), { agent, store, winner, fingerprint });
 }
 
-export async function dropMcpServer(name: string, agent: string, store: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent, store }));
+export function keepMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "keep"), { agent, store });
+}
+
+export function dropMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "drop"), { agent, store });
 }
 
 /** `value` omitted keeps the stored secret on edit. */

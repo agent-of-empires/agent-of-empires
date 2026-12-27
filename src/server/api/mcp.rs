@@ -27,7 +27,7 @@ use crate::server::auth::AuthenticatedBrowserSession;
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::profile_config;
 use crate::session::mcp::mcp_model::{
-    self, McpProvenance, ResolvedMcpServer, ToggleRow, ToggleRowKind, ToggleScope,
+    self, McpProvenance, NativeRead, ResolvedMcpServer, ToggleRow, ToggleRowKind, ToggleScope,
 };
 use crate::session::mcp::mcp_overrides::{self, McpServerInput, McpWriteError};
 use crate::session::mcp::mcp_state::{self, ConflictWinner};
@@ -154,6 +154,33 @@ pub struct ResolveConflictBody {
     fingerprint: String,
 }
 
+/// The served profile's native read for `agent`, or `None` when `store` is not the
+/// file it reads now. Every drift action refuses any other store.
+fn read_served_store(
+    profile: &str,
+    agent: &str,
+    store: &str,
+) -> anyhow::Result<Option<NativeRead>> {
+    let profile_opt = (!profile.is_empty()).then_some(profile);
+    let session_env = mcp_model::session_env_for_discovery(profile_opt);
+    let read = mcp_model::load_native_mcp_servers_checked_from_home(
+        agent,
+        profile_opt,
+        &session_env,
+        None,
+        None,
+    )?;
+    Ok((read.store == store).then_some(read))
+}
+
+fn stale() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"status": "stale"})),
+    )
+        .into_response()
+}
+
 /// `POST /api/mcp/servers/{name}/resolve`: resolve a conflict (feature C).
 pub async fn resolve_mcp_conflict(
     State(state): State<Arc<AppState>>,
@@ -201,18 +228,9 @@ pub async fn resolve_mcp_conflict(
         .blocking_on_served_profile(move |profile| {
             // Re-resolve the current conflicts and find the one for `name`; the
             // fingerprint guard in resolve_conflict rejects a stale resolution.
-            let profile_opt = (!profile.is_empty()).then_some(profile);
-            let session_env = mcp_model::session_env_for_discovery(profile_opt);
-            let read = mcp_model::load_native_mcp_servers_checked_from_home(
-                &body.agent,
-                profile_opt,
-                &session_env,
-                None,
-                None,
-            )?;
-            if read.store != body.store {
+            let Some(read) = read_served_store(profile, &body.agent, &body.store)? else {
                 return Ok(mcp_state::ResolveStatus::Stale);
-            }
+            };
             let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
             let Some(conflict) = reconcile
                 .conflicts
@@ -230,11 +248,7 @@ pub async fn resolve_mcp_conflict(
             tracing::info!(target: "http.api", name = %server, %agent, winner = %winner_label, "mcp server resolved");
             Json(serde_json::json!({"status": "applied"})).into_response()
         }
-        Ok(Ok(mcp_state::ResolveStatus::Stale)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"status": "stale"})),
-        )
-            .into_response(),
+        Ok(Ok(mcp_state::ResolveStatus::Stale)) => stale(),
         Ok(Err(e)) => refusal_or_internal(e),
         Err(_) => internal_error(),
     }
@@ -243,13 +257,14 @@ pub async fn resolve_mcp_conflict(
 #[derive(Debug, Deserialize)]
 pub struct KeptServerBody {
     agent: String,
-    /// The `nativeStore` the surface showed. Only a lookup key, never opened.
+    /// The `nativeStore` the surface showed. Compared with the served one, never opened.
     store: String,
 }
 
 /// `POST /api/mcp/servers/{name}/keep`: keep a removed server, promoting it
 /// into the global `mcp.json`.
 pub async fn keep_mcp_server(
+    State(state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
     Path(name): Path<String>,
     body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
@@ -258,16 +273,21 @@ pub async fn keep_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let result = tokio::task::spawn_blocking(move || {
-        mcp_state::keep_removed(&body.agent, &body.store, &name)
-    })
-    .await;
+    let result = state
+        .blocking_on_served_profile(move |profile| {
+            if read_served_store(profile, &body.agent, &body.store)?.is_none() {
+                return Ok(None);
+            }
+            mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
+        })
+        .await;
     match result {
-        Ok(Ok(true)) => {
+        Ok(Ok(Some(true))) => {
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server kept");
             Json(serde_json::json!({"status": "kept"})).into_response()
         }
-        Ok(Ok(false)) => (
+        Ok(Ok(None)) => stale(),
+        Ok(Ok(Some(false))) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "not_found"})),
         )
@@ -295,12 +315,17 @@ pub async fn drop_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let result = tokio::task::spawn_blocking(move || {
-        mcp_state::forget_native(&body.agent, &body.store, &name)
-    })
-    .await;
+    let result = state
+        .blocking_on_served_profile(move |profile| {
+            if read_served_store(profile, &body.agent, &body.store)?.is_none() {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            mcp_state::forget_native(&body.agent, &body.store, &name).map(Some)
+        })
+        .await;
     match result {
-        Ok(Ok(())) => {
+        Ok(Ok(None)) => stale(),
+        Ok(Ok(Some(()))) => {
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server dropped");
             Json(serde_json::json!({"status": "dropped"})).into_response()
         }
@@ -1020,6 +1045,45 @@ mod tests {
         let uri = "/api/mcp/servers?agent=claude";
         let view = call(&f.app, Method::GET, uri, Value::Null).await.body;
         assert_eq!(view["conflicts"][0]["shadowedBy"], "global", "{view}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn keep_and_drop_refuse_a_store_that_is_not_served() {
+        let f = fixture().await;
+        let [a, b] = ["a", "b"].map(|dir| f._guard.path().join(dir));
+        let serve = |dir: &std::path::PathBuf| {
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", dir.clone())])
+        };
+        std::fs::create_dir_all(&a).unwrap();
+        let _a = serve(&a);
+        let mut view = Value::Null;
+        for native in [r#"{"k":{"command":"c"},"d":{"command":"c"}}"#, "{}"] {
+            let native = format!(r#"{{"mcpServers":{native}}}"#);
+            std::fs::write(a.join(".claude.json"), native).unwrap();
+            let uri = "/api/mcp/servers?agent=claude";
+            view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+        }
+        let body = json!({"agent": "claude", "store": view["nativeStore"]});
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let stored = || {
+            ["mcp_state.json", "mcp.json"]
+                .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
+        };
+        let before = stored();
+        let uris = ["/api/mcp/servers/k/keep", "/api/mcp/servers/d/drop"];
+        {
+            let _b = serve(&b);
+            for uri in uris {
+                let reply = call(&f.app, Method::POST, uri, body.clone()).await;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{uri}: {}", reply.body);
+                assert_eq!(stored(), before, "{uri}");
+            }
+        }
+        for uri in uris {
+            let reply = call(&f.app, Method::POST, uri, body.clone()).await;
+            assert_eq!(reply.status, StatusCode::OK, "{uri}: {}", reply.body);
+        }
     }
 
     #[tokio::test]

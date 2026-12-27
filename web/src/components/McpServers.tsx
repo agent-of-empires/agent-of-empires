@@ -11,6 +11,7 @@ import {
   type McpLoginSummary,
   type McpServerInput,
   type McpServersResponse,
+  type McpResolveResult,
   type McpServerView,
   type McpConflictView,
   type McpToggleList,
@@ -318,18 +319,15 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       ? list?.rows.find((row) => row.key === s.name && row.plugin_id === null && !row.unknown)
       : undefined;
 
-  const onResolve = async (winner: "aoe" | "native") => {
-    if (!active) return;
-    setBusy(true);
-    const result = await resolveMcpConflict(active.name, active.agent, active.store, winner, active.fingerprint);
+  const settleDrift = async (action: string, name: string, result: McpResolveResult) => {
     setBusy(false);
-    // The dialog stays, so the choice can be made again after the passphrase prompt.
+    // The passphrase prompt is up and nothing changed, so leave the surface as it is.
     if (result === "elevation") return;
     setActive(null);
     if (result === "stale") {
-      setNotice(`"${active.name}" changed since this list was loaded. Nothing was applied. Check the refreshed list.`);
+      setNotice(`"${name}" changed since this list was loaded. Nothing was applied. Check the refreshed list.`);
     } else if (result === "error") {
-      setNotice(`Could not resolve "${active.name}".`);
+      setNotice(`Could not ${action} "${name}".`);
     } else if (typeof result === "object") {
       setNotice(result.refused);
     } else {
@@ -338,29 +336,21 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     await load();
   };
 
+  const onResolve = async (winner: "aoe" | "native") => {
+    if (!active) return;
+    setBusy(true);
+    const result = await resolveMcpConflict(active.name, active.agent, active.store, winner, active.fingerprint);
+    await settleDrift("resolve", active.name, result);
+  };
+
   const onKeep = async (name: string) => {
     setBusy(true);
-    const kept = await keepMcpServer(name, agent, nativeStore);
-    setBusy(false);
-    if (kept === "elevation") return;
-    if (kept !== true) {
-      setNotice(kept === false ? `Could not keep "${name}".` : kept.refused);
-      return;
-    }
-    setNotice(null);
-    await load();
+    await settleDrift("keep", name, await keepMcpServer(name, agent, nativeStore));
   };
 
   const onDrop = async (name: string) => {
     setBusy(true);
-    const ok = await dropMcpServer(name, agent, nativeStore);
-    setBusy(false);
-    if (!ok) {
-      setNotice(`Could not drop "${name}".`);
-      return;
-    }
-    setNotice(null);
-    await load();
+    await settleDrift("drop", name, await dropMcpServer(name, agent, nativeStore));
   };
 
   const onSave = async (name: string, input: McpServerInput) => {
