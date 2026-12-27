@@ -108,7 +108,12 @@ const LISTENER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10
 
 /// The row fields an identity event rewrites a conversation under.
 #[derive(Clone, PartialEq)]
-pub(crate) struct IdentityRow(String, Option<String>, Option<String>);
+pub(crate) struct IdentityRow(
+    String,
+    Option<String>,
+    Option<String>,
+    crate::session::ResumeIntent,
+);
 
 impl IdentityRow {
     fn of(row: &crate::session::Instance) -> Self {
@@ -116,6 +121,7 @@ impl IdentityRow {
             row.tool.clone(),
             row.agent_name.clone(),
             row.acp_session_id.clone(),
+            row.resume_intent.clone(),
         )
     }
 }
@@ -177,7 +183,7 @@ pub(crate) async fn missed_identity(
         .map(|change| (rows, change)))
 }
 
-/// Applies a missed change unless something else rewrote the row since, as a tool swap does.
+/// Applies a missed change unless the row was rewritten or given a conversation choice since.
 pub(crate) fn repair_identity(
     row: &mut crate::session::Instance,
     (expected, change): &(Vec<IdentityRow>, AcpSessionChange),

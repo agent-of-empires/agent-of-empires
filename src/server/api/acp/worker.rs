@@ -4307,11 +4307,13 @@ mod tests {
     async fn a_later_agent_switch_repairs_an_identity_the_listener_missed() {
         // A pinned row takes only an admitted save, which is what the missed one was.
         // `rebound`: something else rewrites the row after one miss, then another follows.
-        for (lagged, pinned, rebound) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
+        // `chosen`: a conversation is chosen after the miss.
+        for (lagged, pinned, rebound, chosen) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
         ] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
@@ -4355,6 +4357,15 @@ mod tests {
             drop(failure);
             assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "missed");
             let mut latest = "acp-new";
+            if chosen {
+                let intent = crate::session::ResumeIntent::Use("acp-old".into());
+                state.instances.write().await[0].resume_intent = intent;
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    state.instances.read().await.clone(),
+                );
+                latest = "acp-old";
+            }
             if rebound {
                 state.instances.write().await[0].acp_session_id = Some("acp-rebound".into());
                 crate::server::test_support::seed_instances_on_disk_for_test(
@@ -4391,7 +4402,7 @@ mod tests {
             assert_eq!(
                 stored_pick(),
                 pick("claude", Some(latest)),
-                "lagged={lagged} pinned={pinned} rebound={rebound}"
+                "lagged={lagged} pinned={pinned} rebound={rebound} chosen={chosen}"
             );
             listener.abort();
         }
