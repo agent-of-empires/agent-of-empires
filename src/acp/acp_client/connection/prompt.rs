@@ -828,6 +828,8 @@ impl Session {
                 attachments: std::mem::take(&mut turn.prompt_attachments),
             });
         }
+        // A window with no reset never expires, so none may outlive its turn.
+        clear_captured_rejections(&shared.rate_limit_rejections);
         let f = &mut turn.flags;
         let reason = if rejected {
             "prompt_rejected"

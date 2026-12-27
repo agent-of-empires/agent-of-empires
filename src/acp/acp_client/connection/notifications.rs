@@ -26,7 +26,7 @@ use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
     is_unsupported_session_error, record_primitive_rate_limit, record_rate_limit_report,
-    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText,
+    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText, CapturedWindows,
 };
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -106,7 +106,7 @@ pub(super) struct Shared {
     /// Reset epochs (unix seconds) per rejected quota window. Cleared at each
     /// prompt and drained when a turn parks; a window that later reports a
     /// non-rejected status is removed (#3028, #3152).
-    pub(super) rate_limit_rejections: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    pub(super) rate_limit_rejections: Arc<CapturedWindows>,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
@@ -908,7 +908,7 @@ impl Shared {
         }
     }
 
-    /// The adapter can end a limited turn normally, so a still-future rejected
+    /// The adapter can end a limited turn normally, so a kept rejected
     /// window captured during it is the only evidence; park like the error path.
     /// A cancelled turn never parks. A turn ending in error parks on a kept window
     /// only when the proxy handles `rate_limit`.
@@ -1185,7 +1185,7 @@ mod tests {
                 .rate_limit_rejections
                 .lock()
                 .unwrap()
-                .insert("seven_day".into(), 4_070_905_200);
+                .insert("seven_day".into(), Some(4_070_905_200));
             let got = shared.completion_rate_limit(&Err(error.clone()), cancelled);
             assert_eq!(got.is_some(), parks, "{handles:?}");
         }
@@ -1200,7 +1200,7 @@ mod tests {
                 .rate_limit_rejections
                 .lock()
                 .unwrap()
-                .insert("seven_day".into(), 4_070_905_200);
+                .insert("seven_day".into(), Some(4_070_905_200));
             let ok = Ok(PromptResponse::new(StopReason::EndTurn));
             assert_eq!(
                 shared.completion_rate_limit(&ok, cancelled).is_some(),

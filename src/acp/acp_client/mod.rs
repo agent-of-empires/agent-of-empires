@@ -189,7 +189,7 @@ struct SessionState {
     terminals: TerminalManager,
     terminal_claim: Arc<TerminalClaim>,
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
     turns: Arc<TurnTracker>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,

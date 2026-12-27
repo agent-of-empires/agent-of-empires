@@ -32,7 +32,9 @@ use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
-use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
+use crate::acp::acp_client::rate_limit::{
+    clear_captured_rejections, take_rate_limit_from_captured_rejection,
+};
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
@@ -411,6 +413,7 @@ impl Session {
                 return Err(error.clone());
             }
         }
+        clear_captured_rejections(&shared.rate_limit_rejections);
         let prompt_failed = !parked && result.is_err();
         let claimed = if prompt_failed {
             shared.terminal_claim.claim_failed()
@@ -445,6 +448,7 @@ impl Session {
     /// Claim an idle terminal without overriding an already-completed turn.
     fn stand_down_idle_completion(&self) -> bool {
         let claimed = self.shared.terminal_claim.claim();
+        clear_captured_rejections(&self.shared.rate_limit_rejections);
         self.shared
             .adopted_turn_active
             .store(false, Ordering::Relaxed);
