@@ -1283,9 +1283,26 @@ fn assert_reopens_with_hello(
         );
         // Resolving requires a live command transport and the applied canonical snapshot.
         let _reconnected = env.view.session_feed.command_driver_for_test();
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, id, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        assert!(
+            env.view.session_feed.current_snapshot_applied(),
+            "{case}: reconnected canonical state"
+        );
+        assert!(
+            !env.view.session_feed.can_submit(id),
+            "{case}: still quarantined"
+        );
+        // Keep Blocked is the default. Choose Unlock explicitly, then confirm.
+        env.view.handle_key(key(KeyCode::Left), None);
         assert!(
             env.view.handle_key(key(KeyCode::Enter), None).is_none(),
             "{case}: Unlock"
+        );
+        assert!(
+            env.view.session_feed.can_submit(id),
+            "{case}: explicitly unlocked"
         );
         assert!(
             env.view.pending_indeterminate_resolution.is_none(),
@@ -1327,6 +1344,8 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     assert!(env.view.apply_session_feed_before_input());
     assert!(env.view.info_dialog.is_none());
     assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.send_message_dialog.is_none());
+    assert!(env.view.update_confirm_dialog.is_none());
     assert!(env.view.pending_indeterminate_resolution.is_none());
     assert_eq!(env.view.pending_indeterminate_queue.len(), 2);
     assert_eq!(
@@ -1337,7 +1356,11 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
         Some("hello")
     );
     // The Enter that woke the feed cannot unlock an unseen confirmation.
-    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    let entered = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(
+        matches!(entered, Some(Action::EnterLiveSend(id)) if id == ids[0]),
+        "waking Enter follows the normal selected-row action, not an unseen modal"
+    );
     for id in &ids {
         assert!(!env.view.session_feed.can_submit(id));
     }
@@ -1357,9 +1380,14 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     assert!(env.view.confirm_dialog.is_some());
     assert!(env.view.send_message_dialog.is_none());
     let _reconnected = env.view.session_feed.command_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &ids[0], "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    assert!(env.view.session_feed.current_snapshot_applied());
     for _ in &ids {
         let resolving = env.view.pending_indeterminate_resolution.clone().unwrap();
         assert!(!env.view.session_feed.can_submit(&resolving));
+        env.view.handle_key(key(KeyCode::Left), None);
         assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
         assert!(env.view.session_feed.can_submit(&resolving));
     }
@@ -1367,6 +1395,42 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     assert!(env.view.send_message_dialog.is_some());
     assert!(
         matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(id, text)) if id == ids[0] && text == "hello")
+    );
+}
+
+#[test]
+#[serial]
+fn default_keep_blocked_preserves_unknown_outcome_and_refused_draft() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let (mut env, native, ids) = a_pending_send(1, "hello");
+    let id = &ids[0];
+    drop(native);
+    env.view.apply_session_feed();
+    assert!(env.view.info_dialog.is_some());
+    env.view.handle_key(key(KeyCode::Enter), None); // dismiss visible refusal
+    assert!(env.view.confirm_dialog.is_some());
+    assert!(env.view.send_message_dialog.is_none());
+    let _reconnected = env.view.session_feed.command_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, id, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    assert!(env.view.session_feed.current_snapshot_applied());
+    assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none()); // default: Keep Blocked
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    assert!(!env.view.session_feed.can_submit(id));
+    assert!(env
+        .view
+        .pending_indeterminate_queue
+        .iter()
+        .any(|(queued, _)| queued == id));
+    assert!(env.view.send_message_dialog.is_none());
+    assert_eq!(
+        env.view
+            .send_drafts
+            .get(&(id.clone(), LiveSendTarget::Agent))
+            .map(String::as_str),
+        Some("hello")
     );
 }
 

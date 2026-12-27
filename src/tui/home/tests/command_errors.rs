@@ -156,9 +156,14 @@ fn known_command_error_preserves_visible_send_refusal() {
         Some(id.clone())
     );
     assert!(env.view.apply_session_feed_before_input());
-    assert_eq!(
-        env.view.info_dialog.as_ref().unwrap().message(),
-        "Native interaction is unavailable"
+    let visible = env.view.info_dialog.as_ref().unwrap();
+    assert_eq!(visible.title(), "Send Failed");
+    assert!(visible
+        .message()
+        .starts_with("Native interaction is unavailable"));
+    assert!(
+        !visible.message().contains("Stop was refused"),
+        "diagnostics wait until draw"
     );
     env.view.apply_session_feed();
     let dialog = env.view.info_dialog.as_ref().unwrap();
