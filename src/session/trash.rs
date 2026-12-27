@@ -429,19 +429,28 @@ pub fn undo_raced_relocation(live: &Instance, relocation: &TrashRelocation) -> R
 }
 
 /// Trash moved the checkout, but a crash lost the new path. A restore can come before the
-/// background reconcile repairs that.
-fn point_at_unsaved_move(inst: &mut Instance) {
+/// background reconcile repairs that. Fails when the checkout is only in the holding area and
+/// cannot be confirmed as this session's.
+fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     if inst.pre_trash_project_path.is_some() || !is_managed_single_worktree(inst) {
-        return;
+        return Ok(());
     }
     let original = PathBuf::from(&inst.project_path);
     let Some(holding) = trash_holding_path(&original, &inst.id) else {
-        return;
+        return Ok(());
     };
     if holding_matches_registered_worktree(inst, &holding, &original) {
         inst.pre_trash_project_path = Some(inst.project_path.clone());
         inst.project_path = holding.to_string_lossy().into_owned();
+    } else if holding.exists() && !original.exists() {
+        return Err(format!(
+            "the checkout is in {}, but git could not confirm that it belongs to this session; \
+             try again, or move it back to {} yourself",
+            holding.display(),
+            original.display()
+        ));
     }
+    Ok(())
 }
 
 /// Move a trashed session's worktree back to its pre-trash location and clear
@@ -449,7 +458,9 @@ fn point_at_unsaved_move(inst: &mut Instance) {
 /// session stays trashed and the caller surfaces the failure, rather than
 /// silently restoring it to a different path.
 pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
-    point_at_unsaved_move(inst);
+    if let Err(reason) = point_at_unsaved_move(inst) {
+        return RestoreOutcome::Failed { reason };
+    }
     let Some(original) = inst.pre_trash_project_path.clone() else {
         return RestoreOutcome::NoChange;
     };
@@ -1330,6 +1341,14 @@ mod tests {
         relocate_worktree_to_trash(&mut inst);
         inst.project_path = original.clone();
         inst.pre_trash_project_path = None;
+        // Git cannot answer: the restore must not activate the missing path.
+        let mut unreadable = inst.clone();
+        unreadable.worktree_info.as_mut().unwrap().main_repo_path = "/nonexistent".into();
+        let refused = restore_worktree_location(&mut unreadable);
+        assert!(
+            matches!(refused, RestoreOutcome::Failed { .. }),
+            "{refused:?}"
+        );
         let back = restore_worktree_location(&mut inst);
         assert!(matches!(back, RestoreOutcome::Restored { .. }), "{back:?}");
         assert_eq!(inst.project_path, original);
