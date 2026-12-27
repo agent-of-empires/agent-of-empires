@@ -428,6 +428,8 @@ pub enum StartupCause {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repair: Option<String>,
     },
+    /// The agent refused to start or to answer a prompt for want of a login.
+    AuthRequired,
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -522,6 +524,7 @@ impl StartupCause {
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
+            | Self::AuthRequired
             | Self::Unknown => None,
         }
     }

@@ -101,6 +101,8 @@ function specificRemediation(
   name: string,
   /** Unknown until the install info loads; a command could then name the wrong terminal. */
   sandboxed: boolean | undefined,
+  /** The Daemon diagnosed a missing sign-in, so the message need not say so. */
+  signedOut: boolean,
 ): React.ReactNode {
   if (STOP_FENCE.test(message)) {
     return (
@@ -110,7 +112,7 @@ function specificRemediation(
       </>
     );
   }
-  if (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message)) {
+  if (signedOut || (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message))) {
     const steps = signInSteps(sandboxed === undefined ? null : profile.sign_in, name, sandboxed === true);
     // Retry respawns the Agent, which reads a new sign-in.
     return (
@@ -281,7 +283,14 @@ export function StartupErrorBanner({
     ) : null;
   const specific = loginCase
     ? null
-    : (pinned ?? specificRemediation(message, profile, name, info ? info.sandboxed === true : undefined));
+    : (pinned ??
+      specificRemediation(
+        message,
+        profile,
+        name,
+        info ? info.sandboxed === true : undefined,
+        cause?.kind === "auth_required",
+      ));
   const notFound = ADAPTER_NOT_FOUND.test(message);
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";

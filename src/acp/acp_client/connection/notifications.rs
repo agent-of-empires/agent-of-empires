@@ -980,6 +980,19 @@ impl Shared {
         }
     }
 
+    /// Whether a connection that failed with `message` lacks a login: a sent `turn_error`
+    /// decides, else the text.
+    pub(super) fn connection_needs_auth(&self, message: &str) -> bool {
+        self.turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+            .map_or_else(
+                || crate::acp::acp_client::is_authentication_failure(message),
+                |turn_error| turn_error.kind == TurnErrorKind::AuthRequired,
+            )
+    }
+
     /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
     pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
         let auth_required = self.prompt_needs_auth(error);
@@ -1262,7 +1275,10 @@ mod tests {
         super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
         assert!(matches!(
             event_rx.try_recv().unwrap(),
-            Event::AgentStartupError { .. }
+            Event::AgentStartupError {
+                cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                ..
+            }
         ));
     }
 

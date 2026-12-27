@@ -1716,9 +1716,11 @@ impl<S: BroadcastSink> Drain<S> {
             );
             let mut events = Vec::new();
             if !publish_rejection(&e, |event| events.push(event)) {
-                events.push(Event::startup_error(format!(
-                    "ACP agent respawn failed: {e}"
-                )));
+                events.push(Event::AgentStartupError {
+                    message: format!("ACP agent respawn failed: {e}"),
+                    cause: e.startup_cause(),
+                    scheduled_wake: false,
+                });
             }
             if let Ok(last) = self
                 .with_drain_writes(respawn_lease, events.len(), false, |_, enqueue| {
