@@ -667,13 +667,30 @@ impl Instance {
         Ok(true)
     }
 
-    /// Checks again once an account carry has moved the binding. A failure keeps the earlier
-    /// result, so it refuses nothing and the installer still skips a path no check saw.
+    /// Checks again once an account carry has moved the binding. The earlier result stays if
+    /// this fails, or if `before_session` moved the environment's hook path: the moved store may
+    /// come from that redirect, which no check has compared. Nothing is refused.
     pub(super) fn recheck_hook_path_after_carry(&mut self) {
         let checked = self.checked_hook_root.clone();
-        if let Err(error) =
-            self.with_hook_agent(|this, agent| this.ensure_disclosed_host_hook_path(agent))
-        {
+        let rechecked = self.with_hook_agent(|this, agent| {
+            if let Some(agent) = agent {
+                let config = crate::session::config::profile_config::resolve_config_or_warn(
+                    &this.effective_profile(),
+                );
+                let path = |environment: Vec<String>| {
+                    host_home(&environment).and_then(|home| {
+                        let session = &config.session;
+                        host_hook_config_path(&this.tool, agent, &home, session, &environment, None)
+                    })
+                };
+                anyhow::ensure!(
+                    path(this.profile_host_environment()) == path(this.resolved_host_environment()),
+                    "before_session moved the agent hook path"
+                );
+            }
+            this.ensure_disclosed_host_hook_path(agent)
+        });
+        if let Err(error) = rechecked {
             tracing::warn!(target: "hooks.install", instance = %self.id,
                 error = %format_args!("{error:#}"), "could not check the carried hook path");
             self.checked_hook_root = checked;
