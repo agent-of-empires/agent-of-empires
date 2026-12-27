@@ -1221,30 +1221,31 @@ fn prompt_above(
     first: u16,
 ) -> Option<(u16, String)> {
     let covered = groups.get(first as usize)?.as_deref();
-    let mut prompts: HashMap<&str, &TranscriptRow> = HashMap::new();
+    let mut prompts: HashMap<String, &TranscriptRow> = HashMap::new();
     for row in rows.iter().filter(|row| is_prompt(row)) {
+        let key = group_key(row);
         if !was_refused(row) {
-            prompts.insert(&row.id, row);
-        } else if covered == Some(row.id.as_str()) {
+            prompts.insert(key, row);
+        } else if covered == Some(key.as_str()) {
             // The rest of it would seem to belong to the prompt in the row.
-            let (start, end) = group_bounds(groups, &row.id)?;
+            let (start, end) = group_bounds(groups, &key)?;
             if last_content_row(lines, start, end) >= first as usize {
                 return None;
             }
         }
     }
     // The prompt's row covers the line at `first`, so the next one says which Turn that is.
-    let id = groups
+    let key = groups
         .iter()
         .take(first as usize + 2)
         .rev()
         .flatten()
-        .find(|id| prompts.contains_key(id.as_str()))?;
-    let (start, end) = group_bounds(groups, id)?;
+        .find(|key| prompts.contains_key(key.as_str()))?;
+    let (start, end) = group_bounds(groups, key)?;
     if last_content_row(lines, start, end) >= first as usize {
         return None;
     }
-    let text = prompt_text(prompts[id.as_str()]);
+    let text = prompt_text(prompts[key.as_str()]);
     let text = text.trim_start().lines().next().unwrap_or_default();
     Some((start as u16, text.to_string()))
 }
@@ -2660,7 +2661,7 @@ fn group_key(row: &TranscriptRow) -> String {
         TranscriptRowKind::Message | TranscriptRowKind::Thinking => {
             format!("group {}", row.group_id)
         }
-        _ => row.id.clone(),
+        _ => format!("row {}", row.id),
     }
 }
 

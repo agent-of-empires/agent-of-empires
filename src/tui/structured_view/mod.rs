@@ -2423,15 +2423,22 @@ fn reconcile_snapshot_rows(
 }
 
 /// On opening, load the newest page of rows, and older ones until a prompt is there, so that a long
-/// answer comes with its own. The dashboard stops after as many pages.
+/// answer comes with its own. The dashboard stops after as many pages. A slow daemon doesn't hold
+/// up the view for them.
 async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
     let error = load_tail_rows(state).await;
-    for _ in 0..5 {
-        let has_prompt = state.transcript.rows().iter().any(render::is_prompt);
-        if has_prompt || !state.transcript.has_more_older || load_older_page(state).await.is_err() {
-            break;
+    let older = async {
+        for _ in 0..5 {
+            let has_prompt = state.transcript.rows().iter().any(render::is_prompt);
+            if has_prompt
+                || !state.transcript.has_more_older
+                || load_older_page(state).await.is_err()
+            {
+                break;
+            }
         }
-    }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), older).await;
     error
 }
 
