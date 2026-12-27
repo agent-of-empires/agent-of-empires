@@ -306,10 +306,13 @@ pub(super) async fn resolve_canonical_fork_seed(
         .unwrap_or_else(|| state.served_profile().clone());
     let structured_fork_capable = body.view == Some(crate::session::View::Structured)
         && request_structured_fork_capable(&profile, body).await;
-    let instances = state.instances.read().await;
-    let source = instances
+    let source = state
+        .instances
+        .read()
+        .await
         .iter()
         .find(|row| row.id == source_id)
+        .cloned()
         .ok_or_else(session_not_found)?;
     if source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
         return Err(crate::server::api::api_error_with_code_header(
@@ -337,22 +340,35 @@ pub(super) async fn resolve_canonical_fork_seed(
                 "This agent cannot fork a structured session",
             ));
         }
-        if !crate::session::fork::structured_fork_profile_compatible(
-            crate::session::fork::ForkSide {
-                profile: &source.source_profile,
-                tool: &source.tool,
-                agent_name: source.agent_name.as_deref(),
-            },
-            crate::session::fork::ForkSide {
-                profile: &profile,
-                tool: &body.tool,
-                agent_name: body.agent_name.as_deref(),
-            },
-        ) {
+        let parent = source.clone();
+        let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+        let compatible = tokio::task::spawn_blocking(move || {
+            crate::session::fork::structured_fork_profile_compatible(
+                crate::session::fork::ForkSide {
+                    profile: &parent.source_profile,
+                    tool: &parent.tool,
+                    agent_name: parent.agent_name.as_deref(),
+                },
+                crate::session::fork::ForkSide {
+                    profile: &profile,
+                    tool: &tool,
+                    agent_name: agent_name.as_deref(),
+                },
+            )
+        })
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "The fork source could not be checked",
+            )
+        })?;
+        if !compatible {
             return Err(api_error(
                 StatusCode::CONFLICT,
                 "fork_unsupported",
-                "A fork of this custom agent must stay in the source session's profile",
+                FORK_PROFILE_MISMATCH,
             ));
         }
         source.acp_session_id.as_deref()
@@ -370,7 +386,7 @@ pub(super) async fn resolve_canonical_fork_seed(
     resolve_create_fork_seed(
         parent_id,
         source.is_structured(),
-        std::slice::from_ref(source),
+        std::slice::from_ref(&source),
     )
     .map(|seed| (seed, source.is_sandboxed()))
     .map_err(|(denied, _)| {
@@ -447,8 +463,7 @@ pub(super) fn structured_fork_agent_name(
 }
 
 const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the session it forks";
-const FORK_PROFILE_MISMATCH: &str =
-    "A structured fork of a custom agent must stay in the profile of the session it forks";
+const FORK_PROFILE_MISMATCH: &str = "A structured fork can move to another profile only when both profiles run the same agent and Claude folder. Create it in the profile of the session it forks.";
 
 /// The view a create that names none opens in: the Agent's configured default view when
 /// that Agent can run Structured view at all, else terminal. Reads the config the Daemon
@@ -2112,17 +2127,38 @@ pub(crate) async fn create_session_with(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let instances = state.instances.read().await;
-            match structured_fork_agent_name(
-                &instances,
-                parent_id,
-                validation_profile,
-                &body.tool,
-                body.agent_name.as_deref(),
-            ) {
-                Ok(agent_name) => body.agent_name = agent_name,
-                Err(message) => {
+            let rows: Vec<_> = state
+                .instances
+                .read()
+                .await
+                .iter()
+                .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+                .cloned()
+                .collect();
+            let parent_id = parent_id.to_string();
+            let profile = validation_profile.to_string();
+            let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+            match tokio::task::spawn_blocking(move || {
+                structured_fork_agent_name(
+                    &rows,
+                    &parent_id,
+                    &profile,
+                    &tool,
+                    agent_name.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(agent_name)) => body.agent_name = agent_name,
+                Ok(Err(message)) => {
                     return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
+                }
+                Err(_) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "The fork source could not be checked",
+                    );
                 }
             }
         }

@@ -41,6 +41,7 @@ pub use agents::{
 };
 pub use drain::container_remains;
 pub use launch::enabled_container;
+pub(crate) use launch::host_claude_config_dir;
 pub use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
 pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 

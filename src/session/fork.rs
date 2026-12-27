@@ -242,14 +242,32 @@ pub struct ForkSide<'a> {
     pub agent_name: Option<&'a str>,
 }
 
-/// Whether a structured fork of `parent` may run as `child`. A built-in launches the same adapter
-/// everywhere, but a custom agent launches what its profile declares, and a
-/// repository cannot override those keys, so the profile fixes its command and
-/// store.
+/// Whether a structured fork of `parent` may run as `child`: in the same profile, or where both
+/// profiles launch the same adapter on the same Claude folder.
 pub fn structured_fork_profile_compatible(parent: ForkSide<'_>, child: ForkSide<'_>) -> bool {
-    structured_fork_capable(parent.tool, parent.agent_name)
-        || crate::session::config::effective_profile(parent.profile)
-            == crate::session::config::effective_profile(child.profile)
+    use crate::session::config::{effective_profile, profile_config::resolve_config_or_warn};
+    let parent_profile = effective_profile(parent.profile);
+    let child_profile = effective_profile(child.profile);
+    if parent_profile == child_profile {
+        return true;
+    }
+    if !structured_fork_capable(parent.tool, parent.agent_name) {
+        return false;
+    }
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let launch = |side: ForkSide<'_>, profile: &str| {
+        let cfg = resolve_config_or_warn(profile);
+        let agent = side
+            .agent_name
+            .filter(|s| !s.is_empty())
+            .unwrap_or(side.tool);
+        let row = registry.launched_row(agent, &cfg.session)?;
+        let dir =
+            crate::acp::supervisor::host_claude_config_dir(&registry, &cfg, side.tool, agent)?;
+        Some((row.id.clone(), dir))
+    };
+    launch(parent, &parent_profile)
+        .is_some_and(|parent| launch(child, &child_profile) == Some(parent))
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
