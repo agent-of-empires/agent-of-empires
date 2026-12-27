@@ -3905,7 +3905,10 @@ export function worktreeLeftInPlace(session: SessionResponse): { reason: string;
   const relocation = outcome?.relocation as Payload | undefined;
   if (relocation?.status !== "failed" && relocation?.status !== "teardown_failed") return null;
   return {
-    reason: stringField(relocation, "reason") ?? "",
+    reason:
+      relocation.status === "failed"
+        ? (stringField(relocation, "reason") ?? "")
+        : "AoE could not stop its terminals, so it left the worktree and the container as they are.",
     heldByContainer: relocation.container_removal_required === true,
   };
 }
