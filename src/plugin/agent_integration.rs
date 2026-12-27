@@ -6568,15 +6568,52 @@ switches = ["--verbose", "--session"]
 
     #[test]
     fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
-        for (tool, id, var, dir, applies) in [
-            ("claude", "aoe.x", "CLAUDE_CONFIG_DIR", ".claude", true),
-            ("claude", "aoe.x", "CODEX_HOME", ".ssh", false),
-            ("claude", "acme.x", "CLAUDE_CONFIG_DIR", ".claude", false),
-            ("example", "acme.x", "EXAMPLE_HOME", ".example", false),
+        let (bundled, other) = (
+            "projects/*/{session_id}.jsonl",
+            "chats/*/{session_id}.jsonl",
+        );
+        for (tool, id, var, dir, files, applies) in [
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(bundled),
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(other),
+                false,
+            ),
+            ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),
+            (
+                "claude",
+                "acme.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                false,
+            ),
+            ("example", "acme.x", "EXAMPLE_HOME", ".example", None, false),
         ] {
+            let files = files.map_or(String::new(), |files| {
+                format!("conversation_files = \"{files}\"\n")
+            });
             let manifest = format!(
-                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n",
-                bundled_manifest(id, 68, tool, "launch command")
+                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{files}",
+                bundled_manifest(id, 75, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
             let plugin = &registry.all()[0];
