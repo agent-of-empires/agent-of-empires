@@ -263,7 +263,9 @@ export function StartupErrorBanner({
     };
   }, [sessionId, infoRequest]);
 
-  const name = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1] ?? "The agent";
+  const knownName = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1];
+  const name = knownName ?? "the Agent";
+  const nameStart = knownName ?? "The Agent";
   // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
   const pinned =
     cause?.kind === "agent_cli_missing" ? (
@@ -356,10 +358,10 @@ export function StartupErrorBanner({
             : loginUnsupported
               ? "Sandbox login not supported"
               : STOP_FENCE.test(message)
-                ? `${name} was stopped`
+                ? `${nameStart} was stopped`
                 : retriedError === null
-                  ? `${name} couldn't start in Structured view`
-                  : `${name} still couldn't start`}
+                  ? `${nameStart} couldn't start in Structured view`
+                  : `${nameStart} still couldn't start`}
         </h2>
         {changed && (
           <div
@@ -375,7 +377,7 @@ export function StartupErrorBanner({
           ) : (
             (specific ??
             (notFound ? (
-              <>{name}'s connector isn't installed where the Daemon runs.</>
+              <>{nameStart}'s connector isn't installed where the Daemon runs.</>
             ) : (
               <>
                 The connector, the program that links AoE to {name}, didn't start
