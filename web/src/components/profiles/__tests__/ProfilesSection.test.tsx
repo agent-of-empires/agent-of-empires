@@ -530,7 +530,11 @@ describe("ProfilesSection", () => {
 
   it("brings back a description refused as the page unmounted: the banner, a resend before Edit configuration, and Try again", async () => {
     let refuse = true;
-    patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
+    const resend = Promise.withResolvers<void>();
+    patchWith(() => {
+      if (sentDescriptions().length === 2) resend.resolve();
+      return Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true }));
+    });
     const first = await mountAndSelectWork();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
@@ -546,7 +550,8 @@ describe("ProfilesSection", () => {
     const api = mount();
     await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."));
     fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
-    await waitFor(() => expect(sentDescriptions(), "work's text is sent again first").toHaveLength(2));
+    // The save reads the settings schema before it sends, which can take longer than waitFor allows.
+    await act(() => resend.promise);
     await waitFor(() => expect(description(api).disabled, "the check has settled").toBe(false));
     expect(api.getByTestId("loc").textContent).toBe("/settings/profiles");
     await selectWork(api);
