@@ -7,6 +7,7 @@ use ratatui::widgets::*;
 
 use crossterm::event::{KeyCode, KeyEvent};
 
+use super::device::DeviceStep;
 use super::{
     funnel_reset_applies, Flash, LinkChange, Logins, PendingConfirm, RestartEffect, ServeMode,
     ServeMouse, ServeView, ServeViewState, TransportStatus, TunnelTransport, Unasked, FLASH_TTL,
@@ -565,20 +566,92 @@ fn render_qr(_url: &str) -> String {
     String::new()
 }
 
-const HANDOFF_INSTALL: &str = "Scan with your phone's camera, or open the link on any phone or computer. For notifications, install it (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, sign in with the passphrase, and turn them on.";
-const HANDOFF_QUICK_TUNNEL: &str = "Scan with your phone's camera, or open the link on any phone or computer. The address changes on restart, so an installed app stops working; use Tailscale Funnel for that.";
+// Each goes on from "open", see `handoff_line`.
+const HANDOFF_INSTALL: &str = "the link on any phone or computer. For notifications, install it (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, sign in with the passphrase, and turn them on.";
+const HANDOFF_QUICK_TUNNEL: &str = "the link on any phone or computer. The address changes on restart, so an installed app stops working; use Tailscale Funnel for that.";
+const HANDOFF_CODE: &str = "the address on any device and type the code, then choose Allow here. For notifications, install it first (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, and type a new code there.";
+const HANDOFF_CODE_QUICK_TUNNEL: &str = "the address on any device and type the code, then choose Allow here. The address changes on restart: add the device again then, or use Tailscale Funnel.";
 
-/// The line above the QR code. Tunnel only, because install and push need HTTPS. The host
+/// What to do on the new device. Tunnel only, because install and push need HTTPS. The host
 /// rather than the transport spots a quick tunnel, since a reattached Daemon has no transport.
-fn handoff_line(mode: ServeMode, url: &str, scannable: bool) -> Option<&'static str> {
-    if mode != ServeMode::Tunnel || !scannable || !cfg!(feature = "web") {
+fn handoff_line(mode: ServeMode, url: &str, one_time: bool, qr_drawn: bool) -> Option<String> {
+    if mode != ServeMode::Tunnel || !cfg!(feature = "web") {
         return None;
     }
-    let quick = super::link_host(url).is_some_and(|host| host.ends_with(".trycloudflare.com"));
-    Some(if quick {
-        HANDOFF_QUICK_TUNNEL
+    let how = if qr_drawn {
+        "Scan with your phone's camera, or open"
     } else {
-        HANDOFF_INSTALL
+        "Open"
+    };
+    let quick = super::link_host(url).is_some_and(|host| host.ends_with(".trycloudflare.com"));
+    let what = match (one_time, quick) {
+        (true, true) => HANDOFF_CODE_QUICK_TUNNEL,
+        (true, false) => HANDOFF_CODE,
+        (false, true) => HANDOFF_QUICK_TUNNEL,
+        (false, false) => HANDOFF_INSTALL,
+    };
+    Some(format!("{how} {what}"))
+}
+
+/// The keys, on as many lines as `width` needs, with no key apart from what it does.
+fn key_lines(
+    keys: Vec<(&'static str, &'static str)>,
+    width: u16,
+    key_style: Style,
+    text_style: Style,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for (key, what) in keys {
+        let hint = Line::from(vec![
+            Span::styled(key, key_style),
+            Span::styled(format!(": {what}"), text_style),
+        ]);
+        let line = lines.last_mut().expect("starts with one line");
+        if line.spans.is_empty() {
+            *line = hint;
+        } else if line.width() + 2 + hint.width() <= width as usize {
+            line.push_span("  ");
+            line.extend(hint);
+        } else {
+            lines.push(hint);
+        }
+    }
+    lines
+}
+
+/// What the view says in place of the QR code once a new device has used the code.
+fn device_lines(step: &DeviceStep, theme: &Theme) -> Option<Vec<Line<'static>>> {
+    let text = Style::default().fg(theme.text);
+    let strong = Style::default().fg(theme.accent).bold();
+    Some(match step {
+        DeviceStep::Unavailable | DeviceStep::Code { .. } => return None,
+        DeviceStep::Starting => vec![Line::styled("Getting a code...", text)],
+        DeviceStep::Asking {
+            number, device, ip, ..
+        } => vec![
+            Line::styled("Allow this device?", strong),
+            Line::from(""),
+            Line::styled(format!("{device} used your code, from {ip}."), text),
+            Line::from(""),
+            Line::styled(number.to_string(), strong),
+            Line::from(""),
+            Line::styled(
+                "Allow it only if your new device shows the same number. It can then type into your sessions.",
+                text,
+            ),
+        ],
+        DeviceStep::Answered { allow, device } => {
+            let doing = if *allow { "Allowing" } else { "Refusing" };
+            vec![Line::styled(format!("{doing} {device}..."), text)]
+        }
+        DeviceStep::Ended(why) => vec![Line::styled(*why, text)],
+        DeviceStep::SigningIn { device } => {
+            vec![Line::styled(format!("Signing in {device}..."), text)]
+        }
+        DeviceStep::SignedIn { device } => vec![Line::styled(
+            format!("{device} is signed in. Sign it out in the dashboard: Settings, Devices & passkeys."),
+            text,
+        )],
     })
 }
 
@@ -618,6 +691,24 @@ fn render_active(
     let dimmed = Style::default().fg(theme.dimmed);
     let accent = Style::default().fg(theme.accent);
 
+    let mut keys = Vec::new();
+    if matches!(view.device, DeviceStep::Asking { .. }) {
+        keys.extend([("A", "allow"), ("N", "not mine")]);
+    }
+    if urls.len() > 1 {
+        keys.push(("Tab", "URL"));
+    }
+    if is_tunnel {
+        keys.push(("G", "new pass"));
+    }
+    keys.extend([
+        ("R", "restart"),
+        ("S", "stop"),
+        ("?", "help"),
+        ("Esc", "close"),
+    ]);
+    let keys = key_lines(keys, area.width, accent, dimmed);
+
     frame.render_widget(Clear, area);
     let [header, content, footer] = Layout::vertical([
         Constraint::Length(3),
@@ -625,7 +716,7 @@ fn render_active(
         // A pending confirm can wrap to three rows on a narrow terminal, five with the Funnel
         // sentence.
         Constraint::Length(match view.pending_confirm {
-            None => 3,
+            None => 1 + (keys.len() as u16).max(2),
             Some(_)
                 if RestartEffect::of(
                     *mode,
@@ -688,6 +779,14 @@ fn render_active(
         ]))
     };
 
+    let row_width = content.width.saturating_sub(2);
+    let wrapped = |line: Line<'static>| {
+        (
+            crate::tui::components::text::wrapped_line_count(&line, row_width) as u16,
+            center(line).wrap(Wrap { trim: true }),
+        )
+    };
+
     // Each row may carry `(label, drawn value width, value a click copies)`.
     type Copy = Option<(&'static str, u16, String)>;
     // A withdrawn Funnel leaves only a loopback URL, which no phone can scan. A tailnet-only URL
@@ -705,16 +804,70 @@ fn render_active(
             None,
         ));
     }
-    if !withdrawn {
-        let qr_lines: Vec<Line> = render_qr(url)
+    let device_lines = device_lines(&view.device, theme);
+    let one_time = match &view.device {
+        // Another address picked with Tab keeps its own QR code.
+        DeviceStep::Code {
+            code,
+            link,
+            address,
+        } if !withdrawn && super::link_host(address) == super::link_host(url) => {
+            Some((code, link.as_str()))
+        }
+        _ => None,
+    };
+    let scannable = !withdrawn && device_lines.is_none();
+    let (base_url, token) = split_url_and_token(url);
+    // Beside a one-time code, the address to open must not carry the token.
+    let hide_token = !withdrawn && (one_time.is_some() || device_lines.is_some());
+    if let Some(lines) = device_lines {
+        let height: usize = lines
+            .iter()
+            .map(|line| crate::tui::components::text::wrapped_line_count(line, row_width))
+            .sum();
+        rows.push((
+            height as u16,
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .alignment(Alignment::Center),
+            None,
+        ));
+    }
+    if let Some((code, _)) = one_time {
+        rows.push((
+            1,
+            labeled("Code: ", code.clone(), accent.bold()),
+            Some(("Code: ", code.chars().count() as u16, code.clone())),
+        ));
+    }
+    let qr_at = rows.len();
+    let mut qr_rows: Vec<(u16, Paragraph, Copy)> = Vec::new();
+    let mut qr_width = 0;
+    if scannable {
+        let qr_lines: Vec<Line> = render_qr(one_time.map_or(url, |(_, link)| link))
             .lines()
             .map(|l| Line::styled(l.to_owned(), Style::default().fg(theme.text)))
             .collect();
-        rows.push((
+        qr_width = qr_lines.iter().map(Line::width).max().unwrap_or(0);
+        qr_rows.push((
             qr_lines.len() as u16,
             Paragraph::new(qr_lines).alignment(Alignment::Center),
             None,
         ));
+        if is_tunnel && one_time.is_none() && token.is_some() && cfg!(feature = "web") {
+            let (height, note) = wrapped(Line::styled(
+                "This QR code holds your access token. It is not a one-time code.",
+                dimmed,
+            ));
+            qr_rows.push((height, note, None));
+        }
+    }
+    if one_time.is_some() {
+        let (height, note) = wrapped(Line::styled(
+            "Works once, for two minutes. A new one follows.",
+            dimmed,
+        ));
+        rows.push((height, note, None));
     }
     if !cfg!(feature = "web") {
         rows.push((
@@ -738,16 +891,24 @@ fn render_active(
             None,
         ));
     }
+    let (url, token) = if hide_token {
+        (base_url.as_str(), None)
+    } else {
+        (url, token)
+    };
     let url_fits =
         "URL: ".len() + url.chars().count() <= content.width.saturating_sub(2).max(1) as usize;
-    let (base_url, token) = split_url_and_token(url);
     let width = |s: &str| s.chars().count() as u16;
     // The full URL is copied even when it wraps onto a token row.
-    let shown_url = if url_fits { url.to_string() } else { base_url };
+    let shown_url = if url_fits { url } else { base_url.as_str() };
+    let (height, url_row) = wrapped(Line::from(vec![
+        Span::styled("URL: ", dimmed),
+        Span::styled(shown_url.to_string(), accent),
+    ]));
     rows.push((
-        1,
-        labeled("URL: ", shown_url.clone(), accent),
-        Some(("URL: ", width(&shown_url), url.to_string())),
+        height,
+        url_row,
+        Some(("URL: ", width(shown_url), url.to_string())),
     ));
     if let Some(token) = token.filter(|_| !url_fits) {
         rows.push((
@@ -773,27 +934,26 @@ fn render_active(
     }
 
     let mut total: u16 = rows.iter().map(|(h, _, _)| h).sum();
-    // Drawn only when it fits, so a short terminal drops it before the QR code.
-    if let Some(text) = handoff_line(*mode, url, !withdrawn) {
-        let line = Line::from(text);
-        let height = crate::tui::components::text::wrapped_line_count(
-            &line,
-            content.width.saturating_sub(2),
-        ) as u16
-            + 1;
-        if total + height <= content.height {
-            total += height;
-            rows.insert(
-                0,
-                (
-                    height,
-                    Paragraph::new(line)
-                        .style(dimmed)
-                        .wrap(Wrap { trim: true })
-                        .alignment(Alignment::Center),
-                    None,
-                ),
-            );
+    // No phone reads half a QR code, so in a small terminal the sentence gets its room.
+    let qr_height: u16 = qr_rows.iter().map(|(h, _, _)| h).sum();
+    let qr_drawn = qr_width <= row_width as usize && total + qr_height <= content.height;
+    if qr_drawn {
+        total += qr_height;
+        rows.splice(qr_at..qr_at, qr_rows);
+    } else if qr_height > 0 {
+        let (height, note) = wrapped(Line::styled(
+            "Make the window larger to see a QR code.",
+            dimmed,
+        ));
+        total += height;
+        rows.insert(qr_at, (height, note, None));
+    }
+    let handoff = handoff_line(*mode, url, one_time.is_some(), qr_drawn);
+    if let Some(text) = handoff.filter(|_| scannable) {
+        let (height, line) = wrapped(Line::styled(text, dimmed));
+        if total + height < content.height {
+            total += height + 1;
+            rows.insert(0, (height + 1, line, None));
         }
     }
     let top_pad = Constraint::Length(content.height.saturating_sub(total) / 2);
@@ -812,7 +972,7 @@ fn render_active(
             let what = label.trim_end_matches([':', ' ']);
             mouse
                 .copies
-                .push(((what, value), Rect::new(x, chunk.y, width, 1)));
+                .push(((what, value), Rect::new(x, chunk.y, width, chunk.height)));
         }
     }
 
@@ -895,26 +1055,7 @@ fn render_active(
             spans.extend(rest.map(|s| Span::styled(format!(" {s}"), dimmed)));
             Text::from(Line::from(spans))
         }
-        None => {
-            let mut keys = Vec::new();
-            if urls.len() > 1 {
-                keys.push(("Tab", ": URL  "));
-            }
-            if is_tunnel {
-                keys.push(("G", ": new pass  "));
-            }
-            keys.extend([
-                ("R", ": restart  "),
-                ("S", ": stop  "),
-                ("?", ": help  "),
-                ("Esc", ": close"),
-            ]);
-            Text::from(Line::from(
-                keys.into_iter()
-                    .flat_map(|(key, desc)| [Span::styled(key, accent), Span::styled(desc, dimmed)])
-                    .collect::<Vec<_>>(),
-            ))
-        }
+        None => Text::from(keys),
     };
     // A confirm may wrap onto the footer's second line.
     frame.render_widget(
@@ -955,7 +1096,7 @@ fn render_help_overlay(
 ) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 20 } else { 15 }).min(area.height.saturating_sub(4));
+    let height = (if is_tunnel { 21 } else { 15 }).min(area.height.saturating_sub(4));
     let dialog_area = centered_rect(area, width, height);
 
     let heading = Style::default()
@@ -976,6 +1117,7 @@ fn render_help_overlay(
     let restart = restart_help(effect);
     let mut shortcuts = Vec::new();
     if is_tunnel {
+        shortcuts.push(("A / N", "Allow or refuse a new device, when one asks"));
         shortcuts.push(("G", "New passphrase (signs every Device out)"));
     }
     shortcuts.extend([
@@ -1234,6 +1376,105 @@ mod tests {
                     "{reach:?} at {width}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_tunnel_shows_a_one_time_code_then_asks_at_any_size() {
+        let mut view = view(ServeViewState::Active {
+            mode: ServeMode::Tunnel,
+            transport: Some(TunnelTransport::Tailscale),
+            urls: ["https://host.tailnet.ts.net/?token=t", "http://192.0.2.7/"]
+                .map(|url| ServeUrl {
+                    label: None,
+                    url: url.to_owned(),
+                })
+                .into(),
+            url_index: 0,
+            passphrase: Some("correct-horse".to_string()),
+            funnel: crate::server::tunnel::FunnelReach::Ours,
+            opened_at: Instant::now(),
+            log_offset: 0,
+        });
+        let small = |view: &ServeView, width| {
+            let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, _| {
+                render(view, f, f.area(), &Theme::default())
+            });
+            assert!(!draws_qr(&buf), "half a QR code at {width}");
+            text_in(&buf, buf.area)
+        };
+        view.device = DeviceStep::Code {
+            code: "BCDF-GHJK".to_owned(),
+            link: "https://host.tailnet.ts.net/login#code=BCDF-GHJK".to_owned(),
+            address: "https://host.tailnet.ts.net".to_owned(),
+        };
+        let buf = draw(&view);
+        let screen = text_in(&buf, buf.area);
+        assert!(draws_qr(&buf));
+        assert!(!screen.contains("token"), "{screen}");
+        assert!(screen.contains("URL: https://host.tailnet.ts.net/ "));
+        for width in [80, 40] {
+            let screen = small(&view, width);
+            for shown in [
+                "Open the address on any device and type the code, then choose Allow here.",
+                "Code: BCDF-GHJK",
+                "Make the window larger to see a QR code.",
+                "A new one follows.",
+                "URL: https://host.tailnet.ts.net/ ",
+                "Esc: close",
+            ] {
+                assert!(screen.contains(shown), "{shown} at {width}: {screen}");
+            }
+        }
+
+        view.device = DeviceStep::Asking {
+            id: "one".to_owned(),
+            number: 47,
+            device: "Safari · iOS".to_owned(),
+            ip: "203.0.113.7".to_owned(),
+        };
+        for width in [80, 40] {
+            let screen = small(&view, width);
+            for shown in [
+                "Safari · iOS used your code, from 203.0.113.7.",
+                " 47 ",
+                "A: allow",
+                "Esc: close",
+            ] {
+                assert!(screen.contains(shown), "{shown} at {width}: {screen}");
+            }
+        }
+
+        view.device = DeviceStep::Unavailable;
+        let buf = draw_at(&view, 40);
+        assert!(draws_qr(&buf));
+        assert!(text_in(&buf, buf.area)
+            .contains("This QR code holds your access token. It is not a one-time code."));
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_local_view_draws_a_whole_qr_code_or_says_why_not() {
+        let url = format!("http://192.0.2.7:8080/?token={}", "a".repeat(64));
+        let view = view(ServeViewState::Active {
+            mode: ServeMode::Local,
+            transport: None,
+            urls: vec![ServeUrl { label: None, url }],
+            url_index: 0,
+            passphrase: None,
+            funnel: crate::server::tunnel::FunnelReach::Ours,
+            opened_at: Instant::now(),
+            log_offset: 0,
+        });
+        for (height, whole) in [(40, true), (24, false)] {
+            let buf = crate::tui::dialogs::test_render::draw(80, height, |f, _| {
+                render(&view, f, f.area(), &Theme::default())
+            });
+            let screen = text_in(&buf, buf.area);
+            assert_eq!(draws_qr(&buf), whole, "{screen}");
+            assert_eq!(screen.contains("Make the window larger"), !whole);
+            assert!(screen.contains("URL: http://192.0.2.7:8080/ "), "{screen}");
         }
     }
 
