@@ -231,6 +231,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         }
         Some(ApiErrorCode::StartFailed) => rejection_message(body)
             .unwrap_or_else(|| committed_failure_message(ApiErrorCode::StartFailed).into()),
+        Some(ApiErrorCode::SandboxContainerInUse) => rejection_message(body)
+            .unwrap_or_else(|| "The agent is using the sandbox container. Try again once it has started, or stop the Session first".into()),
         Some(ApiErrorCode::SandboxLoginRequired) => rejection_message(body)
             .unwrap_or_else(|| "Sandbox login required; run `aoe sandbox login` on the Daemon host".into()),
         Some(ApiErrorCode::SandboxLoginUnsupported) => rejection_message(body)
@@ -1452,6 +1454,7 @@ impl DaemonClient {
                     Some(
                         ApiErrorCode::CreateHookFailed
                             | ApiErrorCode::StartFailed
+                            | ApiErrorCode::SandboxContainerInUse
                             | ApiErrorCode::SandboxLoginRequired
                             | ApiErrorCode::SandboxLoginUnsupported
                             | ApiErrorCode::BeforeStartHookFailed

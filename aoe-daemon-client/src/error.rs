@@ -68,6 +68,8 @@ pub enum ApiErrorCode {
     StartFailed,
     SandboxLoginRequired,
     SandboxLoginUnsupported,
+    /// A container terminal was refused to keep the agent's sandbox container as it is.
+    SandboxContainerInUse,
     /// `sandbox.required` is on and the Session would run on the host.
     SandboxRequired,
     /// The global config, which may hold `sandbox.required`, cannot be read, and the Session
@@ -245,6 +247,7 @@ impl ApiErrorCode {
             Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
+            Self::SandboxContainerInUse => "sandbox_container_in_use",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
             Self::SandboxRequired => "sandbox_required",
             Self::SandboxConfigUnreadable => "sandbox_config_unreadable",
@@ -414,6 +417,7 @@ impl ApiErrorCode {
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
+            | Self::SandboxContainerInUse
             | Self::SandboxRequired
             | Self::SandboxConfigUnreadable
             | Self::AttachBranchExists
@@ -578,6 +582,7 @@ impl ApiErrorCode {
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
             b"sandbox_login_required" => Self::SandboxLoginRequired,
+            b"sandbox_container_in_use" => Self::SandboxContainerInUse,
             b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
             b"sandbox_required" => Self::SandboxRequired,
             b"sandbox_config_unreadable" => Self::SandboxConfigUnreadable,
@@ -1108,6 +1113,7 @@ mod tests {
             ApprovalWakeFailed,
             StartFailed,
             SandboxLoginRequired,
+            SandboxContainerInUse,
             SandboxLoginUnsupported,
             BeforeStartHookFailed,
             SandboxMigrationDeferred,

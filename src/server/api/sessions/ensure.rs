@@ -788,9 +788,8 @@ pub async fn ensure_container_terminal(
             if error.is::<crate::session::ContainerHeldByWorker>()
                 || error.is::<crate::session::AgentStillStarting>()
             {
-                return crate::server::api::api_error(
-                    StatusCode::CONFLICT,
-                    "sandbox_container_in_use",
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::SandboxContainerInUse,
                     error.to_string(),
                 );
             }
