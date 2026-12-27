@@ -12,6 +12,7 @@ import {
   type BackgroundAgent,
 } from "../../lib/acpTypes";
 import {
+  KEPT_STATE_KEY_PREFIX,
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
   QUEUE_CLEAR_PAUSE_KEY_PREFIX,
@@ -27,6 +28,7 @@ import {
   loadPersistedState,
   persistQueueClearPause,
   persistState,
+  storedAcpSessionIds,
   useBackgroundAgents,
 } from "./stateCache";
 import { withOptimisticRows } from "../../components/acp/optimisticRows";
@@ -413,9 +415,13 @@ describe("pending queued rows", () => {
   it("never evicts a transcript with the only copy of a pending row, a dismissed label or a rejected prompt", () => {
     const state = { ...withRows(row("a"), row("b")), dismissedLabels: ["d"] };
     // Leaves "a" and "d" an entry of their own, and "b" a terminal mark.
-    cacheSet("pr-copies", state);
-    cacheSet("pr-copies", { ...state, queuedPrompts: [row("a")] });
+    for (const id of ["pr-copies", "pr-outlives"]) {
+      cacheSet(id, state);
+      cacheSet(id, { ...state, queuedPrompts: [row("a")] });
+    }
     writeEntry("pr-copies", state);
+    // Saved after the marker of its dismissal, so it lasts longer.
+    writeEntry("pr-outlives", state, T + 1);
     writeEntry("pr-row", { ...withRows(row("a")) });
     writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] });
     const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again" }] };
@@ -423,9 +429,53 @@ describe("pending queued rows", () => {
     // Too old to load again, so it holds nothing.
     writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
     writeEntry("pr-malformed", { queuedPrompts: [null] });
+    // Another tab may be saving an only copy there right now.
+    const kept = KEPT_STATE_KEY_PREFIX + "pr-kept";
+    localStorage.setItem(kept, localStorage.getItem(key("pr-malformed"))!);
     while (evictOldestPersistedAcpState(""));
-    const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
-    expect(left.sort()).toEqual([key("pr-label"), key("pr-rejected"), key("pr-row")]);
+    const left = Object.keys(localStorage).filter((k) => k.startsWith("aoe:acp-state"));
+    expect(left.sort()).toEqual([kept, ...["pr-label", "pr-outlives", "pr-rejected", "pr-row"].map(key)]);
+  });
+
+  it("keeps the only copy that another tab saves while its transcript is evicted", async () => {
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    const save = (state: AcpState) => {
+      otherTab.cacheSet("pr-race", state);
+      otherTab.flushPersist();
+    };
+    save(withRows());
+    const { removeItem, setItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
+      if (k.startsWith(PENDING_KEY_PREFIX)) throw new DOMException("no room for one more", "QuotaExceededError");
+      setItem.call(this, k, value);
+    });
+    // The transcript is read for the last time, and not yet removed.
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
+      save(withRows(row("a")));
+      removeItem.call(this, k);
+    });
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(loadedIds("pr-race")).toEqual(["a"]);
+    // Without the row nothing in it is unique, so it can be evicted again.
+    save(withRows(row("a", { pending: false })));
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(loadPersistedState("pr-race")).toBeUndefined();
+  });
+
+  it("removes a transcript that is never evicted with its Session, and once it expired", async () => {
+    const rejected = { ...withRows(), rejectedPrompts: [{ id: "r", text: "again", reason: "", rejectedAt: "" }] };
+    persistState("pr-kept", rejected);
+    expect(evictOldestPersistedAcpState("")).toBe(false);
+    expect(storedAcpSessionIds()).toEqual(["pr-kept"]);
+    clearAcpCache("pr-kept");
+    expect(localStorage).toHaveLength(0);
+
+    persistState("pr-kept", rejected);
+    vi.setSystemTime(T + 8 * DAY_MS);
+    vi.resetModules();
+    (await import("./stateCache")).sweepExpiredStorage();
+    expect(localStorage).toHaveLength(0);
   });
 
   it("never stores attachment rows, and clearAcpCache removes the entries", () => {
@@ -461,28 +511,6 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem("acp:draft:sess-old")).toBe("draft body");
     expect(localStorage.getItem("aoe-resolved-theme")).toBe("themedata");
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
-  });
-
-  it.each([
-    ["saves", "chooses again", [() => writeEntry("sess-old", undefined, Date.now() + 1)], ["sess-old"]],
-    [
-      "removes",
-      "removes none, not even that one when it is saved again",
-      [() => localStorage.removeItem(key("sess-old")), () => writeEntry("sess-old")],
-      ["sess-new", "sess-old"],
-    ],
-  ])("when another tab %s the oldest entry meanwhile, %s", (_does, _then, otherTab, left) => {
-    writeEntry("sess-old", undefined, Date.now() - DAY_MS);
-    writeEntry("sess-new");
-    const { getItem } = Storage.prototype;
-    // The other tab acts right after each time the entry is read.
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k) {
-      const raw = getItem.call(this, k);
-      if (k === key("sess-old")) otherTab.shift()?.();
-      return raw;
-    });
-    expect(evictOldestPersistedAcpState(CURRENT)).toBe(true);
-    expect(Object.keys(localStorage).sort()).toEqual(left.map(key));
   });
 });
 
@@ -776,19 +804,19 @@ describe("Not sent and Not confirmed rows", () => {
     expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels).toEqual(["p1@4"]);
   });
 
-  it("keeps a dismissal past its marker's expiry while the Session stays in use", async () => {
+  it("keeps a dismissal as long as the last saved transcript, also when that is evicted", async () => {
     const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
     const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
     vi.useFakeTimers();
     try {
       cacheSet("dismissed-used", dismissed);
-      vi.advanceTimersByTime(8 * DAY_MS);
+      vi.advanceTimersByTime(6 * DAY_MS);
       cacheSet("dismissed-used", { ...dismissed, lastSeq: 5 });
       flushPersist();
-      expect(evictOldestPersistedAcpState("")).toBe(false);
+      expect(evictOldestPersistedAcpState("")).toBe(true);
+      vi.advanceTimersByTime(2 * DAY_MS);
       const reloaded = await reload();
       reloaded.sweepExpiredStorage();
-      expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1%404")).toBeNull();
       expect(reloaded.loadPersistedState("dismissed-used")?.dismissedLabels).toEqual(["p1@4"]);
     } finally {
       vi.useRealTimers();

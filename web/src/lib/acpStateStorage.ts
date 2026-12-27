@@ -4,6 +4,9 @@
 import type { AcpState } from "./acpTypes";
 
 export const STORAGE_KEY_PREFIX = "aoe:acp-state:v1:";
+// For a state with the only copy of something. Eviction never looks here, so it can't remove one that another tab
+// saves meanwhile.
+export const KEPT_STATE_KEY_PREFIX = "aoe:acp-state-kept:v1:";
 export const PENDING_KEY_PREFIX = "aoe:acp-pending:v1:";
 export const PENDING_DONE_KEY_PREFIX = "aoe:acp-pending-done:v1:";
 export const UNSENT_KEY_PREFIX = "aoe:acp-unsent:v1:";
