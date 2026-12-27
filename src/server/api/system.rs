@@ -1861,10 +1861,10 @@ pub async fn set_show_tips(
 pub async fn get_agent_plugin_notices(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::plugin::agent_integration::AgentPluginOffer>>, StatusCode> {
-    use crate::plugin::agent_integration::{fallback_plugin_offers, profile_launches_own_command};
-    // The last field: a stored command that the launch runs, which an alias may own. A
+    use crate::plugin::agent_integration::{fallback_plugin_offers, profile_custom_agent_is};
+    // The last field: the stored command that the launch runs, which may be an alias. A
     // structured `claude` session runs its adapter instead.
-    let used: std::collections::BTreeSet<(String, String, bool)> = state
+    let used: std::collections::BTreeSet<(String, String, Option<String>)> = state
         .instances
         .read()
         .await
@@ -1874,8 +1874,9 @@ pub async fn get_agent_plugin_notices(
             (
                 instance.effective_profile(),
                 instance.tool.clone(),
-                instance.has_command_override()
-                    && !(instance.is_structured() && instance.tool == "claude"),
+                (instance.has_command_override()
+                    && !(instance.is_structured() && instance.tool == "claude"))
+                    .then(|| instance.command.clone()),
             )
         })
         .collect();
@@ -1891,7 +1892,9 @@ pub async fn get_agent_plugin_notices(
             &featured,
             used.iter()
                 .filter(|(profile, tool, stored)| {
-                    !(*stored && profile_launches_own_command(profile, tool))
+                    !stored
+                        .as_deref()
+                        .is_some_and(|command| profile_custom_agent_is(profile, tool, command))
                 })
                 .map(|(_, tool, _)| tool.as_str()),
         );
@@ -4922,6 +4925,8 @@ mod tests {
         };
         save_custom("my-wrapper");
         assert_eq!(ids().await, ["acme.zz"], "saved before the custom agent");
+        state.instances.write().await[0].command = "nono run -- claude".into();
+        assert_eq!(ids().await, ["acme.zz"], "wraps the agent, not the alias");
         state.instances.write().await[0].command = "my-wrapper".into();
         assert!(ids().await.is_empty(), "launches the custom agent");
         let mut saved = crate::session::Instance::new("old", "/tmp/old");

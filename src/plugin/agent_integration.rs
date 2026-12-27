@@ -2251,6 +2251,18 @@ pub fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
     })
 }
 
+/// Whether `command`, as a session stored it, is this profile's custom agent for `tool`.
+/// An unreadable configuration counts as one.
+pub fn profile_custom_agent_is(profile: &str, tool: &str, command: &str) -> bool {
+    config_for_profile(profile).map_or(true, |config| {
+        config
+            .session
+            .custom_agents
+            .get(tool)
+            .is_some_and(|custom| custom.trim() == command.trim())
+    })
+}
+
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
     match effective_config(instance) {
         Ok(config) => {
