@@ -185,6 +185,20 @@ fn needs_nothing(
     Ok(path)
 }
 
+/// Whether the consumer that enabled an auto-start row may still start sessions:
+/// it must be active and declare the `session.prompt` capability.
+fn consumer_can_auto_start(consumer: &str) -> bool {
+    match crate::plugin::registry().get(consumer) {
+        Some(plugin) => {
+            plugin.active()
+                && plugin.manifest.capabilities.iter().any(|capability| {
+                    capability.as_str() == crate::plugin::session_rpc::CAP_SESSION_PROMPT
+                })
+        }
+        None => false,
+    }
+}
+
 /// The admitted Project of an auto start, as the Session's own path: the same
 /// path a start in place uses. A worktree Session's own path is the worktree it
 /// was given, so a row adopted without one falls back to the repo it came from.
@@ -397,7 +411,7 @@ async fn sweep_pass(
         let mut criteria: Vec<(String, suggestions::AutoStart)> = enabled
             .iter()
             .filter(|((provider_id, _), _)| *provider_id == provider.id)
-            .map(|((_, criterion), start)| (criterion.clone(), *start))
+            .map(|((_, criterion), start)| (criterion.clone(), start.clone()))
             .filter(|(criterion, _)| {
                 only.as_ref()
                     .is_none_or(|(_, only_criterion)| only_criterion == criterion)
@@ -417,7 +431,7 @@ async fn sweep_pass(
                 &host,
                 &provider,
                 &profile,
-                (criterion, *start),
+                (criterion, start.clone()),
                 allowance,
                 &mut skips,
             )
@@ -444,7 +458,20 @@ async fn sweep_criterion(
     let suggestions::AutoStart {
         cap,
         in_flight: in_flight_limit,
+        consumer,
     } = start;
+    if let Some(consumer) = &consumer {
+        if !consumer_can_auto_start(consumer) {
+            tracing::debug!(
+                target: "plugin.suggestions",
+                provider = %provider.id,
+                criterion,
+                consumer = %consumer,
+                "auto start skipped: the enabling consumer lost the session.prompt grant"
+            );
+            return true;
+        }
+    }
     let live_ids: std::collections::HashSet<String> = {
         let instances = state.instances.read().await;
         instances

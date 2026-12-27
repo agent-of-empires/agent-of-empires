@@ -12,10 +12,13 @@ pub const MAX_IN_FLIGHT: u32 = 10;
 
 /// How far one criterion's auto start may go: `cap` items per refresh, and
 /// `in_flight` Sessions running at once in any one Project the kind resolves to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoStart {
     pub cap: u32,
     pub in_flight: u32,
+    /// The plugin that enabled this switch, when a worker did. `None` for a
+    /// switch the user made directly. Its grant is re-checked before each start.
+    pub consumer: Option<String>,
 }
 
 /// `Some(start)` turns auto start on for the criterion, `None` off. `true` only
@@ -37,13 +40,14 @@ pub fn set_auto_start(
         )
         .optional()?
         .is_some();
+    let turned_on = start.is_some();
     match start {
         Some(start) => conn.execute(
-            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight, consumer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (profile, provider_id, criterion)
-             DO UPDATE SET cap = ?4, in_flight = ?5",
-            params![profile, provider_id, criterion, start.cap, start.in_flight],
+             DO UPDATE SET cap = ?4, in_flight = ?5, consumer = ?6",
+            params![profile, provider_id, criterion, start.cap, start.in_flight, start.consumer],
         )?,
         None => conn.execute(
             "DELETE FROM suggestion_auto_start
@@ -51,7 +55,7 @@ pub fn set_auto_start(
             params![profile, provider_id, criterion],
         )?,
     };
-    Ok(start.is_some() && !was_on)
+    Ok(turned_on && !was_on)
 }
 
 /// The cap and in-flight limit of each criterion with auto start on, by
@@ -61,7 +65,7 @@ pub fn auto_starts(
     profile: &str,
 ) -> rusqlite::Result<HashMap<(String, String), AutoStart>> {
     conn.prepare(
-        "SELECT provider_id, criterion, cap, in_flight
+        "SELECT provider_id, criterion, cap, in_flight, consumer
          FROM suggestion_auto_start WHERE profile = ?1",
     )?
     .query_map([profile], |row| {
@@ -70,6 +74,7 @@ pub fn auto_starts(
             AutoStart {
                 cap: row.get(2)?,
                 in_flight: row.get(3)?,
+                consumer: row.get(4)?,
             },
         ))
     })?
@@ -321,7 +326,11 @@ mod tests {
     const P: &str = "acme.github";
 
     fn on(cap: u32, in_flight: u32) -> Option<AutoStart> {
-        Some(AutoStart { cap, in_flight })
+        Some(AutoStart {
+            cap,
+            in_flight,
+            consumer: None,
+        })
     }
 
     fn candidates(conn: &Connection) -> Vec<String> {
@@ -342,7 +351,8 @@ mod tests {
             auto_starts(&conn, "p").unwrap().get(&key),
             Some(&AutoStart {
                 cap: 5,
-                in_flight: 2
+                in_flight: 2,
+                consumer: None,
             })
         );
         assert!(auto_starts(&conn, "other").unwrap().is_empty());
@@ -481,5 +491,29 @@ mod tests {
             .into_iter()
             .map(|start| start.session_id)
             .collect()
+    }
+
+    #[test]
+    fn auto_start_persists_its_enabling_consumer() {
+        let conn = store();
+        set_auto_start(
+            &conn,
+            "p",
+            P,
+            "assigned",
+            Some(AutoStart {
+                cap: 2,
+                in_flight: 1,
+                consumer: Some("acme.gh".into()),
+            }),
+        )
+        .unwrap();
+        let key = (P.to_string(), "assigned".to_string());
+        assert_eq!(
+            auto_starts(&conn, "p").unwrap().get(&key).unwrap().consumer,
+            Some("acme.gh".to_string())
+        );
+        set_auto_start(&conn, "p", P, "assigned", None).unwrap();
+        assert!(auto_starts(&conn, "p").unwrap().is_empty());
     }
 }
