@@ -772,6 +772,7 @@ pub fn plan_instance(
         bail!("Workspace mode requires worktree mode");
     }
 
+    super::config::enforce_sandbox(params.sandbox)?;
     if params.sandbox {
         let runtime = containers::get_container_runtime();
         if !runtime.is_available() {

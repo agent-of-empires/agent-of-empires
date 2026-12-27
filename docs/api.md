@@ -154,10 +154,12 @@ reachable, because that forwarder serves plugin endpoints only.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
+`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `sandbox_required`, `sandbox_config_unreadable` (the global `config.toml` cannot be read, so a host session's agent isn't started for a message), `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
 An omitted `sandbox` follows the project's own setting, then
-`sandbox.enabled_by_default`, when a container runtime is available.
+`sandbox.enabled_by_default`, when a container runtime is available. While
+[`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, an omitted
+`sandbox` is `true`, and `false` is refused with `sandbox_required`.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
@@ -484,7 +486,8 @@ sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the
   400. If that shell already ended it answers 204 and leaves a newer shell N alone.
 - `GET /api/home-terminal/live-ws?index=N&pane=…` streams that shell and takes its input, as a paired terminal's
   socket does. `pane` is the URL-encoded JSON of `input_pane`. It starts none and shows no newer shell N: once
-  that shell ended it closes with 4001.
+  that shell ended it closes with 4001. It refuses the upgrade with 503 if tmux does not answer, and closes with
+  1013 `tmux_not_ready` if tmux is not ready after it. Both may be tried again, 4001 not.
 
 Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
 session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
@@ -1313,7 +1316,7 @@ expires.
 | `reason` | `unparseable`, `pinned` (the reference names a digest), `not_pulled`, `no_local_digest`, `runtime_unavailable` or `checks_off` |
 | `dismissed` | `true` when `state` is `available` and `remote_digest` is the dismissed digest |
 | `checks_enabled` | `false` when `[updates] update_check_mode` is `off`. `state` is then `unknown` with `checks_off`, and no registry is asked |
-| `sandbox_in_use` | `sandbox.enabled_by_default` is on, or a sandboxed session exists |
+| `sandbox_in_use` | `sandbox.enabled_by_default` or `sandbox.required` is on, or a sandboxed session exists |
 | `pull` | The image's pull, below |
 | `flight` | Only while `pull` is `running`: that pull's id, read with `pull`, for a cancel to name. A Daemon restart doesn't reuse an id |
 | `outcome_flight` | Only while `pull` is `done`, `cancelled` or `failed`: the id of the pull that outcome is of, the one its `flight` was while it ran, so a client can tell its pull's outcome from a later pull's |
@@ -1583,6 +1586,8 @@ A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would reviv
 If the session's `host_hooks.before_start` hook fails while that launch is admitted, the prompt is kept the same way and the answer is `502` with `{"error": "before_start_hook_failed", "message", "queued_id"}`. Nothing is held: the next launch that works delivers the queue. `message` is fixed text and never carries the hook's command or output.
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
+
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
@@ -2061,6 +2066,8 @@ for immediate delivery, wait for an idle session and respect a durable Stop.
 `send_now` preserves the priority of an already-due prompt. A send or edit
 that conflicts with the current delivery state or attempt answers `409` with
 `aoe-error-code: stale_target`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, every
+action except `cancel` can answer `409` `sandbox_required`, as plain text.
 A due message can resume a session after a usage-limit reset even when
 automatic replay of interrupted turns is off. After five failed launches for a
 scheduled prompt during the same park, the API sets `automatic_wake_paused`

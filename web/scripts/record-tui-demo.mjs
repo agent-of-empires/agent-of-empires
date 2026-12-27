@@ -25,7 +25,8 @@
 //        [session]
 //        default_tool = "claude"
 //      Answer the first-run prompts once before recording: run
-//      `$CLEAN "$AOE" telemetry disable`, then open the TUI and skip the
+//      `$CLEAN "$AOE" telemetry disable` and `$CLEAN "$AOE" hooks approve`
+//      (step 4 can't launch without it), then open the TUI and skip the
 //      walkthrough. Start Claude Code once in the project to trust the folder.
 //   4. Create the background agents, each on its own worktree branch:
 //        P=$SB/home/demo-projects/my-app
@@ -41,8 +42,7 @@
 //        $CLEAN ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
 //          -t fontSize=15 --writable "$AOE" -p demo
 //   6. Run this script.
-// Status detection in live mode relies on the agent hooks; accept the
-// one-time prompt (this script presses `y`) or pre-enable `agent_hooks`.
+// Status detection in live mode relies on the agent hooks approved in step 3.
 
 import { chromium } from "@playwright/test";
 import { spawnSync } from "node:child_process";
