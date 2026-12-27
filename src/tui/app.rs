@@ -2307,7 +2307,7 @@ impl App {
     }
 }
 
-async fn daemon_client() -> Option<crate::acp::client::HttpClient> {
+pub(crate) async fn daemon_client() -> Option<crate::acp::client::HttpClient> {
     let endpoint = crate::acp::client::locate_daemon().await.ok()?;
     crate::acp::client::HttpClient::new(endpoint).ok()
 }
@@ -5534,7 +5534,7 @@ mod tests {
             version: "1.1.0".into(),
         };
         app.plugin_updates = vec![update.clone()];
-        assert!(draw(&mut app).contains("plugin updates: acme.demo"));
+        assert!(draw(&mut app).contains("plugin updates"));
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
 
         // The Daemon could not save it, so the next poll offers it again.

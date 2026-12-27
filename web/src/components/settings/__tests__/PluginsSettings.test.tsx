@@ -316,6 +316,7 @@ describe("updates", () => {
           id: "example.plugin",
           from_version: "0.1.0",
           to_version: "0.2.0",
+          notice_version: "0.2.0",
           prior_capabilities: ["net"],
           new_capabilities: ["net", "fs.read"],
           added_capabilities: ["fs.read"],

@@ -51,13 +51,18 @@ struct Target {
 
 /// Checks every installed external plugin now.
 pub async fn outdated() -> Vec<UpdateStatus> {
-    check_all(true).await
+    check_all(true, true).await
+}
+
+/// [`outdated`] for a read-only Daemon, which leaves the shared cache alone.
+pub async fn outdated_unsaved() -> Vec<UpdateStatus> {
+    check_all(true, false).await
 }
 
 /// The periodic check: probes only the plugins whose cached result is older than
 /// the AoE update interval.
 pub async fn refresh_stale() {
-    check_all(false).await;
+    check_all(false, true).await;
 }
 
 /// Read from disk rather than the registry, which does not see an install made
@@ -76,7 +81,7 @@ fn targets() -> Vec<Target> {
 }
 
 /// `force` judges every plugin now, release assets included.
-async fn check_all(force: bool) -> Vec<UpdateStatus> {
+async fn check_all(force: bool, save: bool) -> Vec<UpdateStatus> {
     let targets = targets();
     let lock = Lockfile::load();
     let mut cache = load_cache();
@@ -111,7 +116,7 @@ async fn check_all(force: bool) -> Vec<UpdateStatus> {
         out.push(status);
     }
     // With no lockfile nothing can be matched, so keep what is stored.
-    if lock.is_ok() {
+    if save && lock.is_ok() {
         merge_and_save(entries);
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -226,29 +231,18 @@ fn announce(
         .collect()
 }
 
-/// Silences the notice for the version declined in the consent dialog, whatever
-/// the cache holds by now. A ref-tracked source announces commits, which the
-/// dialog does not show, so its cached one is dismissed.
-pub fn dismiss_declined(id: &str, reviewed: &str) -> anyhow::Result<()> {
-    let tracks_ref = targets().iter().any(|t| {
-        t.id == id
-            && matches!(
-                PluginSource::parse(&t.source),
-                Ok(PluginSource::Github {
-                    reference: Some(_),
-                    ..
-                })
-            )
-    });
-    if !tracks_ref {
-        return dismiss(&[PendingUpdate {
-            id: id.to_string(),
-            version: reviewed.to_string(),
-        }]);
+/// What a notice calls a fetched candidate: the commit for a ref-tracked
+/// source, else its version.
+pub(super) fn notice_version(source: &str, version: &str, commit: Option<&str>) -> String {
+    match (PluginSource::parse(source), commit) {
+        (
+            Ok(PluginSource::Github {
+                reference: Some(_), ..
+            }),
+            Some(commit),
+        ) => short(commit),
+        _ => version.to_string(),
     }
-    let mut declined = announce(cached(), &BTreeMap::new());
-    declined.retain(|update| update.id == id);
-    dismiss(&declined)
 }
 
 /// Stops announcing these versions; a newer one is announced again.
@@ -469,7 +463,7 @@ async fn github_available(
         Some(asset) => asset.exists().await.map_err(|e| format!("{e:#}"))?,
         None => true,
     };
-    *probed = Some(remote);
+    *probed = Some(reported_commit.clone());
     // An error, so the verdict is not reused: assets can arrive after the tag.
     if !downloadable {
         return Err("the release has no asset for this platform yet".to_string());
@@ -711,7 +705,7 @@ mod tests {
         };
         save("1.1.0");
         assert_eq!(pending()[0].version, "1.1.0");
-        dismiss_declined("acme.kit", "1.1.0").unwrap();
+        dismiss(&pending()).unwrap();
         assert!(pending().is_empty());
         save("1.2.0");
         assert_eq!(pending()[0].version, "1.2.0");

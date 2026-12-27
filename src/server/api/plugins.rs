@@ -815,13 +815,18 @@ fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
 /// `GET /api/plugins/updates`: which installed external plugins have an update
 /// available. An explicit, on-demand network check (the dashboard "Check for
 /// updates" button), kept off the always-on `GET /api/plugins` list path so a
-/// settings render never blocks on git/network. Allowed in read-only mode: it
-/// reads remote state and mutates nothing.
+/// settings render never blocks on git/network. Allowed in read-only mode, where
+/// the result is returned and not saved.
 pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    Json(json!({ "updates": plugin::update_check::outdated().await })).into_response()
+    let updates = if state.read_only {
+        plugin::update_check::outdated_unsaved().await
+    } else {
+        plugin::update_check::outdated().await
+    };
+    Json(json!({ "updates": updates })).into_response()
 }
 
 /// `GET /api/plugins/updates/cached`: the Daemon's last check, with no network,
@@ -1382,7 +1387,7 @@ pub async fn apply_plugin_update(
 pub struct DismissUpdateBody {
     /// The fingerprint of the update the user declined, from the preview.
     pub fingerprint: String,
-    /// That update's version, so its notice is dismissed too.
+    /// The consent's `notice_version`, so its notice is dismissed too.
     pub version: String,
 }
 
@@ -1408,7 +1413,11 @@ pub async fn dismiss_plugin_update(
     match result {
         Ok(Ok(())) => {
             tracing::debug!(target: "plugin.host", %plugin, "plugin update dismissed");
-            if let Err(e) = plugin::update_check::dismiss_declined(&plugin, &body.version) {
+            let notice = plugin::update_check::PendingUpdate {
+                id: plugin.clone(),
+                version: body.version,
+            };
+            if let Err(e) = plugin::update_check::dismiss(&[notice]) {
                 tracing::warn!(target: "plugin.host", %plugin, "its update notice stays: {e:#}");
             }
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()

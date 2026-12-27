@@ -33,6 +33,7 @@ const update: PluginUpdateConsent = {
   id: "acme.plugin",
   from_version: "0.9.0",
   to_version: "1.0.0",
+  notice_version: "1.0.0",
   prior_capabilities: [],
   new_capabilities: [],
   added_capabilities: [],

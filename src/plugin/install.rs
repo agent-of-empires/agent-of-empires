@@ -895,6 +895,8 @@ pub struct UpdateConsent {
     pub id: String,
     pub from_version: String,
     pub to_version: String,
+    /// What the update notice calls this candidate, sent back on decline.
+    pub notice_version: String,
     pub prior_capabilities: Vec<String>,
     pub new_capabilities: Vec<String>,
     pub added_capabilities: Vec<String>,
@@ -2066,6 +2068,11 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         id: p.id.clone(),
         from_version: p.from_version.clone(),
         to_version: p.fetched.manifest.version.clone(),
+        notice_version: super::update_check::notice_version(
+            &p.source_str,
+            &p.fetched.manifest.version,
+            p.fetched.resolved_commit.as_deref(),
+        ),
         prior_capabilities: p
             .prior_grant
             .as_ref()

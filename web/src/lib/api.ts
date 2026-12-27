@@ -1246,6 +1246,7 @@ export interface PluginUpdateConsent {
   id: string;
   from_version: string;
   to_version: string;
+  notice_version: string;
   prior_capabilities: string[];
   new_capabilities: string[];
   added_capabilities: string[];

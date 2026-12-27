@@ -34,6 +34,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/ui-state", { entries: [], notifications: [] });
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
+  await inert("/api/plugins/updates/cached", { updates: [], pending: [], checked_at: null });
   await inert("/api/speech", { connection: null, local_server: null, cloud_providers: [] });
   await inert("/api/plugins/agent-extensions/offer", { offer: null });
   await inert("/api/push/status", { enabled: false });

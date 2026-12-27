@@ -132,12 +132,12 @@ export function usePluginUpdates(
 
   /** `plugins` is the list the check ran against. */
   const check = async (plugins: PluginView[]) => {
-    checkedHere.current = true;
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
+        checkedHere.current = true;
         setLastCheck({ at: Date.now(), updates: checkedAgainst(res.updates, plugins) });
         announceChange();
       } else {
@@ -211,7 +211,11 @@ export function usePluginUpdates(
   const decline = () =>
     review?.consent &&
     withBusy(async () => {
-      const res = await dismissPluginUpdate(review.plugin.id, review.consent!.fingerprint, review.toVersion);
+      const res = await dismissPluginUpdate(
+        review.plugin.id,
+        review.consent!.fingerprint,
+        review.consent!.notice_version,
+      );
       if (res.kind !== "ok") return setReviewError(res.message);
       clearBadge(review.plugin.id);
       announceChange();

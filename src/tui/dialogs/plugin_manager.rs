@@ -746,11 +746,22 @@ impl PluginManagerDialog {
                             // resyncs and cannot clobber the dismissal.
                             self.mutated = true;
                             self.info = Some(format!("Declined update for {}.", review.id));
-                            if let Err(e) = crate::plugin::update_check::dismiss_declined(
-                                &review.id,
-                                &review.to_version,
-                            ) {
-                                tracing::warn!(target: "plugin.host", plugin = %review.id, "its update notice stays: {e:#}");
+                            if let Some(consent) = &review.consent {
+                                let notice = crate::plugin::update_check::PendingUpdate {
+                                    id: review.id.clone(),
+                                    version: consent.notice_version.clone(),
+                                };
+                                tokio::spawn(async move {
+                                    let sent = match crate::tui::app::daemon_client().await {
+                                        Some(client) => {
+                                            client.dismiss_plugin_updates(&[notice]).await.is_ok()
+                                        }
+                                        None => false,
+                                    };
+                                    if !sent {
+                                        tracing::warn!(target: "plugin.host", "a declined update's notice stays");
+                                    }
+                                });
                             }
                         }
                         Err(e) => self.error = Some(format!("{e:#}")),
@@ -2471,6 +2482,7 @@ mod mouse_tests {
                         id: "acme.notice".into(),
                         from_version: "1.0.0".into(),
                         to_version: "2.0.0".into(),
+                        notice_version: "2.0.0".into(),
                         prior_capabilities: vec![],
                         new_capabilities: vec![],
                         added_capabilities: vec![],
