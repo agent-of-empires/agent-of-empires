@@ -1366,8 +1366,10 @@ async fn retire_restart_worker(
     let terminal = if let Some(terminal) = resuming_terminal {
         terminal
     } else {
-        // The submission barrier is held. Do not remove any prompts until policy has passed.
-        let (carried, assigned) = state.acp_supervisor.take_unconsumed_prompts(&id).await;
+        let (carried, assigned) = match &binding.target.lease {
+            Some(original) => state.acp_supervisor.take_unconsumed_prompts(original).await,
+            None => (Vec::new(), false),
+        };
         let handoff = !carried.is_empty() && !assigned;
         restart.carried().extend(carried);
         if handoff {

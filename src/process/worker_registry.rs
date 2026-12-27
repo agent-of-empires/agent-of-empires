@@ -844,6 +844,21 @@ pub fn restart_marker_path(session_id: &str) -> Result<PathBuf> {
 
 pub fn mark_restart_pending(session_id: &str, generation: u64) -> Result<()> {
     let _guard = try_registry_lock(session_id)?.ok_or(RegistryBusy)?;
+    write_restart_marker(session_id, generation)
+}
+
+pub fn mark_restart_pending_for_record(record: &WorkerRecord) -> Result<()> {
+    let registry = try_registry_lock(&record.session_id)?.ok_or(RegistryBusy)?;
+    anyhow::ensure!(
+        registry
+            .record()?
+            .is_some_and(|current| same_runner(&current, record)),
+        "worker generation changed before marking restart"
+    );
+    write_restart_marker(&record.session_id, record.generation)
+}
+
+fn write_restart_marker(session_id: &str, generation: u64) -> Result<()> {
     let path = restart_marker_path(session_id)?;
     let staged = path.with_extension(format!("restart.tmp-{}", std::process::id()));
     if let Err(error) = std::fs::write(&staged, generation.to_string()) {
@@ -2031,6 +2046,21 @@ mod tests {
             mark_restart_pending("busy-marker", 8).unwrap();
             assert_eq!(claim_restart_marker("busy-marker"), Some(Some(8)));
             assert_eq!(peek_restart_marker("busy-marker"), None);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn drained_runner_cannot_replace_the_new_runners_restart_marker() {
+        with_temp_home(|| {
+            let id = "build-mark";
+            let original = new_record(id, 4242, socket_path_for(id).unwrap()).with_generation(7);
+            let replacement = original.clone().with_generation(8);
+            save(&replacement).unwrap();
+            mark_restart_pending_for_record(&replacement).unwrap();
+
+            assert!(mark_restart_pending_for_record(&original).is_err());
+            assert_eq!(peek_restart_marker(id), Some(8));
         });
     }
 

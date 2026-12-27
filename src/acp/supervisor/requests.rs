@@ -628,19 +628,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    /// Every prompt of the worker not yet consumed: those an earlier restart
-    /// carried to it, then those typed since, and whether its session was
-    /// already assigned (no client counts as unassigned). Call with the
-    /// submission barrier held, so none is accepted after.
-    pub async fn take_unconsumed_prompts(&self, session_id: &str) -> (Vec<PromptInput>, bool) {
-        let mut prompts = lock_recover(&self.lifecycle)
-            .current_lease(session_id)
-            .and_then(|lease| lease.carried_prompts())
+    /// Transfer only the original worker's undelivered prompts after Restart
+    /// has fenced its Native input. Caller holds the submission barrier.
+    pub async fn take_unconsumed_prompts(&self, original: &Lease) -> (Vec<PromptInput>, bool) {
+        let id = original.session_id();
+        let workers = self.workers.lock().await;
+        let lifecycle = lock_recover(&self.lifecycle);
+        if lifecycle.current_lease(id).as_ref() != Some(original) {
+            return (Vec::new(), false);
+        }
+        let mut prompts = original
+            .carried_prompts()
             .map(|carried| carried.take())
             .unwrap_or_default();
         let mut assigned = false;
-        if let Ok(client) = self.client_for_session(session_id).await {
-            let (unassigned, was_assigned) = client.take_unassigned_prompts();
+        if let Some(worker) = workers.get(id).filter(|worker| {
+            worker.lease == *original && lifecycle.phase(id) == WorkerPhase::Running
+        }) {
+            let (unassigned, was_assigned) = worker.client.take_unassigned_prompts();
             prompts.extend(unassigned);
             assigned = was_assigned;
         }

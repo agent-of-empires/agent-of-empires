@@ -1241,6 +1241,27 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
+        let record = match worker_registry::try_registry_lock(&id) {
+            Ok(Some(registry)) => match registry.record() {
+                Ok(Some(record)) if !worker_registry::is_build_current(&record) => record,
+                Ok(_) => {
+                    // There is no stale runner to retire. Leave any durable restart marker alone.
+                    state.acp_supervisor.clear_respawn_pending(&id);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(target: "acp.supervisor", session = %id, %error,
+                        "stale worker owner unreadable; retaining the restart mark");
+                    continue;
+                }
+            },
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(target: "acp.supervisor", session = %id, %error,
+                    "stale worker registry unavailable; retaining the restart mark");
+                continue;
+            }
+        };
         // A failed or indeterminate probe cannot authorize retirement.
         let busy = query_flushed(
             &state.acp_supervisor,
@@ -1269,54 +1290,22 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         }) {
             continue;
         }
-        let record = match worker_registry::try_registry_lock(&id) {
-            Ok(Some(registry)) => match registry.record() {
-                Ok(record) => record,
-                Err(error) => {
-                    tracing::warn!(target: "acp.supervisor", session = %id, %error,
-                        "stale worker owner unreadable; retaining the restart mark");
-                    continue;
-                }
-            },
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(target: "acp.supervisor", session = %id, %error,
-                    "stale worker registry unavailable; retaining the restart mark");
-                continue;
-            }
-        };
-        // A worker started since the mark already runs this build.
-        if record
-            .as_ref()
-            .is_some_and(worker_registry::is_build_current)
+        if state
+            .acp_supervisor
+            .running_identity(&id)
+            .is_some_and(|running| !running.owns_record(&record))
         {
-            state.acp_supervisor.clear_respawn_pending(&id);
             continue;
         }
-        let running = state.acp_supervisor.running_identity(&id);
-        if let (Some(running), Some(record)) = (running, record.as_ref()) {
-            if !running.owns_record(record) {
-                continue;
-            }
+        if let Err(error) = worker_registry::mark_restart_pending_for_record(&record) {
+            tracing::debug!(target: "acp.supervisor", session = %id, %error,
+                "restart publication refused; retaining the current owner");
+            continue;
         }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
-        let generation = record
-            .as_ref()
-            .map(|record| record.generation)
-            .or_else(|| running.map(|identity| identity.generation));
-        // With nothing naming the runner, a marker written by the stop that removed the record stands.
-        if let Some(generation) = generation {
-            if let Err(error) = worker_registry::mark_restart_pending(&id, generation) {
-                tracing::debug!(target: "acp.supervisor", session = %id, %error,
-                    "restart publication refused; retaining the current owner");
-                continue;
-            }
-        }
-        if let Some(record) = record {
-            if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
-                tracing::warn!(target: "acp.supervisor", session = %id, %error, "runtime termination unproven; retaining restart marker");
-                continue;
-            }
+        if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
+            tracing::warn!(target: "acp.supervisor", session = %id, %error, "runtime termination unproven; retaining restart marker");
+            continue;
         }
         state.acp_supervisor.clear_respawn_pending(&id);
     }
@@ -2020,27 +2009,49 @@ while True:
     #[tokio::test]
     #[serial_test::serial]
     async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
-        let id = "sess-stale-required";
-        let (_home, state, _project) = test_state(id);
-        let mut worker = crate::acp::supervisor::test_support::save_child_record(id);
-        let current = worker_registry::load(id).unwrap().unwrap();
-        let mut stale = current.clone();
-        stale.build_version = format!("{}-stale", current.build_version);
-        worker_registry::save(&stale).unwrap();
-        state.acp_supervisor.mark_build_respawn_pending(id);
-        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = crate::server::test_support::managed_control_session(
+                    scope,
+                    "stale-required",
+                    "claude",
+                    None,
+                )
+                .await;
+                let id = live.id().to_owned();
+                let state = live.state.clone();
+                let turn = live.start_prompt("drain the original turn").await;
+                live.finish_prompt(&turn, None).await;
+                assert_eq!(
+                    state.acp_event_store.holds_live_work(&id).unwrap(),
+                    Known(false)
+                );
 
-        respawn_drained_stale_workers(&state).await;
-        assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
-        assert_eq!(worker_registry::peek_restart_marker(id), None);
-        assert!(worker.0.try_wait().unwrap().is_none());
+                let current = worker_registry::load_strict(&id).unwrap().unwrap();
+                let owner = live.client.actual().connected_runner().unwrap();
+                let mut stale = current.clone();
+                stale.build_version = format!("{}-stale", current.build_version);
+                worker_registry::save(&stale).unwrap();
+                state.acp_supervisor.mark_build_respawn_pending(&id);
+                crate::session::update_config(|config| config.sandbox.required = true).unwrap();
 
-        // A current worker installed before policy allows host launches must not be retired.
-        worker_registry::save(&current).unwrap();
-        crate::session::update_config(|config| config.sandbox.required = false).unwrap();
-        respawn_drained_stale_workers(&state).await;
-        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
-        assert!(worker.0.try_wait().unwrap().is_none());
+                respawn_drained_stale_workers(&state).await;
+                assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id.as_str()]);
+                assert_eq!(worker_registry::peek_restart_marker(&id), None);
+                let next = live
+                    .start_prompt("the original runner remains usable")
+                    .await;
+                assert_eq!(next["params"]["sessionId"], live.sid);
+                live.finish_prompt(&next, None).await;
+
+                worker_registry::save(&current).unwrap();
+                respawn_drained_stale_workers(&state).await;
+                assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
+                assert_eq!(state.acp_supervisor.running_identity(&id), Some(owner));
+                assert_eq!(worker_registry::peek_restart_marker(&id), None);
+            })
+        })
+        .await;
     }
 
     #[tokio::test]
