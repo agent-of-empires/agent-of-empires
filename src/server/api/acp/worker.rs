@@ -1547,6 +1547,10 @@ async fn switch_acp_agent_inner(
     if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
         return refused;
     }
+
+    let had_worker =
+        state.acp_supervisor.worker_state(&id).await != crate::daemon::AcpWorkerState::Absent;
+
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -1641,8 +1645,9 @@ async fn switch_acp_agent_inner(
                 return launch_error_response("agent switch", &error);
             }
         };
-    // The old worker is stopped, so its log is complete.
-    if let Some(stored) = previous.acp_session_id.clone() {
+    // Only a running worker can leave the listener behind its log. The worker is stopped
+    // now, so the log is complete.
+    if let Some(stored) = previous.acp_session_id.clone().filter(|_| had_worker) {
         let found = crate::server::acp_reconciler::query_flushed(
             &state.acp_supervisor,
             &state.acp_event_store,
@@ -3989,11 +3994,12 @@ mod tests {
             log.extend(new.map(assigned));
             log
         };
-        for (log, restored) in [
-            (cleared("acp-old", Some("acp-new")), Some("acp-new")),
-            (cleared("acp-old", None), None),
+        for (had_worker, log, restored) in [
+            (true, cleared("acp-old", Some("acp-new")), Some("acp-new")),
+            (true, cleared("acp-old", None), None),
             // Two assignments since the clear: the newest one wins.
             (
+                true,
                 [
                     cleared("acp-old", Some("acp-mid")),
                     vec![assigned("acp-new")],
@@ -4002,13 +4008,22 @@ mod tests {
                 Some("acp-new"),
             ),
             // `acp-old` was recorded without an assignment, as a view switch or import does.
-            (cleared("acp-before", Some("acp-after")), Some("acp-old")),
+            (
+                true,
+                cleared("acp-before", Some("acp-after")),
+                Some("acp-old"),
+            ),
+            // No worker, so nothing lags: the user re-chose `acp-old` after the clear.
+            (false, cleared("acp-old", Some("acp-new")), Some("acp-old")),
         ] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
                 Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
             });
             let (_project, state, id) = switch_fixture(launcher).await;
+            if had_worker {
+                state.acp_supervisor.test_insert_worker(&id).await;
+            }
             for (seq, event) in (1..).zip(&log) {
                 state.acp_event_store.record(&id, seq, event).unwrap();
             }
