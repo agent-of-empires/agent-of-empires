@@ -1098,13 +1098,13 @@ impl AcpClient {
 
     /// Sends `text` to the agent while a refusal hands back `original`, so
     /// text added to the prompt never reaches the transcript or Retry.
-    /// An attachment whose id is in `saved` goes as a link to that path.
+    /// An attachment whose id is in `paths` goes as a link, or without a path as a note.
     pub async fn send_prompt_as(
         &self,
         text: &str,
         original: &str,
         attachments: &[AttachmentBlob],
-        saved: &HashMap<String, PathBuf>,
+        paths: &HashMap<String, Option<PathBuf>>,
     ) -> Result<(), AcpError> {
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
@@ -1116,12 +1116,19 @@ impl AcpClient {
         }
         for att in attachments {
             let mime = att.mime_type.clone();
-            if let Some(path) = saved.get(&att.id) {
+            if let Some(path) = paths.get(&att.id) {
                 let name = att.name.as_deref().unwrap_or("file");
-                let link = ResourceLink::new(name, attached_files::file_uri(path))
-                    .mime_type(mime)
-                    .size(att.data.len() as i64);
-                blocks.push(ContentBlock::ResourceLink(link));
+                blocks.push(match path {
+                    Some(path) => ContentBlock::ResourceLink(
+                        ResourceLink::new(name, attached_files::file_uri(path))
+                            .mime_type(mime)
+                            .size(att.data.len() as i64),
+                    ),
+                    None => ContentBlock::Text(TextContent::new(format!(
+                        "[You can't read {name}. Tell the user: {}]",
+                        attached_files::NOT_SAVED
+                    ))),
+                });
                 continue;
             }
             let data = base64::engine::general_purpose::STANDARD.encode(&att.data);
@@ -1138,13 +1145,14 @@ impl AcpClient {
                 }
             });
         }
+        let original = (original != steer::first_text_block(&blocks)).then(|| original.to_string());
         // Behind carried prompts it must keep their order and survive a second
         // restart that takes the carrier. A carried prompt has no token, and is
         // never registered, so a restart cannot take it from both lists.
         let prompt = match self.carried_prompts.append_if_queued(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
-            original: (original != text).then(|| original.to_string()),
+            original,
             token: 0,
         }) {
             Ok(()) => return Ok(()),

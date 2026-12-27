@@ -1742,11 +1742,7 @@ fn perform_deletion_core(
 fn stage_remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
     let instance = &request.instance;
     let mut checkouts = vec![PathBuf::from(&instance.project_path)];
-    if let Some(left) = instance.pre_workspace_project_path.as_deref() {
-        checkouts.push(PathBuf::from(left));
-        // Another Session's move to the Trash takes a checkout they shared along.
-        checkouts.extend(super::trash::held_beside(Path::new(left)));
-    }
+    checkouts.extend(instance.pre_workspace_project_path.iter().map(PathBuf::from));
     let repos = instance.all_repos().iter();
     checkouts.extend(repos.map(|repo| PathBuf::from(&repo.worktree_path)));
     // Where a Session that adopted it after an interrupted purge keeps the checkout.
@@ -5556,12 +5552,9 @@ mod tests {
                     (fork, parent)
                 };
                 let attached = [&first, &second].map(|(_, row)| {
-                    let left = Path::new(row.pre_workspace_project_path.as_ref().unwrap());
-                    let trashed = crate::session::trash::trash_holding_path(left, "other").unwrap();
-                    std::fs::create_dir_all(&trashed).unwrap();
-                    let member = Path::new(&repos[0].worktree_path);
-                    [&workspace, left, &trashed, member].map(|checkout| {
-                        let saved = save_in(checkout, &row.id, None).keep();
+                    let left = row.pre_workspace_project_path.as_ref().unwrap();
+                    [&row.project_path, left, &repos[0].worktree_path].map(|checkout| {
+                        let saved = save_in(Path::new(checkout), &row.id, None).keep();
                         saved["id"].clone()
                     })
                 });

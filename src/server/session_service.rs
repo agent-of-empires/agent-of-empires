@@ -678,9 +678,9 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: the adapter did not confirm the session's persisted
     /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
-    /// A file for the agent could not be saved where it can read it. The log has why. `published`
-    /// when the conversation shows the prompt as not sent.
-    AttachmentNotSaved { published: bool },
+    /// Pre-publish: a file for the agent could not be saved where it can read it. The log has why.
+    /// An automatic prompt goes out instead, with a note for the agent.
+    AttachmentNotSaved,
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
@@ -726,10 +726,7 @@ impl SendTurnError {
     pub(crate) fn published(&self) -> bool {
         matches!(
             self,
-            Self::WorkerLostAfterPublish
-                | Self::AttachmentNotSaved { published: true }
-                | Self::PromptReceipt { published: true }
-                | Self::Send(_)
+            Self::WorkerLostAfterPublish | Self::PromptReceipt { published: true } | Self::Send(_)
         )
     }
 }
@@ -790,12 +787,7 @@ impl std::fmt::Display for SendTurnError {
             Self::SessionNotFound => write!(f, "session not found"),
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
-            Self::AttachmentNotSaved { .. } => write!(
-                f,
-                "The attached files could not be saved in the project folder, where the agent \
-                 reads them. Check its free space and permissions, and in a Sandbox its volumes. \
-                 The daemon log has the cause."
-            ),
+            Self::AttachmentNotSaved => f.write_str(crate::session::attached_files::NOT_SAVED),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
@@ -1871,34 +1863,22 @@ impl SessionService {
             (None, _) => self.acp_supervisor.execution_for_session(id, text).await,
         };
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
-        let drives_reset = execution.drives_reset(text);
-        let mut prompt = crate::acp::supervisor::UserPrompt {
-            text: text.to_string(),
-            attachments,
-            prompt_ids: prompt_ids.clone(),
-            synthesized,
-            origin,
-            origin_plugin: caller.message_origin().map(str::to_string),
-            origin_session: origin_session.or_else(|| caller.origin_session().map(str::to_string)),
-            classified_as: Some(execution),
-        };
-        // A reset drops every attachment. For the rest this comes first, because publishing the
-        // prompt opens a turn that only the agent ends.
-        let saved = if drives_reset {
-            None
+        // A reset drops every attachment.
+        let files = if execution.drives_reset(text) {
+            Arc::default()
         } else {
-            match self.save_files_for_agent(id, attachments).await {
-                // Nobody waits for the answer to this one, so the conversation tells.
-                Err(SendTurnError::AttachmentNotSaved { .. })
-                    if resume_authority
-                        == crate::process::worker_registry::ResumeAuthority::Automatic =>
-                {
-                    prompt.synthesized = false;
-                    let published = self.publish_unsent_prompt(id, prompt).await;
-                    return Err(SendTurnError::AttachmentNotSaved { published });
-                }
-                saved => saved?,
+            self.files_for_agent(id, attachments)
+        };
+        // Saved first, because publishing the prompt opens a turn that only the agent ends.
+        let saved = match self.save_files(id, Arc::clone(&files)).await {
+            // Nobody waits for the answer to this one, so the agent has to tell.
+            Err(SendTurnError::AttachmentNotSaved)
+                if resume_authority
+                    == crate::process::worker_registry::ResumeAuthority::Automatic =>
+            {
+                None
             }
+            saved => saved?,
         };
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
         if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
@@ -1939,9 +1919,25 @@ impl SessionService {
         // Persist the transcript before forwarding it to the agent.
         let published = self
             .acp_supervisor
-            .publish_user_prompt_with_attachments(id, prompt)
+            .publish_user_prompt_with_attachments(
+                id,
+                crate::acp::supervisor::UserPrompt {
+                    text: text.to_string(),
+                    attachments,
+                    prompt_ids,
+                    synthesized,
+                    origin,
+                    origin_plugin: caller.message_origin().map(str::to_string),
+                    origin_session: origin_session
+                        .or_else(|| caller.origin_session().map(str::to_string)),
+                    classified_as: Some(execution),
+                },
+            )
             .await;
-        let saved = saved.map(SavedFiles::keep).unwrap_or_default();
+        // Where the agent finds each file. One that could not be saved has no path.
+        let mut paths: HashMap<_, _> = files.iter().map(|file| (file.id.clone(), None)).collect();
+        let saved = saved.into_iter().flat_map(SavedFiles::keep);
+        paths.extend(saved.map(|(id, path)| (id, Some(path))));
         let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
@@ -1987,12 +1983,12 @@ impl SessionService {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt_as(forwarded, text, attachments, &saved)
+                        .send_prompt_as(forwarded, text, attachments, &paths)
                         .await
                         .map_err(Into::into),
                     None => {
                         self.acp_supervisor
-                            .send_prompt(id, forwarded, text, attachments, &saved)
+                            .send_prompt(id, forwarded, text, attachments, &paths)
                             .await
                     }
                 },
@@ -2082,20 +2078,22 @@ impl SessionService {
         }
     }
 
-    /// Saves the attachments that the agent cannot take inline.
-    async fn save_files_for_agent(
-        &self,
-        id: &str,
-        attachments: &[AttachmentBlob],
-    ) -> Result<Option<SavedFiles>, SendTurnError> {
-        use crate::server::api::{goes_inline, save_attachments};
+    /// The attachments that the agent cannot take inline.
+    fn files_for_agent(&self, id: &str, attachments: &[AttachmentBlob]) -> Arc<[AttachmentBlob]> {
         let capabilities = self.acp_event_store.latest_prompt_capabilities(id);
         let capabilities = capabilities.unwrap_or((true, true, true));
-        let files: Vec<_> = attachments
+        attachments
             .iter()
-            .filter(|att| !goes_inline(att, capabilities))
+            .filter(|att| !crate::server::api::goes_inline(att, capabilities))
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    async fn save_files(
+        &self,
+        id: &str,
+        files: Arc<[AttachmentBlob]>,
+    ) -> Result<Option<SavedFiles>, SendTurnError> {
         if files.is_empty() {
             return Ok(None);
         }
@@ -2103,7 +2101,8 @@ impl SessionService {
         let instance = instances.iter().find(|i| i.id == id).cloned();
         drop(instances);
         let instance = instance.ok_or(SendTurnError::SessionNotFound)?;
-        tokio::task::spawn_blocking(move || save_attachments(&instance, &files))
+        let save = move || crate::server::api::save_attachments(&instance, &files);
+        tokio::task::spawn_blocking(save)
             .await
             .unwrap_or_else(|error| Err(error.into()))
             .map(Some)
@@ -2113,48 +2112,8 @@ impl SessionService {
                     session = %id,
                     "attached files not saved: {error:#}"
                 );
-                SendTurnError::AttachmentNotSaved { published: false }
+                SendTurnError::AttachmentNotSaved
             })
-    }
-
-    /// Shows a prompt whose files could not be saved as not sent, with its files, and takes it off
-    /// the queue. Returns whether the conversation has it.
-    async fn publish_unsent_prompt(
-        self: &Arc<Self>,
-        id: &str,
-        prompt: crate::acp::supervisor::UserPrompt<'_>,
-    ) -> bool {
-        let supervisor = &self.acp_supervisor;
-        let ids: Arc<[String]> = Arc::from(prompt.prompt_ids.as_slice());
-        let published = supervisor
-            .publish_user_prompt_with_attachments(id, prompt)
-            .await;
-        let (Some(seq), Some(last_seq)) = (published.seq, published.last_seq) else {
-            return false;
-        };
-        supervisor.publish_stopped_if_seq(id, "delivery_failed", last_seq);
-        self.record_failed_handoff(
-            id,
-            crate::acp::transcript::prompt_row_id(ids.first().map(String::as_str), seq),
-            PromptHandoffFailure {
-                outcome: crate::acp::state::PromptHandoffOutcome::Refused,
-                reason: SendTurnError::AttachmentNotSaved { published: true }.to_string(),
-                attempt: seq,
-            },
-        );
-        if !ids.is_empty() {
-            let receipt = Some(PromptReceipt::Cleared);
-            self.pending_prompt_outcomes
-                .lock()
-                .expect("pending prompt outcomes mutex poisoned")
-                .insert(
-                    id.to_string(),
-                    PendingPromptOutcome::Ordinary { ids, receipt },
-                );
-            // The reconciler retries a failed write.
-            let _ = self.flush_prompt_outcome(id).await;
-        }
-        true
     }
 
     /// `text` with the configured default instructions prepended when it is the
@@ -2665,10 +2624,6 @@ impl SessionService {
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
                     inst.abandon_first_turn_handoff(&turn_key);
                 }
-            }
-            if matches!(e, SendTurnError::AttachmentNotSaved { published: true }) {
-                self.clear_pending_initial_turn(id).await;
-                return;
             }
             if let Some(reason) = e.mode_refusal() {
                 tracing::warn!(target: "acp.supervisor", session = %id, "pending initial turn refused: {reason}");
@@ -9405,64 +9360,37 @@ ready_markers = ["ask anything"]
         crate::process::worker_registry::delete(id).ok();
     }
 
-    /// Nobody waits for the answer to a queued prompt, or to one sent again after a usage limit.
+    /// Nobody waits for the answer to a queued prompt, so the agent has to tell.
     #[tokio::test]
     #[serial_test::serial]
-    async fn an_automatic_prompt_whose_file_cannot_be_saved_is_shown_as_not_sent() {
-        for queued in [true, false] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let id = "session-file-not-saved";
-            let blob = AttachmentBlob {
-                id: "att-1".into(),
-                kind: crate::daemon::PromptAttachmentKind::Resource,
-                mime_type: "application/zip".into(),
-                name: None,
-                data: b"zip".to_vec(),
-            };
-            let files = vec![blob.to_ref()];
-            // Its project folder does not exist.
-            let mut row = structured_idle_row(id, "claude");
-            if !queued {
-                row.pending_initial_turn = Some(crate::session::PendingInitialTurn::continuation(
-                    "a".into(),
-                    files.clone(),
-                    Default::default(),
-                ));
-            }
-            let service = persisted_queue_service(row);
-            let supervisor = &service.acp_supervisor;
-            let sent = supervisor.test_insert_worker_cmd_recording(id).await;
-            let _live = save_agent_record(id, "claude", true);
-            let store = &service.acp_event_store;
-            if queued {
-                assert!(store.record_pending_attachment(id, "a", &blob));
-                let sender = QueueSender::default();
-                let queued =
-                    service.enqueue_prompt(id, "a".into(), "a".into(), files, None, sender);
-                queued.await.unwrap();
-            } else {
-                assert!(store.record_attachment(id, 1, &blob));
-            }
-            for _ in 0..2 {
-                service.drain_pending_initial_turn(id).await;
-                service.drain_queued_prompts_once(id).await;
-            }
+    async fn a_queued_prompt_goes_out_with_a_note_when_its_file_cannot_be_saved() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "session-file-not-saved";
+        let mut row = structured_idle_row(id, "claude");
+        row.project_path = home.path().join("gone").to_string_lossy().into_owned();
+        let service = persisted_queue_service(row);
+        let supervisor = &service.acp_supervisor;
+        let prompts = supervisor.test_insert_worker_prompt_recording(id).await;
+        let _live = save_agent_record(id, "claude", true);
+        let blob = AttachmentBlob {
+            id: "att-1".into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "application/zip".into(),
+            name: Some("logs.zip".into()),
+            data: b"zip".to_vec(),
+        };
+        let store = &service.acp_event_store;
+        assert!(store.record_pending_attachment(id, "a", &blob));
+        let (files, sender) = (vec![blob.to_ref()], QueueSender::default());
+        let queued = service.enqueue_prompt(id, "a".into(), "".into(), files, None, sender);
+        queued.await.unwrap();
 
-            // Shown once with its file, the turn it opened is over, and nothing is left to send.
-            let events = store.replay_from(id, 0);
-            assert_eq!(events.len(), 3, "queued={queued}: {events:?}");
-            let row_id = crate::acp::transcript::prompt_row_id(queued.then_some("a"), events[0].0);
-            let refused = Some(crate::acp::state::PromptHandoffOutcome::Refused);
-            assert_eq!(handoff_outcome(&service, id, &row_id), refused);
-            let stored = store.load_attachment(id, "att-1");
-            assert_eq!(stored.map(|(_, data)| data), Some(blob.data));
-            let state = service.fold_control_state(id).await;
-            assert!(state.accepts_queue_drain());
-            assert!(service.queued_prompts_snapshot(id).await.is_empty());
-            assert!(pending_turn(&service, id).await.is_none());
-            assert!(sent.lock().unwrap().is_empty());
-            crate::process::worker_registry::delete(id).ok();
-        }
+        service.drain_queued_prompts_once(id).await;
+        assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("You can't read logs.zip"), "{prompts:?}");
+        crate::process::worker_registry::delete(id).ok();
     }
 
     /// Retirement of a cleared row keeps failing: neither API may report it cleared, but a

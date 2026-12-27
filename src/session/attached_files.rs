@@ -14,6 +14,10 @@ use super::AnchoredDir;
 use crate::acp::event_store::AttachmentBlob;
 
 pub(crate) const DIR: &str = ".aoe-attachments";
+pub const NOT_SAVED: &str =
+    "The attached files could not be saved in the project folder, where the agent reads them. \
+     Check its free space and permissions, and in a Sandbox its volumes. The daemon log has the \
+     cause.";
 /// Names the Session and the file that a numbered directory was made for.
 const MARKER: &str = ".gitignore";
 

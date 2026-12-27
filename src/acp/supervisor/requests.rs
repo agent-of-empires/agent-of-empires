@@ -106,11 +106,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: &str,
         original: &str,
         attachments: &[AttachmentBlob],
-        saved: &HashMap<String, PathBuf>,
+        paths: &HashMap<String, Option<PathBuf>>,
     ) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
         client
-            .send_prompt_as(text, original, attachments, saved)
+            .send_prompt_as(text, original, attachments, paths)
             .await?;
         Ok(())
     }
