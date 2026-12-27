@@ -254,8 +254,8 @@ impl Instance {
         )
     }
 
-    /// Restart, first removing the sandbox container when `discard_sandbox_container`
-    /// is set so the launch recreates it with the current tool's mounts (#3959),
+    /// Restart, replacing the sandbox container when `discard_sandbox_container`
+    /// is set, once its replacement can be created with the current tool's mounts (#3959),
     /// and carrying the conversation into the incoming account's config root
     /// when the swap changed only the account (#4030).
     /// Removal happens only once this restart owns the Launch reservation.
@@ -840,6 +840,8 @@ impl Instance {
         }
     }
 
+    /// Have this restart's come-up replace the container: it goes only once nothing but
+    /// its replacement's create is left to refuse.
     pub fn discard_reserved_restart_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -850,10 +852,11 @@ impl Instance {
         } else {
             Ok(())
         };
-        if let Err(error) = planned.and_then(|()| self.discard_stale_sandbox_container()) {
+        if let Err(error) = planned {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
+        self.replace_sandbox_container = self.is_sandboxed();
         Ok(())
     }
 
@@ -878,7 +881,7 @@ impl Instance {
         }
 
         let retired = if discard_sandbox_container && self.is_sandboxed() && !self.is_structured() {
-            let result = self.retire_and_discard_terminal_sandbox(revival.as_ref());
+            let result = self.retire_terminal_sandbox(revival.as_ref());
             match result {
                 Ok(publication) => Some(publication),
                 Err(error) => {
@@ -1330,39 +1333,14 @@ impl Instance {
         self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))
     }
 
-    fn retire_and_discard_terminal_sandbox(
-        &self,
+    fn retire_terminal_sandbox(
+        &mut self,
         revival: Option<&RevivalTarget>,
     ) -> Result<Option<PrimeRootPublication>> {
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        self.discard_stale_sandbox_container()?;
+        self.replace_sandbox_container = self.is_sandboxed();
         Ok(publication)
-    }
-
-    /// A failure fails the restart: relaunching into the old container would run the new tool
-    /// against the previous tool's config store.
-    fn discard_stale_sandbox_container(&self) -> Result<()> {
-        if !self.is_sandboxed() {
-            return Ok(());
-        }
-        let container = DockerContainer::from_session_id(&self.id);
-        match container.discard() {
-            crate::containers::Teardown::Removed => {
-                tracing::info!(
-                    target: "containers.runtime",
-                    session = %self.id,
-                    "removed sandbox container; it will be recreated on start"
-                );
-                Ok(())
-            }
-            crate::containers::Teardown::AlreadyGone => Ok(()),
-            crate::containers::Teardown::Failed(e) => anyhow::bail!(
-                "failed to remove sandbox container {}; remove it before restarting, or the \
-                 restart reuses it: {e}",
-                container.name
-            ),
-        }
     }
 
     fn apply_resume_policy(&mut self, resume_policy: ResumeAttemptPolicy) -> Option<String> {
@@ -3317,7 +3295,7 @@ command = "prime-agent"
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let result = instance.retire_and_discard_terminal_sandbox(Some(&target));
+        let result = instance.retire_terminal_sandbox(Some(&target));
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
@@ -3328,6 +3306,7 @@ command = "prime-agent"
             .unwrap_or_default()
             .lines()
             .any(|line| line.starts_with("rm ")));
+        assert!(!instance.replace_sandbox_container);
     }
 
     #[test]

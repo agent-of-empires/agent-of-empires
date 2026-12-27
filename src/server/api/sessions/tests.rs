@@ -12673,37 +12673,20 @@ async fn create_refuses_a_structured_session_without_its_adapter() {
     }
 }
 
-/// Recreate goes through the restart: the container is removed under the launch reservation,
-/// then the relaunch, tmux or the structured Worker's respawn, creates a new one from the local
+/// Recreate goes through the restart: the relaunch, tmux or the structured Worker's respawn,
+/// removes the container under the launch reservation, then creates a new one from the local
 /// image. Only a sandboxed, free, writable session gets that far.
 #[tokio::test]
 #[serial_test::serial]
 async fn recreate_container_removes_the_container_before_the_agent_restarts() -> anyhow::Result<()>
 {
-    use std::os::unix::fs::PermissionsExt;
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
     })?;
     let bin = tempfile::tempdir()?;
-    let calls = bin.path().join("runtime-calls");
-    // Removal succeeds, the image is local and a container reads as gone, so a relaunch stops
-    // at creating the new container.
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let (_runtime, calls) =
+        crate::session::test_support::removable_container_runtime(bin.path(), "claude");
     let project = tempfile::tempdir()?;
 
     // (case, structured, sandboxed, read_only, busy, refusal); no refusal means recreated.
@@ -13882,7 +13865,6 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
 #[serial_test::serial]
 async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
@@ -13901,22 +13883,8 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join(".credentials.json"), "{}")?;
     let bin = tempfile::tempdir()?;
-    let calls = bin.path().join("runtime-calls");
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let (_runtime, calls) =
+        crate::session::test_support::removable_container_runtime(bin.path(), "claude");
     let project = tempfile::tempdir()?;
     let message = crate::session::test_support::login_required("claude").to_string();
 

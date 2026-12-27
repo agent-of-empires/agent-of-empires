@@ -1381,6 +1381,10 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// The next come-up replaces the container it finds, running or not, once its
+    /// replacement can be created.
+    #[serde(skip)]
+    replace_sandbox_container: bool,
     /// The plan the sandbox come-up resolved, for the launch that prepares next.
     #[serde(skip)]
     planned_launch: Option<LaunchPlan>,

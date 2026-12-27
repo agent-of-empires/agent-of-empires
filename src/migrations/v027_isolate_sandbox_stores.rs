@@ -527,7 +527,7 @@ pub fn run() -> Result<()> {
         &app_dir,
         &home,
         &running,
-        &|id| reap_migrated_container(id, &runtime),
+        &|id| super::v033_isolate_sandbox_content::reap_unlaunched_container(id, &runtime),
         defer_requested(),
         true,
         MigrationScope {
@@ -577,7 +577,7 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
             store: None,
         },
         &running,
-        &|id| reap_migrated_container(id, &runtime),
+        &|id| super::v033_isolate_sandbox_content::reap_unlaunched_container(id, &runtime),
     )
 }
 
@@ -598,7 +598,13 @@ pub(crate) fn migrate_instance(
             store: Some(store),
         },
         &batched_running_probe(runtime, false),
-        &|id| reap_migrated_container(id, runtime),
+        &|member| {
+            if member == id {
+                // Its launch has checked what it would refuse.
+                return reap_migrated_container(member, runtime);
+            }
+            super::v033_isolate_sandbox_content::reap_unlaunched_container(member, runtime)
+        },
     )
 }
 

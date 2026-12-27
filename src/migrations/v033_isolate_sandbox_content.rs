@@ -2822,6 +2822,50 @@ thread_local! {
     static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
 
+/// [`layout::reap_migrated_container`] for a session other than the one now
+/// launching: its container stays while its next launch could be refused.
+pub(super) fn reap_unlaunched_container(
+    id: &str,
+    runtime: &crate::containers::ContainerRuntime,
+) -> Result<bool> {
+    match unlaunched_refusal(id) {
+        Ok(None) => {}
+        Ok(Some(refusal)) => {
+            progress::sandbox_deferred(id, refusal);
+            return Ok(false);
+        }
+        Err(error) => {
+            tracing::warn!(target: "session.store", %id, "cannot check the credential a move carries: {error:#}");
+        }
+    }
+    layout::reap_migrated_container(id, runtime)
+}
+
+fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
+    let app = crate::session::get_app_dir()?;
+    let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
+    for path in layout::registry_paths(&app)? {
+        let Some(row) = read_row(&path, id)? else {
+            continue;
+        };
+        let profile = layout::profile_for_registry(&app, &path);
+        let config = crate::session::config::profile_config::resolve_config(&profile)?;
+        let legacy = row
+            .get("sandbox_store_generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            < 2;
+        let tool = row.get("tool").and_then(Value::as_str).unwrap_or_default();
+        for root in row_roots(&row, tool, &home, &config)? {
+            let refusal = container_config::unlaunched_refusal(&root, id, legacy, &config)?;
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn reconcile_pending(move_stores: bool) -> Result<()> {
     reconcile_pending_with_home(move_stores, dirs::home_dir())
 }
@@ -2846,7 +2890,7 @@ fn reconcile_pending_with_home(move_stores: bool, home: Option<PathBuf>) -> Resu
     }
     let runtime = crate::containers::get_container_runtime();
     let running = layout::batched_running_probe(&runtime, false);
-    let reap = |id: &str| layout::reap_migrated_container(id, &runtime);
+    let reap = |id: &str| reap_unlaunched_container(id, &runtime);
     reconcile_in(
         &app,
         &home,

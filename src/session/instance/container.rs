@@ -530,6 +530,7 @@ impl Instance {
             acp_workspace_guard,
         );
         self.launch_plan = outer;
+        self.replace_sandbox_container = false;
         result
     }
 
@@ -605,8 +606,7 @@ impl Instance {
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
             let running = present && container.is_running()?;
-            let wrong_tool = present
-                && container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false);
+            let wrong_tool = present && self.must_replace(&container)?;
             let mut moves = !running || wrong_tool;
             let replaces = present || self.retires_sandbox_store()?;
             if replaces && moves {
@@ -655,10 +655,7 @@ impl Instance {
                 self.ensure_planned_agent(&plan)?;
                 checkpoint()?;
                 // Only stopped: the move removes it once nothing defers the move.
-                if container.is_running()?
-                    && container.agent_tool_matches(&self.container_agent_identity()?)?
-                        == Some(false)
-                {
+                if container.is_running()? && self.must_replace(&container)? {
                     container.stop()?;
                 }
             }
@@ -680,8 +677,7 @@ impl Instance {
         if container.exists()? {
             admitted = false;
             let reloaded = self.try_reconcile_from_store(store);
-            wrong_tool =
-                container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false);
+            wrong_tool = self.must_replace(&container)?;
             if wrong_tool {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
@@ -689,7 +685,7 @@ impl Instance {
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
-                    "sandbox container was built for another tool; it will be recreated"
+                    "sandbox container was built for another tool or launch; it will be recreated"
                 );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
@@ -876,11 +872,9 @@ impl Instance {
                 let ready = ready_image.take().map_or_else(ensure_image, Ok)?;
                 replacement = Some((ready, config));
                 admitted = true;
-                // Read again: the hook ran unlocked, and only a container of
-                // another tool may be running here.
-                let force = wrong_tool
-                    && container.agent_tool_matches(&self.container_agent_identity()?)?
-                        == Some(false);
+                // Read again: the hook ran unlocked, and only a container this
+                // launch must replace may be running here.
+                let force = wrong_tool && self.must_replace(&container)?;
                 checkpoint()?;
                 container.remove(force)?;
             } else {
@@ -1966,6 +1960,24 @@ impl Instance {
                 Ok(true)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Whether `container` cannot serve this launch even while it runs.
+    fn must_replace(&self, container: &DockerContainer) -> Result<bool> {
+        Ok(self.replace_sandbox_container
+            || container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false))
+    }
+
+    /// Have the next come-up replace a container built for another provider, whose
+    /// mounts and environment it carries. The stored provider changes only with the
+    /// container, so a refused launch leaves both.
+    pub fn replace_container_of_another_provider(&mut self) {
+        if let Some(sandbox) = self.sandbox_info.as_mut() {
+            if sandbox.provider != self.agent_provider {
+                sandbox.provider.clone_from(&self.agent_provider);
+                self.replace_sandbox_container = true;
+            }
         }
     }
 
@@ -3551,6 +3563,18 @@ sandbox = "always"
             ("image", wrong_tool, false),
             ("none", wrong_tool, true),
             ("none", ("codex", "2", "true"), true),
+            // `aoe migrate` leaves a container whose next launch would be refused.
+            ("legacy migrate credential", ("claude", "1", "false"), false),
+            (
+                "pending migrate credential",
+                ("claude", "2", "false"),
+                false,
+            ),
+            // A restart that recreates the container, and a provider switch.
+            ("ready restart credential", ("claude", "2", "true"), false),
+            ("ready restart", ("claude", "2", "true"), true),
+            ("ready provider credential", ("claude", "2", "true"), false),
+            ("ready provider", ("claude", "2", "true"), true),
             // A link where the trust file is staged never reaches the replacement.
             ("ready trust", ("codex", "2", "false"), true),
         ] {
@@ -3673,6 +3697,10 @@ sandbox = "always"
                 std::os::unix::fs::symlink(path("project"), orphan).unwrap();
             }
             assert_eq!(instance.sandbox_store_move_pending(), !ready, "{case}");
+            if case.contains("provider") {
+                // Built for Vertex, which needs no shared login; the pick now is the default.
+                instance.sandbox_info.as_mut().unwrap().provider = Some("vertex".into());
+            }
             let mut rows_on_disk = vec![instance.clone()];
             let mut peer_name = "no-peer".to_owned();
             if case.ends_with("peer") {
@@ -3732,6 +3760,16 @@ sandbox = "always"
                 save(&instance);
             }
 
+            if case.contains("migrate") {
+                crate::migrations::v027_isolate_sandbox_stores::reconcile_pending(true).unwrap();
+                crate::migrations::v033_isolate_sandbox_content::reconcile_pending(true).unwrap();
+            } else if case.contains("restart") {
+                instance
+                    .discard_reserved_restart_container(&storage, 0)
+                    .unwrap();
+            } else if case.contains("provider") {
+                instance.replace_container_of_another_provider();
+            }
             let error = instance.get_container_for_instance().err().unwrap();
 
             let calls = std::fs::read_to_string(path("calls")).unwrap();
@@ -3753,7 +3791,8 @@ sandbox = "always"
                 // Refused before the move stages or journals anything.
                 let app = crate::session::get_app_dir().unwrap();
                 let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
-                assert!(!pending(&app, &instance.id).unwrap(), "{case}");
+                let pending = pending(&app, &instance.id).unwrap();
+                assert!(!pending || case.contains("migrate"), "{case}");
                 assert!(!recovery.exists(), "{case}");
             }
             if case.contains(" trust ") {

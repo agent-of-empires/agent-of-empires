@@ -1154,6 +1154,12 @@ fn check_shared_credential(
     } else {
         SymlinkPolicy::Never
     };
+    if !matches!(
+        read_credential_file(source, name, links),
+        Ok(CredentialRead::Oversized)
+    ) {
+        return Ok(());
+    }
     let copy = (source, links);
     let candidates = credential_candidates(mount, host_dir, copy, name, fold, |service| {
         crate::process::read_keychain_credential(service, STORE_FILE_READ_MAX)
@@ -1171,6 +1177,62 @@ fn check_shared_credential(
         // The sync only warns about any other failure.
         _ => Ok(()),
     }
+}
+
+/// [`check_shared_credential`] for the store of `instance_id` under `host`,
+/// which has yet to move.
+fn check_moving_credential(
+    mount: &AgentConfigMount,
+    host: &Path,
+    instance_id: &str,
+    legacy_store: bool,
+    fold: CredentialFold,
+    needs_shared: bool,
+) -> Result<()> {
+    let Some(credential) = mount.credential else {
+        return Ok(());
+    };
+    let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
+    // The move carries this file over; an unfinished one may already have.
+    let source = Some(host.join(SANDBOX_SUBDIR))
+        .filter(|legacy| legacy_store && legacy.join(credential.file()).symlink_metadata().is_ok())
+        .unwrap_or_else(|| store.clone());
+    let app = crate::session::get_app_dir()?;
+    let owned = crate::session::anchored_fs::AnchoredDir::open(&source)
+        .and_then(|root| {
+            crate::migrations::v033_isolate_sandbox_content::owns_content_root(
+                &app,
+                instance_id,
+                &root,
+            )
+        })
+        .unwrap_or(false);
+    let source = (source.as_path(), !owned);
+    check_shared_credential(mount, host, &store, source, fold, needs_shared)
+}
+
+/// How the next launch could refuse the credential copy a move carries, for a
+/// move no launch asked for. What that launch authenticates with is unknown, so
+/// it is taken to need the shared file.
+pub(crate) fn unlaunched_refusal(
+    root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
+    instance_id: &str,
+    legacy_store: bool,
+    config: &super::Config,
+) -> Result<Option<String>> {
+    let fold = CredentialFold::Freshest.under(config.sandbox.shared_credential);
+    for mount in agent_config_mounts()
+        .iter()
+        .filter(|mount| root.roles.contains(&mount.container_suffix))
+    {
+        match check_moving_credential(mount, &root.host, instance_id, legacy_store, fold, true) {
+            Err(error) if error.is::<OversizedCredentialCopy>() => {
+                return Ok(Some(error.to_string()));
+            }
+            checked => checked?,
+        }
+    }
+    Ok(None)
 }
 
 /// What a come-up writes to the `shared` credential file; `None` keeps it.
@@ -4179,25 +4241,19 @@ pub(crate) fn build_container_config(
     };
 
     if let ConfigPass::Check { legacy_store } = pass {
-        use crate::migrations::v033_isolate_sandbox_content;
         for mount in mounts.iter().filter(|m| m.tool_name == config_tool) {
             let host = declared_config_dir
                 .clone()
                 .unwrap_or_else(|| home.join(&mount.host_rel));
-            let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
-            // The move carries this file over.
-            let source = Some(host.join(SANDBOX_SUBDIR))
-                .filter(|legacy| legacy_store && legacy.is_dir())
-                .unwrap_or_else(|| store.clone());
-            let app = crate::session::get_app_dir()?;
-            let owned = crate::session::anchored_fs::AnchoredDir::open(&source)
-                .and_then(|root| {
-                    v033_isolate_sandbox_content::owns_content_root(&app, instance_id, &root)
-                })
-                .unwrap_or(false);
-            let source = (source.as_path(), !owned);
             let needed = needs_shared(mount);
-            check_shared_credential(mount, &host, &store, source, credential_fold, needed)?;
+            check_moving_credential(
+                mount,
+                &host,
+                instance_id,
+                legacy_store,
+                credential_fold,
+                needed,
+            )?;
         }
         return Ok(None);
     }

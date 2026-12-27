@@ -271,6 +271,24 @@ pub fn existing_container_runtime(
     )
 }
 
+/// As [`existing_container_runtime`] with a stopped container, except its removal is logged and
+/// succeeds, after which no container exists while the calls log keeps that line.
+#[cfg(unix)]
+pub fn removable_container_runtime(root: &Path, agent_tool: &str) -> (EnvGuard, PathBuf) {
+    let calls = root.join("runtime-calls");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status'|'image inspect '*) exit 0;; 'rm '*) printf '%s\\n' \"$*\" >> '{calls}'; exit 0;; esac\n\
+             if [ \"$1 $2\" = 'container inspect' ]; then\n\
+             if grep -q '^rm ' '{calls}' 2>/dev/null; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             case \"$*\" in *State.Running*) echo false;; *sandbox-store-generation*) echo 2;; *agent-tool*) echo '{agent_tool}';; *' -f '*) ;; *) echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]';; esac\n\
+             exit 0\nfi\n",
+            calls = calls.display()
+        ),
+    )
+}
+
 /// As [`probing_container_runtime`], except an image pull logs itself and then runs for a
 /// minute, as a slow registry would; the image is never present.
 #[cfg(test)]
