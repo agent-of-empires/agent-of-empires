@@ -186,17 +186,33 @@ pub(crate) async fn missed_identity(
         .map(|change| (rows, change)))
 }
 
-/// Applies a missed change unless the row was rewritten or given a conversation choice since.
+/// A missed change that would overwrite the row's conversation choice.
+#[derive(Debug, thiserror::Error)]
+#[error("a missed identity change contradicts the conversation choice")]
+pub(crate) struct MissedIdentityContradicted;
+
+/// Applies a missed change unless the row was rewritten since.
 pub(crate) fn repair_identity(
     row: &mut crate::session::Instance,
     (expected, change): &(Vec<IdentityRow>, AcpSessionChange),
-) {
-    if expected.contains(&IdentityRow::of(row)) {
-        let id = row.id.clone();
-        // The missed frame came from the Session's own admitted worker, so a pin or a
-        // pending fork or import does not refuse it.
-        apply_acp_session_change(row, &id, Some(change), true, true);
+) -> Result<(), MissedIdentityContradicted> {
+    if !expected.contains(&IdentityRow::of(row)) {
+        return Ok(());
     }
+    // The choice may be newer than the missed frame: a miss records the row after the fact.
+    let contradicted = match change {
+        AcpSessionChange::Assigned(new_id) => assignment_contradicts_row(row, new_id),
+        AcpSessionChange::Reset(_) | AcpSessionChange::Cleared => matches!(
+            row.resume_intent,
+            crate::session::ResumeIntent::Use(_) | crate::session::ResumeIntent::Fork { .. }
+        ),
+    };
+    if contradicted {
+        return Err(MissedIdentityContradicted);
+    }
+    let id = row.id.clone();
+    apply_acp_session_change(row, &id, Some(change), true, true);
+    Ok(())
 }
 
 /// Signalled when a barrier is queued, for a test that must know a catch-up is waiting.
@@ -2553,6 +2569,25 @@ pub(super) async fn recover_structured_unread_after_lag(
     marked
 }
 
+/// Whether assigning `new_id` without admission would override a conversation choice or
+/// pending work on the row.
+fn assignment_contradicts_row(inst: &Instance, new_id: &str) -> bool {
+    let pin_matches = matches!(&inst.resume_intent,
+        crate::session::ResumeIntent::Use(target) if target == new_id);
+    let contradicts_choice = match &inst.resume_intent {
+        crate::session::ResumeIntent::Default => false,
+        crate::session::ResumeIntent::Use(target) => target != new_id,
+        crate::session::ResumeIntent::Cleared | crate::session::ResumeIntent::Fork { .. } => true,
+    };
+    let contradicts_binding = inst.resume_binding.as_ref().is_some_and(|binding| {
+        binding.provenance == crate::session::ConversationProvenance::Asserted
+            && binding.session_id != new_id
+    });
+    let pending_flow = inst.fork_pending.is_some() || inst.import_pending == Some(true);
+    let same_acp_session = inst.acp_session_id.as_deref() == Some(new_id);
+    contradicts_choice || contradicts_binding || (pending_flow && !same_acp_session && !pin_matches)
+}
+
 /// Fold a derived `AcpSessionChange` into an `Instance`. Returns the
 /// owning profile when sessions.json needs to be re-saved (so the new
 /// `acp_session_id` survives daemon restart), or `None` if the
@@ -2578,26 +2613,8 @@ pub(super) fn apply_acp_session_change(
     match change? {
         AcpSessionChange::Assigned(new_id) => {
             let same_acp_session = inst.acp_session_id.as_deref() == Some(new_id.as_str());
-            if !assignment_scoped {
-                let pin_matches = matches!(&inst.resume_intent,
-                    crate::session::ResumeIntent::Use(target) if target == new_id);
-                let contradicts_choice = match &inst.resume_intent {
-                    crate::session::ResumeIntent::Default => false,
-                    crate::session::ResumeIntent::Use(target) => target != new_id,
-                    crate::session::ResumeIntent::Cleared
-                    | crate::session::ResumeIntent::Fork { .. } => true,
-                };
-                let contradicts_binding = inst.resume_binding.as_ref().is_some_and(|binding| {
-                    binding.provenance == crate::session::ConversationProvenance::Asserted
-                        && binding.session_id != *new_id
-                });
-                let pending_flow = inst.fork_pending.is_some() || inst.import_pending == Some(true);
-                if contradicts_choice
-                    || contradicts_binding
-                    || (pending_flow && !same_acp_session && !pin_matches)
-                {
-                    return None;
-                }
+            if !assignment_scoped && assignment_contradicts_row(inst, new_id) {
+                return None;
             }
             // The session is established: an agent switch is no longer undone.
             let dropped_undo = inst.agent_switch_undo.take().is_some();

@@ -1352,7 +1352,7 @@ async fn persist_agent_switch(
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
             if let Some(missed) = &missed {
-                crate::server::acp_events::repair_identity(instance, missed);
+                crate::server::acp_events::repair_identity(instance, missed)?;
             }
             let older = instance.agent_switch_undo.take();
             let previous = AgentSwitchUndo::capture(instance, &from);
@@ -1394,6 +1394,15 @@ async fn persist_agent_switch(
         Ok((saved, exclusion))
     })
     .await?
+}
+
+fn events_pending_response() -> Response {
+    super::super::api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "events_pending",
+        "The agent was not switched. The session still uses its old agent, which was stopped. \
+         Try the switch again in a moment.",
+    )
 }
 
 /// A switch write reached disk but the Daemon did not adopt it, so neither value is promised.
@@ -1613,12 +1622,7 @@ async fn switch_acp_agent_inner(
         Err(error) => {
             tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
                 "the old agent's events are not applied yet");
-            return super::super::api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "events_pending",
-                "The agent was not switched. The session still uses its old agent, which was \
-                 stopped. Try the switch again in a moment.",
-            );
+            return events_pending_response();
         }
     };
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
@@ -1726,6 +1730,13 @@ async fn switch_acp_agent_inner(
         }
         Err(error) => {
             drop(reservation);
+            if error.is::<crate::server::acp_events::MissedIdentityContradicted>() {
+                tracing::warn!(target: "acp.switch", session = %id,
+                    "dropped a missed identity change that contradicts the conversation choice");
+                // A retry keeps the choice.
+                crate::server::acp_events::clear_missed_identity(&state, &id);
+                return events_pending_response();
+            }
             if error.is::<crate::session::SessionCommitApplied>() {
                 state.acp_supervisor.request_respawn(&id);
                 let outcome = format!(
@@ -4348,7 +4359,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_later_agent_switch_repairs_an_identity_the_listener_missed() {
-        // A pinned row takes only an admitted save, which is what the missed one was.
+        // `pinned`: the first switch is refused, the next one keeps the chosen conversation.
         // `rebound`: something else rewrites the row after one miss, then another follows.
         // `chosen`: a conversation is chosen after the miss, then a lag sees that choice.
         for (lagged, pinned, rebound, chosen) in [
@@ -4442,8 +4453,23 @@ mod tests {
             // The failed write left the profile degraded until a reload succeeds.
             *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
 
-            switch_to_codex(state, id).await;
+            if pinned {
+                let refused = switch_to_codex(state.clone(), id.clone()).await;
+                assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body = axum::body::to_bytes(refused.into_body(), 4096);
+                let body: serde_json::Value = serde_json::from_slice(&body.await.unwrap()).unwrap();
+                assert_eq!(body["error"], "events_pending");
+                assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "refused");
+                let rows =
+                    crate::server::test_support::load_instances_from_disk_for_test("default");
+                let pin = crate::session::ResumeIntent::Use("acp-pinned".into());
+                assert_eq!(rows[0].resume_intent, pin);
+                latest = "acp-old";
+            }
 
+            let switched = switch_to_codex(state, id).await;
+
+            assert_ne!(switched.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(
                 stored_pick(),
                 pick("claude", Some(latest)),
