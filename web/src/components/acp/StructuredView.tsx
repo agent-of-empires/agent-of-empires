@@ -51,6 +51,7 @@ import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
+import { useSandboxRequired } from "../../hooks/useSandboxRequired";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -310,6 +311,7 @@ function AcpChrome({
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
   const [offlineCardInView, setOfflineCardInView] = useState(true);
+  const hostRefused = useSandboxRequired(workerDown && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -325,6 +327,7 @@ function AcpChrome({
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
+    hostRefused,
     stopped:
       pickWorkerStoppedVariant({
         workerStopped: state.workerStopped,
@@ -612,6 +615,7 @@ function AcpChrome({
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
                   canSend={!view.serverReadOnly && !serverDown}
+                  hostRefused={hostRefused}
                 />
               )}
             </div>
