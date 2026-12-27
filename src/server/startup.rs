@@ -626,11 +626,9 @@ async fn prepare_sessions(
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(state).await;
             next()?;
-            failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(state).await);
-            next()?;
             super::attach_project::recover_pending_moves(state).await;
             next()?;
-            failed_repairs.extend(crate::server::api::reconcile_worktree_paths(state).await);
+            failed_repairs = crate::server::api::reconcile_worktree_paths(state).await;
             next()?;
             crate::server::api::recover_pending_terminal_handoffs(
                 state,
@@ -1462,6 +1460,8 @@ pub(crate) async fn start_server(
         let sweep_state = state.clone();
         let shutdown = state.shutdown.clone();
         state.runtime.work.spawn("server.trash_retention_sweep", async move {
+            // Before the first purge, which needs to know where each checkout is.
+            crate::server::api::reconcile_trashed_worktrees(&sweep_state).await;
             while !shutdown.is_cancelled() {
                 let swept_at = tokio::time::Instant::now();
                 crate::server::api::purge_expired_trash(&sweep_state).await;
@@ -2091,6 +2091,40 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_does_not_wait_for_trash_maintenance() -> anyhow::Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir()?;
+        crate::tmux::tool_retirement::initialize(&app_dir)?;
+        crate::session::purge_owners::initialize(&app_dir)?;
+        let checkout = app_dir.join("checkout");
+        std::fs::create_dir_all(checkout.join(".git"))?;
+        let mut row = crate::session::Instance::new("trashed", &checkout.to_string_lossy());
+        row.source_profile = "default".into();
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "trashed".into(),
+            main_repo_path: "/nonexistent/main".into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        row.trash();
+        let id = row.id.clone();
+        let due = crate::session::trash::rows_needing_reconcile(std::slice::from_ref(&row));
+        assert_eq!(due, std::slice::from_ref(&id));
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let lock = state.instance_lock(&id).await;
+        let _busy = lock.lock().await;
+
+        let prepared = tokio::time::timeout(Duration::from_secs(30), prepare_sessions(&state));
+        assert!(prepared.await?.is_some());
+
+        state.shutdown.cancel();
+        assert!(prepare_sessions(&state).await.is_none());
+        Ok(())
+    }
 
     #[test]
     fn dashboard_url_brackets_ipv6_hosts() {
