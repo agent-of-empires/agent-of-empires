@@ -177,18 +177,22 @@ export function useMenuFilters(
       })),
   );
 
-  /** Drops the picks of what is gone: an Agent no Session has, a Project without Sessions that isn't registered, and a
-   *  value its plugin doesn't offer. */
+  /** Drops the saved picks of what is gone: an Agent no Session has, a Project without Sessions that isn't registered,
+   *  and a value its plugin doesn't offer. The Trash, loaded only when it was opened, counts as gone. */
   const dropGone = () => {
     const rows = groups.flatMap((g) => g.workspaces.map((v) => v.workspace));
-    const agents = new Set(rows.flatMap((w) => w.sessions.map((s) => s.tool)));
+    const live = rows.filter((w) => w.sessions.some((s) => s.trashed_at == null));
+    const agents = new Set(live.flatMap((w) => w.sessions.filter((s) => s.trashed_at == null).map((s) => s.tool)));
     const paths = new Set(
-      [...rows.map((w) => w.projectPath), ...projects.map((p) => p.path)].map(normalizeProjectPathKey),
+      [...live.map((w) => w.projectPath), ...projects.map((p) => p.path)].map(normalizeProjectPathKey),
     );
+    const pickedNow = (key: MenuKey, value: string) => !saved[key].has(value);
     setSelection({
       ...selection,
-      agent: new Set([...selection.agent].filter((a) => agents.has(a))),
-      project: new Set([...selection.project].filter((p) => paths.has(normalizeProjectPathKey(p)))),
+      agent: new Set([...selection.agent].filter((a) => agents.has(a) || pickedNow("agent", a))),
+      project: new Set(
+        [...selection.project].filter((p) => paths.has(normalizeProjectPathKey(p)) || pickedNow("project", p)),
+      ),
     });
     facets.dropGone();
   };
