@@ -161,7 +161,11 @@ pub async fn run(
             wait_for_dismiss(event_stream).await?;
             return Ok(());
         }
-        Err(e @ (ManagerError::NoDaemonRunning(_) | ManagerError::AutostartFailed(_))) => {
+        Err(
+            e @ (ManagerError::NoDaemonRunning(_)
+            | ManagerError::AutostartFailed(_)
+            | ManagerError::ServiceDown(_)),
+        ) => {
             render_error_screen(
                 terminal,
                 theme,

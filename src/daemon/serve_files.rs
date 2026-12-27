@@ -34,57 +34,87 @@ pub fn recorded_service() -> Option<Service> {
 /// What to do when no local Daemon runs. The TUI formats it on its event loop, so it does not
 /// ask the service manager.
 pub fn start_advice() -> String {
-    supervised_advice(|_| ServiceState::Unknown)
-        .unwrap_or_else(|| "start one with `aoe serve --core-only`".into())
+    start_advice_for(|_| ServiceState::Unknown)
 }
 
-/// [`start_advice`] for a CLI command about the dashboard, which can ask the manager.
+/// [`start_advice`] that first asks the service manager, so it can take a few seconds.
+pub fn asked_start_advice() -> String {
+    start_advice_for(Service::state)
+}
+
+fn start_advice_for(state: impl FnOnce(&Service) -> ServiceState) -> String {
+    recorded_service().map_or_else(
+        || "start one with `aoe serve --core-only`".into(),
+        |service| format!("the {}", service_advice(&service, &state(&service))),
+    )
+}
+
+/// [`asked_start_advice`] for a CLI command about the dashboard.
 pub fn dashboard_start_advice() -> String {
-    supervised_advice(Service::state).unwrap_or_else(|| "Start one with: aoe serve".into())
+    recorded_service().map_or_else(
+        || "Start one with: aoe serve".into(),
+        |service| format!("The {}", service_advice(&service, &service.state())),
+    )
 }
 
-fn supervised_advice(state: impl FnOnce(&Service) -> ServiceState) -> Option<String> {
+/// What to do when a Daemon that a service runs failed to start; `None` without a service.
+pub fn failed_service_advice() -> Option<String> {
     let service = recorded_service()?;
-    Some(service_advice(&service, &state(&service), None))
+    Some(format!(
+        "The {} starts aoe, so do not start another one. Look for the reason with `aoe logs`.",
+        service_title(&service)
+    ))
 }
 
 /// For a Daemon that its service manager did not bring back within `waited`.
 pub fn not_restarted(service: &Service, waited: Duration) -> String {
-    service_advice(service, &service.state(), Some(waited))
+    not_restarted_in(service, &service.state(), waited)
+}
+
+fn not_restarted_in(service: &Service, state: &ServiceState, waited: Duration) -> String {
+    if *state == ServiceState::NotLoaded {
+        let advice = service_advice(service, state);
+        return format!("aoe is not running, and its {advice}");
+    }
+    format!(
+        "aoe is not running, and {} did not restart it within {} seconds. Start {}",
+        service.manager.name(),
+        waited.as_secs(),
+        how_to_start(state)
+    )
+}
+
+fn service_title(service: &Service) -> String {
+    let manager = service.manager.name();
+    match &service.name {
+        Some(name) => format!("{manager} service {name}"),
+        None => format!("{manager} service"),
+    }
 }
 
 /// Agents follow this text, so it names `aoe serve`, which would start a second Daemon, only
 /// once the manager says that the service is gone.
-fn service_advice(service: &Service, state: &ServiceState, waited: Option<Duration>) -> String {
-    let manager = service.manager.name();
-    let name = service.name.as_deref().unwrap_or("for aoe");
-    let start = match state {
-        ServiceState::NotLoaded => {
-            let lead = if waited.is_some() {
-                "aoe is not running, and its"
-            } else {
-                "the"
-            };
-            return format!(
-                "{lead} {manager} service {name} is not loaded. Load the service again. If you \
-                 removed it, run `aoe serve` once, and aoe will start by itself from then on."
-            );
-        }
+fn service_advice(service: &Service, state: &ServiceState) -> String {
+    let title = service_title(service);
+    if *state == ServiceState::NotLoaded {
+        return format!(
+            "{title} is not loaded. Load the service again. If you removed it, run `aoe serve` \
+             once, and aoe will start by itself from then on."
+        );
+    }
+    format!(
+        "{title} starts aoe, so do not start another one. It may be restarting: try again in a \
+         few seconds. If aoe stays down, start {}",
+        how_to_start(state)
+    )
+}
+
+fn how_to_start(state: &ServiceState) -> String {
+    match state {
         ServiceState::Loaded(command) => format!("it with `{command}`."),
-        ServiceState::Unknown => format!(
-            "its service {name} again. If you removed that service, see \"Running under systemd \
-             or launchd\" in the web dashboard guide."
-        ),
-    };
-    match waited {
-        Some(waited) => format!(
-            "aoe is not running, and {manager} did not restart it within {} seconds. Start {start}",
-            waited.as_secs()
-        ),
-        None => format!(
-            "{manager} runs aoe, so do not start another one. Wait a moment and retry the same \
-             command. If aoe stays down, start {start}"
-        ),
+        _ => "that service again. If you removed it, see \"Running under systemd or launchd\" \
+              in the web dashboard guide."
+            .into(),
     }
 }
 
@@ -166,17 +196,19 @@ mod tests {
             name: Some("com.example.aoe".into()),
         };
         let kickstart = "launchctl kickstart gui/501/com.example.aoe";
-        for waited in [None, Some(Duration::from_secs(30))] {
-            for (state, names, serve) in [
-                (ServiceState::Loaded(kickstart.into()), kickstart, false),
-                (
-                    ServiceState::NotLoaded,
-                    "com.example.aoe is not loaded",
-                    true,
-                ),
-                (ServiceState::Unknown, "com.example.aoe", false),
+        for (state, names, serve) in [
+            (ServiceState::Loaded(kickstart.into()), kickstart, false),
+            (
+                ServiceState::NotLoaded,
+                "com.example.aoe is not loaded",
+                true,
+            ),
+            (ServiceState::Unknown, "that service", false),
+        ] {
+            for advice in [
+                service_advice(&service, &state),
+                not_restarted_in(&service, &state, Duration::from_secs(30)),
             ] {
-                let advice = service_advice(&service, &state, waited);
                 assert!(advice.contains(names), "{advice}");
                 assert_eq!(advice.contains("aoe serve"), serve, "{advice}");
             }

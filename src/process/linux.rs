@@ -31,6 +31,10 @@ pub(super) fn own_service(by_user_manager: bool) -> Option<super::Service> {
     })
 }
 
+pub(super) fn has_service_manager(manager: super::ServiceManager) -> bool {
+    manager != super::ServiceManager::Launchd
+}
+
 pub(super) fn service_state(manager: super::ServiceManager, unit: &str) -> super::ServiceState {
     let user = manager == super::ServiceManager::SystemdUser;
     let mut query = Command::new("systemctl");

@@ -20,14 +20,16 @@ pub enum ManagerError {
     NoDaemonRunning(#[from] DiscoveryError),
     #[error("could not start a local aoe daemon: {0}{advice}", advice = autostart_advice())]
     AutostartFailed(String),
+    /// The text already says how to start the service.
+    #[error("{0}")]
+    ServiceDown(String),
 }
 
-/// Under a service manager the reason already says what to do.
-fn autostart_advice() -> &'static str {
-    if crate::daemon::serve_files::recorded_service().is_some() {
-        return "";
+fn autostart_advice() -> String {
+    if let Some(advice) = crate::daemon::serve_files::failed_service_advice() {
+        return format!("\n\n{advice}");
     }
-    "\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"
+    "\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …".into()
 }
 
 /// Check the selected endpoint without spawning or changing exposure.

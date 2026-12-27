@@ -1696,11 +1696,21 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "Local daemon autostart is disabled; {}",
-    crate::daemon::serve_files::start_advice()
-)]
-pub(crate) struct LocalAutostartDisabled;
+#[error("Local daemon autostart is disabled; {0}")]
+pub(crate) struct LocalAutostartDisabled(pub(crate) String);
+
+impl LocalAutostartDisabled {
+    pub(crate) async fn new() -> Result<Self> {
+        let advice =
+            tokio::task::spawn_blocking(crate::daemon::serve_files::asked_start_advice).await?;
+        Ok(Self(advice))
+    }
+}
+
+/// The service manager did not bring its Daemon back; the text says what to do.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ServiceDown(String);
 
 /// How long auto-start leaves a service manager to bring its Daemon back. launchd waits 10 s
 /// between two starts of a job.
@@ -1744,12 +1754,10 @@ async fn acquire_for_autostart(
         let deadline =
             *deadline.get_or_insert_with(|| tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
         if tokio::time::Instant::now() >= deadline {
-            bail!(
-                tokio::task::spawn_blocking(move || {
-                    not_restarted(&service, SUPERVISED_RESTART_WAIT)
-                })
-                .await?
-            );
+            let text = tokio::task::spawn_blocking(move || {
+                not_restarted(&service, SUPERVISED_RESTART_WAIT)
+            });
+            return Err(ServiceDown(text.await?).into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -1797,7 +1805,10 @@ pub(crate) async fn ensure_local_daemon(
         DaemonStatus::Absent => None,
     };
     let started = if existing.is_none() {
-        anyhow::ensure!(allow_start, LocalAutostartDisabled);
+        if !allow_start {
+            drop(transaction);
+            return Err(LocalAutostartDisabled::new().await?.into());
+        }
         let transaction = tokio::task::spawn_blocking(move || {
             let lock = try_lock_serve()?.context("Another daemon or migration owns serve.lock")?;
             crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &lock)?;

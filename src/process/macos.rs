@@ -28,6 +28,10 @@ pub(super) fn own_service(_by_user_manager: bool) -> Option<super::Service> {
     })
 }
 
+pub(super) fn has_service_manager(manager: super::ServiceManager) -> bool {
+    manager == super::ServiceManager::Launchd
+}
+
 pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::ServiceState {
     const NO_SUCH_SERVICE: i32 = 113;
     let uid = nix::unistd::getuid();

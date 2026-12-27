@@ -288,11 +288,11 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     let startup_runtime = match crate::cli::daemon_start::ensure_native_daemon(profile, true).await
     {
         Ok(endpoint) => Ok(session_feed::prepare(endpoint, profile).await.ok()),
-        Err(error) if error.is::<crate::cli::serve::LocalAutostartDisabled>() => {
-            Err(crate::cli::serve::LocalAutostartDisabled)
-        }
         Err(error) if retries_failed_startup(&error) => Ok(None),
-        Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
+        Err(error) => match error.downcast::<crate::cli::serve::LocalAutostartDisabled>() {
+            Ok(disabled) => Err(disabled),
+            Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
+        },
     };
 
     // Mosh mangles mouse-tracking escapes, so capture stays off under it.
@@ -375,7 +375,7 @@ mod startup_tests {
         })
         .context("ensuring the daemon");
         assert!(retries_failed_startup(&skew));
-        let absent = anyhow::Error::from(crate::cli::serve::LocalAutostartDisabled);
+        let absent = anyhow::Error::from(crate::cli::serve::LocalAutostartDisabled(String::new()));
         assert!(!retries_failed_startup(&absent));
     }
 }

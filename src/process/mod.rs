@@ -187,10 +187,7 @@ impl ServiceManager {
     }
 
     pub fn is_on_this_os(self) -> bool {
-        match self {
-            Self::Launchd => cfg!(target_os = "macos"),
-            Self::SystemdUser | Self::SystemdSystem => cfg!(target_os = "linux"),
-        }
+        platform::has_service_manager(self)
     }
 }
 
@@ -265,6 +262,10 @@ mod platform {
     #[cfg(unix)]
     pub(super) fn own_service(_: bool) -> Option<super::Service> {
         None
+    }
+
+    pub(super) fn has_service_manager(_: super::ServiceManager) -> bool {
+        false
     }
 
     pub(super) fn service_state(_: super::ServiceManager, _: &str) -> super::ServiceState {

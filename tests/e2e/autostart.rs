@@ -459,29 +459,31 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     service.name_unit();
 
     // Agents run the command an error names, so it must not name one that starts a daemon.
-    for (args, names) in [
-        (
-            &["--no-autostart", "acp", "status", "no-such-session"][..],
-            "service aoe.service",
-        ),
-        (
-            &["serve", "--status"],
-            "`systemctl --user start aoe.service`",
-        ),
-        (&["url"], "`systemctl --user start aoe.service`"),
-    ] {
+    let commands = [
+        &["--no-autostart", "acp", "status", "no-such-session"][..],
+        &["serve", "--status"],
+        &["url"],
+        &["log-level"],
+    ];
+    for args in commands {
         let advice = service.h.run_cli_err(args);
-        assert!(advice.contains(names), "{advice}");
-        assert!(!advice.contains("with: aoe serve"), "{advice}");
-        assert!(!advice.contains("`aoe serve"), "{advice}");
+        assert!(
+            advice.contains("`systemctl --user start aoe.service`"),
+            "{args:?}: {advice}"
+        );
+        assert!(!advice.contains("aoe serve`"), "{args:?}: {advice}");
+        assert!(!advice.contains("aoe serve --"), "{args:?}: {advice}");
+        assert!(!advice.contains("with: aoe serve"), "{args:?}: {advice}");
     }
     let loaded = service.h.home_path().join("unit-loaded");
     fs::remove_file(&loaded).unwrap();
-    let advice = service.h.run_cli_err(&["serve", "--status"]);
-    assert!(
-        advice.contains("aoe.service is not loaded") && advice.contains("run `aoe serve` once"),
-        "{advice}"
-    );
+    for args in commands {
+        let advice = service.h.run_cli_err(args);
+        assert!(
+            advice.contains("aoe.service is not loaded") && advice.contains("run `aoe serve` once"),
+            "{args:?}: {advice}"
+        );
+    }
     fs::write(&loaded, "").unwrap();
 
     let second = service.start();
@@ -573,5 +575,8 @@ async fn a_service_that_finds_another_daemon_gets_the_next_start() {
     service.h.run_cli_ok(&["serve", "--stop"]);
     other.wait().unwrap();
     let status = service.h.run_cli_err(&["serve", "--status"]);
-    assert!(status.contains("systemd runs aoe"), "{status}");
+    assert!(
+        status.contains("starts aoe, so do not start another one"),
+        "{status}"
+    );
 }

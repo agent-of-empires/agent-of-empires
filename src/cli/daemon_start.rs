@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::acp::client::discovery::discover_env;
-use crate::acp::client::{locate_daemon, ManagerError};
+use crate::acp::client::{locate_daemon, DiscoveryError, ManagerError};
+use crate::daemon::serve_files::recorded_service;
 use crate::daemon::DaemonEndpoint;
 
 static AUTOSTART_DISABLED: AtomicBool = AtomicBool::new(false);
@@ -22,11 +23,29 @@ pub async fn ensure_daemon(
     announce_wait: bool,
 ) -> Result<(DaemonEndpoint, Option<u32>), ManagerError> {
     if discover_env().is_some() || autostart_disabled() {
-        return locate_daemon().await.map(|endpoint| (endpoint, None));
+        return match locate_daemon().await {
+            Err(ManagerError::NoDaemonRunning(DiscoveryError::NoLocalDaemon))
+                if recorded_service().is_some() =>
+            {
+                let disabled = super::serve::LocalAutostartDisabled::new().await;
+                Err(start_error(disabled.map_or_else(|error| error, Into::into)))
+            }
+            located => located.map(|endpoint| (endpoint, None)),
+        };
     }
     super::serve::ensure_local_daemon(Some(""), true, announce_wait)
         .await
-        .map_err(|error| ManagerError::AutostartFailed(error.to_string()))
+        .map_err(start_error)
+}
+
+fn start_error(error: anyhow::Error) -> ManagerError {
+    let says_what_to_do = error.is::<super::serve::ServiceDown>()
+        || (error.is::<super::serve::LocalAutostartDisabled>() && recorded_service().is_some());
+    if says_what_to_do {
+        ManagerError::ServiceDown(error.to_string())
+    } else {
+        ManagerError::AutostartFailed(error.to_string())
+    }
 }
 
 /// Announce CLI autostart on stderr, also under `--json`.
@@ -49,7 +68,7 @@ pub(crate) async fn ensure_local_read_daemon(
 ) -> Result<(DaemonEndpoint, Option<u32>), ManagerError> {
     super::serve::ensure_local_daemon(None, !autostart_disabled(), announce_wait)
         .await
-        .map_err(|error| ManagerError::AutostartFailed(error.to_string()))
+        .map_err(start_error)
 }
 
 /// Acquire configuration authority without requiring an existing session profile.
