@@ -332,7 +332,11 @@ jobs:
           tar -xzf ../dist/aoe-linux-amd64.tar.gz -C "$RUNNER_TEMP" aoe-linux-amd64
           npm ci
           npx playwright install --with-deps chromium
+          # Its own home and tmux socket, for a run on a developer's computer.
+          home="$RUNNER_TEMP/aoe-home"
+          mkdir -p "$home"
+          own="env HOME=$home XDG_CONFIG_HOME=$home/.config AOE_TMUX_SOCKET=$home/tmux.sock"
           # The specs answer every API call themselves, so the page needs no token.
-          export PLAYWRIGHT_SERVER="$RUNNER_TEMP/aoe-linux-amd64 serve --foreground --no-open --port $PLAYWRIGHT_PORT --no-auth --behind-proxy --allowed-host localhost"
+          export PLAYWRIGHT_SERVER="$own $RUNNER_TEMP/aoe-linux-amd64 serve --foreground --no-open --port $PLAYWRIGHT_PORT --no-auth --behind-proxy --allowed-host localhost"
           npx playwright test --config=playwright.config.ts --project=chromium \
             tests/dashboard.spec.ts tests/routing.spec.ts tests/diff.spec.ts
