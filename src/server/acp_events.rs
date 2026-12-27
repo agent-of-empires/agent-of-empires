@@ -1720,10 +1720,11 @@ fn owed_changes(
 /// so no later clear can be taken for one the older build applied.
 ///
 /// The row's last terminal start settled what was logged before it: the terminal then chose the
-/// conversation a switch back carried in, which is not logged until a worker loads it. Later
-/// changes are owed unless the row shows them: a held id shows its last assignment, and without
-/// one the first clear or reset replaced it. An undecodable assignment may be the held id's. An
-/// empty row shows none. A waiting fork owes its whole log, which its launch emptied.
+/// conversation a switch back carried in, which is not logged until a worker loads it. A tool
+/// swap settled what was logged up to the conversation it parked. Later changes are owed unless
+/// the row shows them: a held id shows its last assignment, and without one the first clear or
+/// reset replaced it. An undecodable assignment may be the held id's. An empty row shows none. A
+/// waiting fork owes its whole log, which its launch emptied.
 ///
 /// [`Dropped`]: AcpSessionChange::Dropped
 fn owed_since_older_build(
@@ -1742,7 +1743,13 @@ fn owed_since_older_build(
     let mut changes = logged_changes(store, &row.id, 0, forking, replaced)?;
     let first_unread = unread.iter().map(|change| change.seq).min();
     let read = changes.partition_point(|(seq, _)| first_unread.is_none_or(|first| *seq < first));
-    let start = changes[..read].partition_point(|(seq, _)| *seq <= settled);
+    let start = changes[..read]
+        .iter()
+        .rposition(|(seq, change)| {
+            *seq <= settled
+                || matches!(change, AcpSessionChange::Assigned(id) if row.parks_acp_session(id))
+        })
+        .map_or(0, |at| at + 1);
     let owed = match &row.acp_session_id {
         None => start,
         Some(held) => {
@@ -2219,7 +2226,7 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
 #[derive(Debug, thiserror::Error)]
 #[error(
     "This Session's latest conversation change is not saved yet, so AoE stopped here. \
-     Your messages are kept. Try again in a moment."
+     Your messages are kept. Try again in a moment. If it happens again, run `aoe logs`."
 )]
 pub(crate) struct SessionChangesUnsaved;
 
@@ -6208,7 +6215,8 @@ mod tests {
     async fn a_row_from_an_older_build_recovers_its_unsaved_replacement() {
         use crate::acp::Event;
         let (carried, old, new) = (Some("carried"), Some("old"), Some("new"));
-        // `terminal` starts the terminal, every other word but `clear` and `reset` is assigned.
+        // `terminal` starts the terminal, every other word but `clear` and `reset` is assigned,
+        // and `parked` is what a tool swap set aside.
         for (held, log, expected) in [
             // The carried id never loaded: its reset and replacement were logged, not saved.
             (carried, "reset new", new),
@@ -6221,6 +6229,9 @@ mod tests {
             (None, "old terminal", None),
             // An assignment alone does not end the conversation, as another agent's may be late.
             (carried, "terminal other", carried),
+            // A tool swap brought the held id back, or left the new tool without one.
+            (old, "old other clear parked", old),
+            (None, "parked", None),
             (old, "old clear", None),
             (old, "old clear new", new),
             (new, "old clear new", new),
@@ -6228,6 +6239,8 @@ mod tests {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut row = Instance::new("legacy", "/tmp");
             row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("parked".into());
+            row.swap_tool("codex");
             row.acp_session_id = held.map(Into::into);
             row.acp_change_seq = None;
             row.acp_log_matched = None;

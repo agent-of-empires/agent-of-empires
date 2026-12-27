@@ -331,6 +331,13 @@ impl Instance {
         Ok(())
     }
 
+    /// Whether a tool swap set the structured conversation `id` aside for its tool.
+    pub fn parks_acp_session(&self, id: &str) -> bool {
+        self.prior_tool_session_ids
+            .values()
+            .any(|prior| prior.acp_session_id.as_deref() == Some(id))
+    }
+
     /// Switch tools, parking completed conversations per tool.
     /// Pending forks retain their target for launch-time namespace validation.
     pub fn swap_tool(&mut self, new_tool: &str) {
