@@ -166,6 +166,22 @@ test("focus put back into a closing shell moves to the tab that takes its place"
   await expect(tab(2)).toBeFocused();
 });
 
+test("a shell that is still starting leaves the focus where the user moved it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { held, sockets } = await boot(page, "/settings");
+  const answer = Promise.withResolvers<void>();
+  held.POST = answer.promise;
+  await page.getByTestId("pane-toggle-terminal").click();
+  await expect(page.getByText("Starting terminal...")).toBeVisible();
+  const search = page.getByPlaceholder("Search settings...");
+  await search.click();
+  answer.resolve();
+  // The socket opens after the terminal had its chance to take the focus.
+  await expect.poll(() => sockets.size).toBe(1);
+  await expect(page.locator("[data-page-terminal-panel] textarea")).toBeAttached();
+  await expect(search).toBeFocused();
+});
+
 test("picking the other mode of the shell on screen leaves it ready to type", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const auxiliary = ["host", "container"].map((kind) => ({ target: { kind, index: 0 }, state: "alive" }));
