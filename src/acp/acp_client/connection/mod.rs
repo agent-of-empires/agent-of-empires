@@ -724,8 +724,8 @@ async fn report_connection_error(
     }
     if let Some(tx) = pending_ready {
         // A handshake-time limit fails the spawn as rate-limited so the
-        // supervisor parks instead of burning respawn budget (#3514). A missing login wins.
-        let err = match rate_limit.filter(|_| !needs_auth) {
+        // supervisor parks instead of burning respawn budget (#3514).
+        let err = match rate_limit {
             Some(info) => {
                 info!(
                     target: "acp.protocol",

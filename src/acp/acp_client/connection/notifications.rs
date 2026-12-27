@@ -1281,6 +1281,8 @@ mod tests {
             }
         ));
         // Before the session is ready, the launch itself fails with the typed error.
+        let mut error = agent_client_protocol::Error::internal_error();
+        assert!(shared.mark_sign_in_failure(&mut error));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let ready_tx = tokio::sync::Mutex::new(Some(ready_tx));
         super::super::report_connection_error(&error, &shared, &ready_tx, false).await;
