@@ -1,4 +1,5 @@
 import { WRITE_RECEIPT_DEADLINE_MS, fetchSettings, updateSettings, type SettingsResponse } from "./api";
+import { notifySettingsChanged } from "./settingsEvents";
 import { UNCERTAIN_ERROR } from "./settingsStore";
 
 /** Another Daemon's own dashboard. */
@@ -46,7 +47,10 @@ async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): P
     const now = parseServers(settings).others;
     const next = edit(now);
     if (typeof next === "string") return next;
-    if (next.length === now.length) return true;
+    if (next.length === now.length) {
+      notifySettingsChanged();
+      return true;
+    }
     if (sends === MAX_SENDS) return UNCERTAIN_ERROR;
     const servers = next.map((s) => `${s.name}=${s.address}`);
     const outcome = await updateSettings({ web: { servers } }, undefined, signal);
