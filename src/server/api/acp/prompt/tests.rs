@@ -2540,9 +2540,11 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
         let (session, headers) = (Path(id.to_string()), axum::http::HeaderMap::new());
         let response = acp_prompt(State(state.clone()), session, headers, Ok(request)).await;
         assert_eq!(response.into_response().status(), status);
-        let sent = published(&state, id, |e| {
-            matches!(e, Event::UserPromptSent { text: sent, .. } if sent == text)
-        });
+        let sent = published(
+            &state,
+            id,
+            |e| matches!(e, Event::UserPromptSent { text: sent, .. } if sent == text),
+        );
         assert_eq!(sent, status == StatusCode::ACCEPTED);
         if text == "/clear" {
             // The fake agent does not end the turn that the reset opened.
