@@ -12509,13 +12509,18 @@ async fn same_timestamp_retrash_rejects_stale_force_and_drop_consent() -> anyhow
 /// The background repair may not have reached the row when the user deletes it.
 #[tokio::test]
 #[serial_test::serial]
-async fn purge_first_returns_a_default_branch_checkout_from_the_trash() -> anyhow::Result<()> {
+async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> anyhow::Result<()> {
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir()?;
     crate::session::purge_owners::initialize(&app)?;
     crate::tmux::tool_retirement::initialize(&app)?;
-    // An occupied original fails the repair, which must not stop the purge.
-    for occupied in [false, true] {
+    for case in ["returned", "repair fails", "stale consent", "path reused"] {
+        // Only a default branch goes back to its original path.
+        let branch = if case == "path reused" {
+            "feature"
+        } else {
+            "main"
+        };
         let root = tempfile::tempdir()?;
         let bare = root.path().join(".bare");
         let original = root.path().join("main");
@@ -12526,13 +12531,13 @@ async fn purge_first_returns_a_default_branch_checkout_from_the_trash() -> anyho
         repo.commit(main, &signature, &signature, "init", &tree, &[])?;
         repo.set_head("refs/heads/main")?;
         let git = crate::git::GitWorktree::new(bare.clone())?;
-        git.create_worktree("main", &original, false, None)?;
+        git.create_worktree(branch, &original, branch != "main", None)?;
 
         let profile = "legacy-default-branch";
         let mut row = Instance::new("default branch", original.to_str().unwrap());
         row.source_profile = profile.into();
         row.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "main".into(),
+            branch: branch.into(),
             main_repo_path: bare.to_string_lossy().into_owned(),
             managed_by_aoe: true,
             created_at: crate::time::Timestamp::now(),
@@ -12544,8 +12549,13 @@ async fn purge_first_returns_a_default_branch_checkout_from_the_trash() -> anyho
         git.move_worktree(&original, &holding)?;
         row.pre_trash_project_path = Some(row.project_path.clone());
         row.project_path = holding.to_string_lossy().into_owned();
-        if occupied {
+        if case == "path reused" {
+            std::fs::remove_dir_all(&holding)?;
+        }
+        let unrelated = original.join("unrelated");
+        if matches!(case, "repair fails" | "path reused") {
             std::fs::create_dir(&original)?;
+            std::fs::write(&unrelated, b"keep me")?;
         }
         crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -12554,19 +12564,30 @@ async fn purge_first_returns_a_default_branch_checkout_from_the_trash() -> anyho
 
         let body = DeleteSessionBody {
             delete_worktree: true,
+            force_delete: true,
             expected_trash: true,
             expected_trashed_at: row.trashed_at,
             expected_trash_lifecycle_id: row.trash_lifecycle_id.clone(),
-            expected_generation: Some(row.lifecycle_generation),
+            expected_generation: Some(
+                row.lifecycle_generation + u64::from(case == "stale consent"),
+            ),
             ..Default::default()
         };
+        let storage = Storage::open_unwatched(profile)?;
+        let before = std::fs::read(storage.sessions_path())?;
         let response = delete_session(State(state), Path(row.id), Some(Json(body)))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(Storage::open_unwatched(profile)?.load()?.is_empty());
-        assert!(original.exists());
-        assert_eq!(holding.exists(), occupied);
+        if case == "stale consent" {
+            assert_eq!(std::fs::read(storage.sessions_path())?, before);
+            assert!(holding.exists() && !original.exists());
+            continue;
+        }
+        assert!(storage.load()?.is_empty(), "{case}");
+        assert!(original.exists(), "{case}");
+        assert_eq!(holding.exists(), case == "repair fails", "{case}");
+        assert_eq!(unrelated.exists(), case != "returned", "{case}");
     }
     Ok(())
 }

@@ -579,10 +579,16 @@ pub(crate) fn has_live_agent_pane(inst: &Instance) -> bool {
 /// Whether the row names the wrong place for its checkout, or must give it back, so a purge
 /// that drops the row first would leave the checkout behind.
 pub fn needs_repair_before_purge(inst: &Instance) -> bool {
-    !matches!(
-        plan_trashed_reconcile(inst),
-        ReconcilePlan::Nothing | ReconcilePlan::Relocate
-    )
+    match plan_trashed_reconcile(inst) {
+        ReconcilePlan::Nothing | ReconcilePlan::Relocate => false,
+        ReconcilePlan::RestoreDefaultBranch | ReconcilePlan::PointAtHolding { .. } => true,
+        // The purge deletes what the row names, and the user may have reused the original path.
+        ReconcilePlan::PointAtOriginal(original) => {
+            let mut at_original = inst.clone();
+            at_original.project_path = original.to_string_lossy().into_owned();
+            trashed_worktree_location_is_verified(&at_original)
+        }
+    }
 }
 
 fn plan_trashed_reconcile(inst: &Instance) -> ReconcilePlan {
