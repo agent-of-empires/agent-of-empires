@@ -58,39 +58,45 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     let mut children: HashMap<SessionId, ChildRoute> = HashMap::new();
     let mut evicted = Tombstones::default();
     let mut idle_clock = 0;
-    // Every announcement: a result can admit earlier ones.
-    let mut announced: Vec<SessionNotification> = Vec::new();
+    // Announcements since the last session result, with their `ephemeral` flag.
+    let mut announced: Vec<(SessionNotification, bool)> = Vec::new();
     let mut order: ArrivalOrder<Seen> = ArrivalOrder::default();
-    let mut lines = Vec::new();
-    for line in reader.lines() {
+    // The runtime buffers what precedes the response that opens the session, then
+    // admits only that session and the children announced before each frame. So
+    // read ahead to that response. A result with no id that no update preceded
+    // (`authenticate`) opens nothing.
+    let mut rest = reader.lines();
+    let mut ahead = Vec::new();
+    let mut session = None;
+    let mut updated = false;
+    for line in rest.by_ref() {
         let failed = line.is_err();
-        lines.push(line);
+        let frame = line
+            .as_ref()
+            .ok()
+            .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+        ahead.push(line);
+        if let Some(f) = frame {
+            updated |= f["method"] == "session/update";
+            let id = f.pointer("/result/sessionId").and_then(|v| v.as_str());
+            if f.get("result").is_some()
+                && f.pointer("/result/protocolVersion").is_none()
+                && (id.is_some() || updated)
+            {
+                session = id.map(str::to_string);
+                break;
+            }
+        }
         if failed {
             break;
         }
     }
-    // The runtime buffers what precedes the response that opens the session, then
-    // admits only that session and the children announced before each frame.
-    // A result with no id that no update preceded (`authenticate`) opens nothing.
-    let mut updated = false;
-    let mut session = lines
-        .iter()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.as_ref().ok()?).ok())
-        .find_map(|f| {
-            updated |= f["method"] == "session/update";
-            let id = f.pointer("/result/sessionId").and_then(|v| v.as_str());
-            let opens = f.get("result").is_some()
-                && f.pointer("/result/protocolVersion").is_none()
-                && (id.is_some() || updated);
-            opens.then(|| id.map(str::to_string))
-        })
-        .flatten();
     // Nothing is evicted while the runtime still buffers.
     let mut established = session.is_none();
     // Session carried by updates before the first result.
     let mut early_session: Option<String> = None;
 
-    for (index, line) in lines.into_iter().enumerate() {
+    for (index, line) in ahead.into_iter().chain(rest).enumerate() {
         let n = index + 1;
         let line = match line {
             Ok(line) if line.trim().is_empty() => continue,
@@ -119,21 +125,28 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 started.clear();
                 order.session_reset();
             }
-            if session.as_deref() != Some(id) {
+            let switched = session.as_deref() != Some(id);
+            if switched {
                 children.clear();
                 evicted = Tombstones::default();
                 let root = SessionId::new(id.to_string());
-                for earlier in &announced {
+                for (earlier, _) in &announced {
                     register_child(&mut children, &mut evicted, Some(&root), earlier, false);
                 }
-                // The runtime delivers them after that, which stamps the idle ones.
-                for earlier in &announced {
-                    if let SessionUpdate::SubagentUpdate(update) = &earlier.update {
+            }
+            // The runtime delivers buffered announcements after registering all of
+            // them, which stamps the idle ones.
+            if switched || !established {
+                for (earlier, ephemeral) in &announced {
+                    if let (SessionUpdate::SubagentUpdate(update), false) =
+                        (&earlier.update, ephemeral)
+                    {
                         let parent = &earlier.session_id;
                         stamp_delivered(&mut children, &mut idle_clock, parent, update);
                     }
                 }
             }
+            announced.clear();
             established = true;
             session = Some(id.to_string());
         }
@@ -200,7 +213,9 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             .flatten();
         // An admitted session's announcement admits the child frames after it.
         if let Some(announcement) = &subagent {
-            announced.push(announcement.clone());
+            let ephemeral = super::from_update_value(update)
+                .is_ok_and(|e| e.is_some_and(|e| e.ephemeral == Some(true)));
+            announced.push((announcement.clone(), ephemeral));
             if let (false, Some(root)) = (foreign, &session) {
                 let root = SessionId::new(root.clone());
                 register_child(
@@ -295,7 +310,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     );
                 }
             }
-            if let (Some(announcement), false) = (&seen.subagent, ephemeral) {
+            if let (Some(announcement), false, true) = (&seen.subagent, ephemeral, established) {
                 if let SessionUpdate::SubagentUpdate(update) = &announcement.update {
                     let parent = &announcement.session_id;
                     stamp_delivered(&mut children, &mut idle_clock, parent, update);
@@ -551,6 +566,33 @@ mod tests {
             .map(|f| f.line)
             .collect();
         assert_eq!(found, [6]);
+    }
+
+    #[test]
+    fn a_session_opened_again_has_none_of_its_old_children() {
+        let result = |id: &str| json!({"result": {"sessionId": id}}).to_string();
+        let frame = |session: &str, update: serde_json::Value| {
+            json!({"method": "session/update",
+                "params": {"sessionId": session, "update": update}})
+            .to_string()
+        };
+        let call = frame(
+            "child",
+            json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "T"}),
+        );
+        let stream = [
+            result("s"),
+            frame(
+                "s",
+                json!({"sessionUpdate": "subagent_update", "sessionId": "child"}),
+            ),
+            result("t"),
+            result("s"),
+            call.clone(),
+            call,
+        ]
+        .join("\n");
+        assert_eq!(lint(stream.as_bytes(), LintOptions::default()), []);
     }
 
     #[test]
