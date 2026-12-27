@@ -922,7 +922,7 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_image_digest: Option<String>,
 
-    /// Ids of the plugins whose "agent support is moving to a plugin" notice was dismissed.
+    /// Dismissed "agent support is moving to a plugin" notices, as `<plugin_id>:<tool>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dismissed_agent_plugin_notices: Vec<String>,
 

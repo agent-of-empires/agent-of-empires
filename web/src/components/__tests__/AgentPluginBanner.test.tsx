@@ -4,21 +4,22 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import type { AgentPluginNotice } from "../../lib/api";
 
 const fetchAgentPluginNotices = vi.fn<() => Promise<AgentPluginNotice[] | null>>();
-const dismissAgentPluginNotice = vi.fn<(id: string) => Promise<boolean>>();
+const dismissAgentPluginNotice = vi.fn<(id: string, tool: string) => Promise<boolean>>();
 vi.mock("../../lib/api", () => ({
   fetchAgentPluginNotices: () => fetchAgentPluginNotices(),
-  dismissAgentPluginNotice: (id: string) => dismissAgentPluginNotice(id),
+  dismissAgentPluginNotice: (id: string, tool: string) => dismissAgentPluginNotice(id, tool),
 }));
 
 import { AgentPluginBanner } from "../AgentPluginBanner";
 
 afterEach(cleanup);
 
-const one = { plugin_id: "acme/one", agent: "One", install_command: "aoe plugin install gh:acme/one" };
+const one = { plugin_id: "acme/one", tool: "claude", agent: "One", install_command: "aoe plugin install gh:acme/one" };
 
 it("shows one plugin at a time until it is dismissed or installed", async () => {
   const notice = (id: string, agent: string) => ({
     plugin_id: id,
+    tool: "claude",
     agent,
     install_command: `aoe plugin install gh:${id}`,
   });
@@ -30,7 +31,7 @@ it("shows one plugin at a time until it is dismissed or installed", async () => 
     "aoe plugin install gh:acme/one",
   );
   fireEvent.click(screen.getByRole("button", { name: "Dismiss One plugin notice" }));
-  expect(dismissAgentPluginNotice).toHaveBeenCalledWith("acme/one");
+  expect(dismissAgentPluginNotice).toHaveBeenCalledWith("acme/one", "claude");
 
   expect(await screen.findByRole("region", { name: "Two plugin" })).toBeTruthy();
   fetchAgentPluginNotices.mockResolvedValue([]);

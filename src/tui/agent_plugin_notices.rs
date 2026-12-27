@@ -28,7 +28,7 @@ pub(crate) fn fetch() -> Option<oneshot::Receiver<Vec<AgentPluginOffer>>> {
 }
 
 /// A dismissal that fails to save brings the notice back at the next check.
-pub(crate) fn dismiss(plugin_id: String) -> Option<JoinHandle<()>> {
+pub(crate) fn dismiss(plugin_id: String, tool: String) -> Option<JoinHandle<()>> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
     Some(runtime.spawn(async move {
         let saved = async {
@@ -36,7 +36,7 @@ pub(crate) fn dismiss(plugin_id: String) -> Option<JoinHandle<()>> {
                 .mutate(
                     reqwest::Method::POST,
                     "/api/app-state/dismiss-agent-plugin-notice",
-                    Some(serde_json::json!({ "plugin_id": plugin_id })),
+                    Some(serde_json::json!({ "plugin_id": plugin_id, "tool": tool })),
                 )
                 .await?;
             anyhow::Ok(())
@@ -87,10 +87,13 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", &url)]);
 
-        let pending = super::dismiss("acme.zz".into()).expect("inside a runtime");
+        let pending = super::dismiss("acme.zz".into(), "claude".into()).expect("inside a runtime");
         let wait = std::time::Duration::from_secs(10);
         let body = tokio::time::timeout(wait, received.recv()).await.unwrap();
-        assert_eq!(body, Some(serde_json::json!({ "plugin_id": "acme.zz" })));
+        assert_eq!(
+            body,
+            Some(serde_json::json!({ "plugin_id": "acme.zz", "tool": "claude" }))
+        );
         let mut drain = std::pin::pin!(super::drain(vec![pending]));
         assert!(futures_util::poll!(drain.as_mut()).is_pending());
         release.notify_one();

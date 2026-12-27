@@ -1747,6 +1747,7 @@ export async function setShowTips(enabled: boolean): Promise<boolean> {
 /** A plugin that will take over an agent this user runs on AoE's built-in support. */
 export interface AgentPluginNotice {
   plugin_id: string;
+  tool: string;
   agent: string;
   install_command: string;
 }
@@ -1755,11 +1756,11 @@ export function fetchAgentPluginNotices(): Promise<AgentPluginNotice[] | null> {
   return fetchJson<AgentPluginNotice[]>("/api/app-state/agent-plugin-notices");
 }
 
-/** Dismiss one plugin's notice on every Client. Best-effort; returns success. */
-export async function dismissAgentPluginNotice(pluginId: string): Promise<boolean> {
+/** Dismiss one plugin's notice for one agent on every Client. Best-effort; returns success. */
+export async function dismissAgentPluginNotice(pluginId: string, tool: string): Promise<boolean> {
   try {
     return await fetchOk("/api/app-state/dismiss-agent-plugin-notice", {
-      ...jsonInit("POST", { plugin_id: pluginId }),
+      ...jsonInit("POST", { plugin_id: pluginId, tool }),
       keepalive: true,
     });
   } catch {

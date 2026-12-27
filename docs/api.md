@@ -919,12 +919,13 @@ would never run.
 
 Lists the plugins that will take over an agent AoE still bundles, when a session
 uses that agent, not a custom agent of the same name, and the plugin is neither
-installed nor dismissed. Each row has `plugin_id`, `agent` (the display name) and
-`install_command`.
+installed nor dismissed. Each row has `plugin_id`, `tool` (the agent's tool id),
+`agent` (the display name) and `install_command`.
 
-`POST /api/app-state/dismiss-agent-plugin-notice` with `{"plugin_id": "..."}`
-hides one on every client, from its next read. An id that no featured agent plugin
-has gets `400 unknown_plugin`. It is refused in read-only mode (`403 read_only`)
+`POST /api/app-state/dismiss-agent-plugin-notice` with
+`{"plugin_id": "...", "tool": "..."}` hides that plugin's notice for that agent on
+every client, from its next read. A tool that the featured plugin of that id does
+not provide gets `400 unknown_plugin`. It is refused in read-only mode (`403 read_only`)
 and CityHall mode (`403 cityhall_mode`). A failed save answers `500 save_failed`.
 
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent

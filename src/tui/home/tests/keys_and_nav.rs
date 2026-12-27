@@ -628,6 +628,7 @@ fn an_agent_plugin_notice_waits_behind_a_setting_notice_and_goes_when_dismissed(
     let mut env = create_test_env_with_sessions(1);
     env.view.agent_plugin_notices = vec![crate::plugin::agent_integration::AgentPluginOffer {
         plugin_id: "acme.zz".into(),
+        tool: "zed".into(),
         agent: "Zed Agent".into(),
         install_command: "aoe plugin install gh:acme/zz".into(),
     }];

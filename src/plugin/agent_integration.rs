@@ -855,6 +855,8 @@ pub fn agent_availability(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentPluginOffer {
     pub plugin_id: String,
+    /// The canonical tool id.
+    pub tool: String,
     /// The tool id from [`missing_plugin_agents`], the display name from
     /// [`fallback_plugin_offers`].
     pub agent: String,
@@ -876,6 +878,7 @@ pub fn missing_plugin_agents(
             };
             Some(AgentPluginOffer {
                 plugin_id,
+                tool: tool.to_owned(),
                 agent: tool.to_owned(),
                 install_command,
             })
@@ -907,6 +910,7 @@ pub fn fallback_plugin_offers<'a>(
         }
         offers.push(AgentPluginOffer {
             plugin_id: plugin_id.to_owned(),
+            tool: tool.to_owned(),
             agent: fallback.display_name.to_owned(),
             install_command: install_command(&entry.source),
         });

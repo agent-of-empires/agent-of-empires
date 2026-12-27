@@ -171,6 +171,7 @@ fn unavailable_agent_infos<'a>(
                 plugin_id,
                 agent: tool,
                 install_command: install_hint,
+                ..
             } = offer;
             AgentInfo {
                 kind: "plugin".to_string(),
@@ -1856,6 +1857,11 @@ pub async fn set_show_tips(
     }
 }
 
+/// How `dismissed_agent_plugin_notices` stores one dismissal.
+fn agent_plugin_notice_key(plugin_id: &str, tool: &str) -> String {
+    format!("{plugin_id}:{tool}")
+}
+
 /// Plugins that would take over a bundled agent some session uses, minus those the user
 /// dismissed. An unreadable state file is an error: a dismissal may be in it.
 pub async fn get_agent_plugin_notices(
@@ -1891,7 +1897,8 @@ pub async fn get_agent_plugin_notices(
         }
         let dismissed =
             crate::session::config::AppStateConfig::load()?.dismissed_agent_plugin_notices;
-        let mut offers = fallback_plugin_offers(
+        // Filtered before the one offer per plugin, so another of its agents still shows.
+        let offers = fallback_plugin_offers(
             &crate::plugin::registry(),
             &featured,
             used.iter()
@@ -1900,9 +1907,13 @@ pub async fn get_agent_plugin_notices(
                         .as_deref()
                         .is_some_and(|command| profile_custom_agent_is(profile, tool, command))
                 })
-                .map(|(_, tool, _)| tool.as_str()),
+                .map(|(_, tool, _)| tool.as_str())
+                .filter(|tool| {
+                    !featured.provider_of_agent(tool).is_some_and(|(id, _)| {
+                        dismissed.contains(&agent_plugin_notice_key(id, tool))
+                    })
+                }),
         );
-        offers.retain(|offer| !dismissed.contains(&offer.plugin_id));
         Ok::<_, anyhow::Error>(offers)
     })
     .await;
@@ -1922,10 +1933,12 @@ pub async fn get_agent_plugin_notices(
 #[derive(serde::Deserialize)]
 pub struct DismissAgentPluginNoticeBody {
     pub plugin_id: String,
+    pub tool: String,
 }
 
-/// Keeps one plugin's notice dismissed on every Client. Like [`dismiss_update`], exempt from
-/// the elevation wall and blocked by `read_only`. Only a featured plugin has a notice.
+/// Keeps one plugin's notice for one agent dismissed on every Client. Like [`dismiss_update`], exempt from
+/// the elevation wall and blocked by `read_only`. Only an agent a featured plugin provides has a
+/// notice.
 pub async fn dismiss_agent_plugin_notice(
     State(state): State<Arc<AppState>>,
     body: Result<Json<DismissAgentPluginNoticeBody>, axum::extract::rejection::JsonRejection>,
@@ -1933,20 +1946,21 @@ pub async fn dismiss_agent_plugin_notice(
     if state.read_only {
         return super::read_only_response();
     }
-    let Json(DismissAgentPluginNoticeBody { plugin_id }) = match body {
+    let Json(DismissAgentPluginNoticeBody { plugin_id, tool }) = match body {
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
     let result = tokio::task::spawn_blocking(move || {
         if crate::plugin::featured::FeaturedIndex::load()?
             .get(&plugin_id)
-            .is_none_or(|entry| entry.provides_agents.is_empty())
+            .is_none_or(|entry| !entry.provides_agents.contains(&tool))
         {
             return Ok(false);
         }
+        let key = agent_plugin_notice_key(&plugin_id, &tool);
         crate::session::update_app_state(|state| {
-            if !state.dismissed_agent_plugin_notices.contains(&plugin_id) {
-                state.dismissed_agent_plugin_notices.push(plugin_id);
+            if !state.dismissed_agent_plugin_notices.contains(&key) {
+                state.dismissed_agent_plugin_notices.push(key);
             }
         })?;
         Ok::<_, anyhow::Error>(true)
@@ -1957,7 +1971,7 @@ pub async fn dismiss_agent_plugin_notice(
         Ok(Ok(false)) => api_error(
             StatusCode::BAD_REQUEST,
             "unknown_plugin",
-            "No featured agent plugin has that id",
+            "That plugin does not take over that agent",
         ),
         Ok(Err(e)) => {
             tracing::warn!(target: "http.api.system", error = %e, "could not dismiss an agent plugin notice");
@@ -4899,7 +4913,7 @@ mod tests {
         let index = dir.path().join("featured.toml");
         std::fs::write(
             &index,
-            "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = { \"1.0.0\" = \"sha256:x\" }\nprovides_agents = [\"claude\"]\n",
+            "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = { \"1.0.0\" = \"sha256:x\" }\nprovides_agents = [\"claude\", \"omp\"]\n",
         )
         .unwrap();
         let _featured =
@@ -4938,19 +4952,28 @@ mod tests {
         state.instances.write().await.push(saved);
         assert_eq!(ids().await, ["acme.zz"]);
 
-        for (plugin_id, status) in [
-            ("acme.other", StatusCode::BAD_REQUEST),
-            ("acme.zz", StatusCode::OK),
+        let mut other = crate::session::Instance::new("o", "/tmp/o");
+        other.tool = "omp".into();
+        state.instances.write().await.push(other);
+        for (plugin_id, tool, status) in [
+            ("acme.other", "claude", StatusCode::BAD_REQUEST),
+            ("acme.zz", "codex", StatusCode::BAD_REQUEST),
+            ("acme.zz", "claude", StatusCode::OK),
         ] {
             let body = Json(DismissAgentPluginNoticeBody {
                 plugin_id: plugin_id.into(),
+                tool: tool.into(),
             });
             let response = dismiss_agent_plugin_notice(State(state.clone()), Ok(body))
                 .await
                 .into_response();
-            assert_eq!(response.status(), status, "{plugin_id}");
+            assert_eq!(response.status(), status, "{plugin_id} {tool}");
         }
-        assert!(ids().await.is_empty(), "dismissed");
+        let Json(offers) = get_agent_plugin_notices(State(state.clone()))
+            .await
+            .unwrap();
+        let tools: Vec<_> = offers.iter().map(|o| o.tool.as_str()).collect();
+        assert_eq!(tools, ["omp"], "only the dismissed agent is hidden");
 
         crate::session::update_app_state(|state| state.dismissed_agent_plugin_notices.clear())
             .unwrap();

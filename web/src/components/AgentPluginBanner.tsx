@@ -39,7 +39,8 @@ export function AgentPluginBanner({ hidden = false }: { hidden?: boolean }) {
   const dismiss = async () => {
     const id = notice.plugin_id;
     setDismissed((prev) => [...prev, id]);
-    if (!(await dismissAgentPluginNotice(id))) setDismissed((prev) => prev.filter((other) => other !== id));
+    if (!(await dismissAgentPluginNotice(id, notice.tool)))
+      setDismissed((prev) => prev.filter((other) => other !== id));
   };
   return <Notice notice={notice} onDismiss={() => void dismiss()} />;
 }

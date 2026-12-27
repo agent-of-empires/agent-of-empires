@@ -81,7 +81,10 @@ impl HomeView {
                 self.agent_plugin_notices_rx = None;
                 self.agent_plugin_notices_asked_at = Some(std::time::Instant::now());
                 self.agent_plugin_dismissals
-                    .extend(crate::tui::agent_plugin_notices::dismiss(offer.plugin_id));
+                    .extend(crate::tui::agent_plugin_notices::dismiss(
+                        offer.plugin_id,
+                        offer.tool,
+                    ));
             }
             return;
         }
