@@ -321,6 +321,13 @@ pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
         .any(|entry| entry.path == path && entry.branch.as_deref() == Some(info.branch.as_str()))
 }
 
+/// Whether git confirms that `path` holds this session's checkout.
+fn is_own_checkout(inst: &Instance, path: &Path) -> bool {
+    let mut at_path = inst.clone();
+    at_path.project_path = path.to_string_lossy().into_owned();
+    trashed_worktree_location_is_verified(&at_path)
+}
+
 pub fn trashed_worktree_paths_are_missing(inst: &Instance) -> bool {
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return false;
@@ -479,6 +486,12 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         };
     }
     if original.exists() {
+        // An earlier restore moved the checkout back, but a crash lost that.
+        if !current.exists() && is_own_checkout(inst, &original) {
+            inst.project_path = original.to_string_lossy().into_owned();
+            inst.pre_trash_project_path = None;
+            return RestoreOutcome::NoChange;
+        }
         return RestoreOutcome::Failed {
             reason: format!(
                 "original worktree path {} is occupied; move or remove it first",
@@ -583,11 +596,7 @@ pub fn needs_repair_before_purge(inst: &Instance) -> bool {
         ReconcilePlan::Nothing | ReconcilePlan::Relocate => false,
         ReconcilePlan::RestoreDefaultBranch | ReconcilePlan::PointAtHolding { .. } => true,
         // The purge deletes what the row names, and the user may have reused the original path.
-        ReconcilePlan::PointAtOriginal(original) => {
-            let mut at_original = inst.clone();
-            at_original.project_path = original.to_string_lossy().into_owned();
-            trashed_worktree_location_is_verified(&at_original)
-        }
+        ReconcilePlan::PointAtOriginal(original) => is_own_checkout(inst, &original),
     }
 }
 
@@ -1351,6 +1360,14 @@ mod tests {
         assert_eq!(inst.project_path, original);
         assert!(inst.pre_trash_project_path.is_none());
         assert!(PathBuf::from(&original).exists());
+
+        // A crash lost the restored path: the checkout is not a stranger in its own place.
+        inst.project_path = holding.to_string_lossy().into_owned();
+        inst.pre_trash_project_path = Some(original.clone());
+        let back = restore_worktree_location(&mut inst);
+        assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
+        assert_eq!(inst.project_path, original);
+        assert!(inst.pre_trash_project_path.is_none());
 
         // A crash lost the new path, and the restore comes before the background reconcile.
         relocate_worktree_to_trash(&mut inst);
