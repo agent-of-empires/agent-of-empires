@@ -932,10 +932,14 @@ async fn a_reset_drops_the_rejected_window_of_the_old_conversation() {
         )
     };
     // Without a cost it is captured and arms no turn, so the idle tick cannot race the reset.
-    let window =
-        r#""_meta":{"_claude/rateLimit":{"status":"rejected","rateLimitType":"five_hour"}}"#;
-    write_line(&fake.agent_write, &update("s-clear", window)).await;
+    let window = r#""_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected"}}}"#;
+    // Updates sent before the session commits are replayed, which captures nothing.
     let mut seen = Vec::new();
+    collect_connection_events_until(&mut fake, &mut seen, |e| {
+        matches!(e, Event::AcpSessionAssigned { .. })
+    })
+    .await;
+    write_line(&fake.agent_write, &update("s-clear", window)).await;
     collect_connection_events_until(&mut fake, &mut seen, |e| {
         matches!(e, Event::UsageUpdated { .. })
     })
