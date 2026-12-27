@@ -142,7 +142,7 @@ export function usePluginUpdates(
         // Another tab's later check may already be in the shared cache.
         const shared = res.saved ? await fetchCachedPluginUpdates() : null;
         const byId = new Map(shared?.updates.map((u) => [u.id, u]));
-        const merged = res.updates.map((u) => (u.error ? u : (byId.get(u.id) ?? u)));
+        const merged = res.updates.map((u) => byId.get(u.id) ?? u);
         checkedHere.current = installedKeyOf(plugins);
         setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
         announceChange();

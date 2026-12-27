@@ -761,7 +761,7 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/plugins/updates",
     () => api.fetchPluginUpdates(),
-    { respond: json({ updates: [] }), result: { kind: "ok", updates: [] } },
+    { respond: json({ updates: [] }), result: { kind: "ok", updates: [], saved: false } },
   ],
   [
     "POST /api/plugins/updates/dismiss",
