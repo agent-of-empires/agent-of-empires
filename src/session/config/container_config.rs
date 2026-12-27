@@ -23,8 +23,10 @@ use crate::session::instance::SandboxInfo;
 mod seed;
 use seed::{sync_agent_config, NativeStateBoundary};
 mod seed_rows;
+pub(crate) use seed_rows::{
+    apply_copies, SeedConflict, SeedCopies, SeedRecorder, SeedRows, SeededFiles,
+};
 use seed_rows::{NamedResources, SeedKind, SeededFile};
-pub(crate) use seed_rows::{SeedConflict, SeedRecorder, SeedRows, SeededFiles};
 /// Subdirectory name inside each agent's config dir for sandbox config.
 const SANDBOX_SUBDIR: &str = "sandbox";
 const SANDBOX_PRIVATE_SUBDIR: &str = "sandbox-v2";
@@ -1706,7 +1708,7 @@ pub(crate) fn seed_content_stage(
         home,
         session,
         workspace,
-        input.seeded(),
+        input.copies(),
         Some(input),
     )
 }
@@ -1719,10 +1721,10 @@ pub(crate) fn extend_owned_content(
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
-    seeded: &SeedRecorder,
+    copies: &SeedRecorder,
 ) -> Result<()> {
     seed_content_roles(
-        seeds, &root.host, root, &root.path, home, session, workspace, seeded, None,
+        seeds, &root.host, root, &root.path, home, session, workspace, copies, None,
     )
     .map(|_| ())
 }
@@ -1769,7 +1771,7 @@ fn seed_content_roles(
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
-    seeded: &SeedRecorder,
+    copies: &SeedRecorder,
     input: Option<&crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>>,
 ) -> Result<BTreeSet<String>> {
     use std::os::unix::fs::PermissionsExt;
@@ -1789,7 +1791,7 @@ fn seed_content_roles(
             let mut seed = || -> Result<()> {
                 let mut boundary =
                     NativeStateBoundary::new(source, mount, home, session, destination)?
-                        .recording(mount, seeded);
+                        .recording(mount, copies);
                 let stopped = matches!(mode, ContentSeedMode::StoppedOriginal);
                 let mut files: Vec<&str> = mount.copy_files.iter().map(String::as_str).collect();
                 if stopped {
@@ -2108,11 +2110,11 @@ fn seed_sandbox_dir_from(
             None
         };
 
-        let seeded = SeedRecorder::default();
+        let copies = SeedRecorder::default();
         let synced = seed::retry_source_change(|| {
             let boundary =
                 NativeStateBoundary::new(&host_dir, mount, home, session_config, &sandbox_dir)?
-                    .recording(mount, &seeded);
+                    .recording(mount, &copies);
             sync_agent_config(
                 &host_dir,
                 &sandbox_dir,
@@ -2159,7 +2161,7 @@ fn seed_sandbox_dir_from(
             crate::migrations::v033_isolate_sandbox_content::record_seeded(
                 &app,
                 &sandbox_dir,
-                &seeded.borrow(),
+                &copies.borrow(),
             )
         });
         if let Err(error) = recorded {
