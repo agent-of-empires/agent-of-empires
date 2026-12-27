@@ -122,6 +122,8 @@ struct StreamEnd {
     agent_unresponsive: bool,
     rate_limited: bool,
     startup_failed: bool,
+    /// A missing sign-in ended the connection; the crash-loop notice must keep saying so.
+    auth_required: bool,
     superseded: bool,
     established: bool,
 }
@@ -274,7 +276,8 @@ impl<S: BroadcastSink> Drain<S> {
             self.recovery = None;
             // Without a replacement the prompts end silently: the stop already closed the turn.
             let carried = lease.carried_prompts();
-            let Some(config) = self.approve_respawn(&lease).await else {
+            let cause = end.auth_required.then_some(StartupCause::AuthRequired);
+            let Some(config) = self.approve_respawn(&lease, cause).await else {
                 if let Some(carried) = carried {
                     carried.clear();
                 }
@@ -527,8 +530,9 @@ impl<S: BroadcastSink> Drain<S> {
                     "stored_session_rejected" => end.startup_failed = true,
                     _ => {}
                 },
-                Event::AgentStartupError { .. } if !established => {
-                    end.startup_failed = true;
+                Event::AgentStartupError { cause, .. } => {
+                    end.startup_failed |= !established;
+                    end.auth_required |= *cause == Some(StartupCause::AuthRequired);
                 }
                 Event::AcpSessionAssigned { .. } => {
                     established = true;
@@ -1014,7 +1018,11 @@ impl<S: BroadcastSink> Drain<S> {
     }
 
     /// Decide whether the closed worker respawns, publishing why when it does not.
-    async fn approve_respawn(&self, lease: &Lease) -> Option<SpawnConfig> {
+    async fn approve_respawn(
+        &self,
+        lease: &Lease,
+        cause: Option<StartupCause>,
+    ) -> Option<SpawnConfig> {
         let session_id = &self.session_id;
         match restart_decision(&self.workers, &self.lifecycle, session_id, lease).await {
             RestartDecision::Respawn(config) => {
@@ -1036,12 +1044,16 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
-                let mut error = Event::startup_error(format!(
-                    "ACP agent crashed more than {} times in {}s; \
+                let mut error = Event::AgentStartupError {
+                    message: format!(
+                        "ACP agent crashed more than {} times in {}s; \
                          not respawning. Use the web dashboard to retry.",
-                    MAX_RESPAWNS_IN_WINDOW,
-                    RESTART_WINDOW.as_secs()
-                ));
+                        MAX_RESPAWNS_IN_WINDOW,
+                        RESTART_WINDOW.as_secs()
+                    ),
+                    cause,
+                    scheduled_wake: false,
+                };
                 if self.publish_owned(lease, &mut error).await.is_err() {
                     return None;
                 }
