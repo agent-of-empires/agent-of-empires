@@ -428,11 +428,28 @@ pub fn undo_raced_relocation(live: &Instance, relocation: &TrashRelocation) -> R
     restore_worktree_location(&mut tmp)
 }
 
+/// Trash moved the checkout, but a crash lost the new path. A restore can come before the
+/// background reconcile repairs that.
+fn point_at_unsaved_move(inst: &mut Instance) {
+    if inst.pre_trash_project_path.is_some() || !is_managed_single_worktree(inst) {
+        return;
+    }
+    let original = PathBuf::from(&inst.project_path);
+    let Some(holding) = trash_holding_path(&original, &inst.id) else {
+        return;
+    };
+    if holding_matches_registered_worktree(inst, &holding, &original) {
+        inst.pre_trash_project_path = Some(inst.project_path.clone());
+        inst.project_path = holding.to_string_lossy().into_owned();
+    }
+}
+
 /// Move a trashed session's worktree back to its pre-trash location and clear
 /// `pre_trash_project_path`. Strict: if the original path is now occupied, the
 /// session stays trashed and the caller surfaces the failure, rather than
 /// silently restoring it to a different path.
 pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
+    point_at_unsaved_move(inst);
     let Some(original) = inst.pre_trash_project_path.clone() else {
         return RestoreOutcome::NoChange;
     };
@@ -1307,6 +1324,15 @@ mod tests {
         );
         assert_eq!(inst.project_path, original);
         assert!(inst.pre_trash_project_path.is_none());
+        assert!(PathBuf::from(&original).exists());
+
+        // A crash lost the new path, and the restore comes before the background reconcile.
+        relocate_worktree_to_trash(&mut inst);
+        inst.project_path = original.clone();
+        inst.pre_trash_project_path = None;
+        let back = restore_worktree_location(&mut inst);
+        assert!(matches!(back, RestoreOutcome::Restored { .. }), "{back:?}");
+        assert_eq!(inst.project_path, original);
         assert!(PathBuf::from(&original).exists());
     }
 
