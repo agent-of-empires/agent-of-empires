@@ -117,7 +117,7 @@ async fn check_all(force: bool, recheck: Option<&str>) -> Vec<UpdateStatus> {
     }
     // With no lockfile nothing can be matched, so keep what is stored.
     if lock.is_ok() {
-        let installed: Vec<String> = targets().into_iter().map(|t| t.id).collect();
+        let installed: Vec<String> = self::targets().into_iter().map(|t| t.id).collect();
         for (id, stored) in load_cache().entries {
             let newer = entries
                 .get(&id)
