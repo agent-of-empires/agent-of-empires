@@ -1618,6 +1618,7 @@ impl HomeView {
                             let _ = self.refresh_after_stale_move();
                         }
                     },
+                    NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),
                 },
             }
         }

@@ -666,7 +666,7 @@ where
 #[error("profile update refused")]
 struct ProfileUpdateRefused;
 
-pub(super) async fn commit_profile_update<F, R>(
+pub(crate) async fn commit_profile_update<F, R>(
     state: &Arc<AppState>,
     profile: String,
     label: &'static str,

@@ -100,7 +100,7 @@ impl EnvGuard {
         self
     }
 
-    pub(crate) fn and_unset(mut self, keys: &[&'static str]) -> Self {
+    pub fn and_unset(mut self, keys: &[&'static str]) -> Self {
         for key in keys {
             self.snapshot(key);
             // SAFETY (staged for Rust 2024 edition migration): same
