@@ -246,6 +246,7 @@ pub(crate) async fn ensure_container_holding_exclusion(
             &mut exclusion,
             launch_agent.as_deref(),
             &request_env,
+            None,
         );
         (ensured, exclusion)
     })
@@ -258,12 +259,115 @@ pub(crate) async fn ensure_container_holding_exclusion(
     }
 }
 
+/// [`ensure_container_holding_exclusion`] for a switch to `target`, which the row names only
+/// once it runs. A container that replaced another one comes back unsaved.
+pub(crate) async fn ensure_container_for_agent_switch(
+    store: Arc<NativeSessionStore>,
+    mut instance: Instance,
+    mut exclusion: LaunchExclusion,
+    target: String,
+) -> Result<(
+    Option<crate::session::SandboxInfo>,
+    Option<UnsavedContainer>,
+    LaunchExclusion,
+)> {
+    tokio::task::spawn_blocking(move || {
+        let mut unsaved = None;
+        let sandbox = ensure_container_blocking(
+            &store,
+            &mut instance,
+            &mut exclusion,
+            Some(&target),
+            &[],
+            Some(&mut unsaved),
+        )?;
+        Ok((sandbox, unsaved, exclusion))
+    })
+    .await
+    .context("docker ensure task failed to join")?
+}
+
+/// The container built for an agent switch that is not saved yet. The row still names the one
+/// it replaced, which stays set aside, so no other launch removes that one.
+#[derive(Clone)]
+pub(crate) struct UnsavedContainer {
+    session: String,
+    container: crate::containers::DockerContainer,
+    created: bool,
+    sandbox: Option<crate::session::SandboxInfo>,
+    pin: Option<crate::session::SandboxPin>,
+}
+
+impl UnsavedContainer {
+    /// Names it in the row, with the agent it was built for.
+    pub(crate) fn record(&self, row: &mut Instance) {
+        row.sandbox_info.clone_from(&self.sandbox);
+        row.sandbox_pin.clone_from(&self.pin);
+    }
+
+    /// Removes the replaced container, once the switch is saved.
+    pub(crate) fn settle(&self) {
+        self.container.settle_aside();
+    }
+
+    /// Takes the replaced container back after a failed switch, unless the switch was saved or
+    /// a worker still runs. The next launch then takes it back.
+    pub(crate) async fn undo(
+        self,
+        state: &Arc<crate::server::AppState>,
+        store: Arc<NativeSessionStore>,
+    ) {
+        let session = self.session.clone();
+        let undone = async {
+            let exclusion = LaunchExclusion::acquire(state.clone(), &session, false).await?;
+            let worker = state.acp_supervisor.worker_state(&session).await;
+            anyhow::ensure!(
+                worker == crate::daemon::AcpWorkerState::Absent,
+                "the session's worker is {worker:?}"
+            );
+            tokio::task::spawn_blocking(move || {
+                let _exclusion = exclusion;
+                self.undo_blocking(&store)
+            })
+            .await?
+        }
+        .await;
+        if let Err(error) = undone {
+            tracing::warn!(target: "containers.runtime", %session, error = %format_args!("{error:#}"),
+                "kept both sandbox containers of a failed agent switch; the next start of the session takes the old one back");
+        }
+    }
+
+    fn undo_blocking(&self, store: &NativeSessionStore) -> Result<()> {
+        let id = |sandbox: &Option<crate::session::SandboxInfo>| {
+            sandbox
+                .as_ref()
+                .and_then(|sandbox| sandbox.container_id.clone())
+        };
+        let Some(built) = id(&self.sandbox).filter(|_| self.created) else {
+            return Ok(());
+        };
+        let _lifecycle = store
+            .storage()
+            .acquire_instance_lifecycle_lock(&self.session)?;
+        // Not through the store, which a failed save leaves unavailable.
+        store.storage().verify_bound_profile()?;
+        let (rows, _) = store.storage().load_complete_with_groups()?;
+        let row = rows.iter().find(|row| row.id == self.session);
+        if row.is_none_or(|row| id(&row.sandbox_info).as_ref() == Some(&built)) {
+            return Ok(());
+        }
+        Ok(self.container.abandon_created(&built, false)?)
+    }
+}
+
 fn ensure_container_blocking(
     store: &Arc<NativeSessionStore>,
     instance: &mut Instance,
     exclusion: &mut LaunchExclusion,
     launch_agent: Option<&str>,
     request_env: &[(String, String)],
+    agent_switch: Option<&mut Option<UnsavedContainer>>,
 ) -> Result<Option<crate::session::SandboxInfo>> {
     validate_launch(&**store, instance)?;
     if !instance.is_sandboxed() {
@@ -294,11 +398,34 @@ fn ensure_container_blocking(
     }
     instance.ensure_workspace_mount_is_project(&**store, false)?;
     record_provider_pick(instance, &**store)?;
+    // The target of a switch under way may be starting in the container it would remove.
+    let switching = exclusion.state.acp_supervisor.is_switching(&instance.id);
+    if !worker_up && (agent_switch.is_some() || !switching) {
+        let recorded = (instance.sandbox_info.as_ref()).and_then(|s| s.container_id.as_deref());
+        crate::containers::DockerContainer::from_session_id(&instance.id)
+            .undo_unsaved(recorded)
+            .context("ensuring sandbox container")?;
+    }
     // The one place that decides whether the container is kept. A hook run gives the
     // guards up; taking them back refuses the launch if another one took the worker.
     let (container, created) = instance
         .ensure_structured_agent_container_in(&**store, exclusion.before_start_hook(store))
         .context("ensuring sandbox container")?;
+    if let Some(unsaved) = agent_switch.filter(|_| container.has_aside()) {
+        let current = store
+            .storage()
+            .acquire_instance_lifecycle_lock(&instance.id)
+            .and_then(|_lifecycle| validate_launch(&**store, instance));
+        abandon_if_superseded(current, store, instance, &container, created)?;
+        *unsaved = Some(UnsavedContainer {
+            session: instance.id.clone(),
+            container,
+            created,
+            sandbox: instance.sandbox_info.clone(),
+            pin: instance.sandbox_pin.clone(),
+        });
+        return Ok(instance.sandbox_info.clone());
+    }
     publish_built_sandbox(store, instance, &container, created).context(ContainerUnrecorded)?;
     Ok(instance.sandbox_info.clone())
 }
@@ -334,7 +461,21 @@ fn publish_built_sandbox(
     container: &crate::containers::DockerContainer,
     created: bool,
 ) -> Result<()> {
-    if let Err(error) = record_built_sandbox(store, instance) {
+    let recorded = record_built_sandbox(store, instance);
+    abandon_if_superseded(recorded, store, instance, container, created)?;
+    container.settle_aside();
+    Ok(())
+}
+
+/// Undoes the create of a launch that `outcome` says another one superseded.
+fn abandon_if_superseded(
+    outcome: Result<()>,
+    store: &NativeSessionStore,
+    instance: &Instance,
+    container: &crate::containers::DockerContainer,
+    created: bool,
+) -> Result<()> {
+    if let Err(error) = outcome {
         if created
             && !error.is::<crate::session::SessionCommitApplied>()
             && (error.is::<crate::session::LifecycleReservationError>()
@@ -357,7 +498,6 @@ fn publish_built_sandbox(
         }
         return Err(error);
     }
-    container.settle_aside();
     Ok(())
 }
 
@@ -1918,6 +2058,135 @@ mod tests {
             assert_eq!(row.agent_model.as_deref(), Some("a-model"), "{case}");
             assert_eq!(row.agent_name.as_deref(), Some("claude"), "{case}");
             assert!(resource.exists(), "{case}");
+        }
+    }
+
+    /// A Structured agent switch keeps the old container, and the row on it, until the target
+    /// runs and the switch is saved. Any other end takes it back, a cut off one with the next
+    /// launch.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_structured_agent_switch_keeps_the_old_container_until_it_is_saved() {
+        use crate::server::test_support as support;
+        use axum::{extract::Path, extract::State, response::IntoResponse, Json};
+        let _env = crate::session::test_support::unset_claude_auth_routes();
+        for end in [
+            "saved",
+            "no start",
+            "no start, stopped",
+            "unsaved",
+            "cut off",
+        ] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
+            instance.agent_provider = Some("vertex".into());
+            instance.sandbox_info.as_mut().unwrap().provider = Some("vertex".into());
+            let stopped = end.ends_with("stopped");
+            if stopped {
+                instance.status = crate::session::Status::Stopped;
+                instance.mark_idle_dormant();
+            }
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let id = instance.id.clone();
+            let name = instance
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_name
+                .clone();
+            let resource = |of: &str| runtime.path().join("resources").join(of);
+            let recorded = || {
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                row.sandbox_info.unwrap().container_id.unwrap()
+            };
+
+            let failure = Arc::new(std::sync::Mutex::new(None));
+            let launching = Arc::new(tokio::sync::Notify::new());
+            let (held, started) = (failure.clone(), launching.clone());
+            let start = support::succeeding_launcher();
+            let old = resource("built-original");
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, session| {
+                assert!(old.exists(), "{end}: kept while the target starts");
+                match end {
+                    "saved" => start(config, session),
+                    "unsaved" => {
+                        let fails = support::fail_session_writes_for_test("default");
+                        *held.lock().unwrap() = Some(fails);
+                        start(config, session)
+                    }
+                    "cut off" => {
+                        started.notify_one();
+                        Box::pin(std::future::pending())
+                    }
+                    _ => Box::pin(async {
+                        Err(crate::acp::acp_client::AcpError::Spawn("no adapter".into()))
+                    }),
+                }
+            });
+            support::seed_instances_on_disk_for_test("default", vec![instance.clone()]);
+            let state =
+                support::build_test_app_state_with_launcher(vec![instance.clone()], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let open = NativeSessionStore::open_for_launch(state.clone(), &instance, ());
+            let (store, ()) = open.await.unwrap();
+            let (built, container, created) = construct_for_test(store.clone(), instance).await;
+            let publish = move || publish_built_sandbox(&store, &built, &container, created);
+            tokio::task::spawn_blocking(publish).await.unwrap().unwrap();
+            assert_eq!(recorded(), "built-original");
+            let shared = "/root/.claude/.credentials.json";
+            std::fs::write(resource("built-original").join("shared"), shared).unwrap();
+            std::fs::write(runtime.path().join("next-id"), "built-target").unwrap();
+            if !stopped {
+                state
+                    .acp_supervisor
+                    .test_insert_worker_cmd_recording(&id)
+                    .await;
+            }
+
+            let (at, path) = (State(state.clone()), Path(id.clone()));
+            let body = serde_json::from_value(serde_json::json!({ "target": "codex" }));
+            let switch = crate::server::api::switch_acp_agent(at, path, Ok(Json(body.unwrap())));
+            let switch = async {
+                let body = switch.await.into_response().into_body();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                String::from_utf8_lossy(&body).into_owned()
+            };
+            let answer = tokio::select! {
+                answer = switch => answer,
+                () = launching.notified() => String::new(),
+            };
+            drop(failure.lock().unwrap().take());
+            let succeeded = answer.contains("switch_seq");
+            assert_eq!(succeeded, end == "saved", "{end}: {answer}");
+            if end == "cut off" {
+                assert!(resource("built-target").exists(), "precondition");
+                assert_eq!(recorded(), "built-original", "{end}");
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
+                let opened =
+                    NativeSessionStore::open_for_launch(state.clone(), &row, exclusion.unwrap());
+                let (store, exclusion) = opened.await.unwrap();
+                let ensured = ensure_container_for_session(store, row, exclusion).await;
+                ensured.map(|_| ()).unwrap();
+            }
+            let (kept, gone) = match end {
+                "saved" => ("built-target", "built-original"),
+                _ => ("built-original", "built-target"),
+            };
+            assert!(!resource(gone).exists(), "{end}");
+            let named = std::fs::read_to_string(resource(kept).join("name")).unwrap();
+            assert_eq!(named, name, "{end}");
+            assert_eq!(recorded(), kept, "{end}");
         }
     }
 

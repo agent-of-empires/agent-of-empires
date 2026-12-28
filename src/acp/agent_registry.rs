@@ -328,13 +328,13 @@ impl AgentRegistry {
                 .iter()
                 .filter_map(|id| self.agents.get(id))
                 .min_by_key(|builtin| (builtin.id != *tool, builtin.id.as_str()))
-                .map(|builtin| builtin.spec.clone());
+                .cloned();
             let mut agent = match ResolvedAcpAgent::from_plugin(
                 plugin.id(),
                 plugin.dir.as_deref(),
                 tool,
                 acp,
-                bundled.as_ref(),
+                bundled.as_ref().map(|builtin| &builtin.spec),
             ) {
                 Ok(agent) => agent,
                 Err(error) => {
@@ -364,6 +364,10 @@ impl AgentRegistry {
                 adapter.granted_digest = plugins
                     .granted_adapter_digest(plugin.id(), &acp.id)
                     .map(str::to_string);
+            }
+            if acp.adapter.is_none() && agent.provider_switch_model.is_none() {
+                agent.provider_switch_model =
+                    bundled.and_then(|builtin| builtin.provider_switch_model);
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
@@ -475,22 +479,16 @@ impl AgentRegistry {
         self.row_or_base(name, &session.agent_detect_as)
     }
 
-    /// Whether a spawn of `name` runs Claude's bundled adapter, through the row its launch
-    /// runs: a takeover that keeps that adapter behind its proxy does, one with its own
-    /// adapter or the user's `agent_acp_cmd` does not.
-    pub fn launches_claude_adapter(
+    /// The model a provider switch stores for `name`, as the adapter its launch runs declares.
+    /// `None` clears the session's pick, so the adapter's own default or a pin decides.
+    pub fn provider_switch_model(
         &self,
         name: &str,
         session: &crate::session::config::SessionConfig,
-    ) -> bool {
-        let bundled = Self::builtin();
-        let (Some(row), Some(claude)) = (
-            self.launched_row(name, session),
-            bundled.builtin_row("claude"),
-        ) else {
-            return false;
-        };
-        row.spec.command == claude.spec.command && row.spec.args == claude.spec.args
+    ) -> Option<String> {
+        self.launched_row(name, session)?
+            .provider_switch_model
+            .clone()
     }
 
     /// The row a spawn of `name` without its own command runs: its `agent_detect_as`
@@ -944,6 +942,45 @@ mod tests {
             (spec.command.as_str(), spec.args.as_slice()),
             ("zzargs", &["agent".to_string(), "stdio".to_string()][..])
         );
+    }
+
+    /// A row has the model its own adapter declares. Only a takeover that keeps the bundled
+    /// adapter inherits that one's, whatever arguments it adds.
+    #[test]
+    fn a_provider_switch_picks_the_model_the_adapter_declares() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let own = || {
+            Some(aoe_plugin_api::agent_integration::AcpAdapter {
+                upstream_package: "@agentclientprotocol/claude-agent-acp".into(),
+                upstream_pin: "2.1.0".into(),
+                package_dir: "adapter".into(),
+                binary: None,
+                agent_cli: None,
+            })
+        };
+        for (tool, adapter, args, declared, expected) in [
+            ("claude", None, vec![], None, Some("default")),
+            ("claude", None, vec!["--v2".into()], None, Some("default")),
+            ("claude", None, vec![], Some("auto"), Some("auto")),
+            ("claude", own(), vec![], None, None),
+            ("claude", own(), vec![], Some("auto"), Some("auto")),
+            ("zzhelper", None, vec![], None, None),
+            ("zzhelper", own(), vec![], Some("auto"), Some("auto")),
+        ] {
+            let case = format!("{tool} {adapter:?} {args:?} {declared:?}");
+            let mut plugin = acp_plugin("aoe.takeover", tool, tool, &[], &dir);
+            let acp = plugin.manifest.agent_integrations[0].acp.as_mut().unwrap();
+            (acp.adapter, acp.adapter_args) = (adapter, args);
+            acp.provider_switch_model = declared.map(str::to_owned);
+            let mut session = crate::session::config::SessionConfig::default();
+            (session.agent_detect_as).insert("wrapper".into(), tool.into());
+            let registry = registry_of(vec![plugin]);
+            for agent in [tool, "wrapper"] {
+                let model = registry.provider_switch_model(agent, &session);
+                assert_eq!(model.as_deref(), expected, "{agent}: {case}");
+            }
+        }
     }
 
     #[test]

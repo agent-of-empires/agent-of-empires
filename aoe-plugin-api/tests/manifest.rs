@@ -2306,6 +2306,31 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
+fn acp_provider_switch_model_requires_api_75_and_a_value() {
+    let body = |model: &str| {
+        let table = "[agent_integrations.acp]\n";
+        assert!(ACP.contains(table));
+        acp_body(&ACP.replace(
+            table,
+            &format!("{table}provider_switch_model = \"{model}\"\n"),
+        ))
+    };
+    let acp = parse(75, &body("auto")).agent_integrations[0].acp.clone();
+    assert_eq!(acp.unwrap().provider_switch_model.as_deref(), Some("auto"));
+    for (api, model, want) in [
+        (
+            74,
+            "auto",
+            "provider_switch_model requires api_version >= 75",
+        ),
+        (75, " ", "provider_switch_model must be nonblank"),
+    ] {
+        let errors = invalid(api, &body(model));
+        assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    }
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",

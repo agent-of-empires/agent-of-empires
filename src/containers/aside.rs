@@ -237,8 +237,25 @@ impl DockerContainer {
         self.restore_aside()
     }
 
+    /// Takes the replaced container back when the session's row still names it (`recorded`): a
+    /// structured agent switch was cut off before it was saved, and the container in its place
+    /// ran only that agent. The caller knows that no worker runs.
+    pub fn undo_unsaved(&self, recorded: Option<&str>) -> Result<()> {
+        let old = Aside::Replaced.name(&self.name);
+        if recorded.is_none()
+            || !self.asides()?.contains(&old)
+            || recorded != Some(self.runtime.inspect_container_id(&old)?.as_str())
+        {
+            return Ok(());
+        }
+        if self.exists()? {
+            self.remove(true).map_err(plainly(NOT_NAMED_BACK))?;
+        }
+        self.take_back(&Aside::Replaced)
+    }
+
     /// Whether a container is still set aside, as this launch last saw it.
-    pub(crate) fn has_aside(&self) -> bool {
+    pub fn has_aside(&self) -> bool {
         self.aside
     }
 

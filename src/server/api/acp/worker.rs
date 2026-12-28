@@ -1387,6 +1387,7 @@ async fn complete_agent_switch(
     target: &str,
     model: Option<&str>,
     launch_epoch: u64,
+    container: Option<crate::server::acp_sandbox::UnsavedContainer>,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
@@ -1397,7 +1398,7 @@ async fn complete_agent_switch(
             .await,
         crate::session::LifecycleReservationError::Superseded
     );
-    persist_agent_switch(store, id, target, model, exclusion).await
+    persist_agent_switch(store, id, target, model, container, exclusion).await
 }
 
 async fn persist_agent_switch(
@@ -1405,6 +1406,7 @@ async fn persist_agent_switch(
     id: &str,
     target: &str,
     model: Option<&str>,
+    container: Option<crate::server::acp_sandbox::UnsavedContainer>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
@@ -1427,8 +1429,14 @@ async fn persist_agent_switch(
             instance.acp_model_config.clear();
             instance.agent_model = model.clone();
             instance.terminal_rebind_pending = true;
+            if let Some(container) = &container {
+                container.record(instance);
+            }
             Ok(())
         })?;
+        if let Some(container) = container {
+            container.settle();
+        }
         Ok(exclusion)
     })
     .await?
@@ -1482,6 +1490,7 @@ async fn switch_agent(
     let (native, exclusion) =
         switch_store_for(&state, &instance, exclusion, Left::On("agent")).await?;
     let mut before = BeforeSwitch::capture(&state, &instance).await;
+    let mut unsaved = None;
     // Admitting `target` stores it on the row: a failure below leaves the row's agent the
     // outgoing one, so the admission must not keep steering its container to the target.
     let switched = async {
@@ -1522,22 +1531,24 @@ async fn switch_agent(
 
         // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
         // changes only after the spawn, in `persist_agent_switch`.
-        let (sandbox_info, exclusion) =
-            match crate::server::acp_sandbox::ensure_container_holding_exclusion(
+        let (sandbox_info, container, exclusion) =
+            match crate::server::acp_sandbox::ensure_container_for_agent_switch(
                 native.clone(),
                 instance.clone(),
                 exclusion,
-                Some(target.clone()),
-                Vec::new(),
+                target.clone(),
             )
             .await
             {
-                Ok(info) => info,
-                Err(failed) => {
+                Ok(ensured) => ensured,
+                Err(error) => {
                     before.ask_back(&state);
-                    return Err(SwitchRefused::undone(&id, "agent", &failed.0));
+                    return Err(SwitchRefused::undone(&id, "agent", &error));
                 }
             };
+        unsaved = container
+            .clone()
+            .map(|container| (container, native.clone()));
 
         let model = req.model.clone();
         let mut switched = instance.clone();
@@ -1599,6 +1610,7 @@ async fn switch_agent(
             &target,
             model.as_deref(),
             launch_epoch,
+            container,
         )
         .await
         {
@@ -1650,28 +1662,13 @@ async fn switch_agent(
         {
             inst.forget_switch_admission(&target);
         }
+        // Before the reconciler, which this request holds off, starts the old agent.
+        if let Some((container, native)) = unsaved {
+            container.undo(&state, native).await;
+        }
         before.put_stop_back(&state).await;
     }
     switched
-}
-
-/// Claude's adapter's always-present model entry, which the CLI resolves to the
-/// running provider's own default.
-const PROVIDER_DEFAULT_MODEL: &str = "default";
-
-/// The model a provider switch stores for `agent` under `session`, by the adapter its
-/// launch runs. The switch resets only the session's own choice: Claude's adapter gets
-/// its default entry, since it re-applies a settings pin on load; any other adapter may
-/// lack that entry, so its pick is cleared and the adapter's configured default or a pin
-/// can still choose the next model.
-fn provider_default_model(
-    agents: &crate::acp::AgentRegistry,
-    agent: &str,
-    session: &crate::session::config::SessionConfig,
-) -> Option<&'static str> {
-    agents
-        .launches_claude_adapter(agent, session)
-        .then_some(PROVIDER_DEFAULT_MODEL)
 }
 
 /// Changes the row of a switch with `change` if it is still `expected`, whose launch
@@ -2049,7 +2046,7 @@ async fn switch_provider(
         ));
     }
     refuse_switch_before_stop(&instance, &agent, Some(&provider)).await?;
-    let model = provider_default_model(&agents, &agent, &session);
+    let model = agents.provider_switch_model(&agent, &session);
     let mut before = BeforeSwitch::capture(&state, &instance).await;
     let switched = switch_provider_checked(
         state.clone(),
@@ -2071,7 +2068,7 @@ async fn switch_provider_checked(
     state: Arc<AppState>,
     id: String,
     (agent, provider): (String, String),
-    model: Option<&'static str>,
+    model: Option<String>,
     before: &mut BeforeSwitch,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Result<Json<SwitchProviderResponse>, SwitchRefused> {
@@ -2094,8 +2091,8 @@ async fn switch_provider_checked(
     }
 
     let moved = Left::MovedTo("provider", &provider);
-    let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
-    let pick = (provider.clone(), model.map(str::to_owned));
+    let model_cleared = instance.agent_model.is_some() && instance.agent_model != model;
+    let pick = (provider.clone(), model);
     let exclusion = match persist_switch(native.clone(), &instance, exclusion, move |row| {
         row.agent_provider = Some(pick.0.clone());
         row.agent_model.clone_from(&pick.1);
@@ -3893,7 +3890,7 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
-            let _exclusion = persist_agent_switch(native, &id, "codex", requested, exclusion)
+            let _exclusion = persist_agent_switch(native, &id, "codex", requested, None, exclusion)
                 .await
                 .unwrap();
 
@@ -4406,12 +4403,8 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
                 .await
                 .unwrap();
-            let model = provider_default_model(
-                &crate::acp::AgentRegistry::with_defaults(),
-                "claude",
-                &crate::session::config::SessionConfig::default(),
-            )
-            .map(str::to_owned);
+            let model = crate::acp::AgentRegistry::with_defaults()
+                .provider_switch_model("claude", &crate::session::config::SessionConfig::default());
             persist_switch(native, &expected, exclusion, move |row| {
                 row.agent_provider = Some(provider.to_owned());
                 row.agent_model.clone_from(&model);
@@ -4426,14 +4419,14 @@ mod tests {
                 Some(provider),
                 "the disk row is what a restart reads"
             );
-            assert_eq!(stored.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+            assert_eq!(stored.agent_model.as_deref(), Some("default"));
             assert_eq!(stored.acp_session_id.as_deref(), Some("acp-old"));
             assert_eq!(stored.acp_effort.as_deref(), Some("high"));
 
             let memory = state.instances.read().await;
             let live = memory.iter().find(|i| i.id == id).expect("instance");
             assert_eq!(live.agent_provider.as_deref(), Some(provider));
-            assert_eq!(live.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+            assert_eq!(live.agent_model.as_deref(), Some("default"));
         }
     }
 
