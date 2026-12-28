@@ -113,12 +113,13 @@ fn count_missed_update(state: &AppState) {
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// How often the listener has missed an update: skipped frames or an identity it could not
-/// save. Read it before the work a catch-up covers.
+/// How often the listener has missed an update: skipped frames, or an identity that it or the
+/// event store could not save. Read it before the work a catch-up covers.
 pub(crate) fn listener_lags(state: &AppState) -> u64 {
     state
         .acp_listener_lags
         .load(std::sync::atomic::Ordering::SeqCst)
+        + state.acp_supervisor.lost_identity_writes()
 }
 
 /// Signalled when a barrier is queued, for a test that must know a catch-up is waiting.

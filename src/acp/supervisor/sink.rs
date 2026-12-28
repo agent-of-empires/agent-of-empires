@@ -186,6 +186,8 @@ struct Persister {
     retired_lives: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// The account each session's latest launch runs on, stamped on the `RateLimit`s it records.
     launch_accounts: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Agent session id events the store refused, so they never reach the row.
+    lost_identity_writes: std::sync::atomic::AtomicU64,
     /// Runs transcript rung builds off the writer thread; none outside a runtime.
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -312,6 +314,7 @@ impl ChannelSink {
             control_cache,
             retired_lives: Default::default(),
             launch_accounts: Default::default(),
+            lost_identity_writes: Default::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         });
         let (jobs, mut queue) = mpsc::channel(WRITE_QUEUE_CAPACITY);
@@ -403,6 +406,26 @@ impl super::Supervisor<ChannelSink> {
     /// decides whether to stop or replace a worker.
     pub fn flush_events(&self) {
         self.sink.flush();
+    }
+
+    pub fn lost_identity_writes(&self) -> u64 {
+        self.sink
+            .persister
+            .lost_identity_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Jobs waiting behind the writer's current one.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_queued_writes(&self) -> usize {
+        let jobs = self.sink.jobs.as_ref().unwrap();
+        jobs.max_capacity() - jobs.capacity()
+    }
+
+    /// Queue a worker event without waiting for the writer.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_publish_from_worker(&self, session_id: &str, seq: u64, event: &Event) {
+        self.sink.publish_from_worker(session_id, seq, event, 0);
     }
 
     /// Queue a gate or fault for deterministic writer tests.
@@ -884,6 +907,15 @@ impl Persister {
                     seq,
                     "event store write failed; substituting AgentStartupError so the gap is visible: {e}"
                 );
+                if matches!(
+                    event,
+                    Event::AcpSessionAssigned { .. }
+                        | Event::SessionContextReset { .. }
+                        | Event::SessionCleared
+                ) {
+                    self.lost_identity_writes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 failure =
                     Event::startup_error(format!("event store write failed at seq {seq}: {e}"));
                 (&failure, false, None)

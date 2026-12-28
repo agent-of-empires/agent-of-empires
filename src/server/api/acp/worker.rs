@@ -4416,6 +4416,47 @@ mod tests {
         drop(release);
     }
 
+    /// A refused identity append reaches the listener as a startup error, not as the id.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_gives_up_when_the_event_store_drops_an_identity() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, launched) = crate::server::test_support::succeeding_launcher_with_senders();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        let (entered, held) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let supervisor = &state.acp_supervisor;
+        supervisor.test_run_on_writer(move || {
+            let _ = entered.send(());
+            let _ = gate.recv();
+        });
+        within("writer is held", held).await.unwrap();
+        let store = state.acp_event_store.clone();
+        supervisor.test_run_on_writer(move || store.test_set_writes_failing(true));
+        let assigned = crate::acp::Event::AcpSessionAssigned {
+            acp_session_id: "acp-new".into(),
+        };
+        supervisor.test_publish_from_worker(&id, 1000, &assigned);
+        let store = state.acp_event_store.clone();
+        supervisor.test_run_on_writer(move || store.test_set_writes_failing(false));
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("the switch flushes behind the append", async {
+            while supervisor.test_queued_writes() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        let response = within("switch returns", switch).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(launched.lock().unwrap().is_empty());
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        listener.abort();
+    }
+
     /// The stored write fails on a valid row: the caller gets the 500, no target
     /// launches, nothing announces a switch, and neither store moves. Once
     /// storage recovers the retry lands.
