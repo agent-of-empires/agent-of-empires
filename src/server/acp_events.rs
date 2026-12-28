@@ -494,7 +494,7 @@ async fn listen_to_acp_events(
                 });
         }
 
-        // Retract resolved approvals on every device.
+        // Retract resolved approvals.
         if let crate::acp::state::Event::ApprovalResolved { nonce, decision } = frame.event.as_ref()
         {
             record_approval_decision(&state, *decision);

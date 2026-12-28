@@ -701,6 +701,8 @@ pub async fn update_session_archive(
         let Some((generation, mut instance)) = reserved else {
             return Ok(());
         };
+        // Here too, since a later step can fail.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         let mut release = ArchiveReservationRelease {
             native: Some(native), id: worker_id.clone(), generation: Some(generation),
         };
@@ -771,12 +773,7 @@ pub async fn update_session_archive(
     }
     if archived {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session archived");
-        let state = state.clone();
-        let id = id.clone();
-        let work = state.runtime.work.clone();
-        work.spawn("server.push_clear_session", async move {
-            crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
-        });
+        crate::server::push::clear_session_pushes(&state, &id);
     } else {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session unarchived");
     }
@@ -930,6 +927,8 @@ pub async fn trash_session(
         let Some((mut instance, retrying)) = instance else {
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
+        // Here too, since a later step can fail.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
         let generation = instance.lifecycle_generation;
@@ -1039,6 +1038,7 @@ pub async fn trash_session(
     }).await.map_err(anyhow::Error::from).and_then(|result| result);
     if result.is_ok() {
         tracing::info!(target: "session.trash", session = %id, "session trashed");
+        crate::server::push::clear_session_pushes(&state, &id);
     }
     let relocation = match result {
         Ok((_, Some(reason))) => {

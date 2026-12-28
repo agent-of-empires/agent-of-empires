@@ -649,10 +649,10 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
     }
 }
 
-/// Retry v002's deferred import under the exclusion a migration needs:
-/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
-/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
-/// retry.
+/// Rerun v089 and retry v002's deferred import under the exclusion a migration
+/// needs: serve.lock, which also serializes v002's marker, and no live daemon.
+/// Ordinary TUI and CLI starts hold neither, so only daemon starts and
+/// `aoe migrate` retry.
 fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,

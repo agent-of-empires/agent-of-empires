@@ -175,7 +175,7 @@ async fn send(
         return;
     }
     let body = body(sub, message);
-    deliver(
+    let outcome = deliver(
         push,
         &state.login_manager,
         client,
@@ -184,6 +184,9 @@ async fn send(
         PUSH_TTL_SECS,
     )
     .await;
+    if request.clear && outcome == crate::server::push_send::SendOutcome::Delivered {
+        push.count_silent(&sub.endpoint, false);
+    }
 }
 
 /// One message per subscribed device.
