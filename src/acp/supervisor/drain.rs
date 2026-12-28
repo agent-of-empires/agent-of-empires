@@ -122,6 +122,8 @@ struct StreamEnd {
     agent_unresponsive: bool,
     rate_limited: bool,
     startup_failed: bool,
+    /// A missing sign-in ended the connection; the crash-loop notice must keep saying so.
+    auth_required: bool,
     superseded: bool,
     established: bool,
 }
@@ -274,7 +276,8 @@ impl<S: BroadcastSink> Drain<S> {
             self.recovery = None;
             // Without a replacement the prompts end silently: the stop already closed the turn.
             let carried = lease.carried_prompts();
-            let Some(config) = self.approve_respawn(&lease).await else {
+            let cause = end.auth_required.then_some(StartupCause::AuthRequired);
+            let Some(config) = self.approve_respawn(&lease, cause).await else {
                 if let Some(carried) = carried {
                     carried.clear();
                 }
@@ -527,8 +530,9 @@ impl<S: BroadcastSink> Drain<S> {
                     "stored_session_rejected" => end.startup_failed = true,
                     _ => {}
                 },
-                Event::AgentStartupError { .. } if !established => {
-                    end.startup_failed = true;
+                Event::AgentStartupError { cause, .. } => {
+                    end.startup_failed |= !established;
+                    end.auth_required |= *cause == Some(StartupCause::AuthRequired);
                 }
                 Event::AcpSessionAssigned { .. } => {
                     established = true;
@@ -1014,7 +1018,11 @@ impl<S: BroadcastSink> Drain<S> {
     }
 
     /// Decide whether the closed worker respawns, publishing why when it does not.
-    async fn approve_respawn(&self, lease: &Lease) -> Option<SpawnConfig> {
+    async fn approve_respawn(
+        &self,
+        lease: &Lease,
+        cause: Option<StartupCause>,
+    ) -> Option<SpawnConfig> {
         let session_id = &self.session_id;
         match restart_decision(&self.workers, &self.lifecycle, session_id, lease).await {
             RestartDecision::Respawn(config) => {
@@ -1036,12 +1044,16 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
-                let mut error = Event::startup_error(format!(
-                    "ACP agent crashed more than {} times in {}s; \
+                let mut error = Event::AgentStartupError {
+                    message: format!(
+                        "ACP agent crashed more than {} times in {}s; \
                          not respawning. Use the web dashboard to retry.",
-                    MAX_RESPAWNS_IN_WINDOW,
-                    RESTART_WINDOW.as_secs()
-                ));
+                        MAX_RESPAWNS_IN_WINDOW,
+                        RESTART_WINDOW.as_secs()
+                    ),
+                    cause,
+                    scheduled_wake: false,
+                };
                 if self.publish_owned(lease, &mut error).await.is_err() {
                     return None;
                 }
@@ -1716,9 +1728,11 @@ impl<S: BroadcastSink> Drain<S> {
             );
             let mut events = Vec::new();
             if !publish_rejection(&e, |event| events.push(event)) {
-                events.push(Event::startup_error(format!(
-                    "ACP agent respawn failed: {e}"
-                )));
+                events.push(Event::AgentStartupError {
+                    message: format!("ACP agent respawn failed: {e}"),
+                    cause: e.startup_cause(),
+                    scheduled_wake: false,
+                });
             }
             if let Ok(last) = self
                 .with_drain_writes(respawn_lease, events.len(), false, |_, enqueue| {
@@ -2990,10 +3004,21 @@ mod tests {
         let established = Event::AcpSessionAssigned {
             acp_session_id: "acp-1".into(),
         };
+        let signed_out = Event::AgentStartupError {
+            message: "request refused".into(),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+        };
         let cases = [
             ("s-rl", rate_limited, false, false),
             ("s-startup", vec![startup_error.clone()], false, true),
-            ("s-crash", vec![established, startup_error], true, false),
+            (
+                "s-crash",
+                vec![established.clone(), startup_error],
+                true,
+                false,
+            ),
+            ("s-auth", vec![established, signed_out], true, false),
         ];
         for (id, events, expect_crash_message, startup_failure) in cases {
             let sink = VecSink::new();
@@ -3047,13 +3072,22 @@ mod tests {
                     "{id}: {event:?} must reach the sink"
                 );
             }
-            let crash_messages = published
+            let crash_causes: Vec<_> = published
                 .iter()
-                .filter(|ev| {
-                    matches!(ev, Event::AgentStartupError { message, .. } if message.contains("crashed more than"))
+                .filter_map(|ev| match ev {
+                    Event::AgentStartupError { message, cause, .. }
+                        if message.contains("crashed more than") =>
+                    {
+                        Some(cause.clone())
+                    }
+                    _ => None,
                 })
-                .count();
-            assert_eq!(crash_messages, usize::from(expect_crash_message), "{id}");
+                .collect();
+            let expected_causes: Vec<_> = expect_crash_message
+                .then(|| (id == "s-auth").then_some(StartupCause::AuthRequired))
+                .into_iter()
+                .collect();
+            assert_eq!(crash_causes, expected_causes, "{id}");
         }
     }
 

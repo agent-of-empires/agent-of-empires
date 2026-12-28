@@ -108,6 +108,7 @@ impl HomeView {
         }
         self.idle_decay_window =
             crate::tui::styles::idle_decay_window(config.theme.idle_decay_minutes);
+        let unread_changed = crate::session::unread_enabled() != config.session.unread_indicator;
         crate::session::set_unread_enabled(config.session.unread_indicator);
         self.tips_unseen = self.tips_unseen_count(&config);
         self.queue_shortcut_bar_tip(&config);
@@ -122,7 +123,10 @@ impl HomeView {
         if matches!(origin, ConfigRefreshOrigin::Watcher) {
             self.pending_watcher_theme = Some(crate::session::config::resolve_theme_name());
         }
-        if hide_snoozed_changed && self.hide_stopped_in_groups {
+        if unread_changed {
+            self.unread_indicator_changed();
+        }
+        if unread_changed || (hide_snoozed_changed && self.hide_stopped_in_groups) {
             self.rebuild_flat_items_keeping_cursor();
             self.update_selected();
         }

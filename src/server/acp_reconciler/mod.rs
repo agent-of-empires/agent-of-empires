@@ -104,9 +104,9 @@ fn park_message(project_path: &str) -> String {
     }
 }
 
-/// Publishes the park notice, unless the newest startup error names a folder to fix: the notice
-/// would replace the only banner that says how. The seq check covers the auto-spawn after a create,
-/// whose error is published without the instance lock.
+/// Publishes the park notice, unless the newest startup error names a folder to fix or a missing
+/// sign-in: the notice would replace the only banner that says how. The seq check covers the
+/// auto-spawn after a create, whose error is published without the instance lock.
 async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
     let supervisor = &state.acp_supervisor;
     let notice = crate::acp::Event::AgentStartupError {
@@ -132,7 +132,11 @@ async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
         crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#park")).await;
         if matches!(
             newest,
-            Some((_, _, Some(StartupCause::SandboxConfigUnreadable { .. })))
+            Some((
+                _,
+                _,
+                Some(StartupCause::SandboxConfigUnreadable { .. } | StartupCause::AuthRequired)
+            ))
         ) || supervisor.publish_if_seq(id, &notice, seq)
         {
             return;
@@ -1077,6 +1081,26 @@ mod tests {
         );
     }
 
+    /// The launch's caller publishes the newest error, so it has to repeat the typed cause.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_resume_keeps_the_typed_cause() {
+        use crate::server::test_support as fixtures;
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Idle);
+        let id = row.id.clone();
+        let launcher = fixtures::unauthenticated_launcher();
+        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+        fixtures::seed_native_rows_for_test(&state).await;
+
+        Tick::default().run(&state).await;
+
+        assert_eq!(
+            test_fixtures::newest_startup_cause(&state, &id),
+            Some(StartupCause::AuthRequired)
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -1951,36 +1975,40 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_park_keeps_the_folder_error_of_a_retry_that_fails_meanwhile() {
+    async fn a_park_keeps_the_fix_of_a_retry_that_fails_meanwhile() {
         use crate::server::acp_events::retry_test_gate::RevertGate;
         let _home = crate::session::test_support::isolate_app_dir();
-        let id = "s-park-race";
-        let project = tempfile::TempDir::new().unwrap();
-        let inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
-        let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
-        let cause = StartupCause::SandboxConfigUnreadable {
+        let folder = StartupCause::SandboxConfigUnreadable {
             path: "/blocked".into(),
             repair: None,
         };
-        let mut tick = Tick::default();
-        let spent = vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW];
-        tick.respawn_history.insert(id.into(), spent);
+        for (id, cause) in [
+            ("s-park-race", folder),
+            ("s-park-auth", StartupCause::AuthRequired),
+        ] {
+            let project = tempfile::TempDir::new().unwrap();
+            let inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            let mut tick = Tick::default();
+            let spent = vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW];
+            tick.respawn_history.insert(id.into(), spent);
 
-        let (gate, read) = RevertGate::arm(&format!("{id}#park"));
-        tokio::join!(tick.run(&state), async {
-            read.await.unwrap();
-            (state.acp_supervisor).publish_launch_error(
-                id,
-                "blocked".into(),
-                Some(cause.clone()),
-                false,
-            );
-            gate.release();
-        });
+            let (gate, read) = RevertGate::arm(&format!("{id}#park"));
+            tokio::join!(tick.run(&state), async {
+                read.await.unwrap();
+                (state.acp_supervisor).publish_launch_error(
+                    id,
+                    "blocked".into(),
+                    Some(cause.clone()),
+                    false,
+                );
+                gate.release();
+            });
 
-        assert!(tick.parked.contains(id));
-        let newest = state.acp_event_store.unassigned_startup_error(id).unwrap();
-        assert_eq!((newest.0.as_str(), newest.2), ("blocked", Some(cause)));
+            assert!(tick.parked.contains(id));
+            let newest = state.acp_event_store.unassigned_startup_error(id).unwrap();
+            assert_eq!((newest.0.as_str(), newest.2), ("blocked", Some(cause)));
+        }
     }
 
     /// A sandboxed row in `separate_login` mode with a `{}` shared credential,
