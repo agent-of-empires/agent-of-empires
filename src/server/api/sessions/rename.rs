@@ -290,7 +290,9 @@ impl RecoveredWorktree {
                     &id,
                     &observed.path,
                     moves_directory,
-                )? {
+                )?
+                .is_some()
+                {
                     return Ok(true);
                 }
                 observed.recheck_checkout()?;
@@ -1591,7 +1593,7 @@ pub async fn attach_session_project(
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
-                AttachError::Rejected(cause) if strict => {
+                AttachError::Rejected(cause) if strict || (local && !save_failed(cause)) => {
                     use crate::session::attach_project::{AttachBranchExists, AttachResumeBound};
                     let code = if cause.is::<AttachBranchExists>() {
                         ApiErrorCode::AttachBranchExists
@@ -1602,21 +1604,21 @@ pub async fn attach_session_project(
                     };
                     attach_project_diagnostic(&id, code, local, format!("{cause:#}"))
                 }
-                AttachError::Rejected(cause)
-                    if cause.is::<crate::session::attach_project::AttachPersistFailed>() =>
-                {
-                    api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "persist_failed",
-                        error.to_string(),
-                    )
-                }
+                AttachError::Rejected(cause) if save_failed(cause) => api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persist_failed",
+                    error.to_string(),
+                ),
                 AttachError::Rejected(_) => {
                     api_error(StatusCode::BAD_REQUEST, "attach_failed", error.to_string())
                 }
             }
         }
     }
+}
+
+fn save_failed(cause: &anyhow::Error) -> bool {
+    cause.is::<crate::session::attach_project::AttachPersistFailed>()
 }
 
 fn attach_project_diagnostic(

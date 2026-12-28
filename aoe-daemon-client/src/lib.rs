@@ -487,6 +487,21 @@ impl DaemonClient {
         discard_bounded_body(&mut response).await
     }
 
+    /// Stage a machine-wide Web serving change on the verified Unix peer.
+    #[cfg(unix)]
+    pub async fn patch_serve_settings(
+        &self,
+        pid: u32,
+        patch: &impl serde::Serialize,
+    ) -> Result<String, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("settings/serve")
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json_with_peer(self.http.patch(url).json(patch), Some(pid))
+            .await
+    }
+
     /// `POST /api/daemon/replaced-binary`
     pub async fn report_replaced_binary(
         &self,
