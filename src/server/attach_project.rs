@@ -282,7 +282,6 @@ pub(crate) async fn attach_project(
                 (None, false)
             };
             if removed {
-                forget_pin(state, &profile, id).await;
                 const REMOVED: &str = "The session's sandbox container had already been removed; \
                                        the next start creates a new one";
                 // A client that is not strict shows only the outermost context.
@@ -341,7 +340,16 @@ pub(crate) async fn attach_project(
     // There is no hand-patched cache row and no second unlocked disk read.
     // Before the restart below builds the new container and pins it.
     if remove_container || left_behind.is_some() {
-        forget_pin(state, &profile, id).await;
+        let pin_id = id.to_owned();
+        let forgotten = run_blocking(state, &profile, id, move |storage| {
+            crate::session::worktree_edit::forget_saved_pin(storage, &pin_id);
+            Ok(())
+        })
+        .await;
+        if let Err(error) = forgotten {
+            tracing::warn!(target: "session.attach", session = %id, %error,
+                "could not forget the sandbox pin of a container that is gone or left behind");
+        }
     }
     outcome.warnings.extend(left_behind);
     if !restarts {
@@ -476,19 +484,6 @@ where
             .await;
     }
     result
-}
-
-async fn forget_pin(state: &Arc<AppState>, profile: &str, id: &str) {
-    let pin_id = id.to_owned();
-    let forgotten = run_blocking(state, profile, id, move |storage| {
-        crate::session::worktree_edit::forget_saved_pin(storage, &pin_id);
-        Ok(())
-    })
-    .await;
-    if let Err(error) = forgotten {
-        tracing::warn!(target: "session.attach", session = %id, %error,
-            "could not forget the sandbox pin of a container that is gone or left behind");
-    }
 }
 
 async fn restore_after_failure(

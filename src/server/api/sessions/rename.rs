@@ -1168,29 +1168,27 @@ async fn edit_session(
                 }
             }
         };
-        let applied: anyhow::Result<()> = if let Some(target) = &target {
+        if let Some(target) = &target {
             let group_move =
                 crate::session::GroupMovePlan::single(&before.group_path, &after.group_path);
-            native
-                .move_instances_to_with_effect(
-                    target,
-                    &changes,
-                    crate::session::ProfileMovePlan {
-                        group_move: &group_move,
-                        merge_complete_post: true,
-                        account_swap: false,
-                    },
-                    |rows, candidates| {
-                        let candidate = &candidates[0];
-                        anyhow::ensure!(
-                            edit_identity_matches(candidate, after),
-                            crate::session::LifecycleReservationError::Superseded
-                        );
-                        ensure_unique(rows, before, candidate).map_err(Into::into)
-                    },
-                    |candidates| effect(&candidates[0]),
-                )
-                .map(|_| ())
+            native.move_instances_to_with_effect(
+                target,
+                &changes,
+                crate::session::ProfileMovePlan {
+                    group_move: &group_move,
+                    merge_complete_post: true,
+                    account_swap: false,
+                },
+                |rows, candidates| {
+                    let candidate = &candidates[0];
+                    anyhow::ensure!(
+                        edit_identity_matches(candidate, after),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    ensure_unique(rows, before, candidate).map_err(Into::into)
+                },
+                |candidates| effect(&candidates[0]),
+            )?;
         } else {
             let result = (&native as &dyn SessionStore).update(|rows, groups| {
                 let row = rows
@@ -1234,23 +1232,14 @@ async fn edit_session(
                         ),
                     }
                 }
-                Err(error)
-            } else {
-                Ok(())
+                return Err(error);
             }
-        };
-        // A removed container is gone even if the edit then failed. One that was set aside may
-        // still come back, so it keeps its pin.
-        if removed_flag.load(std::sync::atomic::Ordering::SeqCst)
-            || (applied.is_ok() && left_behind.is_some())
-        {
-            let store = target
-                .as_ref()
-                .filter(|_| applied.is_ok())
-                .unwrap_or(&native);
+        }
+        // One that was only set aside keeps its pin.
+        if left_behind.is_some() || removed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            let store = target.as_ref().unwrap_or(&native);
             worktree_edit::forget_saved_pin(store, &changes[0].0.id);
         }
-        applied?;
         Ok((identity, title_lock, lifecycle, left_behind))
     })
     .await;

@@ -1730,7 +1730,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn the_daemon_start_records_the_checkout_before_it_moves_it() {
-        use crate::session::SessionStore as _;
         let _app = crate::session::test_support::isolate_app_dir();
         if !git_available() {
             return;
