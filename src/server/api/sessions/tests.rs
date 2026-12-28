@@ -16175,9 +16175,13 @@ async fn a_failed_failover_rollback_leaves_a_newer_stop_alone() {
     .await;
 }
 
-#[tokio::test]
+#[test]
 #[serial_test::serial]
-async fn a_login_failure_at_initialize_is_reported_by_the_failed_swap() {
+fn a_login_failure_at_initialize_is_reported_by_the_failed_swap() {
+    run_pool_lifecycle_test(check_login_failure_at_initialize_is_reported_by_the_failed_swap);
+}
+
+async fn check_login_failure_at_initialize_is_reported_by_the_failed_swap() {
     crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             let fixture = failing_failover_swap_fixture(
@@ -16667,9 +16671,13 @@ async fn a_failover_leaves_an_owner_stop_that_landed_before_its_locks() {
     })).await;
 }
 
-#[tokio::test]
+#[test]
 #[serial_test::serial]
-async fn a_failover_with_no_stop_in_between_launches() {
+fn a_failover_with_no_stop_in_between_launches() {
+    run_pool_lifecycle_test(check_failover_with_no_stop_in_between_launches);
+}
+
+async fn check_failover_with_no_stop_in_between_launches() {
     crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             let (launcher, launches, agent) = rate_limited_then_working_launcher(0);
@@ -16694,9 +16702,13 @@ async fn a_failover_with_no_stop_in_between_launches() {
 
 /// A rate-limit park drops its worker handle but leaves the runner alive. Retiring that runner
 /// during the swap must not end the park before the interrupted prompt is continued.
-#[tokio::test]
+#[test]
 #[serial_test::serial]
-async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
+fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
+    run_pool_lifecycle_test(check_failover_over_a_leftover_runner_continues_the_interrupted_prompt);
+}
+
+async fn check_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
     use crate::acp::Event;
     use crate::process::worker_registry::{self, WorkerRecord};
 

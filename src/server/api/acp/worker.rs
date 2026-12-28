@@ -3234,7 +3234,7 @@ mod tests {
                         other => panic!("manual resume must retain the actual selected Native: {other}"),
                     }),
                 );
-                let replacement = scope.resume_stopped(&id, config).await;
+                let replacement = Box::pin(scope.resume_stopped(&id, config)).await;
                 replacement.ready().await;
                 assert_ne!(replacement.lease.epoch(), session.client.lease.epoch());
                 assert_ne!(replacement.lease.spawned_runner(), Some(original));
