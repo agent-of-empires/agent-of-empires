@@ -46,7 +46,7 @@ describe("a theme picked in another window", () => {
 
   it("repaints <html> and already-mounted consumers without a remount", async () => {
     fetchCurrentThemeMock.mockImplementation(never);
-    renderHook(() => useResolvedTheme(false));
+    renderHook(() => useResolvedTheme());
     render(<SyntaxProbe />);
     expect(screen.getByTestId("shiki").textContent).toBe("start-shiki");
 

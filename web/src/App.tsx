@@ -77,7 +77,7 @@ import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { useResolvedTheme } from "./hooks/useResolvedTheme";
+import { dispatchThemePickerChanged, useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
@@ -421,6 +421,12 @@ import { ElevationPrompt } from "./components/ElevationPrompt";
 export default function App() {
   useMobileViewportLock();
   useAppFont();
+  // Apply the user-selected theme as CSS custom properties on the root
+  // element. Runs once on mount + on settings-driven theme changes.
+  // The pre-React /theme-bootstrap.js (referenced from index.html)
+  // paints the cached theme before hydration; this hook keeps it in
+  // sync with the server's view.
+  const resolvedTheme = useResolvedTheme();
   const [loginRequired, setLoginRequired] = useState<boolean | null>(null);
   const [loginAuthenticated, setLoginAuthenticated] = useState(true);
   const [tokenExpired, setTokenExpired] = useState(false);
@@ -494,12 +500,16 @@ export default function App() {
     });
   }, [refreshAppSettings]);
 
-  const signedOut = tokenExpired || (loginRequired === true && !loginAuthenticated);
-  // /theme-bootstrap.js painted the cached theme before React; this keeps it in step with the Daemon.
-  const resolvedTheme = useResolvedTheme(signedOut);
+  const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
   // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
   // only when the Daemon said so, not after a failed request.
   if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
+
+  // The Daemon refuses both before a sign-in.
+  const readSettingsAndTheme = () => {
+    void refreshAppSettings();
+    dispatchThemePickerChanged();
+  };
 
   const handleTokenSuccess = () => {
     clearErrors();
@@ -508,9 +518,7 @@ export default function App() {
     loginStatus().then(({ required, authenticated }) => {
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
-      if (!required || authenticated) {
-        void refreshAppSettings();
-      }
+      if (!required || authenticated) readSettingsAndTheme();
     });
   };
 
@@ -520,8 +528,7 @@ export default function App() {
     setLoginAuthenticated(true);
     // Before the first read of the new login, so that its own rejection counts.
     noteSignIn();
-    // First point at which settings are readable on a login-walled server.
-    void refreshAppSettings();
+    readSettingsAndTheme();
   };
 
   const handleDeviceSignIn = () => {

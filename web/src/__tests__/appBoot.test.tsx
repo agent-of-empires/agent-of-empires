@@ -197,6 +197,27 @@ it("a sign-in, also a renewed one, brings the theme that was refused before it",
   await signIn();
 });
 
+it("the sign-in page takes the theme that the phone app answers with, also after the login status", async () => {
+  let theme = "dracula";
+  let answer!: (res: Response) => void;
+  const themed = async () => ok({ ...(await bootResponse("/api/theme/current").json()), name: theme });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const path = String(input).split("?")[0]!;
+    if (path === "/api/login/status") return ok({ required: true, authenticated: false });
+    if (path === "/api/theme/current") return new Promise<Response>((resolve) => (answer = resolve));
+    return bootResponse(path);
+  });
+  renderApp();
+  await screen.findByPlaceholderText(/passphrase/i);
+  await act(async () => answer(await themed()));
+  expect(document.documentElement.dataset.theme).toBe(theme);
+
+  theme = "catppuccin-latte";
+  act(() => void document.dispatchEvent(new Event("visibilitychange")));
+  await act(async () => answer(await themed()));
+  expect(document.documentElement.dataset.theme).toBe(theme);
+});
+
 it("a late Allow in a tab that went back leaves the login that another tab started with", async () => {
   vi.useFakeTimers();
   const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
