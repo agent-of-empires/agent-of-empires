@@ -31,7 +31,6 @@ use crate::session::capture::{
     OmpCliCaptureOptions, PrimeRootPublication,
 };
 mod accessors;
-pub(crate) use accessors::declaration_in;
 pub use accessors::generate_id;
 mod capture_slot;
 mod container;

@@ -57,37 +57,6 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
     })
 }
 
-/// The declaration `tool` launches through: none when its command is overridden.
-pub(crate) fn declaration_in(
-    tool: &str,
-    config: &crate::session::config::SessionConfig,
-) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-    if config
-        .agent_command_override
-        .get(tool)
-        .is_some_and(|command| !command.trim().is_empty())
-    {
-        return None;
-    }
-    claiming_declaration(tool, config)
-}
-
-/// The registry's claim on `tool`, whether or not an override hides it.
-fn claiming_declaration(
-    tool: &str,
-    config: &crate::session::config::SessionConfig,
-) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-    crate::plugin::agent_integration::declared_agent(
-        crate::plugin::registry(),
-        tool,
-        config
-            .custom_agents
-            .iter()
-            .filter(|(_, command)| !command.trim().is_empty())
-            .map(|(name, _)| name.as_str()),
-    )
-}
-
 impl Instance {
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
@@ -330,7 +299,7 @@ impl Instance {
         self.declared_agent().or_else(|| {
             let native = self.directly_launched_native_agent()?;
             let config = self.declaration_config()?;
-            claiming_declaration(&self.tool, &config.session)
+            self.claiming_declaration(&config.session)
                 .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
         })
     }
@@ -537,7 +506,30 @@ impl Instance {
         if !self.may_be_declared() {
             return None;
         }
-        declaration_in(&self.tool, config)
+        if config
+            .agent_command_override
+            .get(&self.tool)
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            return None;
+        }
+        self.claiming_declaration(config)
+    }
+
+    /// The registry's claim on this tool, whether or not an override hides it.
+    fn claiming_declaration(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            &self.tool,
+            config
+                .custom_agents
+                .iter()
+                .filter(|(_, command)| !command.trim().is_empty())
+                .map(|(name, _)| name.as_str()),
+        )
     }
 
     /// The owner recorded by a bundled or host Terminal takeover.

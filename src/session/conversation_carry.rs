@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::TranscriptLayout;
 
-use crate::agents::{native_definition, AgentDef, SessionSupport};
+use crate::agents::{native_definition, AgentDef};
 use crate::session::capture::is_valid_session_id;
 use crate::session::capture::store::{host_store, transcript_layout, transcripts_by_id};
 use crate::session::config::container_config;
@@ -40,18 +40,6 @@ pub struct ConversationCarry {
     session_ids: Vec<String>,
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
-}
-
-/// What `test` says of the declaration `tool` launches through; false with none.
-fn declaration_is(
-    profile: &str,
-    tool: &str,
-    test: impl FnOnce(Option<SessionSupport>) -> bool,
-) -> bool {
-    let session = resolve_config_or_warn(profile).session;
-    crate::session::instance::declaration_in(tool, &session)
-        .and_then(|declared| declared.with_definition(|agent| test(agent.session_support)))
-        .unwrap_or(false)
 }
 
 /// The agent whose conversation `tool` holds. A plugin takeover hides the built-in from
@@ -164,8 +152,12 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
         ))
         || !is_carry_eligible(instance)
         // Only ACP resumes under a launch that declares no `resume`.
-        || (!instance.is_structured()
-            && declaration_is(new_profile, new_tool, |support| support.is_none()))
+        || (!instance.is_structured() && {
+            let mut swapped = instance.clone();
+            swapped.source_profile = new_profile.to_owned();
+            swapped.swap_account_from(new_tool, launched.is_some());
+            !swapped.declaration_resumes()
+        })
         // An earlier sidecar launch recorded no store: refuse before the pane is stopped.
         || known.iter().any(|binding| {
             let execution = binding.execution.as_ref();
@@ -417,6 +409,20 @@ fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
             "{tool}"
         );
     }
+    // A stored command that is not the declared one launches the built-in, which resumes.
+    instance.tool = "b".into();
+    instance.detect_as = "claude".into();
+    instance.agent_name = None;
+    instance.command = "claude --model sonnet".into();
+    let swap = classify(&instance, &profile, "claude");
+    assert!(
+        matches!(swap, ToolSwap::KeepConversation(Some(_))),
+        "{swap:?}"
+    );
+    instance.command = String::new();
+    instance.tool = "claude".into();
+    instance.detect_as = String::new();
+    instance.agent_name = Some("b".into());
     instance.view = crate::session::View::Structured;
     instance.acp_session_id = Some(sid.into());
     let swap = classify(&instance, &profile, "claude");
@@ -785,11 +791,16 @@ fn carry_preserves_known_conversation_already_in_destination() {
             exported_default_store: None,
         }),
     });
+    // An id no binding names, such as an unshared adapter's, travels too.
+    let unnamed = relative.with_file_name("adapter-id.jsonl");
+    std::fs::write(home.join("source").join(&unnamed), "adapter\n").unwrap();
+    instance.acp_session_id = Some("adapter-id".into());
     let ToolSwap::KeepConversation(Some(carry)) = classify(&instance, &profile, "b") else {
         panic!("different configured roots must plan a carry");
     };
     instance.swap_account("b");
     carry.run_for(&mut instance).unwrap();
+    assert!(destination.join(unnamed).exists());
     assert_eq!(
         std::fs::read_to_string(destination.join(relative)).unwrap(),
         "selected conversation\n",
@@ -952,13 +963,20 @@ impl ConversationCarry {
             instance.resume_binding.clone(),
         ];
         let relocated = relocate_known_bindings(&destination, &mut bindings, self.layout)?;
-        if relocated {
-            let [agent, resume] = bindings;
-            if !unwritten_fork {
-                instance.agent_session_binding = agent;
+        if bindings.iter().flatten().any(|binding| binding.is_known()) {
+            // A binding covers only its own id; copy the others too.
+            let mut rest = self.clone();
+            rest.session_ids.retain(|id| {
+                let mut known = bindings.iter().flatten().filter(|b| b.is_known());
+                !known.any(|binding| binding.session_id == *id)
+            });
+            if let Some(store) = destination.stores.first() {
+                rest.target_root.clone_from(store);
             }
-            instance.resume_binding = resume;
-        } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
+            if !rest.session_ids.is_empty() {
+                rest.copy_planned()?;
+            }
+        } else {
             if let Some(parent) = fork_parent {
                 let mut carry = self.clone();
                 carry.retarget(vec![parent.session_id.clone()]);
@@ -977,14 +995,28 @@ impl ConversationCarry {
                     "could not carry the fork's parent conversation {} to the new account",
                     parent.session_id
                 );
-            } else if self.required && !self.session_ids.is_empty() {
-                self.execute()
-                    .context("could not carry the conversation to the new account")?;
             } else {
-                self.run();
+                self.copy_planned()?;
             }
         }
+        if relocated {
+            let [agent, resume] = bindings;
+            if !unwritten_fork {
+                instance.agent_session_binding = agent;
+            }
+            instance.resume_binding = resume;
+        }
         Ok(relocated)
+    }
+
+    fn copy_planned(&self) -> Result<()> {
+        if self.required && !self.session_ids.is_empty() {
+            self.execute()
+                .context("could not carry the conversation to the new account")?;
+        } else {
+            self.run();
+        }
+        Ok(())
     }
 
     /// Best-effort legacy path: copy what is there, log failures, confirm
