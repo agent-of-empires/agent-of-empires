@@ -58,8 +58,7 @@ struct StructuredSeed {
 /// Otherwise a CLI-resumable terminal transcript in `agent_session_id` is
 /// carried into a seeded `session/load` (#2252), if the transcript is present.
 fn resolve_structured_seed(
-    execution_agent: &str,
-    acp_agent: &str,
+    cli_resumable: bool,
     acp_session_id: Option<&str>,
     agent_session_id: Option<&str>,
     import_pending: bool,
@@ -72,8 +71,7 @@ fn resolve_structured_seed(
             import_terminal: false,
         };
     }
-    if crate::agents::acp_transcript_cli_resumable(execution_agent, acp_agent) && transcript_present
-    {
+    if cli_resumable && transcript_present {
         if let Some(id) = agent_session_id.filter(|s| !s.trim().is_empty()) {
             return StructuredSeed {
                 stored_acp_session_id: Some(id.to_string()),
@@ -200,10 +198,11 @@ fn carried_conversation(
     acp_agent: &str,
     sid: Option<&str>,
 ) -> Option<(String, bool)> {
-    let on_disk = row.claude_transcript_on_disk(sid?);
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let identity = row.execution_identity_name(&registry, acp_agent);
+    let on_disk = row.claude_transcript_on_disk(&identity, sid?);
     let seed = resolve_structured_seed(
-        &row.execution_identity_name(acp_agent),
-        acp_agent,
+        crate::agents::acp_transcript_cli_resumable(&registry, &identity, acp_agent),
         row.acp_session_id.as_deref(),
         sid,
         row.import_pending == Some(true),
@@ -425,13 +424,15 @@ fn enable_seed(instance: &Instance, acp_agent: &str, resume_sid: Option<&str>) -
         .acp_session_id
         .as_deref()
         .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let identity = instance.execution_identity_name(&registry, acp_agent);
     resolve_structured_seed(
-        &instance.execution_identity_name(acp_agent),
-        acp_agent,
+        crate::agents::acp_transcript_cli_resumable(&registry, &identity, acp_agent),
         stored,
         resume_sid,
         instance.import_pending == Some(true),
-        resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false)),
+        resume_sid
+            .is_some_and(|sid| instance.claude_transcript_on_disk(&identity, sid) != Some(false)),
     )
 }
 
@@ -963,7 +964,8 @@ async fn agent_terminal_plan(
                 | TerminalContextResume::ForkPending
                 | TerminalContextResume::PreviousFailure
         );
-    if !instance.acp_transcript_cli_resumable(agent) {
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    if !instance.terminal_resumes_acp_transcript(&registry, agent) {
         return Ok(if resumes_earlier {
             TerminalPlan::ResumesEarlier
         } else {
@@ -1428,7 +1430,7 @@ fn record_retired_handoff_in(
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
-                Some(if chosen_fresh {
+                Some(if chosen_fresh || !row.declaration_resumes() {
                     fresh_terminal_target(terminal)
                 } else {
                     terminal
@@ -4033,6 +4035,41 @@ mod tests {
             .expect("the committed handoff is still owed");
         assert_eq!(retired.stage, HandoffStage::TerminalLaunchOwed);
         Ok((state, [reserved, handoff_outcome(&retired)]))
+    }
+
+    /// The check promises a fresh start for such a launch, so the commit must not keep a resume.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn a_discard_onto_a_resume_less_launch_drops_the_asserted_resume() -> anyhow::Result<()> {
+        let root = tempfile::TempDir::with_prefix_in("aoe-", "/tmp")?;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let plugin = crate::plugin::registry::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
+                 api_version = 75\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+                 [agent_integrations.launch]\n",
+            )?,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        let mut source = Instance::new("resume-less", root.path().to_str().unwrap());
+        source.source_profile = "default".into();
+        source.view = View::Structured;
+        source.command = "claude".into();
+        source.resume_intent = ResumeIntent::Use("11111111-2222-3333-4444-555555555555".into());
+        let events =
+            crate::acp::event_store::EventStore::open(&root.path().join("events.db"), 100)?;
+        retired_native_handoff_with_event_store(&source, Arc::new(events)).await?;
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        assert_eq!(stored[0].resume_intent, ResumeIntent::Cleared);
+        Ok(())
     }
 
     #[tokio::test]

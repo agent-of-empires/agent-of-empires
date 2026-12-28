@@ -174,6 +174,7 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
         && entry.command.is_some()
 }
 
+/// An omitted `transcript` is the fallback's: stores declared before it existed stay valid.
 fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
     let Some(declared) = &entry.store else {
         return true;
@@ -182,10 +183,8 @@ fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
         .and_then(|fallback| fallback.native_store)
         .is_some_and(|bundled| {
             let mut declared = declared.clone();
-            if declared.conversation_files.is_none() {
-                declared
-                    .conversation_files
-                    .clone_from(&bundled.conversation_files);
+            if declared.transcript.is_none() {
+                declared.transcript.clone_from(&bundled.transcript);
             }
             declared == *bundled
         })
@@ -1847,6 +1846,12 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
             display_command(initial)
         ));
     }
+    if let Some(shared) = acp.transcript_shared_with_cli {
+        lines.push(format!(
+            "    ACP conversation resumable in the agent's CLI: {}",
+            if shared { "yes" } else { "no" }
+        ));
+    }
     lines.push(format!(
         "    ACP failure policy: {}",
         match acp.failure_policy {
@@ -3302,6 +3307,36 @@ contains = "working"
             crate::session::Status::Waiting,
             "a one-shot capture reads the same declared rules"
         );
+    }
+
+    /// Installs a takeover of `claude` that declares the bundled store, with `launch`
+    /// as the body of its launch table.
+    pub(crate) fn take_over_claude_with_its_store(
+        launch: &str,
+    ) -> crate::plugin::TestRegistryGuard {
+        let mut plugins = takeover_plugin("aoe.takeover", "claude", true, false);
+        plugins[0].manifest = aoe_plugin_api::PluginManifest::from_toml_str(&format!(
+            r#"
+id = "aoe.takeover"
+name = "Takeover"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+[agent_integrations.launch]
+{launch}
+[agent_integrations.store]
+config_dir_env = "CLAUDE_CONFIG_DIR"
+default_dir = ".claude"
+transcript = "projects/{{cwd}}/{{id}}.jsonl"
+"#
+        ))
+        .unwrap();
+        let guard = crate::plugin::install_test_registry(plugins);
+        // The takeover applies: the built-in is no longer listed.
+        assert!(crate::agents::get_agent("claude").is_none());
+        guard
     }
 
     pub(crate) fn takeover_plugin(
@@ -5384,6 +5419,7 @@ api_version = 36
                 compat: None,
                 profile: Default::default(),
                 failure_policy: AcpFailurePolicy::Refuse,
+                transcript_shared_with_cli: None,
             }),
             ..integration("claude", ".claude")
         };
@@ -5493,6 +5529,7 @@ api_version = 36
                     initial_mode: None,
                 },
                 failure_policy: AcpFailurePolicy::Refuse,
+                transcript_shared_with_cli: None,
             }),
             ..Default::default()
         };
@@ -5633,6 +5670,7 @@ api_version = 36
                 compat: None,
                 profile: Default::default(),
                 failure_policy: AcpFailurePolicy::Refuse,
+                transcript_shared_with_cli: None,
             }),
             ..Default::default()
         };
@@ -6568,11 +6606,10 @@ switches = ["--verbose", "--session"]
 
     #[test]
     fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
-        let (bundled, other) = (
-            "projects/*/{session_id}.jsonl",
-            "chats/*/{session_id}.jsonl",
-        );
-        for (tool, id, var, dir, files, applies) in [
+        let layout = |value: &str| format!("transcript = \"{value}\"\n");
+        let bundled = layout("projects/{cwd}/{id}.jsonl");
+        let other = layout("sessions/{cwd}/{id}.jsonl");
+        for (tool, id, var, dir, extra, applies) in [
             (
                 "claude",
                 "aoe.x",
@@ -6586,7 +6623,7 @@ switches = ["--verbose", "--session"]
                 "aoe.x",
                 "CLAUDE_CONFIG_DIR",
                 ".claude",
-                Some(bundled),
+                Some(&bundled),
                 true,
             ),
             (
@@ -6594,7 +6631,7 @@ switches = ["--verbose", "--session"]
                 "aoe.x",
                 "CLAUDE_CONFIG_DIR",
                 ".claude",
-                Some(other),
+                Some(&other),
                 false,
             ),
             ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),
@@ -6608,11 +6645,9 @@ switches = ["--verbose", "--session"]
             ),
             ("example", "acme.x", "EXAMPLE_HOME", ".example", None, false),
         ] {
-            let files = files.map_or(String::new(), |files| {
-                format!("conversation_files = \"{files}\"\n")
-            });
+            let extra = extra.map_or("", String::as_str);
             let manifest = format!(
-                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{files}",
+                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{extra}",
                 bundled_manifest(id, 75, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
@@ -6621,15 +6656,15 @@ switches = ["--verbose", "--session"]
             assert_eq!(
                 launch_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var}"
+                "{id} {var} {extra}"
             );
             assert_eq!(
                 acp_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var}"
+                "{id} {var} {extra}"
             );
             let agent = declared_agent(registry.clone(), tool, std::iter::empty());
-            assert_eq!(agent.is_some(), applies, "{id} {var}");
+            assert_eq!(agent.is_some(), applies, "{id} {var} {extra}");
         }
     }
 }

@@ -39,6 +39,8 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub speech: SpeechConfig,
 
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -1791,6 +1793,23 @@ pub struct SessionConfig {
     )]
     pub auto_stop_idle_secs: u32,
 
+    /// What happens to a session nobody uses. After 3 unused days, `mark` (default) says so on its
+    /// row and offers to archive all of them at once; `mark_and_archive` also archives each one
+    /// after 7; `off` does neither. Pinned, hidden and unread sessions are left alone, and so are
+    /// those open somewhere, still working or waiting on you. Archiving deletes nothing. The same
+    /// for every profile, because one list shows them all.
+    #[serde(default)]
+    #[setting(
+        label = "Unused Sessions",
+        widget = "select",
+        options = "mark:Mark:After 3 unused days the list says so and can archive them all,mark_and_archive:Mark and archive:Also archives each one after 7 unused days,off:Off:Neither marked nor archived",
+        category = "Interaction",
+        global_only,
+        web_tab = "idle-and-sleep",
+        summary = "Leaves alone what is pinned, hidden, unread, open, working or waiting on you. Unarchive brings a Session back. Needs the Daemon running."
+    )]
+    pub unused_sessions: UnusedSessions,
+
     /// Hold an OS assertion preventing user-idle system sleep while any
     /// session is active. Released once every session has been idle past
     /// `prevent_sleep_idle_grace_minutes`. Global toggle, daemon only: the
@@ -2300,6 +2319,16 @@ pub enum RowTagMode {
     Branch,
 }
 
+/// What the Daemon does with a session nobody uses (`session::unused`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnusedSessions {
+    #[default]
+    Mark,
+    MarkAndArchive,
+    Off,
+}
+
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
@@ -2344,6 +2373,7 @@ impl Default for SessionConfig {
             confirm_delete: true,
             trash_retention_minutes: default_trash_retention_minutes(),
             auto_stop_idle_secs: default_auto_stop_idle_secs(),
+            unused_sessions: UnusedSessions::default(),
             prevent_sleep_when_active: false,
             prevent_sleep_idle_grace_minutes: default_prevent_sleep_idle_grace_minutes(),
             row_tag: RowTagMode::default(),
@@ -3413,6 +3443,30 @@ pub struct SkillsConfig {
         summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone."
     )]
     pub auto_propagate: bool,
+}
+
+/// Speech input. The connection to the Speech server holds its sign-in, so it is in `speech.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "speech", category = "Speech")]
+pub struct SpeechConfig {
+    /// Suggest a word the user fixed in two dictated messages for My words. Only with the user's own Speech server.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Suggest words I fix twice",
+        widget = "toggle",
+        web_only,
+        global_only,
+        summary = "Fix the same dictated word in two messages, and it waits under Suggested in My words."
+    )]
+    pub suggest_words: bool,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            suggest_words: true,
+        }
+    }
 }
 
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy

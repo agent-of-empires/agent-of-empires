@@ -35,6 +35,7 @@ use super::validate_no_shell_injection;
 use super::AppState;
 use super::{api_error, bare_not_found, session_not_found, validate_display_label};
 
+mod archive_unused;
 mod artifacts;
 mod cli_create;
 mod create;
@@ -57,6 +58,8 @@ mod surfaces;
 mod update;
 mod worktree_cleanup;
 
+pub(crate) use archive_unused::archive_unused;
+pub use archive_unused::archive_unused_sessions;
 pub use artifacts::*;
 pub(crate) use cli_create::{
     custom_agent_named_retired, default_sandbox, resolve_cli_parent, resolve_offer_tool,
@@ -86,6 +89,7 @@ pub(crate) use resume_target::set_session_id_for_test;
 pub use search::*;
 pub use send::*;
 pub use surfaces::*;
+pub(crate) use update::commit_profile_update;
 pub use update::*;
 pub(in crate::server) use worktree_cleanup::CleanupPlan;
 pub use worktree_cleanup::{apply_worktree_cleanup, plan_worktree_cleanup};

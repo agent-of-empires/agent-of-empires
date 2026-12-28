@@ -1043,7 +1043,8 @@ fn render_mention_picker(
     let mut first = 0;
     let mut rows = 0;
     let lines = match &state.file_index {
-        FileIndex::Unloaded | FileIndex::Loading => placeholder("  loading files…".into(), dim),
+        FileIndex::Unloaded => placeholder("  keep typing to list files".into(), dim),
+        FileIndex::Loading => placeholder("  loading files…".into(), dim),
         FileIndex::Failed(err) => placeholder(
             format!("  file list unavailable: {err}"),
             Style::default().fg(theme.error),
@@ -1251,11 +1252,15 @@ fn prompt_above(
 }
 
 /// A prompt, but not an answer to the agent's own question.
-pub(super) fn is_prompt(row: &TranscriptRow) -> bool {
+fn is_prompt(row: &TranscriptRow) -> bool {
     matches!(
         row.kind,
         TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
     )
+}
+
+pub(super) fn is_sent_prompt(row: &TranscriptRow) -> bool {
+    is_prompt(row) && !was_refused(row)
 }
 
 /// Whether the agent never got the prompt.

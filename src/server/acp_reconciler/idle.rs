@@ -245,6 +245,21 @@ fn process_start_ms(id: &str) -> i64 {
         .map_or(0, |secs| secs.saturating_mul(1000))
 }
 
+/// Whether a running worker holds work that stopping it would lose. A failed probe counts as
+/// busy so live work is never stopped.
+pub(crate) async fn holds_worker(state: &AppState, id: &str) -> bool {
+    super::query_flushed(
+        &state.acp_supervisor,
+        &state.acp_event_store,
+        id,
+        "live work",
+        |s, id| Some(s.holds_live_work(id)? || s.awaits_background_wake(id, process_start_ms(id))?),
+    )
+    .await
+    .flatten()
+    .unwrap_or(true)
+}
+
 /// Shuts down idle workers and marks them dormant so the resume pass skips
 /// them. Dormancy is persisted before shutdown so a persist failure leaves the
 /// worker alive rather than orphaned.
@@ -303,21 +318,8 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         if !should_auto_stop(now_ms, last_ms, idle_secs, false) {
             continue;
         }
-        // Re-check mid-turn: work may have started since the snapshot. A failed probe counts
-        // as busy so live work is never stopped.
-        let holds_worker = super::query_flushed(
-            &state.acp_supervisor,
-            &state.acp_event_store,
-            &id,
-            "idle-reap live work",
-            |s, id| {
-                Some(s.holds_live_work(id)? || s.awaits_background_wake(id, process_start_ms(id))?)
-            },
-        )
-        .await
-        .flatten()
-        .unwrap_or(true);
-        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_worker)
+        // Re-check mid-turn: work may have started since the snapshot.
+        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_worker(state, &id).await)
             || !set_dormant_in_memory(state, &id, true).await
         {
             continue;
