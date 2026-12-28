@@ -104,20 +104,28 @@ test("a new window saves the page's own file, and an empty one leaves the dashbo
   assert.ok(opener.includes('window.open("about:blank"') && opener.includes("window.open(objectUrl"));
 });
 
-test("a file that the page opens in a new tab keeps its name", async () => {
-  const { context, fetch } = page(async () => new Response(""));
-  for (const [asked, name] of [
-    ["/api/sessions/1/artifacts/my%20notes.txt", "my notes.txt"],
-    ["/api/sessions/1/file/raw?path=docs%2Fplan.pdf", "plan.pdf"],
-  ] as const) {
+test("files that the page opens in new tabs keep their own names, also when a later one comes first", async () => {
+  const { context, fetch } = page(async () => new Response("made up"));
+  const open = async (asked: string) => {
     context.window.open("about:blank", "_blank");
-    await fetch(asked);
+    const answer = await fetch(asked);
     await fetch("/api/sessions");
+    return answer;
+  };
+  const first = await open("/api/sessions/1/artifacts/my%20notes.txt");
+  const second = await open("/api/sessions/1/file/raw?path=docs%2Fplan.pdf");
+  assert.ok((await open("/api/sessions/1/artifacts/%E0")).ok, "a broken name does not stop the request");
+  const save = (address: string) => {
     const link = { href: "", download: "", clicked: false, click: () => (link.clicked = true) };
     context.document.createElement = () => link;
-    vm.runInContext(saveScript('blob:"'), context);
-    assert.deepEqual([link.clicked, link.href, link.download], [true, 'blob:"', name]);
-  }
+    vm.runInContext(saveScript(address), context);
+    assert.deepEqual([link.clicked, link.href], [true, address]);
+    return link.download;
+  };
+  const later = context.URL.createObjectURL(await second.blob());
+  const earlier = context.URL.createObjectURL(await first.blob());
+  assert.deepEqual([save(later), save(earlier)], ["plan.pdf", "my notes.txt"]);
+  assert.equal(save('blob:"'), "", "a file without a name");
 });
 
 test("the list counts the sessions that need you, quiet ones left out", () => {

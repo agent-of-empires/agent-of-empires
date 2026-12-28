@@ -50,7 +50,10 @@ static NSURL *allFolders(void) {
     decideDestinationUsingResponse:(NSURLResponse *)response
                  suggestedFilename:(NSString *)suggested
                  completionHandler:(void (^)(NSURL *_Nullable))to {
-  if (!inFront(_page)) return to(nil);
+  if (!inFront(_page)) {
+    to(nil);
+    return [self end];
+  }
   _folder = [allFolders() URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
   [NSFileManager.defaultManager createDirectoryAtURL:_folder withIntermediateDirectories:YES attributes:nil error:nil];
   NSString *name = suggested.lastPathComponent;

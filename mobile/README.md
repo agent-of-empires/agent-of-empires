@@ -27,8 +27,8 @@ npm run iphone   # builds, installs and starts it on the connected iPhone
 If iOS doesn't open it, trust your account under Settings, General, VPN & Device Management. With a free Apple Account
 the app stops opening after 7 days. Run the last line again; your servers stay.
 
-**After an update:** `npm ci`. When `package.json` or `app.json` changed, run the prebuild line again and set the same
-team and id again. With another id, iOS installs a second, empty app.
+**After an update:** `npm ci`, then `npm run iphone` again. When `package.json` or `app.json` changed, run the prebuild
+line between the two and set the same team and id again. With another id, iOS installs a second, empty app.
 
 ## Work on it
 

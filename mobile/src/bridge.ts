@@ -46,17 +46,32 @@ export function bridgeScript(key: string, serverName: string): string {
     post({ kind: "look", light: root.dataset.themeAppearance === "light", colors: colors });
   }).observe(document, { subtree: true, attributes: true, attributeFilter: ["data-theme-appearance"] });
   // The dashboard opens a file in a new tab that is empty at first (web/src/lib/openInNewTab.ts). What it asks for next
-  // is the file, and only that request has its name, which saveScript needs.
+  // is the file, and only that request has its name. It goes along with the blob to its address, for saveScript.
   var open = window.open;
   var opens = false;
   window.open = function (url) {
     opens = url === "about:blank";
     return open.apply(window, arguments);
   };
-  function keepName(url) {
-    opens = false;
-    var path = url.searchParams.get("path") || decodeURIComponent(url.pathname);
-    window.aoeAppFile = path.slice(path.lastIndexOf("/") + 1);
+  var names = new WeakMap();
+  window.aoeAppFiles = {};
+  var createUrl = URL.createObjectURL;
+  URL.createObjectURL = function (blob) {
+    var address = createUrl.apply(URL, arguments);
+    if (names.has(blob)) window.aoeAppFiles[address] = names.get(blob);
+    return address;
+  };
+  function keepName(answer, url) {
+    answer.then(function (res) {
+      var path = url.searchParams.get("path") || decodeURIComponent(url.pathname);
+      var read = res.blob;
+      res.blob = function () {
+        return read.call(res).then(function (blob) {
+          names.set(blob, path.slice(path.lastIndexOf("/") + 1));
+          return blob;
+        });
+      };
+    }).catch(function () {});
   }
   window.fetch = function (input, init) {
     var path = "";
@@ -65,9 +80,10 @@ export function bridgeScript(key: string, serverName: string): string {
       var url = new URL(typeof input === "string" ? input : input.url || String(input), location.href);
       if (url.origin === location.origin) path = url.pathname;
       method = String((init && init.method) || input.method || "GET").toUpperCase();
-      if (opens) keepName(url);
     } catch (e) {}
     var answer = original.apply(window, arguments);
+    if (opens && url) keepName(answer, url);
+    opens = false;
     // Once Trash was open, the dashboard reads it from the same address after every list.
     var list = path === "/api/sessions" && method === "GET" && url.searchParams.get("state") !== "trashed";
     // The page shows its sign-in after this, whatever the answer, and a 401 may never follow.
@@ -107,9 +123,11 @@ export function signInScript(link: string): string {
 
 /** Saves a file the page has made. The rest is in modules/page-top. */
 export const saveScript = (url: string) => `(function () {
+  var address = ${JSON.stringify(url)};
   var link = document.createElement("a");
-  link.href = ${JSON.stringify(url)};
-  link.download = window.aoeAppFile || "";
+  link.href = address;
+  link.download = window.aoeAppFiles[address] || "";
+  delete window.aoeAppFiles[address];
   link.click();
 })();
 true;`;
