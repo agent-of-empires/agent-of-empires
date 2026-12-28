@@ -116,7 +116,7 @@ AoE records the runtime and address each Sandbox container was built on. A Sessi
 
 - **A new container for the same Session** is built on the recorded address when AoE replaces it itself, such as for a switch to another agent. **Recreate container**, or a start after the container was removed, builds on the configured runtime.
 - **The recorded address does not answer,** or refuses AoE's login: the start builds a new container on the configured runtime. The dashboard, the TUI and the CLI warn and name the old container and its address. The old container may still be running on the Session's folder, and holds any files saved outside the mounted folders.
-- **To go back to the old container,** set AoE to use its address again, then choose **Recreate container**. That removes the new container, with any files saved in it outside the mounted folders, and the Session continues in the old one.
+- **To go back to the old container,** set AoE to use its address again, then choose **Recreate container** in the web dashboard. That removes the container the Session runs in now, with any files saved in it outside the mounted folders, and the Session continues in the old one.
 
 The container is named `aoe-sandbox-` followed by the first eight characters of the Session ID; `docker ps -a` or `podman --url <address> ps -a` lists it.
 

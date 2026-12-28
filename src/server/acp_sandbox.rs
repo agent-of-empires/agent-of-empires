@@ -924,6 +924,7 @@ mod tests {
             ("unreachable", Some(PINNED), true, false, Some(HERE), false, Keep, "built"),
             ("answers after a failed start", Some(PINNED), true, true, Some(HERE), false, Keep, "reused"),
             ("recreate, back on the left one", Some(PINNED), true, true, Some(HERE), false, Discard, "reused"),
+            ("recreate, back, the newer one dead", Some(PINNED), true, false, Some(HERE), false, Discard, "reused"),
             ("gone", Some(PINNED), false, true, Some(HERE), false, Keep, "built"),
             ("same endpoint", Some(HERE), false, true, Some(HERE), false, Keep, "built"),
             ("other address", Some(PINNED), true, true, Some(HERE), true, Keep, "reused"),
@@ -933,7 +934,7 @@ mod tests {
             ("no pin", None, false, true, Some(HERE), false, Keep, "built"),
         ];
         for (case, pinned, present, answers, configured, same_id, old, expected) in cases {
-            let warns = case == "unreachable";
+            let warns = !answers && !same_id;
             for structured in [false, true] {
                 let case = format!("{case}, structured={structured}");
                 let _app = crate::session::test_support::isolate_app_dir();
@@ -977,6 +978,7 @@ mod tests {
                         seed_running_resource(runtime.path(), "left", &sandbox.container_name);
                         let mut left = instance.sandbox_pin.clone().unwrap();
                         left.runtime.endpoint = HERE.into();
+                        left.container_id = "left".into();
                         instance.left_sandbox_pin = Some(left);
                     }
                     if same_id {

@@ -880,14 +880,20 @@ impl Instance {
         let settled = if checks_mount || old_container != OldContainer::Keep {
             self.settle_sandbox_endpoint(storage)
         } else {
-            Ok(())
+            Ok(false)
         };
         settled
-            .and_then(|()| match checks_mount {
-                true => self.ensure_workspace_mount_is_project(storage, true),
-                false => Ok(()),
+            .and_then(|left| {
+                if checks_mount {
+                    self.ensure_workspace_mount_is_project(storage, true)?;
+                }
+                let old_container = if left {
+                    OldContainer::Keep
+                } else {
+                    old_container
+                };
+                self.clear_old_sandbox_container(old_container)
             })
-            .and_then(|()| self.clear_old_sandbox_container(old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
 
@@ -917,9 +923,14 @@ impl Instance {
             && !self.is_structured()
         {
             // Settled before the pane is killed.
-            let result = self
-                .settle_sandbox_endpoint(storage)
-                .and_then(|()| self.retire_terminal_sandbox(revival.as_ref(), old_container));
+            let result = self.settle_sandbox_endpoint(storage).and_then(|left| {
+                let old_container = if left {
+                    OldContainer::Keep
+                } else {
+                    old_container
+                };
+                self.retire_terminal_sandbox(revival.as_ref(), old_container)
+            });
             match result {
                 Ok((publication, aside)) => {
                     set_aside = aside;

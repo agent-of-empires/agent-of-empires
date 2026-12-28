@@ -628,18 +628,23 @@ impl Instance {
         )
     }
 
-    /// Decides it before anything is removed, renamed or built, and saves the decision, so every
-    /// later step of this launch uses the same endpoint.
-    pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<()> {
+    /// Decides it before anything is removed, renamed or built, and saves the decision. `true`
+    /// when the old container stays on an endpoint that gives no answer: a container of the same
+    /// name on the configured one is then another container, which no restart may clear away.
+    pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<bool> {
         use containers::PinMove::{Forget, Keep, Leave, Repoint};
-        // One left behind counts until a new container is built: its endpoint may answer again.
         let left = self.left_sandbox_pin.as_ref();
-        let Some(mut pin) = self.sandbox_pin.as_ref().or(left).cloned() else {
-            return Ok(());
+        let recorded = (self.sandbox_info.as_ref()).and_then(|info| info.container_id.as_deref());
+        // One just left behind counts until a new container is recorded: it may answer again.
+        let unbuilt = left.filter(|left| recorded == Some(left.container_id.as_str()));
+        let Some(mut pin) = self.sandbox_pin.as_ref().or(unbuilt).cloned() else {
+            return Ok(false);
         };
         let config = store.launch_configuration(self.repo_config_path())?;
         let older = left.filter(|_| self.sandbox_pin.is_some()).cloned();
-        let (pin, left) = match self.check_sandbox_endpoint(&config, &pin) {
+        let moved = self.check_sandbox_endpoint(&config, &pin);
+        let leaves = matches!(moved, Leave);
+        let (pin, left) = match moved {
             Keep => (Some(pin), older),
             Forget => (None, older),
             Repoint(runtime) => {
@@ -649,7 +654,7 @@ impl Instance {
             Leave => (None, Some(pin)),
         };
         if (&pin, &left) == (&self.sandbox_pin, &self.left_sandbox_pin) {
-            return Ok(());
+            return Ok(leaves);
         }
         let before = std::mem::replace(&mut self.sandbox_pin, pin.clone());
         self.left_sandbox_pin.clone_from(&left);
@@ -662,7 +667,8 @@ impl Instance {
                 row.left_sandbox_pin.clone_from(&left);
             }
             Ok(())
-        })
+        })?;
+        Ok(leaves)
     }
 
     /// What to tell the user once a start built a new container because the endpoint of the old
@@ -674,10 +680,11 @@ impl Instance {
             return None;
         }
         Some(format!(
-            "This session runs in a new sandbox container, because AoE could not reach {place}, \
-             where its old one was built. The old container {} may still be running there, and \
+            "This session now runs in another sandbox container, because AoE could not reach \
+             {place}, where its old one was built. The old container {} may still be running there, and \
              holds any files saved outside the mounted folders. To go back to it, set AoE to use \
-             {place} again, then choose Recreate container, which removes the new one.",
+             {place} again, then choose Recreate container in the web dashboard, which removes \
+             the container the session runs in now.",
             DockerContainer::generate_name(&self.id),
         ))
     }

@@ -532,7 +532,10 @@ impl HomeView {
             return false;
         }
         let warning = self.left_container_queue.remove(0);
-        self.info_dialog = Some(InfoDialog::sized_to_fit("New Sandbox Container", &warning));
+        self.info_dialog = Some(InfoDialog::sized_to_fit(
+            "Sandbox Container Left Behind",
+            &warning,
+        ));
         true
     }
 
