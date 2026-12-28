@@ -84,11 +84,18 @@ pub fn ensure_idle(
 pub fn ensure_container_released(
     session_id: &str,
     sandboxed: bool,
+    pin: Option<&crate::session::SandboxPin>,
     change: WorktreeChange,
     worktree: &std::path::Path,
     remove: bool,
 ) -> Result<ReleasedContainer, RenameRefusal> {
-    release_sandbox_container(session_id, sandboxed && change.moves_dir, worktree, remove)
+    release_sandbox_container(
+        session_id,
+        sandboxed && change.moves_dir,
+        pin,
+        worktree,
+        remove,
+    )
 }
 
 /// Apply the git edit. The container released for it stays aside only if the directory moved.

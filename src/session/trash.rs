@@ -15,10 +15,9 @@ use std::path::{Path, PathBuf};
 
 use crate::time::Timestamp;
 
-use crate::containers::DockerContainer;
 use crate::git::GitWorktree;
 use crate::session::rename_transaction::RenameRefusal;
-use crate::session::worktree_edit::release_sandbox_container;
+use crate::session::worktree_edit::{has_sandbox_container, release_sandbox_container};
 use crate::session::Instance;
 
 /// Hidden, product-owned holding directory for trashed worktrees. A relocated
@@ -183,10 +182,7 @@ fn is_sandboxed(inst: &Instance) -> bool {
 }
 
 fn has_container(inst: &Instance) -> crate::containers::error::Result<bool> {
-    if !is_sandboxed(inst) {
-        return Ok(false);
-    }
-    DockerContainer::from_session_id(&inst.id).exists_under_any_name()
+    has_sandbox_container(&inst.id, is_sandboxed(inst), inst.sandbox_pin.as_ref())
 }
 
 /// What a client shows, whole, for a trashed session whose worktree did not move.
@@ -328,9 +324,28 @@ fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original
     !entries
         .iter()
         .any(|entry| current.as_ref() == Some(&entry.path))
-        && entries.iter().any(|entry| {
-            entry.path == holding && entry.branch.as_deref() == Some(info.branch.as_str())
-        })
+        && entries
+            .iter()
+            .any(|entry| entry.path == holding && is_session_checkout(inst, entry))
+}
+
+/// Whether a registered worktree is still the session's checkout: on its branch, or the directory
+/// its sandbox container was built on, whatever branch is checked out there now.
+fn is_session_checkout(inst: &Instance, entry: &crate::git::WorktreeEntry) -> bool {
+    let on_branch = inst
+        .worktree_info
+        .as_ref()
+        .is_some_and(|info| entry.branch.as_deref() == Some(info.branch.as_str()));
+    on_branch
+        || inst
+            .sandbox_info
+            .as_ref()
+            .and_then(|sandbox| sandbox.workspace_root_identity)
+            .is_some_and(|recorded| {
+                crate::session::AnchoredDir::open_traversal(&entry.path)
+                    .and_then(|directory| directory.directory_identity())
+                    .is_ok_and(|actual| actual == recorded)
+            })
 }
 
 pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
@@ -351,7 +366,7 @@ pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
     };
     entries
         .iter()
-        .any(|entry| entry.path == path && entry.branch.as_deref() == Some(info.branch.as_str()))
+        .any(|entry| entry.path == path && is_session_checkout(inst, entry))
 }
 
 pub fn trashed_worktree_paths_are_missing(inst: &Instance) -> bool {
@@ -415,8 +430,11 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
 /// and supplies the source profile. Ownership is rechecked after container stop.
 /// Blocking: container stop and git movement must run off the UI/async thread.
 pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
-    let stopped =
-        crate::session::worktree_edit::stop_sandbox_container(&inst.id, is_sandboxed(inst));
+    let stopped = crate::session::worktree_edit::stop_sandbox_container(
+        &inst.id,
+        is_sandboxed(inst),
+        inst.sandbox_pin.as_ref(),
+    );
     if let Err(error) = &stopped {
         tracing::warn!(
             target: "session.trash",
@@ -491,7 +509,13 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         return RestoreOutcome::NoChange;
     }
     // Only a worktree moved without a container gets here, unless one appeared since.
-    let released = match release_sandbox_container(&inst.id, is_sandboxed(inst), &current, false) {
+    let released = match release_sandbox_container(
+        &inst.id,
+        is_sandboxed(inst),
+        inst.sandbox_pin.as_ref(),
+        &current,
+        false,
+    ) {
         Ok(released) => released,
         Err(RenameRefusal::ContainerRemovalRequired(_)) => {
             return RestoreOutcome::Failed {
@@ -1061,6 +1085,7 @@ pub fn expired_trashed_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::containers::DockerContainer;
 
     fn trashed_days_ago(days: i64) -> Instance {
         let mut inst = Instance::new("s", "/tmp/x");
@@ -1694,6 +1719,126 @@ mod tests {
             generations(&stored),
             "a consistent profile is left untouched"
         );
+    }
+
+    fn sandboxed_trashed_instance() -> (tempfile::TempDir, Instance) {
+        let (tmp, mut inst) = real_worktree_instance();
+        let identity = crate::session::AnchoredDir::open_traversal(Path::new(&inst.project_path))
+            .and_then(|directory| directory.directory_identity())
+            .unwrap();
+        inst.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "fixture", "container_name": "fixture",
+                "workspace_root_identity": identity,
+            }))
+            .unwrap(),
+        );
+        inst.trash();
+        (tmp, inst)
+    }
+
+    /// The configured runtime has no container; the endpoint the pin records may.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn a_container_on_the_pinned_endpoint_keeps_the_checkout() {
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        // (whether the pinned container runs, `None` for no container; the endpoint fails)
+        let cases = [
+            (None, false),
+            (Some(false), false),
+            (Some(true), false),
+            (None, true),
+        ];
+        for ((running, fails), reconcile) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
+            let label = format!("running={running:?} fails={fails} reconcile={reconcile}");
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let original = inst.project_path.clone();
+            let name = DockerContainer::generate_name(&inst.id);
+            // Its PATH guard drops at once, so only the pin reaches it.
+            let (_, pinned) = container_files_runtime(&tmp.path().join("pinned"), ":");
+            let (_ambient, _) = container_files_runtime(&tmp.path().join("ambient"), ":");
+            let (mut pin, _) =
+                fake_sandbox_pin(tmp.path(), &name, i32::from(fails), "permission denied");
+            if !fails {
+                pin.runtime.program = tmp.path().join("pinned/runtime-bin/docker");
+            }
+            if let Some(running) = running {
+                std::fs::write(pinned.join(&name), running.to_string()).unwrap();
+            }
+            inst.sandbox_pin = Some(pin);
+
+            if reconcile {
+                reconcile_trashed_location(&mut inst);
+            } else {
+                let outcome = prepare_trashed_worktree(&mut inst);
+                assert_eq!(
+                    matches!(outcome, RelocateOutcome::Failed { .. }),
+                    fails,
+                    "{label}: {outcome:?}"
+                );
+                if running.is_some() {
+                    let state = std::fs::read_to_string(pinned.join(&name)).unwrap();
+                    assert_eq!(state, "false", "{label}: stopped through the pin");
+                }
+            }
+            assert_eq!(
+                inst.project_path == original,
+                running.is_some() || fails,
+                "{label}"
+            );
+        }
+    }
+
+    /// An interrupted Trash, then another branch in the same checkout.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_branch_switch_does_not_lose_an_interrupted_trash() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        for moved in [false, true] {
+            let (_tmp, mut inst) = sandboxed_trashed_instance();
+            let original = PathBuf::from(&inst.project_path);
+            let mut checkout = original.clone();
+            if moved {
+                checkout = trash_holding_path(&original, &inst.id).unwrap();
+                std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+                let info = inst.worktree_info.as_ref().unwrap();
+                GitWorktree::new(PathBuf::from(&info.main_repo_path))
+                    .unwrap()
+                    .move_worktree(&original, &checkout)
+                    .unwrap();
+            }
+            let switched = std::process::Command::new("git")
+                .args(["checkout", "-qb", "elsewhere"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap();
+            assert!(switched.success());
+
+            assert_eq!(
+                recover_trashed_worktree_move(&mut inst).is_some(),
+                moved,
+                "moved={moved}"
+            );
+            assert_eq!(PathBuf::from(&inst.project_path), checkout);
+            assert!(
+                trashed_worktree_location_is_verified(&inst),
+                "moved={moved}"
+            );
+        }
     }
 
     #[test]

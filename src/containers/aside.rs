@@ -138,7 +138,7 @@ fn cannot_keep_several() -> DockerError {
 }
 
 /// The question before a change to the session's folders, whatever the runtime can keep.
-pub(super) fn needs_new_container() -> DockerError {
+pub(crate) fn needs_new_container() -> DockerError {
     DockerError::ContainerRemovalRequired(format!(
         "This change gives the session different folders, and its sandbox container cannot \
          follow. Nothing has changed yet. If you go on, AoE stops the container, and the session \

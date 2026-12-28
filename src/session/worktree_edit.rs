@@ -30,7 +30,7 @@ use crate::git::template::sanitize_branch_name;
 use crate::git::GitWorktree;
 use crate::session::builder::git_sanitize_branch_name;
 use crate::session::rename_transaction::RenameRefusal;
-use crate::session::WorktreeInfo;
+use crate::session::{SandboxPin, WorktreeInfo};
 
 /// Derive the worktree directory leaf for a tied session from its title.
 ///
@@ -159,6 +159,7 @@ impl Drop for ReleasedContainer {
 pub fn release_sandbox_container(
     session_id: &str,
     is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
     worktree: &Path,
     remove: bool,
 ) -> Result<ReleasedContainer, RenameRefusal> {
@@ -180,8 +181,65 @@ pub fn release_sandbox_container(
         Ok(set_aside) => released.set_aside = set_aside,
         Err(error) => return Err(release_refusal(session_id, error)),
     }
+    let name = container.name.clone();
     released.container = Some(container);
+    if let Some(pin) = pinned_elsewhere(pin) {
+        // Never set aside there, where no launch would find it: deleted on consent, or refused.
+        pin.runtime
+            .release_stopped_slot(&name, &pin.container_id, true, remove)
+            .map_err(|error| match error.downcast::<DockerError>() {
+                Ok(error) => release_refusal(session_id, error),
+                Err(error) => {
+                    tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+                        "could not release the pinned sandbox container");
+                    RenameRefusal::ContainerHoldsWorktree
+                }
+            })?;
+    }
     Ok(released)
+}
+
+/// The pin, when the configured runtime does not reach its endpoint. A session whose container
+/// was built there can only be asked about it through the pin.
+pub(crate) fn pinned_elsewhere(pin: Option<&SandboxPin>) -> Option<&SandboxPin> {
+    pin.filter(|pin| pin.runtime.is_elsewhere())
+}
+
+/// Whether a sandboxed session has a container under any of its names, on the configured runtime
+/// or on the endpoint its pin records.
+pub fn has_sandbox_container(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+) -> crate::containers::error::Result<bool> {
+    if !is_sandboxed {
+        return Ok(false);
+    }
+    let container = DockerContainer::from_session_id(session_id);
+    Ok(container.exists_under_any_name()?
+        || match pinned_elsewhere(pin) {
+            Some(pin) => pin.runtime.exists_under_any_name(&container.name)?,
+            None => false,
+        })
+}
+
+/// [`DockerContainer::agree_to_new_mounts`] for both endpoints of a session.
+pub fn agree_to_new_mounts(
+    session_id: &str,
+    pin: Option<&SandboxPin>,
+    agreed: bool,
+) -> crate::containers::error::Result<bool> {
+    let container = DockerContainer::from_session_id(session_id);
+    let mut remove = container.agree_to_new_mounts(agreed)?;
+    if let Some(pin) = pinned_elsewhere(pin) {
+        if pin.runtime.exists_under_any_name(&container.name)? {
+            if !agreed {
+                return Err(crate::containers::aside::needs_new_container());
+            }
+            remove = true;
+        }
+    }
+    Ok(remove)
 }
 
 fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
@@ -199,6 +257,7 @@ fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
 pub fn agree_to_container_loss(
     session_id: &str,
     is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
     stops: bool,
     agreed: bool,
 ) -> Result<bool, RenameRefusal> {
@@ -209,16 +268,33 @@ pub fn agree_to_container_loss(
     if !stops && matches!(container.probe_running(), Probe::Running) {
         return Err(RenameRefusal::ContainerHoldsWorktree);
     }
-    container
-        .agree_to_new_mounts(agreed)
-        .map_err(|error| release_refusal(session_id, error))
+    if let Some(pin) = pinned_elsewhere(pin).filter(|_| !stops) {
+        if pin
+            .runtime
+            .is_running(&container.name)
+            .map_err(|error| release_refusal(session_id, error))?
+        {
+            return Err(RenameRefusal::ContainerHoldsWorktree);
+        }
+    }
+    agree_to_new_mounts(session_id, pin, agreed).map_err(|error| release_refusal(session_id, error))
 }
 
 /// Stop, but retain, the container. Run outside UI threads and publication locks.
-pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::Result<()> {
+pub fn stop_sandbox_container(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+) -> anyhow::Result<()> {
     if !is_sandboxed {
         return Ok(());
     }
+    let pinned =
+        pinned_elsewhere(pin).map_or(Ok(()), |pin| pin.runtime.stop_container(&pin.container_id));
+    stop_configured_container(session_id).and(pinned)
+}
+
+fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
     let container = DockerContainer::from_session_id(session_id);
     match container.probe_running() {
         Probe::NotRunning => return Ok(()),
@@ -607,7 +683,7 @@ mod tests {
             let worktree = root.path().join("worktree");
             std::fs::create_dir(&worktree).unwrap();
 
-            match release_sandbox_container("0123456789abcdef", true, &worktree, remove) {
+            match release_sandbox_container("0123456789abcdef", true, None, &worktree, remove) {
                 Ok(released) => {
                     assert!(after.is_some() || remove, "{row:?}");
                     let denied = released.still_holds("failed to move: Permission denied");

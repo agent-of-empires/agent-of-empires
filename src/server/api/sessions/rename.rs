@@ -921,6 +921,7 @@ async fn edit_session(
                 && worktree_edit::agree_to_container_loss(
                     &before.id,
                     before.is_sandboxed(),
+                    before.sandbox_pin.as_ref(),
                     before.is_structured(),
                     remove_container,
                 )?
@@ -1008,9 +1009,11 @@ async fn edit_session(
         let current_path = edit_checkout(before, recovered.as_deref());
         if stops_container {
             // The worker's container outlives it, and the user agreed to lose it.
-            if let Err(error) =
-                worktree_edit::stop_sandbox_container(&before.id, before.is_sandboxed())
-            {
+            if let Err(error) = worktree_edit::stop_sandbox_container(
+                &before.id,
+                before.is_sandboxed(),
+                before.sandbox_pin.as_ref(),
+            ) {
                 tracing::warn!(target: "containers.runtime", session = %before.id, %error,
                     "could not stop the sandbox container before the worktree move");
             }
@@ -1101,6 +1104,7 @@ async fn edit_session(
                 let released = ensure_container_released(
                     &before.id,
                     before.is_sandboxed(),
+                    before.sandbox_pin.as_ref(),
                     WorktreeChange {
                         moves_dir: moves_directory,
                         renames_branch: false,

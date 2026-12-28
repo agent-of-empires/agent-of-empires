@@ -81,6 +81,26 @@ impl RuntimeExecutionSnapshot {
         entry.1 = value;
     }
 
+    /// Whether the configured runtime does not reach this endpoint.
+    pub(crate) fn is_elsewhere(&self) -> bool {
+        !Self::capture(&super::get_container_runtime())
+            .is_ok_and(|ambient| ambient.kind == self.kind && ambient.endpoint == self.endpoint)
+    }
+
+    pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
+        self.runtime()
+            .is_container_running_with_command(name, &mut self.command(&[]))
+    }
+
+    /// Whether this endpoint has a container under any of `name`'s names.
+    pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
+        let runtime = self.runtime();
+        Ok(
+            runtime.does_container_exist_with_command(name, &mut self.command(&[]))?
+                || !super::aside::list(&runtime, &mut self.command(&[]), name)?.is_empty(),
+        )
+    }
+
     pub(crate) fn command(&self, args: &[String]) -> std::process::Command {
         let mut command = std::process::Command::new(&self.program);
         command

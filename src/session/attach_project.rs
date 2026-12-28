@@ -1980,8 +1980,7 @@ pub fn attach_planned(
     }
     if remove_container {
         // Only now: a refusal above keeps the container.
-        set_aside_sandbox_container(storage, session_id, fresh.is_sandboxed(), true)
-            .context(AttachReplanRefused)?;
+        set_aside_sandbox_container(storage, &fresh, true).context(AttachReplanRefused)?;
     }
     let id = session_id;
     let mut pending = None;
@@ -2180,10 +2179,13 @@ pub fn quiesce_for_conversion(
 
     if remove_container {
         // `attach_planned` removes it, once it has checked the attach again.
-        super::worktree_edit::stop_sandbox_container(&instance.id, instance.is_sandboxed())?;
+        super::worktree_edit::stop_sandbox_container(
+            &instance.id,
+            instance.is_sandboxed(),
+            instance.sandbox_pin.as_ref(),
+        )?;
     } else {
-        quiesced.container_aside =
-            set_aside_sandbox_container(storage, &instance.id, instance.is_sandboxed(), false)?;
+        quiesced.container_aside = set_aside_sandbox_container(storage, instance, false)?;
     }
     Ok(quiesced)
 }
@@ -2346,19 +2348,24 @@ pub fn verify_restore_target(
 /// The caller must have stopped any worker running inside the container first.
 fn set_aside_sandbox_container(
     storage: &dyn super::SessionStore,
-    session_id: &str,
-    is_sandboxed: bool,
+    instance: &super::Instance,
     remove: bool,
 ) -> Result<bool> {
-    if !is_sandboxed {
+    if !instance.is_sandboxed() {
         return Ok(false);
     }
+    let session_id = instance.id.as_str();
     let mut container = crate::containers::DockerContainer::from_session_id(session_id);
+    // First, so a failure there leaves nothing to put back here.
+    if let Some(pin) = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref()) {
+        pin.runtime.stop_container(&pin.container_id)?;
+        pin.runtime
+            .release_stopped_slot(&container.name, &pin.container_id, true, remove)?;
+    }
     if container.is_running()? {
         container.stop()?;
     }
     let set_aside = container.set_aside_for_new_mounts(remove)?;
-
     let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
@@ -2523,7 +2530,7 @@ mod tests {
                 quiesce_for_conversion(&storage, &instance, Some(identity), remove).unwrap();
             assert_eq!(quiesced.container_aside, before.is_empty() && !remove);
             if remove && attached {
-                set_aside_sandbox_container(&storage, &instance.id, true, true).unwrap();
+                set_aside_sandbox_container(&storage, &instance, true).unwrap();
             }
             let original = (!attached).then_some(project.as_path());
             let (warnings, failure) =

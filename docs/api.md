@@ -2004,6 +2004,14 @@ When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected
 
 A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
 
+## PATCH /api/sessions/{id}/worktree-name
+
+Move the folder of a tied worktree to `name`; `rename_branch: true` also renames the branch. When the session has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`, as for `PATCH /api/sessions/{id}`: repeat the request with `remove_container: true` to go on, and what the container holds outside its mounts is lost.
+
+## POST /api/sessions/{id}/projects
+
+Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
+
 ## PATCH /api/sessions/{id}/diff-base
 
 Set or clear the diff base override of a session or one of its workspace repos. JSON fields:

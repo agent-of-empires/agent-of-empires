@@ -125,8 +125,11 @@ pub(crate) async fn attach_project(
             // Before anything is stopped.
             let remove_container = restarts
                 && instance.is_sandboxed()
-                && crate::containers::DockerContainer::from_session_id(&plan_id)
-                    .agree_to_new_mounts(remove_container)?;
+                && crate::session::worktree_edit::agree_to_new_mounts(
+                    &plan_id,
+                    instance.sandbox_pin.as_ref(),
+                    remove_container,
+                )?;
             let original_identity = if restarts {
                 Some(
                     crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
@@ -212,6 +215,7 @@ pub(crate) async fn attach_project(
     let attach_id = id.to_owned();
     let original_path = PathBuf::from(&instance.project_path);
     let container_stopped = restarts && instance.is_sandboxed();
+    let sandbox_pin = instance.sandbox_pin.clone();
     let result = run_blocking(state, &profile, id, move |storage| {
         if let Some(identity) = original_identity {
             let path = Path::new(&instance.project_path);
@@ -233,11 +237,17 @@ pub(crate) async fn attach_project(
             let (held, removed) = if container_stopped {
                 let move_error = error.is::<AttachMoveFailed>().then(|| format!("{error:#}"));
                 let id = id.to_owned();
+                let pin = sandbox_pin.clone();
                 tokio::task::spawn_blocking(move || {
                     let container = crate::containers::DockerContainer::from_session_id(&id);
                     let held = move_error.and_then(|error| container.still_holds_folder(&error));
-                    let removed =
-                        remove_container && !container.exists_under_any_name().unwrap_or(true);
+                    let removed = remove_container
+                        && !crate::session::worktree_edit::has_sandbox_container(
+                            &id,
+                            true,
+                            pin.as_ref(),
+                        )
+                        .unwrap_or(true);
                     (held, removed)
                 })
                 .await
