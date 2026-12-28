@@ -61,8 +61,7 @@ struct StructuredSeed {
 /// Otherwise a CLI-resumable terminal transcript in `agent_session_id` is
 /// carried into a seeded `session/load` (#2252), if the transcript is present.
 fn resolve_structured_seed(
-    execution_agent: &str,
-    acp_agent: &str,
+    cli_resumable: bool,
     acp_session_id: Option<&str>,
     agent_session_id: Option<&str>,
     import_pending: bool,
@@ -75,8 +74,7 @@ fn resolve_structured_seed(
             import_terminal: false,
         };
     }
-    if crate::agents::acp_transcript_cli_resumable(execution_agent, acp_agent) && transcript_present
-    {
+    if cli_resumable && transcript_present {
         if let Some(id) = agent_session_id.filter(|s| !s.trim().is_empty()) {
             return StructuredSeed {
                 stored_acp_session_id: Some(id.to_string()),
@@ -111,11 +109,15 @@ fn structured_seed_for(
     } else {
         selected_session_id.or(instance.agent_session_id.as_deref())
     };
-    let transcript_present = instance.is_sandboxed()
-        || resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false));
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let identity = instance.execution_identity_name(&registry, agent_name);
+    let cli_resumable =
+        crate::agents::acp_transcript_cli_resumable(&registry, &identity, agent_name);
+    let transcript_present = cli_resumable
+        && selected_acp_session_id.is_none_or(str::is_empty)
+        && resume_sid.is_some_and(|sid| enable_import_transcript_present(instance, &identity, sid));
     let seed = resolve_structured_seed(
-        &instance.execution_identity_name(agent_name),
-        agent_name,
+        cli_resumable,
         selected_acp_session_id,
         resume_sid,
         instance.import_pending == Some(true),
@@ -251,15 +253,10 @@ fn structured_switch_needs_new(
     if seed.stored_acp_session_id.is_some() || row.selected_acp_target().is_ok() {
         return Ok(false);
     }
-    // Neither a native park nor an unavailable terminal transcript authorizes
-    // silently replacing the conversation.
+    // A terminal ID alone does not establish an import. An explicit switch
+    // may start fresh, but must not replace pending structured work.
     if seed.seed_history_replay
         || (row.status == Status::Stopped && row.is_idle_dormant())
-        || (!matches!(row.resume_intent, ResumeIntent::Cleared)
-            && row
-                .agent_session_id
-                .as_ref()
-                .is_some_and(|id| !id.trim().is_empty()))
         || row.fork_pending.is_some()
         || matches!(
             row.resume_intent,
@@ -546,8 +543,8 @@ enum EnableFailure {
     },
 }
 
-fn enable_import_transcript_present(instance: &Instance, sid: &str) -> bool {
-    instance.claude_transcript_on_disk(sid) != Some(false)
+fn enable_import_transcript_present(instance: &Instance, identity: &str, sid: &str) -> bool {
+    instance.claude_transcript_on_disk(identity, sid) != Some(false)
 }
 
 /// Built from the live row under the transition lock, since a provider switch
@@ -679,10 +676,11 @@ async fn deferred_enable_request(
             }) if instance.agent_session_id.as_ref() == Some(session_id)
         );
     if import_terminal
-        && instance
-            .agent_session_id
-            .as_deref()
-            .is_some_and(|sid| !enable_import_transcript_present(&instance, sid))
+        && instance.agent_session_id.as_deref().is_some_and(|sid| {
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let identity = instance.execution_identity_name(&registry, &agent_name);
+            !enable_import_transcript_present(&instance, &identity, sid)
+        })
     {
         admission
             .release_unissued_selection(reservation.lease().producer_id())
@@ -1134,7 +1132,8 @@ async fn agent_terminal_plan(
                 | TerminalContextResume::ForkPending
                 | TerminalContextResume::PreviousFailure
         );
-    if !instance.acp_transcript_cli_resumable(agent) {
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    if !instance.terminal_resumes_acp_transcript(&registry, agent) {
         return Ok(if resumes_earlier {
             TerminalPlan::ResumesEarlier
         } else {
@@ -1706,7 +1705,7 @@ fn record_retired_handoff_in(
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
-                Some(if chosen_fresh {
+                Some(if chosen_fresh || !row.declaration_resumes() {
                     fresh_terminal_target(terminal)
                 } else {
                     terminal
@@ -4716,6 +4715,44 @@ mod tests {
         Ok(())
     }
 
+    /// The check promises a fresh start for such a launch, so the commit must not keep a resume.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn a_discard_onto_a_resume_less_launch_drops_the_asserted_resume() -> anyhow::Result<()> {
+        let root = tempfile::TempDir::with_prefix_in("aoe-", "/tmp")?;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let plugin = crate::plugin::registry::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
+                 api_version = 75\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+                 [agent_integrations.launch]\n",
+            )?,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        let mut source = Instance::new("resume-less", root.path().to_str().unwrap());
+        source.source_profile = "default".into();
+        source.view = View::Structured;
+        source.command = "claude".into();
+        source.resume_intent = ResumeIntent::Use("11111111-2222-3333-4444-555555555555".into());
+        let events = Arc::new(crate::acp::event_store::EventStore::open(
+            &root.path().join("events.db"),
+            100,
+            Default::default(),
+        )?);
+        retired_native_handoff_with_event_store(&source, events).await?;
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        assert_eq!(stored[0].resume_intent, ResumeIntent::Cleared);
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     #[cfg(unix)]
@@ -5914,7 +5951,9 @@ mod tests {
                 std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
             }
             assert_eq!(
-                enable_import_transcript_present(&row, SWITCHED_SID),
+                structured_seed_for(&row, "claude", Some(SWITCHED_SID))
+                    .0
+                    .import_terminal,
                 imported,
                 "{case}",
             );
@@ -5933,6 +5972,7 @@ mod tests {
         fresh.view = View::Terminal;
         fresh.tool = "codex".into();
         fresh.terminal_scopes = Some(Vec::new());
+        fresh.agent_session_id = Some("terminal-codex".into());
         let mut retained = Instance::new("retained load", project.path().to_str().unwrap());
         retained.source_profile = fresh.source_profile.clone();
         retained.view = View::Terminal;
@@ -5970,6 +6010,7 @@ mod tests {
                 );
                 assert!(reservation.establishment.is_none());
             } else {
+                assert!(persisted.agent_session_id.is_none());
                 let attempt = reservation
                     .establishment
                     .as_ref()
@@ -8361,21 +8402,59 @@ mod tests {
                 .collect();
             assert_eq!(launches, [expected], "{case}");
         }
+    }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_starts_fresh_when_claude_was_never_prompted() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), false);
+        let id = row.id.clone();
+        let (state, launches) = state_recording_launches(row).await;
+
+        assert_eq!(
+            acp_enable(State(state.clone()), Path(id))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::OK,
+        );
+        state.runtime.work.drain().await;
+        assert_eq!(*launches.lock().unwrap(), [(None, false)]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_leaves_unresolved_establishment_evidence_in_terminal() {
         let home = crate::session::test_support::isolate_app_dir();
         let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
         let mut row = terminal_claude_conversation(home.path(), false);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(&row, &storage).unwrap(),
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        let attempt = row
+            .arm_acp_establishment(&storage, Some(&recovery))
+            .unwrap();
+        row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Blocked {
+            attempt: Box::new(attempt),
+            reason: crate::acp::establishment::EstablishmentBlockReason::OutcomeUnknown,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let (state, launches) = state_recording_launches(row.clone()).await;
         let namespace = state.profile_namespace.clone().read_owned().await;
-        let refusal = commit_structured_view(&state, &mut row, None, "claude", namespace)
+        let mut working = row.clone();
+        let refusal = commit_structured_view(&state, &mut working, None, "claude", namespace)
             .await
-            .expect_err("an absent transcript is not authority for session/new");
+            .expect_err("unresolved evidence still requires a conversation choice");
         assert_eq!(refusal.status(), StatusCode::CONFLICT);
-        reconciler_tick(&state).await;
         assert!(launches.lock().unwrap().is_empty());
-        let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
-        assert_eq!(stored[0].view, View::Terminal);
-        assert_eq!(stored[0].agent_session_id.as_deref(), Some(SWITCHED_SID));
+        let stored = storage.load().unwrap().remove(0);
+        assert_eq!(stored.view, View::Terminal);
+        assert_eq!(stored.acp_establishment, row.acp_establishment);
+        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
     }
 
     #[tokio::test]

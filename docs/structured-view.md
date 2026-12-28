@@ -160,7 +160,7 @@ It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2
 
 If the agent cannot resume a prior conversation, AoE does not silently replace it or resend a prompt. Recorded terminal context and an explicitly selected conversation count as prior context. Reattaching to the same live conversation does not add a reset.
 
-- **Definite refusal:** The requested operation did not succeed. If the dashboard offers **Retry same**, it attempts to open the exact selected conversation in its bound store. It does not start a different conversation or resend the failed prompt.
+- **Definite refusal:** The requested operation did not succeed. If the dashboard offers **Retry**, it attempts to open the exact selected conversation in its bound store. It does not start a different conversation or resend the failed prompt.
 - **Unconfirmed outcome:** AoE cannot verify which conversation can receive messages. The retained transcript remains available, but its presence does not prove that the agent's conversation was saved or can be resumed. Prompts cannot run against unconfirmed context.
 - **Start fresh:** Confirm this choice in the dashboard to start without the previous context. Saved messages stay visible. The new context must be confirmed before it can receive prompts. If your selection changes before recovery, review the updated session and choose again.
 
@@ -296,7 +296,7 @@ For runtime reads and ACP requests to a daemon running `--auth=passphrase`, use 
 
 ## Headless CLI verbs
 
-These `aoe acp` commands operate against the same daemon. Targeted conversation recovery (**Retry same** and **Start fresh**) is available in the web dashboard, not in the TUI or CLI. A regular worker restart does not authorize either recovery choice.
+These `aoe acp` commands operate against the same daemon. Targeted conversation recovery (**Retry** and **Start fresh**) is available in the web dashboard, not in the TUI or CLI. A regular worker restart does not authorize either recovery choice.
 
 | Verb | What it does |
 |------|--------------|

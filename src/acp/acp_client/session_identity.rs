@@ -1315,6 +1315,44 @@ impl SessionIngress {
         true
     }
 
+    /// The caller has restored the exact predecessor after sealing an unsent
+    /// Fresh. No notification can establish a candidate for that invocation.
+    pub(super) fn restore_unissued_fresh(
+        &self,
+        predecessor: FreshPredecessorIngress,
+        attempt: &crate::acp::establishment::EstablishmentAttempt,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.failed
+            || !state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.candidate.is_none())
+            || !predecessor.original.as_ref().is_some_and(|grant| {
+                attempt
+                    .preimage
+                    .authority
+                    .is_some_and(|key| key.id == grant.attempt.id)
+                    && grant.owner == owner
+                    && grant.postimage.get().is_some_and(|postimage| {
+                        postimage.choice == attempt.preimage
+                            && postimage.choice.acp_session_id.as_deref()
+                                == state.current.as_ref().map(|id| id.0.as_ref())
+                    })
+            })
+        {
+            return false;
+        }
+        state.pending = None;
+        state.original = predecessor.original;
+        state.history = predecessor.history;
+        state.callbacks_revoked = false;
+        drop(state);
+        self.changed.notify_waiters();
+        true
+    }
+
     fn begin_locked(state: &mut IdentityState) -> u64 {
         state.generation += 1;
         let generation = state.generation;

@@ -1,7 +1,6 @@
 // Recovery for interrupted and stalled Structured view starts.
 
 import { spawnSync } from "node:child_process";
-import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordedTest, expect } from "../helpers/liveTest";
@@ -28,95 +27,63 @@ import {
 } from "../helpers/acp";
 import { showMoreOptions } from "../helpers/wizard";
 
-recordedTest(
-  "Interrupted saved-conversation start shows Retry same, Start fresh, and why messages cannot be sent",
-  async ({ page, spawnServe }, info) => {
-    const title = "Interrupted conversation start";
-    const nativeId = "11111111-1111-4111-8111-111111111111";
-    const reply = "The conversation is ready again.";
-    const serve = await spawnServe({
-      acp: true,
-      fakeAcpScript: { holdInitialize: true, turns: [endTurn(chunk(reply))] },
-      seedFn: (seed) => {
-        const store = join(seed.home, "claude-store");
-        seedSessionViaAoeAdd({
-          title,
-          tool: "claude",
-          prepare: (project) => {
-            const transcripts = join(store, "projects", project.replace(/[^a-zA-Z0-9-]/g, "-"));
-            mkdirSync(transcripts, { recursive: true });
-            writeFileSync(join(transcripts, `${nativeId}.jsonl`), "{}\n");
-          },
-        })(seed);
-        const pinned = spawnSync(resolveAoeBinary(), ["session", "set-session-id", title, nativeId, "--store", store], {
-          env: seed.env,
-          encoding: "utf8",
-        });
-        expect(pinned.status, pinned.stderr).toBe(0);
-      },
-    });
-    const sessionId = await sessionIdByTitle(serve.baseUrl, title);
-    const agentLog = join(serve.home, "fake-acp.log");
-    const readAgentLog = () => (existsSync(agentLog) ? readFileSync(agentLog, "utf8") : "");
-    const enabled = await postAcp(serve.baseUrl, sessionId, "/enable");
-    expect(enabled.ok, await enabled.text()).toBe(true);
-    await expect.poll(readAgentLog, { timeout: 15_000 }).toContain("initialize held");
-    // Crash before session/load is issued. Reload the real dashboard only after the Daemon is back.
-    const exited = once(serve.proc, "exit", { signal: AbortSignal.timeout(10_000) });
-    expect(serve.proc.kill("SIGKILL")).toBe(true);
-    await exited;
-    writeFileSync(`${fakeAcpScriptPath(serve.home)}.initialize-release`, "");
-    await serve.restart();
+recordedTest("A running saved-conversation Load does not offer recovery", async ({ page, spawnServe }, info) => {
+  const title = "Saved conversation start";
+  const nativeId = "11111111-1111-4111-8111-111111111111";
+  const reply = "The conversation is ready again.";
+  const serve = await spawnServe({
+    acp: true,
+    fakeAcpScript: { holdLoad: true, turns: [endTurn(chunk(reply))] },
+    seedFn: (seed) => {
+      const store = join(seed.home, "claude-store");
+      seedSessionViaAoeAdd({
+        title,
+        tool: "claude",
+        prepare: (project) => {
+          const transcripts = join(store, "projects", project.replace(/[^a-zA-Z0-9-]/g, "-"));
+          mkdirSync(transcripts, { recursive: true });
+          writeFileSync(join(transcripts, `${nativeId}.jsonl`), "{}\n");
+        },
+      })(seed);
+      const pinned = spawnSync(resolveAoeBinary(), ["session", "set-session-id", title, nativeId, "--store", store], {
+        env: seed.env,
+        encoding: "utf8",
+      });
+      expect(pinned.status, pinned.stderr).toBe(0);
+    },
+  });
+  const sessionId = await sessionIdByTitle(serve.baseUrl, title);
+  const agentLog = join(serve.home, "fake-acp.log");
+  const readAgentLog = () => (existsSync(agentLog) ? readFileSync(agentLog, "utf8") : "");
+  const enabled = await postAcp(serve.baseUrl, sessionId, "/enable");
+  expect(enabled.ok, await enabled.text()).toBe(true);
+  await expect.poll(readAgentLog, { timeout: 15_000 }).toContain(`session/load held sessionId=${nativeId}`);
+  await openSession(page, serve, sessionId);
+  const recovery = page.getByTestId("conversation-recovery-line");
+  // Wait for the startup render so the negative assertion cannot pass before the dashboard connects.
+  await expect(page.getByTestId("startup-wait-line")).toBeVisible();
+  await expect(recovery).toBeHidden();
+  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeHidden();
+  await expect(page.getByRole("button", { name: /^Start fresh/ })).toBeHidden();
+  await info.attach("saved-load-in-progress", {
+    body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+    contentType: "image/png",
+  });
 
-    await openSession(page, serve, sessionId);
-    const recovery = page.getByTestId("conversation-recovery-line");
-    const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
-    const fresh = recovery.getByRole("button", { name: "Start fresh", exact: true });
-    const reason = "Messages can't be sent until the conversation is ready.";
-    await expect(recovery).toContainText(
-      "The agent could not open this conversation. Your messages are saved. Retry same, or start fresh without the earlier context.",
-      { timeout: 15_000 },
-    );
-    await expect(retry).toBeEnabled();
-    await expect(fresh).toBeEnabled();
-    await expect(page.getByTestId("composer-reason")).toHaveCount(0);
-    const composer = page.locator('textarea[name="input"]');
-    await expect(composer).toBeDisabled();
-    await expect(composer).toHaveAttribute("placeholder", reason);
-    await expect(page.getByRole("button", { name: reason, exact: true })).toBeDisabled();
-    await info.attach("interrupted-start-retry-start-fresh-composer", {
-      body: await page.screenshot({ fullPage: true, animations: "disabled" }),
-      contentType: "image/png",
-    });
+  writeFileSync(`${fakeAcpScriptPath(serve.home)}.load-release`, "");
+  const composer = page.locator('textarea[name="input"]');
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+  await expect(recovery).toBeHidden();
+  await expect(page.getByTestId("composer-reason")).toHaveCount(0);
+  await composer.fill("Continue in the same conversation.");
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expect(page.getByText(reply, { exact: true })).toBeVisible();
+  const log = readAgentLog();
+  expect(log.match(/handleRequest method=session\/load/g)).toHaveLength(1);
+  expect(log).not.toMatch(/handleRequest method=session\/new/);
+});
 
-    await fresh.click();
-    const dialog = page.getByRole("dialog", { name: "Start fresh?" });
-    await expect(dialog).toContainText("Your saved messages stay visible");
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-
-    const retried = page.waitForResponse(
-      (response) =>
-        response.url().endsWith(`/api/sessions/${sessionId}/acp/restart`) && response.request().method() === "POST",
-    );
-    await retry.click();
-    const response = await retried;
-    expect(response.status(), await response.text()).toBe(200);
-    const request = response.request().postDataJSON();
-    expect(request).toMatchObject({ recovery: { action: "same", revision: expect.any(Array) } });
-    expect(request.recovery.revision).toHaveLength(32);
-    await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
-    await expect(recovery).toBeHidden();
-    await expect(page.getByTestId("composer-reason")).toHaveCount(0);
-    await composer.fill("Continue in the same conversation.");
-    await page.getByRole("button", { name: "Send message", exact: true }).click();
-    await expect(page.getByText(reply, { exact: true })).toBeVisible();
-    const log = readAgentLog();
-    expect(log.match(/handleRequest method=session\/load/g)).toHaveLength(1);
-    expect(log).not.toMatch(/handleRequest method=session\/new/);
-  },
-);
-
-recordedTest("Retry same reopens the saved conversation after a refused Load", async ({ page, spawnServe }, info) => {
+recordedTest("Retry reopens the saved conversation after a refused Load", async ({ page, spawnServe }, info) => {
   const savedReply = "This message stays in the saved conversation.";
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "Retry a saved conversation",
@@ -148,9 +115,11 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
     { timeout: 15_000 },
   );
   const recovery = page.getByTestId("conversation-recovery-line");
-  const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
+  const retry = recovery.getByRole("button", { name: "Retry", exact: true });
   await expect(retry).toBeEnabled({ timeout: 15_000 });
-  await expect(recovery).toContainText("The agent could not open this conversation. Your messages are saved.");
+  await expect(recovery).toContainText(
+    "The agent could not open this conversation. Your messages are saved. Retry, or start fresh without the earlier context.",
+  );
   await expect(recovery.getByRole("button", { name: "Start fresh", exact: true })).toBeEnabled();
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
   await expect(composer).toHaveValue(draft);
@@ -165,7 +134,7 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   expect(await queue.json()).toEqual([]);
   const refusedSid = await currentSid();
   expect(refusedSid).toBe(savedSid);
-  await info.attach("refused-load-retry-same", { body: await page.screenshot(), contentType: "image/png" });
+  await info.attach("refused-load-retry", { body: await page.screenshot(), contentType: "image/png" });
 
   // Keep the failed attempt in history, but wait only on failures from this retry.
   const refusedFrontier = (await replayFrames(serve.baseUrl, sessionId)).reduce<number>((cursor, frame) => {

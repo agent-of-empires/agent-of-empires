@@ -553,7 +553,10 @@ async fn submit_prompt_locked(
         // A fresh request supersedes pending intent only after queue admission.
         // The named row is already the parked copy; queueing again would duplicate it.
         let queued_id = if let Some(row) = &queued_row {
-            state.session_service.clear_pending_initial_turn(id).await;
+            state
+                .session_service
+                .clear_pending_turn_for_queued_dispatch(id)
+                .await;
             row.id.clone()
         } else {
             let prompt_id = req

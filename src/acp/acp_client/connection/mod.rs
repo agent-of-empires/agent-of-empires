@@ -106,6 +106,8 @@ pub struct ConnectionState {
     #[cfg(any(test, debug_assertions))]
     pub test_fresh_write_pending: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     #[cfg(any(test, debug_assertions))]
+    pub test_fresh_before_issue: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
     pub test_prompt_admission: std::sync::Mutex<Option<super::SdkTestGate>>,
     #[cfg(any(test, debug_assertions))]
     pub test_prompt_admission_busy: std::sync::Mutex<Option<oneshot::Sender<()>>>,

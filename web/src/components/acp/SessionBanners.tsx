@@ -203,6 +203,7 @@ export function SessionBanners({
           agent={clockAgent ?? state.agent ?? tool ?? "agent"}
           visible={needsRecovery || visibleStart}
           unresolved={needsRecovery}
+          canType={state.establishmentRevision === null || state.promptWakeEligible}
           preparedRetry={state.preparedRetry}
           retrySame={state.retrySame}
           sentPending={state.turnActive || state.hostPromptIntent != null}
@@ -315,6 +316,7 @@ export function StartupWaitLine({
   agent,
   visible = true,
   unresolved = false,
+  canType = true,
   preparedRetry = false,
   retrySame = false,
   sentPending = false,
@@ -330,6 +332,7 @@ export function StartupWaitLine({
   /** False through a transient poll that hides the line without ending the startup episode. */
   visible?: boolean;
   unresolved?: boolean;
+  canType?: boolean;
   preparedRetry?: boolean;
   retrySame?: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
@@ -436,7 +439,7 @@ export function StartupWaitLine({
             {retrySame
               ? "The agent could not open this conversation. Your messages are saved."
               : "We could not confirm which conversation can receive messages. Your saved messages are still available."}
-            {retrySame && offerRestart && " Retry same, or start fresh without the earlier context."}
+            {retrySame && offerRestart && " Retry, or start fresh without the earlier context."}
           </span>
         ) : (
           <>
@@ -444,7 +447,9 @@ export function StartupWaitLine({
               {glyph}
             </span>
             <span className="min-w-0 flex-1 wrap-anywhere">
-              {seconds < STILL_STARTING_AFTER_S ? `Starting ${agent}… You can type now.` : `Still starting ${agent}…`}
+              {seconds < STILL_STARTING_AFTER_S
+                ? `Starting ${agent}…${canType ? " You can type now." : ""}`
+                : `Still starting ${agent}…`}
             </span>
             <span data-testid="startup-wait-elapsed" className="ml-auto shrink-0 font-mono tabular-nums">
               {elapsed}
@@ -459,7 +464,7 @@ export function StartupWaitLine({
             aria-busy={restartState === "retrying" && retryingSelection}
             onClick={retrySelection}
           >
-            {restartState === "retrying" && retryingSelection ? "Retrying…" : retrySame ? "Retry same" : "Retry"}
+            {restartState === "retrying" && retryingSelection ? "Retrying…" : "Retry"}
           </button>
         )}
         {offerRestart && (

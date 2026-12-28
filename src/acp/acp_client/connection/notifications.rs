@@ -184,8 +184,8 @@ pub(super) struct Shared {
     pub(super) background_reports: std::sync::Mutex<HashMap<String, BackgroundReport>>,
     /// Epoch-ms of the last validated child traffic.
     pub(super) subagent_activity_at: AtomicI64,
-    /// Epoch-ms of each child's own last validated traffic.
-    pub(super) subagent_seen: std::sync::Mutex<HashMap<String, i64>>,
+    /// Each child's last validated traffic, including prompt-specific activity.
+    pub(super) subagent_seen: std::sync::Mutex<HashMap<String, super::subagents::ChildActivity>>,
     bg_transcript_source: TranscriptSource,
     pub(super) bg_tasks: Arc<ActiveTasks>,
     pub(super) aoe: AoeIngress,
@@ -544,16 +544,19 @@ impl Shared {
     }
 
     /// Record traffic only after its dispatcher admits the source and replay fences.
-    fn record_child_activity(&self, child: &SessionId) {
+    pub(super) fn record_child_activity(&self, child: &SessionId, epoch: Option<u64>) {
         let now = now_ms();
         let mut seen = self
             .subagent_seen
             .lock()
             .expect("subagent seen mutex poisoned");
-        if let Some(last) = seen.get_mut(child.0.as_ref()) {
-            *last = now;
-        } else {
-            seen.insert(child.0.to_string(), now);
+        let activity = match seen.get_mut(child.0.as_ref()) {
+            Some(activity) => activity,
+            None => seen.entry(child.0.to_string()).or_default(),
+        };
+        activity.last = now;
+        if let Some(epoch) = epoch {
+            activity.prompt = Some((epoch, now));
         }
         self.subagent_activity_at.store(now, Ordering::Relaxed);
     }
@@ -568,7 +571,7 @@ impl Shared {
         if self.control.is_some() {
             return;
         }
-        self.record_child_activity(child);
+        self.record_child_activity(child, None);
         if self.prompt_in_flight.load(Ordering::Relaxed) {
             forward_lifecycle_signals(
                 local_prompt_signals && epoch != 0,
@@ -886,7 +889,10 @@ impl Shared {
         local_prompt_signals: bool,
     ) {
         let (update, local_prompt_signals) = if self.control.is_some() {
-            let Some(update) = self.prepare_native_notification(update).await else {
+            let Some(update) = self
+                .prepare_native_notification(update, local_prompt_signals)
+                .await
+            else {
                 return;
             };
             if !self.aoe.handles(Primitive::RateLimit)
@@ -906,6 +912,7 @@ impl Shared {
     async fn prepare_native_notification(
         &self,
         mut update: IngressUpdate,
+        live: bool,
     ) -> Option<IngressUpdate> {
         // Child traffic is never interpreted by the root contract or ordering gate.
         update.child_route = update.child_route.take().filter(|(_, route)| {
@@ -921,17 +928,53 @@ impl Shared {
                     .is_some_and(|proof| Some(proof.origin) == update.original_source)
         });
         if let Some(route) = &update.child_route {
+            let activity_epoch = if live && !update.suppress_replay {
+                let window_id = if update.notification.session_id == route.1.parent {
+                    match update.evidence.prompt_observation {
+                        Some(AcpPromptObservation::Written { window_id }) => Some(window_id),
+                        _ => None,
+                    }
+                } else {
+                    update.evidence.child_prompt_window_id
+                };
+                window_id.and_then(|id| {
+                    self.connection_state
+                        .native_prompt_window
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|local| {
+                            local.id == Some(id) && Some(local.origin) == route.1.source
+                        })
+                        .map(|local| local.epoch)
+                })
+            } else {
+                None
+            };
             if !update.suppress_replay {
-                if let Some(context) = update
+                if activity_epoch.is_some() {
+                    self.record_child_activity(&route.0, activity_epoch);
+                } else if let Some(context) = update
                     .current_scope
                     .clone()
                     .or_else(|| self.ingress.captured_notification_scope())
                     .filter(|context| context.origin() == route.1.source)
                 {
                     if let Ok(_guard) = context.try_effect_guard() {
-                        self.record_child_activity(&route.0);
+                        self.record_child_activity(&route.0, None);
                     }
                 }
+            }
+            if let Some(epoch) = activity_epoch {
+                forward_lifecycle_signals(
+                    true,
+                    &self.lifecycle_tx,
+                    epoch,
+                    Some(LifecycleSignal::SubagentActivity),
+                    None,
+                    &self.session_label,
+                )
+                .await;
             }
             let mut metadata = EventMetadata::history();
             metadata.native_origin = update.evidence.physical_source.map(|source| source.witness);

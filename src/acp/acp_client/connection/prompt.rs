@@ -1335,7 +1335,8 @@ impl Session {
             return Flow::Continue;
         }
 
-        let subagents_active = self.shared.subagent_working(now_ms());
+        let required_epoch = self.control.is_some().then_some(turn.epoch);
+        let subagents_active = self.shared.subagent_working_for(now_ms(), required_epoch);
         let fire = turn
             .watchdog
             .should_fire(Instant::now(), turn.cfg, subagents_active)

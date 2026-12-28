@@ -142,6 +142,26 @@ pub(super) struct AgentSwitchSource {
     effort: Option<String>,
     load_capable: Option<bool>,
     terminal_rebind_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<AgentSwitchSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentSwitchSettings {
+    model: Option<String>,
+    mode: Option<String>,
+    terminal_rebind_pending: bool,
+}
+
+impl AgentSwitchSettings {
+    fn matches(&self, row: &Instance) -> bool {
+        self.model == row.agent_model
+            && self.mode == row.acp_mode_id
+            && row.acp_effort.is_none()
+            && row.acp_load_session_capable.is_none()
+            && self.terminal_rebind_pending == row.terminal_rebind_pending
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2358,6 +2378,14 @@ impl EstablishmentAttempt {
             })
     }
 
+    pub(super) fn is_agent_switch(&self) -> bool {
+        self.origin == EstablishmentOrigin::Fresh
+            && self
+                .switch_source
+                .as_ref()
+                .is_some_and(|source| source.binding.agent_name != self.destination.agent_name)
+    }
+
     pub(super) fn can_retry_unissued(&self) -> bool {
         self.switch_source.is_none()
             && matches!(
@@ -2790,6 +2818,7 @@ impl Instance {
             effort: self.acp_effort.clone(),
             load_capable: self.acp_load_session_capable,
             terminal_rebind_pending: self.terminal_rebind_pending,
+            destination: None,
         });
         self.agent_provider = Some(provider.to_owned());
         self.agent_model = Some(Self::ACP_PROVIDER_DEFAULT_MODEL.to_owned());
@@ -2801,22 +2830,45 @@ impl Instance {
 
     pub const ACP_PROVIDER_DEFAULT_MODEL: &str = "default";
 
-    pub fn unissued_acp_provider_switch(&self) -> Option<&EstablishmentAttempt> {
+    pub fn unissued_acp_switch(&self) -> Option<&EstablishmentAttempt> {
         match &self.acp_establishment {
             Some(AcpEstablishment::Pending {
                 attempt,
                 dispatch: Some(EstablishmentDispatch::Unissued),
-            }) if attempt.is_provider_switch() => Some(attempt),
+            }) if attempt.is_provider_switch() || attempt.is_agent_switch() => Some(attempt),
             _ => None,
         }
     }
 
-    pub fn restore_unissued_acp_provider_switch(
+    pub fn restore_unissued_acp_switch(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<bool> {
-        if self.unissued_acp_provider_switch() != Some(expected)
+        if self.unissued_acp_switch() != Some(expected) {
+            return Ok(false);
+        }
+        if expected.is_provider_switch() {
+            return self.restore_unissued_acp_provider_switch(storage, expected);
+        }
+        if !expected.matches_pending(self, storage)?
+            || !expected
+                .switch_source
+                .as_ref()
+                .and_then(|source| source.destination.as_ref())
+                .is_some_and(|destination| destination.matches(self))
+        {
+            return Ok(false);
+        }
+        self.restore_acp_establishment_preimage(storage, expected)
+    }
+
+    fn restore_unissued_acp_provider_switch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
+        if self.unissued_acp_switch() != Some(expected)
             || !expected.matches_pending(self, storage)?
             || self.agent_model.as_deref() != Some(Self::ACP_PROVIDER_DEFAULT_MODEL)
         {
@@ -2862,6 +2914,15 @@ impl Instance {
                 effort: self.acp_effort.clone(),
                 load_capable: self.acp_load_session_capable,
                 terminal_rebind_pending: self.terminal_rebind_pending,
+                destination: Some(AgentSwitchSettings {
+                    model: model.map(str::to_owned),
+                    mode: self
+                        .acp_mode_id
+                        .as_ref()
+                        .filter(|_| self.yolo_mode)
+                        .cloned(),
+                    terminal_rebind_pending: true,
+                }),
             })
         });
         self.agent_name = Some(target.to_owned());
@@ -2882,26 +2943,30 @@ impl Instance {
         Ok(attempt)
     }
 
-    pub fn restore_unissued_acp_agent_switch(
+    pub(super) fn release_unissued_acp_agent_switch(
         &mut self,
         storage: &Storage,
-        proposed: &EstablishmentAttempt,
-        producer: Option<Uuid>,
+        expected: &EstablishmentAttempt,
+        producer: Uuid,
     ) -> anyhow::Result<()> {
-        let Some(AcpEstablishment::Pending { attempt, .. }) = self.acp_establishment.as_ref()
-        else {
-            return Ok(());
-        };
-        if !attempt.same_attempt(proposed)
-            || attempt
-                .producer
-                .is_some_and(|bound| Some(bound) != producer)
+        // Admission can commit the producer before reporting cancellation. Allow that
+        // one change, not a lifecycle rebase or a different producer's admission.
+        let bound;
+        let expected = if expected.producer.is_none()
+            && self
+                .unissued_acp_switch()
+                .is_some_and(|attempt| attempt.producer == Some(producer))
         {
-            return Ok(());
-        }
-        let attempt = attempt.as_ref().clone();
-        self.restore_failed_acp_establishment(storage, &attempt)?;
-        Ok(())
+            bound = EstablishmentAttempt {
+                producer: Some(producer),
+                ..expected.clone()
+            };
+            &bound
+        } else {
+            expected
+        };
+        self.restore_unissued_acp_switch(storage, expected)
+            .map(|_| ())
     }
 
     /// Release the original selection before any Native establishment RPC, even after Stop rebases it.
@@ -3110,11 +3175,26 @@ impl Instance {
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
+        reason: EstablishmentBlockReason,
     ) -> anyhow::Result<bool> {
         // Provider switches require the durable Unissued marker, not a later rejection.
-        if expected.is_provider_switch() {
-            return self.restore_unissued_acp_provider_switch(storage, expected);
+        if expected.is_provider_switch()
+            || (expected.is_agent_switch()
+                && !matches!(
+                    reason,
+                    EstablishmentBlockReason::Rejected | EstablishmentBlockReason::Unsupported
+                ))
+        {
+            return self.restore_unissued_acp_switch(storage, expected);
         }
+        self.restore_acp_establishment_preimage(storage, expected)
+    }
+
+    fn restore_acp_establishment_preimage(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
         let source = expected.switch_source.as_deref();
         let previous = if let Some(source) = source {
             &source.binding
@@ -3434,7 +3514,32 @@ mod tests {
         assert!(row.acp_session_id.is_none());
         let serialized = serde_json::to_string(&row).unwrap();
         let mut row: Instance = serde_json::from_str(&serialized).unwrap();
-        row.restore_unissued_acp_agent_switch(&storage, &attempt, None)
+        let mut changed = row.clone();
+        changed.agent_model = Some("newer-model".into());
+        assert!(!changed
+            .restore_unissued_acp_switch(&storage, &attempt)
+            .unwrap());
+        assert_eq!(changed.agent_model.as_deref(), Some("newer-model"));
+
+        let producer = Uuid::new_v4();
+        let bound = row.bind_acp_producer(&storage, &attempt, producer).unwrap();
+        assert!(!row.restore_unissued_acp_switch(&storage, &attempt).unwrap());
+        row.release_unissued_acp_agent_switch(&storage, &attempt, Uuid::new_v4())
+            .unwrap();
+        assert_eq!(row.unissued_acp_switch(), Some(&bound));
+
+        let mut issued = row.clone();
+        issued.claim_acp_dispatch(&storage, &bound).unwrap();
+        issued
+            .release_unissued_acp_agent_switch(&storage, &bound, producer)
+            .unwrap();
+        assert!(!issued
+            .restore_failed_acp_establishment(&storage, &bound, EstablishmentBlockReason::NotIssued)
+            .unwrap());
+        assert_eq!(issued.agent_name.as_deref(), Some("codex"));
+        assert!(issued.require_resolved_acp_selection().is_err());
+
+        row.release_unissued_acp_agent_switch(&storage, &attempt, producer)
             .unwrap();
         assert!(expected.matches(&row, &storage).unwrap());
         assert_eq!(row.agent_model.as_deref(), Some("source-model"));
@@ -3476,12 +3581,20 @@ mod tests {
         let mut superseded = row.clone();
         superseded.lifecycle_generation += 1;
         assert!(superseded
-            .restore_failed_acp_establishment(&storage, &attempt)
+            .restore_failed_acp_establishment(
+                &storage,
+                &attempt,
+                EstablishmentBlockReason::Rejected
+            )
             .is_err());
         assert!(superseded.acp_session_id.is_none());
 
         assert!(row
-            .restore_failed_acp_establishment(&storage, &attempt)
+            .restore_failed_acp_establishment(
+                &storage,
+                &attempt,
+                EstablishmentBlockReason::Rejected
+            )
             .unwrap());
         assert!(expected.matches(&row, &storage).unwrap());
     }

@@ -2668,6 +2668,7 @@ impl AcpState {
                     if metadata.scope
                         == crate::acp::event_sender::EventScope::LegacyUnqualified =>
                 {
+                    self.clear_automation_display();
                     self.clear_conversation_display(None);
                 }
                 Event::AgentSwitched { from, to, reason }
@@ -3122,17 +3123,13 @@ impl AcpState {
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
             Event::SessionContextReset { .. } => {
-                self.lifecycle_runs.clear();
-                self.pending_wakeup = None;
-                self.armed_monitor = None;
+                self.clear_automation_display();
                 self.usage = None;
             }
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
             Event::SessionCleared => {
-                self.lifecycle_runs.clear();
-                self.pending_wakeup = None;
-                self.armed_monitor = None;
+                self.clear_automation_display();
                 self.operation_error = None;
                 self.clear_failed_prompt();
                 self.clear_conversation_display(clear_after_seq);
@@ -3509,6 +3506,12 @@ impl AcpState {
         if reason != "rate_limited" && reason != RATE_LIMIT_EXHAUSTED_RETRIES_REASON {
             self.rate_limit = None;
         }
+    }
+
+    fn clear_automation_display(&mut self) {
+        self.lifecycle_runs.clear();
+        self.pending_wakeup = None;
+        self.armed_monitor = None;
     }
 
     fn clear_conversation_display(&mut self, clear_after_seq: Option<u64>) {
@@ -6499,6 +6502,48 @@ mod tests {
                 assert_eq!(state.agent.0, to);
                 assert_eq!(state.last_agent_switch.unwrap().to, to);
             }
+        }
+    }
+
+    #[test]
+    fn legacy_clear_drops_automation_badges_but_history_only_clear_does_not() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+
+        for scope in [EventScope::LegacyUnqualified, EventScope::HistoryOnly] {
+            let mut state = applied([
+                Event::MonitorArmed {
+                    description: Some("watch CI".into()),
+                    timeout_ms: None,
+                    tool_call_id: None,
+                },
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: Some("check CI".into()),
+                    tool_call_id: None,
+                },
+                Event::WorkflowRunStarted {
+                    run_id: "ci".into(),
+                    started_at: None,
+                },
+            ]);
+            assert!(state.armed_monitor.is_some());
+            assert!(state.pending_wakeup.is_some());
+            assert_eq!(state.lifecycle_runs.len(), 1);
+            state
+                .apply_scoped_event(
+                    state.last_seq + 1,
+                    &Event::SessionCleared,
+                    &EventMetadata {
+                        scope,
+                        ..EventMetadata::history()
+                    },
+                )
+                .unwrap();
+
+            let retains_badges = scope == EventScope::HistoryOnly;
+            assert_eq!(state.armed_monitor.is_some(), retains_badges);
+            assert_eq!(state.pending_wakeup.is_some(), retains_badges);
+            assert_eq!(!state.lifecycle_runs.is_empty(), retains_badges);
         }
     }
 

@@ -80,9 +80,27 @@ fn merge_update(record: &mut SubagentRecord, parent: &SessionId, update: Subagen
     apply_state(record, update.state);
 }
 
-fn heard_within_floor(seen: &HashMap<String, i64>, child: &str, now_ms: i64) -> bool {
+#[derive(Default)]
+pub(super) struct ChildActivity {
+    pub last: i64,
+    pub prompt: Option<(u64, i64)>,
+}
+
+fn heard_within_floor(
+    seen: &HashMap<String, ChildActivity>,
+    child: &str,
+    now_ms: i64,
+    epoch: Option<u64>,
+) -> bool {
     let floor = OFF_PROTOCOL_WORK_GRACE_FLOOR.as_millis() as i64;
-    seen.get(child).is_some_and(|at| now_ms - at < floor)
+    let at = seen.get(child).and_then(|seen| match epoch {
+        None => Some(seen.last),
+        Some(epoch) => seen
+            .prompt
+            .filter(|(observed, _)| *observed == epoch)
+            .map(|(_, at)| at),
+    });
+    at.is_some_and(|at| now_ms - at < floor)
 }
 
 impl Shared {
@@ -90,6 +108,10 @@ impl Shared {
     /// off-protocol floor lost its idle update, so it stops counting, whatever
     /// its siblings send.
     pub(super) fn subagent_working(&self, now_ms: i64) -> bool {
+        self.subagent_working_for(now_ms, None)
+    }
+
+    pub(super) fn subagent_working_for(&self, now_ms: i64, epoch: Option<u64>) -> bool {
         let seen = self
             .subagent_seen
             .lock()
@@ -98,7 +120,9 @@ impl Shared {
             .lock()
             .expect("subagents mutex poisoned")
             .iter()
-            .any(|(id, record)| record.state.is_active() && heard_within_floor(&seen, id, now_ms))
+            .any(|(id, record)| {
+                record.state.is_active() && heard_within_floor(&seen, id, now_ms, epoch)
+            })
     }
 
     /// Publish each child that fell silent past the floor as cancelled, so the
@@ -118,7 +142,7 @@ impl Shared {
                 .filter(|(id, record)| {
                     record.state.is_active()
                         && (self.control.is_none() || seen.contains_key(*id))
-                        && !heard_within_floor(&seen, id, now_ms)
+                        && !heard_within_floor(&seen, id, now_ms, None)
                 })
                 .map(|(_, record)| {
                     record.state = SubagentState::Idle;
@@ -1330,19 +1354,32 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(id.into(), child(id, state));
-            shared.subagent_seen.lock().unwrap().insert(id.into(), seen);
+            shared.subagent_seen.lock().unwrap().insert(
+                id.into(),
+                ChildActivity {
+                    last: seen,
+                    prompt: Some((1, seen)),
+                },
+            );
         }
         assert!(!shared.subagent_working(now));
-        shared
-            .subagent_seen
-            .lock()
-            .unwrap()
-            .insert("stale".into(), now);
+        let running = SessionId::new("stale");
+        shared.record_child_activity(&running, None);
         assert!(shared.subagent_working(now));
+        assert!(
+            !shared.subagent_working_for(now, Some(1)),
+            "idle traffic does not refresh the prompt"
+        );
+        shared.record_child_activity(&running, Some(1));
+        assert!(shared.subagent_working_for(now, Some(1)));
+        assert!(
+            !shared.subagent_working_for(now, Some(2)),
+            "earlier prompt cannot hold the next open"
+        );
 
         shared.expire_silent_subagents(now).await;
         assert!(shared.subagent_working(now), "a heard child is not expired");
-        let later = now + floor;
+        let later = now_ms() + floor;
         shared.expire_silent_subagents(later).await;
         shared.expire_silent_subagents(later).await;
         let published: Vec<_> = drain(shared, events)

@@ -937,22 +937,6 @@ pub(crate) async fn spawn_structured_session(
                 let original = instance.acp_establishment.as_ref()
                     .and_then(crate::acp::establishment::AcpEstablishment::attempt)
                     .cloned().ok_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
-                let mut authority = None;
-                store.update(|rows, _| {
-                    let row = rows.iter_mut().find(|row| row.id == instance.id)
-                        .ok_or(crate::session::LifecycleReservationError::Superseded)?;
-                    anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
-                        crate::session::LifecycleReservationError::Superseded);
-                    let expected = row.acp_establishment.as_ref()
-                        .and_then(crate::acp::establishment::AcpEstablishment::attempt)
-                        .cloned().ok_or(crate::acp::establishment::EstablishmentRefusal::Superseded)?;
-                    anyhow::ensure!(expected.same_source(&original),
-                        crate::acp::establishment::EstablishmentRefusal::Superseded);
-                    row.finish_acp_creation(native.storage(), &expected)?;
-                    authority = row.acp_establishment.clone();
-                    Ok(())
-                })?;
-                instance.acp_establishment = authority;
                 let kind = crate::acp::supervisor::ResumeKind::spawn(instance.acp_session_id.is_some());
                 acp_reservation = match runtime.block_on(worker_state.acp_supervisor.begin_resume(&instance.id, kind, crate::process::worker_registry::ResumeAuthority::Explicit)) {
                     Ok(Some(lease)) => Some(lease),
@@ -967,6 +951,17 @@ pub(crate) async fn spawn_structured_session(
                         .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                     anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                         crate::session::LifecycleReservationError::Superseded);
+                    let expected = row.acp_establishment.as_ref()
+                        .and_then(crate::acp::establishment::AcpEstablishment::attempt)
+                        .cloned().ok_or(crate::acp::establishment::EstablishmentRefusal::Superseded)?;
+                    anyhow::ensure!(expected.same_source(&original),
+                        crate::acp::establishment::EstablishmentRefusal::Superseded);
+                    let admitted = row.finish_acp_creation(native.storage(), &expected)?;
+                    if acp_reservation.is_none() {
+                        // No producer owns this attempt. Leave it available for reconciliation.
+                        row.release_unissued_acp_selection(native.storage(), &admitted)?;
+                    }
+                    instance.acp_establishment = row.acp_establishment.clone();
                     row.sandbox_info = instance.sandbox_info.clone();
                     row.status = Status::Starting;
                     row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);

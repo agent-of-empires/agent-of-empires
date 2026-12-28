@@ -1627,10 +1627,24 @@ pub(super) async fn connect_runner_control(
                             ControlBody::EstablishmentFailed {
                                 receipt,
                                 error,
-                                origin: control_protocol::HandshakeFailureOrigin::NativeResponse,
+                                origin,
                                 original_delivery: true,
                                 ..
-                            } => {
+                            } if matches!(
+                                (&receipt.outcome, origin),
+                                (
+                                    crate::acp::establishment::NativeEstablishmentOutcome::Failed {
+                                        reason: crate::acp::establishment::EstablishmentBlockReason::Rejected
+                                            | crate::acp::establishment::EstablishmentBlockReason::Unsupported,
+                                    },
+                                    control_protocol::HandshakeFailureOrigin::NativeResponse,
+                                ) | (
+                                    crate::acp::establishment::NativeEstablishmentOutcome::Failed {
+                                        reason: crate::acp::establishment::EstablishmentBlockReason::NotIssued,
+                                    },
+                                    control_protocol::HandshakeFailureOrigin::LocalState,
+                                )
+                            ) => {
                                 *reader_connection_state.original_establishment_rejection
                                     .lock().expect("original establishment rejection") =
                                     Some((receipt.attempt.id, Arc::clone(error)));

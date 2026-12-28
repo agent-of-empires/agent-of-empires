@@ -1347,12 +1347,26 @@ impl Session {
                 drop(duration.take());
                 drop(reverse.take());
                 warn!(target: "acp.establishment", %error, "live Fresh arm refused");
-                if proposal.old_is_current().await {
+                return Err(if proposal.old_is_current().await {
                     state.record_usable();
-                }
-                return Err("native Fresh authority is unconfirmed".into());
+                    ResetFailure::Failed("native Fresh was not issued".into())
+                } else {
+                    shared.ingress.revoke_requests();
+                    state.decline_establishment();
+                    ResetFailure::Unknown("native Fresh authority is unconfirmed".into())
+                });
             }
         };
+
+        #[cfg(any(test, debug_assertions))]
+        let before_issue = state.test_fresh_before_issue.lock().unwrap().take();
+        #[cfg(any(test, debug_assertions))]
+        if let Some((entered, release)) =
+            before_issue.filter(|_| armed.begun && armed.admitted && armed.confirmed)
+        {
+            let _ = entered.send(());
+            let _ = tokio::time::timeout_at(deadline, release).await;
+        }
 
         let may_issue = armed.begun
             && armed.admitted
@@ -1367,14 +1381,16 @@ impl Session {
             drop(identity.take());
             drop(duration.take());
             drop(reverse.take());
-            if armed.begun {
-                Self::settle_unissued_fresh(&shared).await;
-            }
-            shared.ingress.revoke_requests();
-            state.decline_establishment();
-            return Err(
-                "native Fresh was not issued; its consumed authority remains unresolved".into(),
-            );
+            return Err(if armed.begun {
+                Self::settle_unissued_fresh(&shared, &control, &proposal, None).await
+            } else if proposal.old_is_current().await {
+                state.record_usable();
+                ResetFailure::Failed("native Fresh was not issued".into())
+            } else {
+                shared.ingress.revoke_requests();
+                state.decline_establishment();
+                ResetFailure::Unknown("native Fresh admission remains unconfirmed".into())
+            });
         }
 
         let scope = match proposal.native_scope() {
@@ -1383,8 +1399,7 @@ impl Session {
                 drop(identity.take());
                 drop(duration.take());
                 drop(reverse.take());
-                Self::settle_unissued_fresh(&shared).await;
-                return Err("native Fresh admission changed before emission".into());
+                return Err(Self::settle_unissued_fresh(&shared, &control, &proposal, None).await);
             }
         };
 
@@ -1397,8 +1412,7 @@ impl Session {
                 drop(identity.take());
                 drop(duration.take());
                 drop(reverse.take());
-                Self::settle_unissued_fresh(&shared).await;
-                return Err("previous original result has not finished".into());
+                return Err(Self::settle_unissued_fresh(&shared, &control, &proposal, None).await);
             }
         };
 
@@ -1408,8 +1422,15 @@ impl Session {
             drop(identity.take());
             drop(duration.take());
             drop(reverse.take());
-            Self::settle_unissued_fresh(&shared).await;
-            return Err(error.to_string().into());
+            drop(application);
+            warn!(target: "acp.establishment", %error, "live Fresh ingress was not installed");
+            return Err(Self::settle_unissued_fresh(
+                &shared,
+                &control,
+                &proposal,
+                Some(predecessor_ingress),
+            )
+            .await);
         }
         drop(identity.take());
         drop(duration.take());
@@ -1448,7 +1469,8 @@ impl Session {
                         receipt.outcome,
                         NativeEstablishmentOutcome::Failed {
                             reason: EstablishmentBlockReason::Rejected
-                                | EstablishmentBlockReason::Unsupported,
+                                | EstablishmentBlockReason::Unsupported
+                                | EstablishmentBlockReason::NotIssued,
                         }
                     )
                     && state
@@ -1459,10 +1481,14 @@ impl Session {
                         .is_some_and(|(id, _)| *id == receipt.attempt.id)
             }) {
                 let _fence = shared.ingress.fence.write().await;
-                match proposal
-                    .restore_refused_fresh(Arc::clone(rejected), deadline)
-                    .await
-                {
+                let failed = control.projection.delivery();
+                let restored = match failed {
+                    Some(failed) => proposal.restore_failed_live_fresh(failed, deadline).await,
+                    None => {
+                        Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into())
+                    }
+                };
+                match restored {
                     Ok(scope)
                         if control.native_session_ready()
                             && shared
@@ -1532,18 +1558,66 @@ impl Session {
         Ok(CompletedReset { response, receipt })
     }
 
-    async fn settle_unissued_fresh(shared: &Arc<Shared>) {
+    async fn settle_unissued_fresh(
+        shared: &Arc<Shared>,
+        control: &Arc<DaemonControlClient>,
+        proposal: &Arc<crate::acp::supervisor::LiveFreshProposal>,
+        predecessor: Option<super::super::session_identity::FreshPredecessorIngress>,
+    ) -> ResetFailure {
+        use crate::acp::establishment::EstablishmentBlockReason;
+        let _fence = shared.ingress.fence.write().await;
         if let Some(delivery) = shared
             .event_tx
-            .close_establishment(Some(
-                crate::acp::establishment::EstablishmentBlockReason::NotIssued,
-            ))
+            .close_establishment(Some(EstablishmentBlockReason::NotIssued))
             .await
+            .filter(|delivery| delivery.unissued_live_fresh())
         {
             delivery.settled().await;
+            // Recovery may start because the issue deadline expired. It must not
+            // use that expired deadline, or make another attempt to send New.
+            let deadline = tokio::time::Instant::now() + SESSION_RESET_IN_TASK_TIMEOUT;
+            if let Ok(scope) = proposal.restore_failed_live_fresh(delivery, deadline).await {
+                let attempt = proposal.attempt();
+                let restored = predecessor.map_or_else(
+                    || {
+                        shared
+                            .ingress
+                            .current()
+                            .as_ref()
+                            .is_some_and(|id| shared.ingress.is_current_stable(id))
+                    },
+                    |predecessor| {
+                        shared.ingress.restore_unissued_fresh(
+                            predecessor,
+                            &attempt,
+                            proposal.owner(),
+                        )
+                    },
+                );
+                if restored && control.native_session_ready() {
+                    let old = attempt
+                        .preimage
+                        .authority
+                        .expect("verified Applied predecessor");
+                    shared.begin_native_compaction_original(proposal.owner(), old.id);
+                    control.set_establishment_context(proposal.store(), Some(scope));
+                    if shared
+                        .connection_state
+                        .admit(|| shared.connection_state.record_usable())
+                        .is_ok()
+                    {
+                        return ResetFailure::Failed(
+                            "The agent did not start a new conversation. Your current conversation was not replaced.".into(),
+                        );
+                    }
+                }
+            }
         }
         shared.ingress.revoke_requests();
         shared.connection_state.decline_establishment();
+        ResetFailure::Unknown(
+            "native Fresh was not issued; its original connection could not be restored".into(),
+        )
     }
 
     async fn finish_reset(

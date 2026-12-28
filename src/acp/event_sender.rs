@@ -697,6 +697,11 @@ impl EstablishmentDelivery {
         }
     }
 
+    pub(in crate::acp) fn unissued_live_fresh(&self) -> bool {
+        self.sealed_unissued
+            && self.attempt.origin == super::establishment::EstablishmentOrigin::LiveFresh
+    }
+
     pub fn resolve(&self, result: EstablishmentResolution) {
         self.resolution.send_replace(result);
     }
@@ -965,34 +970,43 @@ impl ProjectionState {
 
     /// The caller holds native row exclusion and has proved the exact Applied
     /// predecessor is again the lease's current scope.
-    pub(super) fn restore_refused_fresh(
+    pub(super) fn restore_failed_live_fresh(
         &self,
-        rejected: &NativeEstablishmentReceipt,
+        failed: &Arc<EstablishmentDelivery>,
         predecessor: &Arc<EstablishmentDelivery>,
     ) -> bool {
         use super::establishment::{EstablishmentOrigin, NativeEstablishmentOutcome};
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let matches = emissions.window.as_ref().is_some_and(|window| {
             window.attempt.origin == EstablishmentOrigin::LiveFresh
-                && window.receipt.as_deref() == Some(rejected)
-                && matches!(
-                    rejected.outcome,
-                    NativeEstablishmentOutcome::Failed {
-                        reason: EstablishmentBlockReason::Rejected
-                            | EstablishmentBlockReason::Unsupported,
-                    }
-                )
-                && rejected.replay.closed
-                && !rejected.replay.lost
-                && !window.sealed
                 && !window.lost
-                && window.delivery.as_ref().is_some_and(|delivery| {
-                    delivery.complete
-                        && matches!(
-                            &*delivery.resolution.borrow(),
-                            EstablishmentResolution::Blocked
-                        )
-                })
+                && window
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| Arc::ptr_eq(delivery, failed))
+                && failed.complete
+                && matches!(
+                    &*failed.resolution.borrow(),
+                    EstablishmentResolution::Blocked
+                )
+                && if failed.unissued_live_fresh() {
+                    window.sealed && !window.rpc_possible && window.receipt.is_none()
+                } else {
+                    !window.sealed
+                        && failed.receipt.as_ref().is_some_and(|rejected| {
+                            window.receipt.as_deref() == Some(rejected.as_ref())
+                                && matches!(
+                                    rejected.outcome,
+                                    NativeEstablishmentOutcome::Failed {
+                                        reason: EstablishmentBlockReason::Rejected
+                                            | EstablishmentBlockReason::Unsupported
+                                            | EstablishmentBlockReason::NotIssued,
+                                    }
+                                )
+                                && rejected.replay.closed
+                                && !rejected.replay.lost
+                        })
+                }
         }) && emissions
             .fresh_predecessor
             .as_ref()
@@ -1593,7 +1607,9 @@ impl ProjectionState {
                 destination.choice.as_ref().is_some_and(|choice| {
                     choice.matches(row) || (already_blocked && choice.selection_matches(row))
                 }) || already_applied
-                    || already_restored,
+                    || already_restored
+                    || (delivery.unissued_live_fresh()
+                        && destination.choice.as_deref() == Some(&delivery.attempt.preimage)),
                 EstablishmentRefusal::Superseded
             );
             if retiring && already_applied {
@@ -1660,7 +1676,11 @@ impl ProjectionState {
                     _ => anyhow::bail!(EstablishmentRefusal::Superseded),
                 };
                 if !definitely_failed
-                    || !row.restore_failed_acp_establishment(store.storage(), &current)?
+                    || !row.restore_failed_acp_establishment(
+                        store.storage(),
+                        &current,
+                        blocked_reason,
+                    )?
                 {
                     row.block_acp_establishment(store.storage(), &current, blocked_reason)?;
                 }
@@ -2139,7 +2159,13 @@ impl EventSender {
             first: window.first,
             through,
             original: window.original,
-            complete: window.wire_closed && !window.lost,
+            // A sealed Live Fresh never entered the wire, so there is no wire
+            // replay boundary to wait for. The drain still checks the SDK cut.
+            complete: !window.lost
+                && (window.wire_closed
+                    || (sealed_unissued
+                        && window.attempt.origin
+                            == super::establishment::EstablishmentOrigin::LiveFresh)),
             sealed_unissued,
             resolution,
         });

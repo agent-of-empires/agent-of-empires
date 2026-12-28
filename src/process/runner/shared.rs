@@ -1578,6 +1578,13 @@ impl RunnerShared {
             .flatten();
         let mut first_window = None;
         let mut windows = 0;
+        let mut first_child_window = None;
+        let mut child_windows = 0;
+        let may_be_child_update = notification
+            .as_ref()
+            .is_some_and(|(method, _)| method == "session/update")
+            && reported_session.is_some()
+            && physical_source.is_some();
         let available = native.loss.is_none();
         for call in native.calls.values_mut() {
             if !available || call.write != NativeWriteProgress::Complete {
@@ -1586,15 +1593,23 @@ impl RunnerShared {
             let Some(receipt) = call.receipt.as_ref() else {
                 continue;
             };
-            if reported_session.is_none() || receipt.session_id() != reported_session {
-                continue;
-            }
             if call.scope.origin(Some(receipt)).is_none() {
                 continue;
             }
             let Some(window) = call.window.as_mut() else {
                 continue;
             };
+            if reported_session.is_none() || receipt.session_id() != reported_session {
+                if may_be_child_update
+                    && receipt.session_id().is_some()
+                    && crate::acp::state::NativePhysicalSource::from_receipt(receipt)
+                        == physical_source
+                {
+                    child_windows += 1;
+                    first_child_window.get_or_insert(window.id);
+                }
+                continue;
+            }
             windows += 1;
             first_window.get_or_insert(window.id);
             if is_content {
@@ -1675,6 +1690,7 @@ impl RunnerShared {
                 original_request_stamp,
                 resource_start_stamp,
                 prompt_observation,
+                child_prompt_window_id: first_child_window.filter(|_| child_windows == 1),
                 autonomous: autonomous_stamp,
             },
         }
@@ -3688,13 +3704,20 @@ impl RunnerShared {
             let predecessor = predecessor.filter(|_| {
                 closure.closed
                     && !closure.lost
-                    && failure_origin == HandshakeFailureOrigin::NativeResponse
                     && matches!(
-                        outcome,
-                        NativeEstablishmentOutcome::Failed {
-                            reason: EstablishmentBlockReason::Rejected
-                                | EstablishmentBlockReason::Unsupported,
-                        }
+                        (&outcome, failure_origin),
+                        (
+                            NativeEstablishmentOutcome::Failed {
+                                reason: EstablishmentBlockReason::Rejected
+                                    | EstablishmentBlockReason::Unsupported,
+                            },
+                            HandshakeFailureOrigin::NativeResponse,
+                        ) | (
+                            NativeEstablishmentOutcome::Failed {
+                                reason: EstablishmentBlockReason::NotIssued,
+                            },
+                            HandshakeFailureOrigin::LocalState,
+                        )
                     )
             });
             let restored = predecessor.is_some();
@@ -5177,6 +5200,85 @@ mod tests {
             adapter_frames: 0,
             turn_signals_kept: false,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn child_heartbeat_is_observed_only_for_a_unique_written_root_prompt() {
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+
+        let fixture = super::super::test_support::OwnedNativeFixture::load("s");
+        let shared = &fixture.shared;
+        let ControlBody::SessionReady { receipt, .. } = ready_frame(&fixture) else {
+            unreachable!()
+        };
+        let window_id = AcpPromptWindowId::new();
+        let pending = |write| NativePendingCall {
+            target: NativeReplyTarget::Prompt,
+            scope: NativeRequestScope::Original {
+                attempt: Arc::clone(&receipt.attempt),
+                owner: receipt.owner,
+                store: receipt.store.clone().map(Arc::new),
+                operation: None,
+            },
+            receipt: Some(Arc::clone(&receipt)),
+            write,
+            window: Some(NativePromptWindow {
+                id: window_id,
+                uncertain_output: false,
+            }),
+        };
+        {
+            let mut native = shared.native_channel.lock().unwrap();
+            native.receipt = Some(Arc::clone(&receipt));
+            native
+                .calls
+                .insert(1, pending(NativeWriteProgress::Prefix(1)));
+        }
+        let child = br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"child"}}}}"#;
+        let old_evidence = shared.capture_native_frame(child).evidence;
+        assert!(old_evidence.child_prompt_window_id.is_none());
+        let serialized = serde_json::to_value(old_evidence).unwrap();
+        assert!(serialized.get("child_prompt_window_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<control_protocol::NativeNotifyEvidence>(serialized).unwrap(),
+            old_evidence,
+        );
+
+        shared
+            .native_channel
+            .lock()
+            .unwrap()
+            .calls
+            .get_mut(&1)
+            .unwrap()
+            .write = NativeWriteProgress::Complete;
+        let evidence = shared.capture_native_frame(child).evidence;
+        assert_eq!(evidence.child_prompt_window_id, Some(window_id));
+        assert_eq!(
+            evidence.prompt_observation,
+            Some(AcpPromptObservation::NoWrittenPrompt)
+        );
+        assert!(
+            !shared.native_channel.lock().unwrap().calls[&1]
+                .window
+                .as_ref()
+                .unwrap()
+                .uncertain_output
+        );
+
+        shared
+            .native_channel
+            .lock()
+            .unwrap()
+            .calls
+            .insert(2, pending(NativeWriteProgress::Complete));
+        assert!(shared
+            .capture_native_frame(child)
+            .evidence
+            .child_prompt_window_id
+            .is_none());
     }
 
     #[tokio::test]

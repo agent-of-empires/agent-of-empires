@@ -403,15 +403,15 @@ impl LiveFreshProposal {
         }
     }
 
-    pub(crate) async fn restore_refused_fresh(
+    pub(crate) async fn restore_failed_live_fresh(
         self: &Arc<Self>,
-        rejected: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+        failed: Arc<crate::acp::event_sender::EstablishmentDelivery>,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<crate::acp::state::NativeObservationScope> {
         use crate::acp::establishment::EstablishmentRefusal;
         loop {
             let proposal = Arc::clone(self);
-            let rejected = Arc::clone(&rejected);
+            let failed = Arc::clone(&failed);
             let result = tokio::task::spawn_blocking(move || {
                 let storage = proposal.admission.store.storage();
                 let _native =
@@ -426,11 +426,14 @@ impl LiveFreshProposal {
                 let scope = crate::acp::state::NativeObservationScope::capture(&row, storage)?;
                 anyhow::ensure!(
                     tokio::time::Instant::now() < deadline
-                        && rejected.attempt.as_ref() == proposal.attempt.as_ref()
-                        && rejected.owner == proposal.owner
-                        && rejected.same_store(proposal.receipt.store.as_ref())
+                        && failed.attempt.as_ref() == proposal.attempt.as_ref()
+                        && (failed.unissued_live_fresh()
+                            || failed.receipt.as_ref().is_some_and(|rejected| {
+                                rejected.owner == proposal.owner
+                                    && rejected.same_store(proposal.receipt.store.as_ref())
+                            }))
                         && proposal.expected.matches(&row, storage)?
-                        && row.matches_restored_acp_establishment(&rejected.attempt)
+                        && row.matches_restored_acp_establishment(&failed.attempt)
                         && proposal.lease.native_scope()?.is_some_and(|current| {
                             current.context == scope.context && current.choice == scope.choice
                         }),
@@ -443,7 +446,7 @@ impl LiveFreshProposal {
                 anyhow::ensure!(
                     proposal
                         .projection
-                        .restore_refused_fresh(&rejected, &proposal.predecessor),
+                        .restore_failed_live_fresh(&failed, &proposal.predecessor),
                     EstablishmentRefusal::Unconfirmed
                 );
                 Ok(scope)
@@ -1921,10 +1924,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             return self.finish_post_install(reservation).await;
         }
         super::teardown::quiesce_retained_drain(&lease).await;
-        let identity = match reservation.deferred.as_ref().expect("installation custody") {
-            Pending::Installation(installation) => installation.identity,
-            _ => unreachable!("connection phase completed before installation"),
-        };
+        let (identity, mode_cancellation) =
+            match reservation.deferred.as_ref().expect("installation custody") {
+                Pending::Installation(installation) => (
+                    installation.identity,
+                    installation
+                        .finish
+                        .mode
+                        .as_ref()
+                        .map(|_| lease.retirement().deferred_cancellation()),
+                ),
+                _ => unreachable!("connection phase completed before installation"),
+            };
         let mut recovery = None;
         let mut workers = loop {
             let workers = tokio::time::timeout_at(deadline, self.workers.lock())
@@ -2143,69 +2154,29 @@ impl<S: BroadcastSink> Supervisor<S> {
             lock_recover(&self.respawned_in_place).insert(session_id.to_owned());
         }
         self.worker_notify.notify_waiters();
-        let recovery = match recovery {
-            Ok(recovery) => Some(recovery),
-            Err(error) => {
-                warn!(target: "acp.resource", session = session_id, %error,
-                    "resource tracking could not be restored");
-                self.publish_next(
-                    session_id,
-                    Event::SessionNotice {
-                        key: Some("resource-recovery".into()),
-                        severity: "warning".into(),
-                        title: "Background progress is unavailable".into(),
-                        description: Some("Background work may still be running.".into()),
-                    },
-                );
-                None
-            }
-        };
-        if mode.is_none()
-            && recovery
-                .as_ref()
-                .is_none_or(|(agents, tasks)| agents.is_empty() && tasks.is_empty())
-        {
-            return Ok(client);
-        }
-        let label = session_id.to_owned();
-        let launch_epoch = lease.epoch();
-        // Deferred work lives on the lease, so it must not own the worker table or lifecycle.
-        let current_workers = Arc::downgrade(&self.workers);
-        let current_lifecycle = Arc::downgrade(&self.lifecycle);
-        reservation.deferred = Some(Pending::PostInstall(
-            Box::pin(async move {
-                if let Some((resumable, open_tasks)) = recovery {
-                    if tokio::time::timeout_at(deadline, async {
-                        if !resumable.is_empty() {
-                            if let Err(error) = client.resume_background_tailing(resumable).await {
-                                warn!(target: "acp.resource", session = %label, %error, "agent tracking restore command failed");
-                            }
-                        }
-                        if !open_tasks.is_empty() {
-                            if let Err(error) = client.resume_task_tailing(open_tasks).await {
-                                warn!(target: "acp.resource", session = %label, %error, "task tracking restore command failed");
-                            }
-                        }
-                    })
-                    .await
-                    .is_err()
-                    {
-                        warn!(target: "acp.resource", session = %label, "background tracking restore timed out");
-                    }
-                }
-                if let Some(mode_id) = mode.as_deref() {
-                    #[cfg(any(test, debug_assertions))]
-                    crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
-                        "{label}#mode"
-                    ))
-                    .await;
-                    let restored = async {
+        if let (Some(mode_id), Some(cancellation)) = (mode, mode_cancellation) {
+            // A native Load can stall after installation. Keep its mode intent on the
+            // lease without making it part of the constructor or maintenance sweep.
+            let client = Arc::clone(&client);
+            let label = session_id.to_owned();
+            let launch_epoch = lease.epoch();
+            let current_workers = Arc::downgrade(&self.workers);
+            let current_lifecycle = Arc::downgrade(&self.lifecycle);
+            tokio::spawn(async move {
+                let restored = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return,
+                    restored = async {
                         use crate::acp::establishment::EstablishmentRefusal;
+                        #[cfg(any(test, debug_assertions))]
+                        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+                            "{label}#mode"
+                        ))
+                        .await;
                         if mode_waits_for_native {
                             client.wait_until_usable().await?;
                         }
-                        // Conversation setup has its own lifecycle. Spend the registry budget
-                        // only once the original client can accept this operation.
+                        // Spend the registry budget only after the original client can accept this operation.
                         let deadline =
                             tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                         {
@@ -2231,13 +2202,59 @@ impl<S: BroadcastSink> Supervisor<S> {
                         // Native permission capture rechecks the frozen attempt, durable
                         // selection, and runner ownership before the mode can reach the agent.
                         client
-                            .set_mode_for_establishment(mode_id, mode_attempt.as_ref(), deadline)
+                            .set_mode_for_establishment(&mode_id, mode_attempt.as_ref(), deadline)
                             .await
-                    }
-                    .await;
-                    if let Err(error) = restored {
-                        warn!(target: "acp.supervisor", session = %label,
-                            "set_mode({mode_id}) after spawn failed: {error}");
+                    } => restored,
+                };
+                if let Err(error) = restored {
+                    warn!(target: "acp.supervisor", session = %label,
+                        "set_mode({mode_id}) after spawn failed: {error}");
+                }
+            });
+        }
+        let recovery = match recovery {
+            Ok(recovery) => Some(recovery),
+            Err(error) => {
+                warn!(target: "acp.resource", session = session_id, %error,
+                    "resource tracking could not be restored");
+                self.publish_next(
+                    session_id,
+                    Event::SessionNotice {
+                        key: Some("resource-recovery".into()),
+                        severity: "warning".into(),
+                        title: "Background progress is unavailable".into(),
+                        description: Some("Background work may still be running.".into()),
+                    },
+                );
+                None
+            }
+        };
+        if recovery
+            .as_ref()
+            .is_none_or(|(agents, tasks)| agents.is_empty() && tasks.is_empty())
+        {
+            return Ok(client);
+        }
+        let label = session_id.to_owned();
+        reservation.deferred = Some(Pending::PostInstall(
+            Box::pin(async move {
+                if let Some((resumable, open_tasks)) = recovery {
+                    if tokio::time::timeout_at(deadline, async {
+                        if !resumable.is_empty() {
+                            if let Err(error) = client.resume_background_tailing(resumable).await {
+                                warn!(target: "acp.resource", session = %label, %error, "agent tracking restore command failed");
+                            }
+                        }
+                        if !open_tasks.is_empty() {
+                            if let Err(error) = client.resume_task_tailing(open_tasks).await {
+                                warn!(target: "acp.resource", session = %label, %error, "task tracking restore command failed");
+                            }
+                        }
+                    })
+                    .await
+                    .is_err()
+                    {
+                        warn!(target: "acp.resource", session = %label, "background tracking restore timed out");
                     }
                 }
                 client
@@ -3599,7 +3616,9 @@ impl super::LaunchAdmission {
     /// Caller proves no RPC was issued. The store compares the exact source on commit.
     pub async fn release_unissued_selection(&self, producer: uuid::Uuid) {
         let Some(attempt) = self.establishment.as_ref().filter(|attempt| {
-            (attempt.can_retry_unissued() || attempt.is_provider_switch())
+            (attempt.can_retry_unissued()
+                || attempt.is_provider_switch()
+                || attempt.is_agent_switch())
                 && attempt.producer.is_none_or(|bound| bound == producer)
         }) else {
             return;
@@ -3615,7 +3634,11 @@ impl super::LaunchAdmission {
                 let Some(row) = rows.iter_mut().find(|row| row.id == attempt.session_id) else {
                     return Ok(());
                 };
-                row.release_unissued_acp_selection(store.storage(), &attempt)
+                if attempt.is_agent_switch() {
+                    row.release_unissued_acp_agent_switch(store.storage(), &attempt, producer)
+                } else {
+                    row.release_unissued_acp_selection(store.storage(), &attempt)
+                }
             })
         })
         .await;
@@ -4784,7 +4807,7 @@ pub(super) mod tests {
 
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
-    async fn chosen_mode_can_queue_after_the_installation_budget_expires() {
+    async fn stalled_mode_does_not_hold_installation_and_can_queue_after_its_budget() {
         use crate::acp::startup_claim::retry_test_gate::RevertGate;
 
         let (_home, _tmp) = isolate_home();
@@ -4803,7 +4826,8 @@ pub(super) mod tests {
         let client = Arc::new(client);
         let (_keep_open, inbound) = mpsc::channel(4);
         let (gate, reached) = RevertGate::arm(&format!("{id}#mode"));
-        let (result, ()) = tokio::join!(
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
             supervisor.install_worker(
                 id,
                 reservation,
@@ -4817,14 +4841,22 @@ pub(super) mod tests {
                     false,
                 ),
             ),
-            async {
-                reached.await.unwrap();
-                tokio::time::advance(Duration::from_secs(4)).await;
-                gate.release();
+        )
+        .await
+        .expect("stalled mode must not hold installation")
+        .unwrap();
+        assert!(Arc::ptr_eq(&result, &client));
+        reached.await.unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while commands.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-        );
-        assert!(Arc::ptr_eq(&result.unwrap(), &client));
-        client.test_flush_commands().await;
+        })
+        .await
+        .expect("the original installed client applies the mode");
         assert_eq!(*commands.lock().unwrap(), ["set_mode"]);
         supervisor.test_remove_worker(id).await;
     }

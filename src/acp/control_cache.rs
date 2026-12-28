@@ -87,6 +87,7 @@ struct SessionSlot {
     control: Option<ControlCursor>,
 
     native_scope: Option<crate::acp::state::NativeObservationScope>,
+    load_owner: Option<crate::acp::state::NativeEventOrigin>,
     failed_availability: Option<(u64, NativeEventSubject)>,
     failed_control: Option<(u64, NativeEventSubject)>,
     original_responders: Option<crate::acp::acp_client::pending::WeakPendingResponders>,
@@ -761,6 +762,79 @@ impl ControlStateCache {
         })
     }
 
+    /// Call under the Native observation fence for `row`.
+    pub fn retry_same_load(
+        &self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+        current: Option<&crate::acp::state::CurrentNativeAvailability>,
+    ) -> bool {
+        use crate::acp::establishment::{
+            AcpEstablishment, EstablishmentBlockReason, EstablishmentTarget,
+        };
+        use crate::acp::state::NativeEventOrigin;
+
+        let Some(authority) = row.acp_establishment.as_ref() else {
+            return false;
+        };
+        let Some(attempt) = authority
+            .attempt()
+            .filter(|attempt| matches!(&attempt.target, EstablishmentTarget::Load { .. }))
+        else {
+            return false;
+        };
+        if !row.launch_is_finalized()
+            || !attempt
+                .matches_physical_source(row, storage)
+                .unwrap_or(false)
+            || row.validate_acp_establishment(storage).is_err()
+        {
+            return false;
+        }
+        match authority {
+            AcpEstablishment::Blocked {
+                reason: EstablishmentBlockReason::Rejected,
+                ..
+            } => return true,
+            AcpEstablishment::Blocked {
+                reason: EstablishmentBlockReason::Unsupported,
+                ..
+            } => return false,
+            _ => {}
+        }
+        let observed = current.and_then(|current| {
+            let owner = current
+                .owner
+                .filter(|owner| owner.birth_fingerprint.is_some())?;
+            let admitted = current.lease.admission()?.establishment?;
+            NativeEventOrigin::owned_attempt(&admitted, Some(owner))
+        });
+        let same_attempt = |origin: &NativeEventOrigin| {
+            NativeEventOrigin::owned_attempt(attempt, origin.owner).as_ref() == Some(origin)
+        };
+        // Missing control or registry state does not prove that the exact runner exited.
+        let owner = {
+            let slot = self.slot(&row.id);
+            let mut guard = lock_slot(&slot);
+            if let Some(observed) = observed.filter(same_attempt) {
+                guard.load_owner = Some(observed);
+            }
+            guard
+                .load_owner
+                .filter(same_attempt)
+                .and_then(|origin| origin.owner)
+        };
+        owner.is_some_and(|owner| {
+            matches!(crate::process::process_executing(owner.pid), Ok(false))
+                || crate::process::process_birth_identity(owner.pid).is_ok_and(|birth| {
+                    birth.is_some_and(|birth| {
+                        Some(crate::process::process_birth_fingerprint(&birth))
+                            != owner.birth_fingerprint
+                    })
+                })
+        })
+    }
+
     pub fn native_projection(
         &self,
         session_id: &str,
@@ -819,9 +893,7 @@ impl ControlStateCache {
             (selected, establishment_revision, prepared_retry, retry_same, blocked),
         ) = match scope.fence.lock_observation_project(
             |row, storage| {
-                use crate::acp::establishment::{
-                    AcpEstablishment, EstablishmentBlockReason, EstablishmentTarget,
-                };
+                use crate::acp::establishment::AcpEstablishment;
 
                 let selected = scope
                     .choice
@@ -846,22 +918,9 @@ impl ControlStateCache {
                 } else {
                     false
                 };
-                // A fixed load target can be reopened even when its previous outcome
-                // is unknown. A New or Fork could create a second conversation.
                 let retry_same = expected.is_some()
                     && !stale
-                    && row.launch_is_finalized()
-                    && attempt.is_some_and(|attempt| {
-                        matches!(&attempt.target, EstablishmentTarget::Load { .. })
-                    })
-                    && !matches!(
-                        authority,
-                        Some(AcpEstablishment::Blocked {
-                            reason: EstablishmentBlockReason::Unsupported,
-                            ..
-                        })
-                    )
-                    && row.validate_acp_establishment(storage).is_ok();
+                    && self.retry_same_load(row, storage, current.as_ref());
                 let blocked = matches!(authority, Some(AcpEstablishment::Blocked { .. }));
                 Ok((selected, expected, prepared_retry, retry_same, blocked))
             },
@@ -1225,10 +1284,10 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn projects_same_recovery_for_refused_or_interrupted_saved_load_only() {
+    fn projects_same_recovery_only_for_refused_or_known_gone_load() {
         use crate::acp::establishment::{
-            EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecovery,
-            EstablishmentRecoveryAction,
+            AcpEstablishment, EstablishmentBlockReason, EstablishmentDispatch,
+            EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
         };
         use crate::session::{Instance, ResumeIntent, Storage, View};
 
@@ -1238,24 +1297,25 @@ mod tests {
         for (intent, reason, retry_same) in [
             (
                 ResumeIntent::Use("saved".into()),
-                EstablishmentBlockReason::Rejected,
+                Some(EstablishmentBlockReason::Rejected),
                 true,
             ),
             (
                 ResumeIntent::Use("saved".into()),
-                EstablishmentBlockReason::OutcomeUnknown,
-                true,
+                Some(EstablishmentBlockReason::OutcomeUnknown),
+                false,
             ),
+            (ResumeIntent::Use("saved".into()), None, false),
             (
                 ResumeIntent::Fork {
                     from: "saved".into(),
                 },
-                EstablishmentBlockReason::OutcomeUnknown,
+                Some(EstablishmentBlockReason::OutcomeUnknown),
                 false,
             ),
             (
                 ResumeIntent::Default,
-                EstablishmentBlockReason::OutcomeUnknown,
+                Some(EstablishmentBlockReason::OutcomeUnknown),
                 false,
             ),
         ] {
@@ -1270,8 +1330,18 @@ mod tests {
                 }
             });
             let attempt = row.arm_acp_establishment(&storage, fresh.as_ref()).unwrap();
-            row.block_acp_establishment(&storage, &attempt, reason)
-                .unwrap();
+            if let Some(reason) = reason {
+                row.block_acp_establishment(&storage, &attempt, reason)
+                    .unwrap();
+            } else {
+                row.bind_acp_producer(&storage, &attempt, uuid::Uuid::new_v4())
+                    .unwrap();
+                let Some(AcpEstablishment::Pending { dispatch, .. }) = &mut row.acp_establishment
+                else {
+                    unreachable!("Load remains pending");
+                };
+                *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+            }
             let id = row.id.clone();
             let route = (
                 row.source_profile.clone(),
@@ -1290,12 +1360,55 @@ mod tests {
                 .unwrap();
             assert!(revision.is_some());
             assert!(
-                !projection.prompt_wake_eligible,
+                reason.is_none() || !projection.prompt_wake_eligible,
                 "a stale admission cannot wake a blocked selection"
             );
             assert!(!projection.prepared_retry);
             assert_eq!(projection.retry_same, retry_same);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[serial_test::serial]
+    fn pending_load_requires_the_original_runner_to_be_gone() {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::acp::state::NativeEventOrigin;
+        use crate::session::{Instance, ResumeIntent, Storage, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let cache = ControlStateCache::new();
+        let mut row = Instance::new("recover", home.path().to_str().unwrap());
+        row.view = View::Structured;
+        row.source_profile = "default".into();
+        row.resume_intent = ResumeIntent::Use("saved".into());
+        let attempt = row.arm_acp_establishment(&storage, None).unwrap();
+        let mut attempt = row
+            .bind_acp_producer(&storage, &attempt, uuid::Uuid::new_v4())
+            .unwrap();
+        let pid = std::process::id();
+        let mut birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .unwrap();
+        let mut owner = RunnerIdentity {
+            pid,
+            generation: 1,
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
+        };
+        let slot = cache.slot(&row.id);
+        lock_slot(&slot).load_owner = NativeEventOrigin::owned_attempt(&attempt, Some(owner));
+        assert!(!cache.retry_same_load(&row, &storage, None));
+
+        // This is the birth fingerprint of an earlier process at the same PID.
+        birth.start_id.push_str("-previous");
+        owner.birth_fingerprint = Some(crate::process::process_birth_fingerprint(&birth));
+        lock_slot(&slot).load_owner = NativeEventOrigin::owned_attempt(&attempt, Some(owner));
+        assert!(cache.retry_same_load(&row, &storage, None));
+
+        attempt.producer = Some(uuid::Uuid::new_v4());
+        lock_slot(&slot).load_owner = NativeEventOrigin::owned_attempt(&attempt, Some(owner));
+        assert!(!cache.retry_same_load(&row, &storage, None));
     }
 
     fn approval() -> Event {

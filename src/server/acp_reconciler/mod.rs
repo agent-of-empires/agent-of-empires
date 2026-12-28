@@ -377,7 +377,7 @@ async fn resolve_per_profile<T: Send + 'static>(
     .unwrap_or_default()
 }
 
-pub(super) async fn recover_unissued_provider_switches(state: &Arc<AppState>) {
+pub(super) async fn recover_unissued_switches(state: &Arc<AppState>) {
     use crate::server::acp_sandbox::LaunchExclusion;
     use crate::server::session_store::NativeSessionStore;
     use crate::session::SessionStore;
@@ -387,7 +387,7 @@ pub(super) async fn recover_unissued_provider_switches(state: &Arc<AppState>) {
         .read()
         .await
         .iter()
-        .filter_map(|row| row.unissued_acp_provider_switch().map(|_| row.clone()))
+        .filter_map(|row| row.unissued_acp_switch().map(|_| row.clone()))
         .collect();
     for row in candidates {
         let Some(_switch) = state.acp_supervisor.try_begin_switch_recovery(&row.id) else {
@@ -405,14 +405,11 @@ pub(super) async fn recover_unissued_provider_switches(state: &Arc<AppState>) {
         let id = row.id.clone();
         let recovered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&row.id)?;
-            let expected = row
-                .unissued_acp_provider_switch()
-                .expect("selected provider switch");
+            let expected = row.unissued_acp_switch().expect("selected switch");
             let mut restored = false;
             store.commit_unissued_selection(&mut |rows, _| {
                 if let Some(current) = rows.iter_mut().find(|current| current.id == row.id) {
-                    restored =
-                        current.restore_unissued_acp_provider_switch(store.storage(), expected)?;
+                    restored = current.restore_unissued_acp_switch(store.storage(), expected)?;
                 }
                 Ok(())
             })?;
@@ -423,10 +420,10 @@ pub(super) async fn recover_unissued_provider_switches(state: &Arc<AppState>) {
             Ok(Ok(true)) => state.acp_supervisor.request_respawn(&id),
             Ok(Ok(false)) => {}
             Ok(Err(error)) => {
-                tracing::warn!(session = %id, %error, "provider switch rollback failed")
+                tracing::warn!(session = %id, %error, "ACP switch rollback failed")
             }
             Err(error) => {
-                tracing::warn!(session = %id, %error, "provider switch rollback task failed")
+                tracing::warn!(session = %id, %error, "ACP switch rollback task failed")
             }
         }
     }
@@ -461,7 +458,7 @@ pub async fn reconcile_acp_workers(
         restart_requested.insert(id);
     }
     crate::server::acp_events::commit_background_bindings(state).await;
-    recover_unissued_provider_switches(state).await;
+    recover_unissued_switches(state).await;
     for id in supervisor.take_respawn_requests() {
         // A teardown in flight settles later; the request waits for it, or the
         // loop below would pin the session as attempted.
@@ -2800,7 +2797,7 @@ mod tests {
             );
             fixtures::seed_native_rows_for_test(&state).await;
             seed_restart_park(&state, &id).await;
-            let (gate, installed) = RevertGate::arm(&format!("{id}#mode"));
+            let (gate, installed) = RevertGate::arm(&format!("{id}#retire"));
             let restart = start_cli_restart(&state, &id);
             tokio::time::timeout(Duration::from_secs(5), installed)
                 .await

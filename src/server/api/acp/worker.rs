@@ -1232,7 +1232,7 @@ async fn current_is_noop(
     Response,
 > {
     use crate::acp::establishment::{
-        AcpEstablishment, EstablishmentRecoveryAction, EstablishmentRefusal,
+        AcpEstablishment, EstablishmentRecoveryAction, EstablishmentRefusal, EstablishmentTarget,
     };
     let mut current = state
         .acp_supervisor
@@ -1273,6 +1273,23 @@ async fn current_is_noop(
                     let checked = recovery
                         .map(|recovery| recovery.resolve(row, storage))
                         .transpose()?;
+                    if checked.as_ref().is_some_and(|recovery| {
+                        recovery.action == EstablishmentRecoveryAction::Same
+                    }) && row
+                        .acp_establishment
+                        .as_ref()
+                        .and_then(AcpEstablishment::attempt)
+                        .is_some_and(|attempt| {
+                            matches!(&attempt.target, EstablishmentTarget::Load { .. })
+                        })
+                    {
+                        anyhow::ensure!(
+                            owner
+                                .acp_control_cache
+                                .retry_same_load(row, storage, current.as_ref()),
+                            EstablishmentRefusal::Unconfirmed
+                        );
+                    }
                     if checked.as_ref().is_some_and(|recovery| {
                         recovery.action != EstablishmentRecoveryAction::Same
                     }) || !matches!(
@@ -2142,37 +2159,6 @@ async fn prepare_agent_switch(
     .await?
 }
 
-async fn restore_unissued_agent_switch(
-    store: Arc<crate::server::session_store::NativeSessionStore>,
-    attempt: Arc<crate::acp::establishment::EstablishmentAttempt>,
-    producer: uuid::Uuid,
-    error: Response,
-) -> Response {
-    use crate::session::SessionStore;
-    let result = tokio::task::spawn_blocking(move || {
-        let _lifecycle = store
-            .storage()
-            .acquire_instance_lifecycle_lock(&attempt.session_id)?;
-        store.commit(&mut |rows, _| {
-            let row = rows
-                .iter_mut()
-                .find(|row| row.id == attempt.session_id)
-                .ok_or(crate::session::SessionGone)?;
-            row.restore_unissued_acp_agent_switch(store.storage(), &attempt, Some(producer))
-        })
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => error,
-        Ok(Err(failure)) => {
-            launch_error_response("restore source after unused agent switch", &failure)
-        }
-        Err(failure) => {
-            launch_error_response("restore source after unused agent switch", &failure.into())
-        }
-    }
-}
-
 /// Move a structured session to another ACP backend, keeping the transcript.
 /// `before_seq` lets the client's context primer exclude the handoff event.
 pub async fn switch_acp_agent(
@@ -2190,22 +2176,40 @@ pub async fn switch_acp_agent(
         Ok(req) => req,
         Err(error) => return error.into_response(),
     };
-    Box::pin(switch_acp_agent_inner(state, id, req)).await
+    let target = req.target.trim().to_string();
+    if target.is_empty() {
+        return (StatusCode::BAD_REQUEST, "target is required").into_response();
+    }
+    let switch_request = match state.acp_supervisor.begin_switch_request(&id) {
+        Ok(request) => request,
+        Err(error) => return supervisor_error_response("agent switch failed", &error),
+    };
+    let work = state.runtime.work.clone();
+    match work
+        .run(
+            "server.acp.switch_agent",
+            Box::pin(switch_acp_agent_inner(
+                state,
+                id,
+                target,
+                req,
+                switch_request,
+            )),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn switch_acp_agent_inner(
     state: Arc<AppState>,
     id: String,
+    target: String,
     req: SwitchAgentRequest,
+    _switch_request: crate::acp::supervisor::SwitchRequestGuard,
 ) -> Response {
-    let target = req.target.trim().to_string();
-    if target.is_empty() {
-        return (StatusCode::BAD_REQUEST, "target is required").into_response();
-    }
-    let _switch_request = match state.acp_supervisor.begin_switch_request(&id) {
-        Ok(request) => request,
-        Err(error) => return supervisor_error_response("agent switch failed", &error),
-    };
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
         state.clone(),
         &id,
@@ -2353,8 +2357,7 @@ async fn switch_acp_agent_inner(
     {
         Ok(row) => row,
         Err(error) => {
-            let response = supervisor_error_response("agent switch admission failed", &error);
-            return restore_unissued_agent_switch(native, attempt, producer, response).await;
+            return supervisor_error_response("agent switch admission failed", &error);
         }
     };
     let (sandbox_info, exclusion) =
@@ -2369,10 +2372,14 @@ async fn switch_acp_agent_inner(
         {
             Ok(info) => info,
             Err(error) => {
-                let response = launch_error_response("sandbox container ensure", &error);
-                return restore_unissued_agent_switch(native, attempt, producer, response).await;
+                admission.release_unissued_selection(producer).await;
+                return launch_error_response("sandbox container ensure", &error);
             }
         };
+    if let Some(response) = refuse_if_stored_row_shelved(&state, &instance).await {
+        admission.release_unissued_selection(producer).await;
+        return response;
+    }
     let request = SpawnRequest {
         launch_admission: Some(admission),
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
@@ -2393,25 +2400,11 @@ async fn switch_acp_agent_inner(
         proxy: None,
         ..spawn_request_for(&instance, target.clone(), sandbox_info)
     };
-    if let Some(response) = refuse_if_stored_row_shelved(&state, &instance).await {
-        return restore_unissued_agent_switch(native, attempt, producer, response).await;
-    }
     let launch_lease = reservation.lease().clone();
     let launch_epoch = launch_lease.epoch();
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        let response = supervisor_error_response("spawn failed", &e);
-        let retirement = launch_lease.retirement();
-        if launch_lease.original_constructor_completed()
-            && !retirement.has_deferred()
-            && retirement
-                .establishment_projection()
-                .is_none_or(|projection| projection.seal_unissued_establishment(&attempt, producer))
-        {
-            return restore_unissued_agent_switch(native, attempt, producer, response).await;
-        }
-        // Once the RPC was possible, only its settlement may restore the source.
-        return response;
+        return supervisor_error_response("spawn failed", &e);
     }
     let _exclusion = match complete_agent_switch(
         &state,
@@ -5665,6 +5658,115 @@ mod tests {
         })).await;
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agent_switch_keeps_its_unissued_destination_after_client_disconnect() {
+        use crate::server::managed::with_managed;
+        use crate::server::test_support as support;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let session =
+                    support::managed_control_session(scope, "switch-disconnect", "claude", None)
+                        .await;
+                let state = session.state.clone();
+                let id = session.id().to_owned();
+                let row = find_instance(&state, &id).await.unwrap();
+                let (initialize_seen, initialize_observed) = tokio::sync::oneshot::channel();
+                let mut initialize_seen = Some(initialize_seen);
+                let (config, native) = scope.native_peer(
+                    PathBuf::from(&row.project_path),
+                    "codex",
+                    &row.tool,
+                    move |request| match request["method"].as_str().unwrap() {
+                        "initialize" => {
+                            initialize_seen
+                                .take()
+                                .unwrap()
+                                .send(request.clone())
+                                .unwrap();
+                            None
+                        }
+                        "session/new" => Some(serde_json::json!({
+                            "jsonrpc": "2.0", "id": request["id"],
+                            "result": {"sessionId": "switched-after-disconnect"}
+                        })),
+                        other => panic!("unexpected switch request: {other}"),
+                    },
+                );
+                let events = scope.bind_external_launch(&id, config);
+                let request = tokio::spawn({
+                    let state = state.clone();
+                    let id = id.clone();
+                    async move {
+                        switch_acp_agent(
+                            State(state),
+                            Path(id),
+                            Ok(Json(SwitchAgentRequest {
+                                target: "codex".into(),
+                                model: None,
+                                reason: None,
+                            })),
+                        )
+                        .await
+                        .into_response()
+                    }
+                });
+                let deadline = std::time::Duration::from_secs(10);
+                let initialize = tokio::time::timeout(deadline, initialize_observed)
+                    .await
+                    .expect("replacement starts before response cancellation")
+                    .unwrap();
+                request.abort();
+                assert!(request.await.err().unwrap().is_cancelled());
+
+                crate::server::acp_reconciler::recover_unissued_switches(&state).await;
+                let pending = find_instance(&state, &id).await.unwrap();
+                assert_eq!(pending.agent_name.as_deref(), Some("codex"));
+                assert!(pending.unissued_acp_switch().is_some());
+                native
+                    .send(serde_json::json!({
+                        "jsonrpc": "2.0", "id": initialize["id"],
+                        "result": {"protocolVersion": 1, "agentCapabilities": {}}
+                    }))
+                    .await;
+                let replacement = scope.observe_external_resume(id.clone(), events).await;
+                replacement.ready().await;
+                tokio::time::timeout(deadline, async {
+                    loop {
+                        let events = state.acp_event_store.replay_from(&id, 0).unwrap();
+                        if events.iter().any(|stored| {
+                            matches!(
+                                stored.event.as_ref(),
+                                crate::acp::Event::AgentSwitched { to, .. } if to == "codex"
+                            )
+                        }) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("handoff completes without the HTTP response");
+                let saved = support::load_instances_from_disk_for_test("test");
+                let row = saved.iter().find(|row| row.id == id).unwrap();
+                assert_eq!(
+                    row.acp_session_id.as_deref(),
+                    Some("switched-after-disconnect")
+                );
+                assert_eq!(
+                    native
+                        .requests()
+                        .iter()
+                        .filter(|method| *method == "session/new")
+                        .count(),
+                    1
+                );
+            })
+        })
+        .await;
+    }
+
     /// The pick reaches both stores, and the model resets to the provider's
     /// default: ids are provider-specific, and a resumed transcript would
     /// otherwise keep its old one. Everything naming the conversation survives, because the
@@ -5725,11 +5827,18 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn provider_switch_recovery_requires_an_exact_durable_unissued_attempt() {
+    async fn switch_recovery_requires_an_exact_durable_unissued_attempt() {
         use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
         use crate::server::test_support as support;
 
-        for (bound, dispatched) in [(false, false), (true, false), (true, true)] {
+        for (agent_switch, bound, dispatched) in [
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let profile = "default";
             let mut row = crate::session::Instance::new("claude", "/tmp/aoe-provider-recovery");
@@ -5752,10 +5861,21 @@ mod tests {
                     .await
                     .unwrap();
             let (store, exclusion) = launch_store_for(&state, &source, exclusion).await.unwrap();
-            let (exclusion, attempt) =
+            let (exclusion, attempt) = if agent_switch {
+                let attempt = prepare_agent_switch(
+                    store.clone(),
+                    source.clone(),
+                    "codex".into(),
+                    Some("destination-model".into()),
+                )
+                .await
+                .unwrap();
+                (exclusion, attempt)
+            } else {
                 persist_provider_switch(store.clone(), &source, "vertex", exclusion)
                     .await
-                    .unwrap();
+                    .unwrap()
+            };
             if bound {
                 let store = store.clone();
                 let id = id.clone();
@@ -5778,7 +5898,7 @@ mod tests {
                                 let Some(AcpEstablishment::Pending { dispatch, .. }) =
                                     row.acp_establishment.as_mut()
                                 else {
-                                    panic!("provider switch must still be pending");
+                                    panic!("switch must still be pending");
                                 };
                                 *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
                                 Ok(())
@@ -5791,25 +5911,40 @@ mod tests {
             }
             drop(exclusion);
 
-            crate::server::acp_reconciler::recover_unissued_provider_switches(&state).await;
+            crate::server::acp_reconciler::recover_unissued_switches(&state).await;
             let disk = support::load_instances_from_disk_for_test(profile);
-            assert_eq!(disk[0].agent_provider.as_deref(), Some("vertex"));
+            if agent_switch {
+                assert_eq!(disk[0].agent_name.as_deref(), Some("codex"));
+            } else {
+                assert_eq!(disk[0].agent_provider.as_deref(), Some("vertex"));
+            }
             drop(live_request);
             if dispatched {
                 // Dispatch updates disk directly. Recovery must reject the stale memory witness.
-                crate::server::acp_reconciler::recover_unissued_provider_switches(&state).await;
+                crate::server::acp_reconciler::recover_unissued_switches(&state).await;
                 let saved = support::load_instances_from_disk_for_test(profile);
                 assert_eq!(saved[0].acp_establishment, disk[0].acp_establishment);
             }
             drop(store);
             drop(state);
+            let disk_establishment = disk[0].acp_establishment.clone();
             let restarted = support::build_test_app_state(disk);
             support::refresh_canonical_metadata_for_test(&restarted).await;
-            crate::server::acp_reconciler::recover_unissued_provider_switches(&restarted).await;
+            crate::server::acp_reconciler::recover_unissued_switches(&restarted).await;
 
             let saved = support::load_instances_from_disk_for_test(profile);
             let live = find_instance(&restarted, &id).await.unwrap();
             for recovered in [&saved[0], &live] {
+                if agent_switch && dispatched {
+                    assert_eq!(recovered.agent_name.as_deref(), Some("codex"));
+                    assert_eq!(recovered.agent_model.as_deref(), Some("destination-model"));
+                    assert_eq!(recovered.acp_session_id, None);
+                    assert_eq!(recovered.acp_effort, None);
+                    assert_eq!(recovered.acp_establishment, disk_establishment);
+                    assert!(recovered.require_resolved_acp_selection().is_err());
+                    continue;
+                }
+                assert_eq!(recovered.agent_name, source.agent_name);
                 assert_eq!(recovered.acp_session_id, source.acp_session_id);
                 assert_eq!(recovered.acp_effort, source.acp_effort);
                 if dispatched {

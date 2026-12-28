@@ -242,6 +242,13 @@ pub struct NativeNotifyEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_start_stamp: Option<crate::acp::establishment::NativeSessionStamp>,
     pub prompt_observation: Option<crate::acp::protocol::AcpPromptObservation>,
+    /// The unique written root prompt for traffic addressed elsewhere. Only a
+    /// source-qualified child route may use it, and only as a heartbeat.
+    /// Older runners omit it: absence never qualifies a child-addressed
+    /// frame as prompt activity. This is backward-readable by the daemon;
+    /// older daemons with strict evidence decoding cannot read the new field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_prompt_window_id: Option<crate::acp::protocol::AcpPromptWindowId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomous: Option<NativeAutonomousStamp>,
 }
