@@ -25,6 +25,19 @@ describe("number units", () => {
     expect(unitScale("minutes")!.map(([w]) => w)).not.toContain("sec");
   });
 
+  it("starts the box's description with its unit, which follows a pick", () => {
+    const unitOf = (box: HTMLElement) =>
+      document.getElementById(box.getAttribute("aria-describedby")!.split(" ")[0]!)?.textContent;
+    render(<UnitNumberField label="Wait" value={43200} onChange={vi.fn()} row={ROW} unit="minutes" />);
+    const box = screen.getByRole("spinbutton");
+    expect(unitOf(box)).toBe("days");
+    fireEvent.change(screen.getByLabelText("Wait unit"), { target: { value: "1" } });
+    expect(unitOf(box)).toBe("min");
+    cleanup();
+    render(<UnitNumberField label="Tasks" value={5} onChange={vi.fn()} row={ROW} unit="tasks" />);
+    expect(unitOf(screen.getByRole("spinbutton"))).toBe("tasks");
+  });
+
   it("shows a large whole count exactly", () => {
     render(<UnitNumberField label="Tasks" value={4194304} onChange={vi.fn()} row={ROW} unit="tasks" />);
     expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("4194304");
@@ -128,6 +141,16 @@ describe("one edit for the number, its unit and its 0", () => {
       ({ box, picker }) => {
         fireEvent.change(picker, { target: { value: "1" } });
         fireEvent.change(box, { target: { value: "0.0000001" } });
+        fireEvent.focusOut(box, { relatedTarget: null });
+      },
+      null,
+    ],
+    // 30 days: 3650.000001 days is 5256000.00144 min, a real fraction that only float error may round away.
+    [
+      "type a large amount whose product is a fraction, leave",
+      43200,
+      ({ box }) => {
+        fireEvent.change(box, { target: { value: "3650.000001" } });
         fireEvent.focusOut(box, { relatedTarget: null });
       },
       null,

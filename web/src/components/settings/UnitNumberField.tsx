@@ -55,11 +55,12 @@ export function UnitNumberField({
   }
   const savedFactor = factorOf(value);
   const edit: Draft = draft ?? { amount: amountIn(value, savedFactor), factor: savedFactor, base: value };
-  // Stored values are whole. Only a picked unit's product snaps, past float error (4.1 h is 245.99999999999997 min),
-  // and never to 0; an amount in the stored unit is taken as typed, so any fraction is refused.
+  // Stored values are whole. Only a picked unit's product snaps, and only past float error (4.1 h is
+  // 245.99999999999997 min), never to 0; any real fraction of the stored unit is refused.
   const raw = edit.base ?? Number(edit.amount) * edit.factor;
   const whole = Math.round(raw);
-  const stored = edit.factor !== 1 && whole !== 0 && Math.abs(raw - whole) <= 1e-9 * Math.abs(whole) ? whole : raw;
+  const stored =
+    edit.factor !== 1 && whole !== 0 && Math.abs(raw - whole) <= 4 * Number.EPSILON * Math.abs(whole) ? whole : raw;
   // An amount outside the range is refused, not saved.
   const inRange = (min === undefined || stored >= min) && (max === undefined || stored <= max);
   const valid = edit.amount.trim() !== "" && Number.isInteger(stored) && inRange;
@@ -81,6 +82,9 @@ export function UnitNumberField({
             ? `At least ${inUnits(min)}`
             : `At most ${inUnits(max!)}`;
   const problemId = useId();
+  // The box's description starts with its unit, as the picker or the word beside it shows it.
+  const unitId = useId();
+  const shownUnit = scale ? scale.find(([, f]) => f === edit.factor)?.[0] : unit && unitWord(unit);
 
   const root = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLInputElement>(null);
@@ -171,7 +175,9 @@ export function UnitNumberField({
                 ref={box}
                 type="number"
                 {...rowInputProps(row)}
-                aria-describedby={[row.describedBy, problem && problemId].filter(Boolean).join(" ") || undefined}
+                aria-describedby={
+                  [shownUnit && unitId, row.describedBy, problem && problemId].filter(Boolean).join(" ") || undefined
+                }
                 value={edit.amount}
                 onChange={(e) => setDraft({ amount: e.target.value, factor: edit.factor, base: null })}
                 onKeyDown={onEnter}
@@ -184,6 +190,9 @@ export function UnitNumberField({
             </div>
             {scale ? (
               <div className="shrink-0">
+                <span id={unitId} className="sr-only">
+                  {shownUnit}
+                </span>
                 {/* As wide as its longest unit, with the right padding kept clear for the native arrow. */}
                 <select
                   aria-label={`${label} unit`}
@@ -200,7 +209,11 @@ export function UnitNumberField({
                 </select>
               </div>
             ) : (
-              unit && <span className="shrink-0 text-[13px] md:text-body text-text-secondary">{unitWord(unit)}</span>
+              unit && (
+                <span id={unitId} className="shrink-0 text-[13px] md:text-body text-text-secondary">
+                  {unitWord(unit)}
+                </span>
+              )
             )}
           </>
         )}
