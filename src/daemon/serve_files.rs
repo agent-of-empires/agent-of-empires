@@ -87,8 +87,9 @@ fn not_restarted_in(service: &Service, state: &ServiceState, waited: Duration) -
 /// For a lifecycle lock that another aoe process still holds after `waited`.
 pub fn still_busy(waited: Duration) -> String {
     format!(
-        "aoe is still starting or stopping after {} seconds. Try again in a moment. If this does \
-         not end, look for the reason with `aoe logs`.",
+        "Another aoe process is still busy with the aoe daemon after {} seconds, for example to \
+         start or update it. Try again in a moment. If this does not end, look for the reason \
+         with `aoe logs`.",
         waited.as_secs()
     )
 }

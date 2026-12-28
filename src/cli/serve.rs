@@ -1726,7 +1726,7 @@ impl LocalAutostartDisabled {
     }
 }
 
-/// The service manager did not bring its Daemon back; the text says what to do.
+/// A service's Daemon was not back in time; the text says what to do.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct ServiceDown(String);
