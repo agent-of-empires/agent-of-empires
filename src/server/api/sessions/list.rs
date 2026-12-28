@@ -204,8 +204,10 @@ pub(crate) async fn project_sessions(
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or(&inst.tool);
-        let needs_identity = inst.tool != "claude"
-            && matches!(resp.acp_agent.as_deref(), Some("claude" | "claude-code"));
+        let needs_identity = resp
+            .acp_agent
+            .as_deref()
+            .is_some_and(|agent| inst.needs_execution_identity(&acp_registry, agent));
         // Config can replace any adapter but a built-in one, so it decides both ways.
         let configured_fork = inst.is_structured() && acp_registry.builtin_row(agent_key).is_none();
         if !resp.acp_capable || needs_identity || configured_fork {
@@ -218,8 +220,11 @@ pub(crate) async fn project_sessions(
             }
             resp.acp_can_fork =
                 crate::session::fork::offers_structured_fork(&acp_registry, inst, cfg);
-            resp.keeps_context =
-                inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);
+            resp.keeps_context = inst.acp_transcript_cli_resumable_with(
+                &acp_registry,
+                &inst.effective_acp_agent_with(|| cfg),
+                cfg,
+            );
         }
         // The solo commands of the agent that classifies this session's prompts, resolved as the
         // queue and publication resolve it, so a custom agent's declared reset is advertised.

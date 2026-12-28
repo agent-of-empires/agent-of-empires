@@ -74,6 +74,9 @@ pub struct ResolvedAcpAgent {
     /// The adapter supports ACP `session/fork`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_fork: bool,
+    /// The adapter's session id is the id `paired_tool`'s CLI resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript_shared_with_cli: bool,
 }
 
 impl ResolvedAcpAgent {
@@ -122,6 +125,7 @@ impl ResolvedAcpAgent {
             unavailable: None,
             declared_profile: None,
             structured_fork,
+            transcript_shared_with_cli: paired_tool == Some("claude"),
         }
     }
 
@@ -232,6 +236,7 @@ impl ResolvedAcpAgent {
             unavailable: None,
             declared_profile: None,
             structured_fork: false,
+            transcript_shared_with_cli: acp.transcript_shared_with_cli.unwrap_or(false),
         })
     }
 
