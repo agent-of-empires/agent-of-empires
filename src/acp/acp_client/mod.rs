@@ -145,10 +145,11 @@ pub struct AcpClient {
     pending_responders: PendingResponders,
     connection_state: Arc<ConnectionState>,
     establishment_projection: Option<Arc<crate::acp::event_sender::ProjectionState>>,
-    /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
-    /// The pinned adapter version's lease, released once the in-proc agent has exited.
-    _adapter_lease: Option<spawn::AdapterLease>,
+    /// Before `_agent`, so that Prime's cleanup still finds its tree.
+    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+    /// Kills an in-proc agent when the client drops.
+    _agent: Option<spawn::InProcAgent>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     connected_runner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
@@ -156,7 +157,6 @@ pub struct AcpClient {
     connection_shutdown: tokio_util::sync::CancellationToken,
     shutdown_gate: Mutex<()>,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
@@ -560,7 +560,7 @@ impl Launch {
             connection_state,
             establishment_projection: Some(projection),
             _child: child,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             connected_runner,
             native_store: None,
@@ -804,7 +804,7 @@ impl AcpClient {
             connection_state: Arc::new(ConnectionState::default()),
             establishment_projection: None,
             _child: None,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             connected_runner: None,
             native_store: None,
@@ -1310,26 +1310,24 @@ impl AcpClient {
         .map_err(|error| AcpError::Spawn(error.to_string()))?
         .map_err(|error| AcpError::Spawn(error.to_string()))?;
         let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AcpError::Spawn("no stdin handle".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AcpError::Spawn("no stdout handle".into()))?;
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         let child = Arc::new(Mutex::new(child));
+        let agent = spawn::InProcAgent::hold(adapter_lease, &child);
+        let prime_runtime = prime_runtime.map(|mut guard| {
+            guard.1 = Some(child.clone());
+            guard
+        });
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+            return Err(AcpError::Spawn("agent has no stdio".into()));
+        };
         let launch = launch(sandbox, &native_store);
         let (label, install_binary) = (launch.session_id.0.clone(), launch.install_binary.clone());
         let (read_half, write_half) = tokio::io::split(batch::wrap(stdout, stdin));
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
         let events = mpsc::channel(64);
         let (mut client, ready_rx) = launch.start(events, transport, Some(child.clone()), None);
-        client._adapter_lease = spawn::AdapterLease::hold(adapter_lease, &child);
-        client._prime_runtime = prime_runtime.map(|mut guard| {
-            guard.1 = Some(child.clone());
-            guard
-        });
+        client._prime_runtime = prime_runtime;
+        client._agent = Some(agent);
         if let Err(error) =
             wait_for_handshake(&label, ready_rx, Some(&child), &install_binary, None).await
         {
@@ -2526,14 +2524,16 @@ impl AcpClient {
             }
             Ok(())
         };
-        if let Some(runtime) = native {
-            if let Some(child) = &self._child {
-                let mut child = child.lock().await;
+        if let Some(child) = &self._child {
+            let mut child = child.lock().await;
+            if native.is_some() {
                 if let Some(pid) = child.id() {
                     crate::process::kill_process_tree(pid);
                 }
-                child.start_kill().ok();
             }
+            spawn::kill_agent(&mut child).await;
+        }
+        if let Some(runtime) = native {
             let runtime = runtime.clone();
             tokio::task::spawn_blocking(move || runtime.cleanup())
                 .await

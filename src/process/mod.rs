@@ -2590,6 +2590,12 @@ impl RunnerProcessGuard {
     }
 }
 
+/// Observe an owned child without reaping it or releasing its process group ID.
+#[cfg(unix)]
+pub(crate) fn child_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    unix::child_exited_unreaped(pid)
+}
+
 /// False once `pid` has exited, including while it waits unreaped as a zombie, which
 /// `kill(pid, 0)` still reports as present.
 pub(crate) fn process_executing(pid: u32) -> anyhow::Result<bool> {

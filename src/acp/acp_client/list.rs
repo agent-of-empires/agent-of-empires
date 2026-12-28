@@ -14,7 +14,6 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tokio_util::sync::CancellationToken;
 
 use super::config_options::map_acp_config_option;
 use super::handshake::build_initialize_request;
@@ -48,60 +47,31 @@ pub enum ListSessionsError {
     Failed(String),
 }
 
-struct StandaloneProcess {
-    child: tokio::process::Child,
-    prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
-    _lease: Option<std::fs::File>,
-}
-
-impl StandaloneProcess {
-    async fn stop(&mut self) {
-        let _ = self.child.kill().await;
-    }
-}
-
-impl Drop for StandaloneProcess {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        drop(self.prime_runtime.take());
-    }
-}
-
-/// A cleanup task keeps the physical child and prime guard together even if its query is dropped.
+/// Prime's tree cleanup runs before dropping the shared subprocess owner.
 struct StandaloneChild {
-    shutdown: CancellationToken,
-    cleanup: tokio::task::JoinHandle<()>,
+    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+    agent: super::spawn::InProcAgent,
 }
 
 impl StandaloneChild {
     fn new(
         child: tokio::process::Child,
         prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
-        _lease: Option<std::fs::File>,
+        lease: Option<std::fs::File>,
     ) -> Self {
-        let mut process = StandaloneProcess {
-            child,
-            prime_runtime,
-            _lease,
-        };
-        let shutdown = CancellationToken::new();
-        let requested = shutdown.clone();
-        let cleanup = tokio::spawn(async move {
-            requested.cancelled().await;
-            process.stop().await;
-        });
-        Self { shutdown, cleanup }
+        let child = std::sync::Arc::new(tokio::sync::Mutex::new(child));
+        let agent = super::spawn::InProcAgent::hold(lease, &child);
+        Self {
+            _prime_runtime: prime_runtime.map(|mut guard| {
+                guard.1 = Some(child);
+                guard
+            }),
+            agent,
+        }
     }
 
-    async fn finish(mut self) {
-        self.shutdown.cancel();
-        let _ = (&mut self.cleanup).await;
-    }
-}
-
-impl Drop for StandaloneChild {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
+    async fn finish(self) {
+        self.agent.stop().await;
     }
 }
 

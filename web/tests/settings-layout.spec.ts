@@ -247,7 +247,15 @@ test.describe("every page", () => {
       await page.route("**/api/mcp/auth", (r) => r.fulfill({ json: { logins: [] } }));
       await page.route("**/api/mcp/servers", (r) =>
         r.fulfill({
-          json: { agent: "claude", effective: [], keptOnRemoval: [], disabled: [], conflicts: [], driftPaused: false },
+          json: {
+            agent: "claude",
+            effective: [],
+            keptOnRemoval: [],
+            disabled: [],
+            conflicts: [],
+            driftPaused: false,
+            nativeStore: "/h/.claude.json",
+          },
         }),
       );
       await page.route("**/api/system/logs**", (r) =>

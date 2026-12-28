@@ -1584,7 +1584,7 @@ pub(super) async fn run_connection_task<W, R>(
             _ = cancellation.cancelled() => {}
             _ = async {
                 if let Some(child) = child.as_ref() {
-                    let _ = child.lock().await.wait().await;
+                    super::spawn::wait_for_agent_exit(child).await;
                 } else if let Some(control) = control.as_ref() {
                     control.wait_peer_exit().await;
                 }
@@ -1592,25 +1592,18 @@ pub(super) async fn run_connection_task<W, R>(
         }
     }
     if let Some(child) = child.as_ref() {
-        let mut guard = child.lock().await;
-        match guard.try_wait() {
-            Ok(Some(status)) => info!(
+        match super::spawn::kill_agent(&mut *child.lock().await).await {
+            Some(status) => info!(
                 target: "acp.protocol",
                 session = %label,
-                "agent process already exited: status={status}"
+                "agent process ended with its connection: status={status}"
             ),
-            Ok(None) => info!(
+            None => warn!(
                 target: "acp.protocol",
                 session = %label,
-                "killing agent process after connection task end"
-            ),
-            Err(e) => warn!(
-                target: "acp.protocol",
-                session = %label,
-                "try_wait failed before kill: {e}"
+                "agent process did not end with its connection"
             ),
         }
-        let _ = guard.kill().await;
     }
 }
 

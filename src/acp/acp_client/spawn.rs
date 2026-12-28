@@ -675,10 +675,13 @@ pub(super) fn spawn_subprocess(
             .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         cmd = owned;
     }
+    // Apply to the actual command, including the Prime wrapper.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
         warn!(
             target: "acp.protocol.spawn",
@@ -720,44 +723,89 @@ pub(super) fn spawn_subprocess(
     ))
 }
 
-/// An in-process adapter's version lease, released only once the adapter has exited:
-/// dropping it kills the child and lets the lease go after the child is reaped.
-pub(super) struct AdapterLease {
+/// Signals the agent's process group. Nothing once the agent is reaped, as its pid can be reused.
+fn signal_group(agent: &tokio::process::Child) {
+    if let Some(pid) = agent.id() {
+        crate::process::worker::kill_process_group(pid);
+    }
+}
+
+/// Kills an in-process agent with everything in its group, and reaps it. Do not reap the agent
+/// before: one that has exited can have a helper left, and keeps its own status here.
+pub(super) async fn kill_agent(
+    agent: &mut tokio::process::Child,
+) -> Option<std::process::ExitStatus> {
+    signal_group(agent);
+    let _ = agent.kill().await;
+    agent.try_wait().ok().flatten()
+}
+
+/// Observe Native exit without consuming the PID that still identifies its group.
+pub(super) async fn wait_for_agent_exit(
+    agent: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
+) {
+    loop {
+        let exited = {
+            let agent = agent.lock().await;
+            #[cfg(unix)]
+            {
+                agent.id().is_none_or(|pid| {
+                    matches!(crate::process::child_exited_unreaped(pid), Ok(true))
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let mut agent = agent;
+                matches!(agent.try_wait(), Ok(Some(_)))
+            }
+        };
+        if exited {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Owns an in-process agent: dropping it, as a cancelled start does, kills the agent's group.
+/// The adapter's version lease goes only once the agent is reaped.
+pub(super) struct InProcAgent {
     lease: Option<std::fs::File>,
     child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
 }
 
-impl AdapterLease {
+impl InProcAgent {
     pub(super) fn hold(
         lease: Option<std::fs::File>,
         child: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
-    ) -> Option<Self> {
-        Some(Self {
-            lease: Some(lease?),
+    ) -> Self {
+        Self {
+            lease,
             child: child.clone(),
-        })
+        }
+    }
+
+    pub(super) async fn stop(&self) {
+        kill_agent(&mut *self.child.lock().await).await;
     }
 }
 
-impl Drop for AdapterLease {
+impl Drop for InProcAgent {
     fn drop(&mut self) {
-        let Some(lease) = self.lease.take() else {
-            return;
-        };
-        let child = self.child.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    let _ = child.lock().await.kill().await;
-                    drop(lease);
-                });
+        // Signal synchronously: a runtime that is shutting down may not run the reaper.
+        if let Ok(mut child) = self.child.try_lock() {
+            if child.id().is_none() {
+                return;
             }
-            Err(_) => {
-                if let Ok(mut child) = child.try_lock() {
-                    let _ = child.start_kill();
-                }
+            signal_group(&child);
+            let _ = child.start_kill();
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let lease = self.lease.take();
+            let child = self.child.clone();
+            runtime.spawn(async move {
+                kill_agent(&mut *child.lock().await).await;
                 drop(lease);
-            }
+            });
         }
     }
 }
@@ -1111,6 +1159,65 @@ mod tests {
             "the variable sk-test is fine",
         ] {
             assert_eq!(scrub_stderr_secrets(line), line);
+        }
+    }
+
+    /// An agent that ignores its closed input goes with the start that launched it, and so does
+    /// its helper: when the start is dropped, as a probe's time limit does, when it fails, and
+    /// when the agent exits by itself.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn an_unfinished_start_leaves_no_agent_behind() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let refuse = r#"read -r line; id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id""#;
+        for (case, reply) in [("dropped", ""), ("refused", refuse), ("exited", "exit 1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, pids) = (dir.path().join("agent.sh"), dir.path().join("pids"));
+            let body = format!(
+                "sleep 600 >/dev/null 2>&1 &\necho \"$$ $!\" > '{}'\n{reply}\nwait\n",
+                pids.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            let config = reset_fake_spawn_config(&script, dir.path());
+            let mut start = Box::pin(super::super::probe_option_catalog(
+                config,
+                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(1),
+            ));
+            let running = async {
+                while !std::fs::read_to_string(&pids).is_ok_and(|pids| pids.ends_with('\n')) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut start => assert!(result.is_err() && !reply.is_empty(), "{case}"),
+                    () = running, if reply.is_empty() => {}
+                }
+            })
+            .await
+            .expect("catalog fixture did not reach its expected start state");
+            drop(start);
+
+            let pids = std::fs::read_to_string(&pids).unwrap();
+            let pids: Vec<u32> = pids
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            let executing = |pid: &u32| crate::process::process_executing(*pid).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pids.iter().any(executing) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let left: Vec<u32> = pids.iter().copied().filter(executing).collect();
+            for pid in &left {
+                crate::process::worker::kill_process_group(*pid);
+            }
+            assert!(
+                left.is_empty(),
+                "{case}: {left:?} of {pids:?} stayed behind"
+            );
         }
     }
 
