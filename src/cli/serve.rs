@@ -1726,14 +1726,14 @@ impl LocalAutostartDisabled {
     }
 }
 
-/// The service manager did not bring its Daemon back; the text says what to do.
+/// A service's Daemon was not back in time; the text says what to do.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct ServiceDown(String);
 
 /// How long auto-start leaves a service manager to bring its Daemon back. launchd waits 10 s
-/// between two starts of a job. The wait for the lifecycle lock is separate and can add to this:
-/// a replacement holds that lock while it starts.
+/// between two starts of a job. Includes the wait for the lifecycle lock, which a replacement
+/// holds while it starts.
 const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Takes the lifecycle lock, first giving a service manager the time to replace its Daemon.
@@ -1741,10 +1741,20 @@ const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_s
 async fn acquire_for_autostart(
     announce_wait: bool,
 ) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
-    use crate::daemon::serve_files::{not_restarted, recorded_service};
+    use crate::daemon::serve_files::{not_restarted, recorded_service, still_busy};
+    let mut announced = false;
     let mut deadline = None;
     loop {
-        let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+        if deadline.is_none() && recorded_service().is_some() {
+            deadline = Some(tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
+        }
+        let acquire = crate::daemon::lifecycle::Transaction::acquire();
+        let transaction = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+                .await
+                .map_err(|_| ServiceDown(still_busy(SUPERVISED_RESTART_WAIT)))??,
+            None => acquire.await?,
+        };
         let status = daemon_status();
         let Some(service) = recorded_service() else {
             return Ok((transaction, status));
@@ -1760,7 +1770,8 @@ async fn acquire_for_autostart(
         }
         // The replacement needs the lock to start.
         drop(transaction);
-        if deadline.is_none() {
+        if !announced {
+            announced = true;
             tracing::info!(target: "serve.lifecycle", ?service, "waiting for the service manager to replace its Daemon");
             if announce_wait {
                 eprintln!(
@@ -1770,10 +1781,7 @@ async fn acquire_for_autostart(
                 );
             }
         }
-        // From here, because the lock can be busy for longer than the whole wait.
-        let deadline =
-            *deadline.get_or_insert_with(|| tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
-        if tokio::time::Instant::now() >= deadline {
+        if expired {
             let text = tokio::task::spawn_blocking(move || {
                 not_restarted(&service, SUPERVISED_RESTART_WAIT)
             });
@@ -1783,15 +1791,16 @@ async fn acquire_for_autostart(
     }
 }
 
-/// Never blocks: a stuck Daemon with a full backlog counts as one that accepts.
+/// A stuck Daemon with a full backlog counts as one that accepts.
 async fn accepts_connections() -> Result<bool> {
     let socket = crate::daemon::host_transport::local_socket_path()?;
-    match tokio::net::UnixStream::connect(socket).await {
-        Err(error) => Ok(!matches!(
+    let connect = tokio::net::UnixStream::connect(socket);
+    match tokio::time::timeout(std::time::Duration::from_secs(1), connect).await {
+        Ok(Err(error)) => Ok(!matches!(
             error.kind(),
             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
         )),
-        Ok(_) => Ok(true),
+        Ok(Ok(_)) | Err(_) => Ok(true),
     }
 }
 
@@ -3471,15 +3480,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
 
 /// Stops a Daemon that is still starting, whose start holds the lifecycle lock.
 async fn stop_starting_daemon() -> Result<Option<u32>> {
-    let Some(pid) = crate::daemon::lifecycle::starting_pid() else {
-        return Ok(None);
-    };
-    // Capture before inspecting, so a reused PID is never signalled. One that now belongs to
-    // another user cannot be captured on macOS, and is not a Daemon to stop.
-    let Ok(Some(birth)) = crate::process::process_birth_identity(pid) else {
-        return Ok(None);
-    };
-    let Ok(Some(process)) = crate::process::CapturedProcess::capture(pid, &birth) else {
+    let Some((pid, process)) = crate::daemon::lifecycle::starting_process() else {
         return Ok(None);
     };
     let ours = tokio::task::spawn_blocking(move || {
@@ -4063,6 +4064,35 @@ mod tests {
         let started = std::time::Instant::now();
         stop_child_within(&mut child, std::time::Duration::from_secs(30)).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_lifecycle_lock_does_not_extend_the_wait_for_the_service() {
+        use crate::process::{Service, ServiceManager};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::daemon::serve_files::record_service(Some(Service {
+            manager: if cfg!(target_os = "macos") {
+                ServiceManager::Launchd
+            } else {
+                ServiceManager::SystemdUser
+            },
+            name: None,
+        }))
+        .unwrap();
+        let _held = crate::daemon::lifecycle::Transaction::try_acquire().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let error = acquire_for_autostart(false)
+            .await
+            .err()
+            .expect("lock is held");
+
+        assert!(error.is::<ServiceDown>(), "{error:#}");
+        assert!(!error.to_string().contains("not running"), "{error:#}");
+        let waited = started.elapsed();
+        let limit = SUPERVISED_RESTART_WAIT;
+        assert!(waited >= limit && waited < limit * 3 / 2, "{waited:?}");
     }
 
     #[tokio::test]

@@ -7529,12 +7529,12 @@ mod open_file {
     }
 }
 
-/// The attempt counts only once the restart is admitted, so a stop during admission leaves it to
-/// the next Daemon of this boot.
+/// The attempt counts only once the admitted restart is stored, so a stop or a failed write during
+/// admission leaves it to the next Daemon of this boot.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-async fn a_stop_during_recovery_admission_keeps_the_attempt() -> anyhow::Result<()> {
+async fn a_recovery_that_is_not_admitted_keeps_the_attempt() -> anyhow::Result<()> {
     use crate::server::startup_recovery::{
         daemon_startup_recovery_cascade, daemon_startup_recovery_mark,
     };
@@ -7557,7 +7557,8 @@ async fn a_stop_during_recovery_admission_keeps_the_attempt() -> anyhow::Result<
         ),
         ("PATH", path.as_ref()),
     ]);
-    for stopped in [true, false] {
+    for (stopped, unwritable) in [(true, false), (false, true), (false, false)] {
+        let admitted = !stopped && !unwritable;
         let mut row = Instance::new("recovered", "/tmp");
         row.source_profile = "default".into();
         row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -7583,12 +7584,15 @@ async fn a_stop_during_recovery_admission_keeps_the_attempt() -> anyhow::Result<
         if stopped {
             state.shutdown.cancel();
         }
+        let failing = unwritable
+            .then(|| crate::server::test_support::fail_session_writes_for_test("default"));
         release.send(()).unwrap();
         pending.await?;
-        assert_eq!(attempted(), !stopped);
+        drop(failing);
+        assert_eq!(attempted(), admitted);
         let rows = crate::session::Storage::new_unwatched("default")?.load()?;
         let launched = rows[0].lifecycle_generation != row.lifecycle_generation;
-        assert_eq!(launched, !stopped);
+        assert_eq!(launched, admitted);
         let _ = row.kill_all_tmux_sessions_locked();
     }
     Ok(())

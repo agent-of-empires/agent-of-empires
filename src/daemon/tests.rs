@@ -103,3 +103,27 @@ fn persisted_prompts_default_unknown_origins() {
         ));
     }
 }
+
+/// Its PID can belong to any process by now, also to the Daemon of another home.
+#[test]
+#[serial_test::serial]
+fn a_stale_startup_report_gives_no_process_to_stop() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _progress = lifecycle::StartupProgress::begin();
+    let pid = std::process::id();
+    assert!(lifecycle::starting_process().is_some_and(|(found, _)| found == pid));
+
+    let report = lifecycle::startup_progress().unwrap();
+    let birth = crate::process::process_birth_identity(pid)
+        .unwrap()
+        .unwrap();
+    let socket = host_transport::local_socket_path().unwrap();
+    for stale in [
+        report.replace(&birth.start_id, "earlier"),
+        report.replace(&birth.boot_id, "earlier"),
+        format!("{pid} 2"),
+    ] {
+        std::fs::write(socket.with_file_name("startup.progress"), &stale).unwrap();
+        assert!(lifecycle::starting_process().is_none(), "{stale}");
+    }
+}
