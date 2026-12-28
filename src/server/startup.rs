@@ -325,24 +325,38 @@ async fn force_startup_exit(
     std::process::exit(0);
 }
 
-/// Runs `announce`, then drops `held` to let waiting Clients in. Returns `held` if a signal came
-/// first: they must wait for the next Daemon.
+/// Sends READY, then drops `held` to let waiting Clients in. Returns `held` if a signal came first:
+/// they must wait for the next Daemon, and the service manager must not see this one as ready.
 async fn hand_off<T>(
     shutdown: &CancellationToken,
     held: T,
-    announce: impl Future<Output = ()>,
+    mut try_ready: impl FnMut() -> std::io::Result<()>,
 ) -> Option<T> {
-    if shutdown.is_cancelled() {
-        return Some(held);
+    let deadline = tokio::time::Instant::now() + READY_SEND_LIMIT;
+    // A send that waits could still deliver READY after the signal, so each try ends at once, and
+    // nothing awaits between the check and the release.
+    while !shutdown.is_cancelled() {
+        match try_ready() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sent => {
+                drop(held);
+                if let Err(error) = sent {
+                    tracing::warn!(target: "serve.lifecycle", %error, "sd_notify READY failed");
+                }
+                return None;
+            }
+        }
     }
-    announce.await;
-    // Nothing may await between this check and the release.
-    if shutdown.is_cancelled() {
-        return Some(held);
-    }
-    drop(held);
-    None
+    Some(held)
 }
+
+/// How long a service manager that reads nothing can delay a start.
+const READY_SEND_LIMIT: Duration = Duration::from_secs(1);
 
 /// Post-signal shutdown: cancel the shared token, arm the force-exit
 /// deadline, then reap plugin workers within four fifths of the window,
@@ -538,15 +552,14 @@ async fn remove_passphrase_file(path: &std::path::Path) {
 
 /// systemd `Type=notify` readiness. No-op unless `NOTIFY_SOCKET` is set.
 #[cfg(unix)]
-async fn notify_ready(addr: &str) {
-    let message = format!("READY=1\nSTATUS=listening on {addr}\n");
-    if let Err(e) = crate::process::systemd::notify::send(message).await {
-        tracing::warn!(target: "serve.lifecycle", "sd_notify READY failed: {e}");
-    }
+fn try_notify_ready() -> std::io::Result<()> {
+    crate::process::systemd::notify::try_send(b"READY=1\nSTATUS=listening on daemon ready\n")
 }
 
 #[cfg(not(unix))]
-async fn notify_ready(_status: &str) {}
+fn try_notify_ready() -> std::io::Result<()> {
+    Ok(())
+}
 
 #[cfg(unix)]
 async fn notify_stopping() {
@@ -699,6 +712,9 @@ pub(crate) async fn start_server(
     transaction: crate::daemon::lifecycle::Transaction,
     progress: crate::daemon::lifecycle::StartupProgress,
 ) -> anyhow::Result<()> {
+    // A start that ends early keeps the lock until the process exits, so that a waiting Client does
+    // not take the stopping Daemon for a running one.
+    let transaction = std::mem::ManuallyDrop::new(transaction);
     let terminated = watch_termination_signals();
     let tunnel_handle = Arc::new(tokio::sync::Mutex::new(None));
     let serving = CancellationToken::new();
@@ -1755,9 +1771,8 @@ pub(crate) async fn start_server(
     let (handed_off, handoff) = tokio::sync::oneshot::channel::<()>();
     let shutdown_signal = async move {
         shutdown_state.shutdown.cancelled().await;
-        // So that STOPPING does not overtake READY. Bounded, because nothing else ends this
-        // process until the shutdown below arms its deadline.
-        let _ = tokio::time::timeout(STARTUP_STOP_GRACE, handoff).await;
+        // So that STOPPING does not overtake READY. The handoff ends at once after a signal.
+        let _ = handoff.await;
         notify_stopping().await;
         let plugin_host = shutdown_state.plugin_host.clone();
         let sandbox_login = shutdown_state.session_service.sandbox_login.clone();
@@ -1794,7 +1809,17 @@ pub(crate) async fn start_server(
     let _ = forced_exit.await;
     // After a signal this Daemon answers no Client and keeps the lock through its shutdown, so a
     // waiting Client selects the next one.
-    let announce = async {
+    // In this order, so the report is gone before the next Daemon can write its own.
+    let transaction = std::mem::ManuallyDrop::into_inner(transaction);
+    let retained = hand_off(&state.shutdown, (progress, transaction), try_notify_ready)
+        .await
+        .map(|(progress, transaction)| {
+            // Only the process exit releases it, after the PID file is gone.
+            std::mem::forget(transaction);
+            progress
+        });
+    let _ = handed_off.send(());
+    if retained.is_none() {
         tracing::info!(
             target: "serve.lifecycle",
             host,
@@ -1805,7 +1830,6 @@ pub(crate) async fn start_server(
             core_only,
             "daemon ready"
         );
-        notify_ready("daemon ready").await;
         // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
         // slow first install never holds the readiness deadline. The job waits out the auto-update
         // sweep itself, so the daemon is not blocked while plugins download/build.
@@ -1826,17 +1850,15 @@ pub(crate) async fn start_server(
             }
         }
         // Publish counts after readiness so its initial status cannot overwrite them.
-        super::systemd_reconcile::push_status(&state).await;
-    };
-    // In this order, so the report is gone before the next Daemon can write its own.
-    let retained = hand_off(&state.shutdown, (progress, transaction), announce)
-        .await
-        .map(|(progress, transaction)| {
-            // Only the process exit releases it, after the PID file is gone.
-            std::mem::forget(transaction);
-            progress
-        });
-    let _ = handed_off.send(());
+        // Its send can wait, and Clients can connect from here on.
+        let status_state = state.clone();
+        state
+            .runtime
+            .work
+            .spawn("server.systemd_status", async move {
+                super::systemd_reconcile::push_status(&status_state).await;
+            });
+    }
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
     let tcp_app = app.clone();
@@ -2165,35 +2187,47 @@ fn record_daemon_endpoint(
 mod tests {
     use super::*;
 
+    /// Neither systemd nor a waiting client may take a daemon that got a signal for a ready one.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_signal_during_the_ready_notice_keeps_waiting_clients_out() {
+    async fn a_signal_before_ready_is_delivered_withholds_it_and_keeps_the_lock() {
         use crate::daemon::lifecycle::Transaction;
+        use std::os::unix::net::UnixDatagram;
         let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sock");
+        let systemd = UnixDatagram::bind(&path).unwrap();
+        systemd.set_nonblocking(true).unwrap();
+        let _env =
+            crate::session::test_support::EnvGuard::set(&[("NOTIFY_SOCKET", path.as_os_str())]);
         for signalled in [true, false] {
+            while crate::process::systemd::notify::try_send(b"occupied").is_ok() {}
             let shutdown = CancellationToken::new();
             let transaction = Transaction::try_acquire().unwrap();
             let mut client = tokio::spawn(Transaction::acquire());
-            let (sending, notice) = tokio::sync::oneshot::channel();
-            let (sent, blocked) = tokio::sync::oneshot::channel::<()>();
+            let (tried, mut full) = tokio::sync::mpsc::unbounded_channel();
             let token = shutdown.clone();
             let handoff = tokio::spawn(async move {
-                let announce = async {
-                    sending.send(()).unwrap();
-                    blocked.await.unwrap();
-                };
-                hand_off(&token, transaction, announce).await
+                let try_ready = || try_notify_ready().inspect_err(|_| tried.send(()).unwrap());
+                hand_off(&token, transaction, try_ready).await
             });
-            notice.await.unwrap();
+            full.recv().await.unwrap();
             if signalled {
                 shutdown.cancel();
             }
-            sent.send(()).unwrap();
+            let mut buf = [0; 64];
+            while systemd.recv(&mut buf).is_ok() {}
             let retained = handoff.await.unwrap();
             assert_eq!(retained.is_some(), signalled);
+            assert_eq!(systemd.recv(&mut buf).is_err(), signalled);
             if signalled {
                 let waited = tokio::time::timeout(Duration::from_millis(200), &mut client).await;
                 assert!(waited.is_err(), "a client got in before the daemon exited");
+                assert!(
+                    systemd.recv(&mut buf).is_err(),
+                    "READY came after the signal"
+                );
             }
             drop(retained);
             client.await.unwrap().unwrap();
@@ -2507,10 +2541,10 @@ mod tests {
                 "NOTIFY_SOCKET",
                 destination.as_os_str(),
             )]);
-            notify_ready("127.0.0.1:1").await;
+            try_notify_ready().unwrap();
             let mut buf = [0u8; 256];
             let n = socket.recv(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"READY=1\nSTATUS=listening on 127.0.0.1:1\n");
+            assert_eq!(&buf[..n], b"READY=1\nSTATUS=listening on daemon ready\n");
             notify_stopping().await;
             let n = socket.recv(&mut buf).unwrap();
             assert_eq!(&buf[..n], b"STOPPING=1\n");
