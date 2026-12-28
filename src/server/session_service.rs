@@ -1636,7 +1636,7 @@ impl SessionService {
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
     /// `submission` is the caller's submission guard, held through the default
-    /// instructions claim even if the caller is dropped.
+    /// instructions claim and the receipt save even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -2160,15 +2160,13 @@ impl SessionService {
             None
         };
         if let Some(pending) = pending {
-            let save_in_background =
-                outcome.is_ok() && matches!(pending, PendingPromptOutcome::Ordinary { .. });
             self.pending_prompt_outcomes
                 .lock()
                 .expect("pending prompt outcomes mutex poisoned")
                 .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
             match submission {
-                Some(submission) if save_in_background => {
+                Some(submission) if outcome.is_ok() => {
                     let (service, id) = (Arc::clone(self), id.to_string());
                     self.work.spawn("acp.receipt_save", async move {
                         let _ = service.flush_prompt_outcome(&id).await;
