@@ -80,6 +80,59 @@ pub fn pane_field(target: &str, format: &str) -> String {
         .to_string()
 }
 
+/// Creates session `name` in a group with `target`, so both show the same window.
+///
+/// tmux first starts a pane for `name`, then drops it for the group's window. On macOS zsh can
+/// then wait forever to open that pane's terminal, so the pane runs a command that never opens it.
+pub fn create_grouped_session(name: &str, target: &str) {
+    let tmux = |args: &[&str]| {
+        crate::tmux::tmux_command()
+            .args(args)
+            .output()
+            .expect("run tmux")
+    };
+    let stdout = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "tmux cannot group {name} with {target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf8")
+    };
+    let option = |key: &str| {
+        let mut value = stdout(tmux(&["show-options", "-gv", key]));
+        if value.ends_with('\n') {
+            value.pop();
+        }
+        value
+    };
+    let shell = option("default-shell");
+    let command = option("default-command");
+    let set = ["set-option", "-g"];
+    let restore = [
+        &set[..],
+        &["default-shell", shell.as_str(), ";"],
+        &set,
+        &["default-command", command.as_str()],
+    ]
+    .concat();
+    let grouped = tmux(
+        &[
+            &set[..],
+            &["default-shell", "/bin/sh", ";"],
+            &set,
+            &["default-command", "exec true", ";"],
+            &["new-session", "-d", "-s", name, "-t", target, ";"],
+            &restore[..],
+        ]
+        .concat(),
+    );
+    // After an error tmux skips the rest of the list, so restore again before any panic.
+    let restored = tmux(&restore);
+    stdout(grouped);
+    stdout(restored);
+}
+
 pub fn only_pane_id(session_name: &str) -> String {
     let id = pane_field(session_name, "#{pane_id}");
     assert!(
