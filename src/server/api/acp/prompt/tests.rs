@@ -125,6 +125,143 @@ async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
     assert!(rows[0].queued_prompts.is_empty());
 }
 
+async fn send_now_with_a_blocked_receipt_save(
+    id: &str,
+) -> (
+    Arc<AppState>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    crate::session::StorageFlock,
+) {
+    let mut row = structured_instance(id, true);
+    row.default_instructions_sent = true;
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    seed_native_row(&state).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    state
+        .session_service
+        .enqueue_prompt(
+            id,
+            "stable".into(),
+            "once".into(),
+            vec![],
+            None,
+            QueueSender::default(),
+        )
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+    let Ok(Json(mut req)) = send_now_req("once", "stable") else {
+        unreachable!()
+    };
+    req.prompt_id = Some("stable".into());
+    let mut send = std::pin::pin!(acp_prompt(
+        State(state.clone()),
+        Path(id.to_string()),
+        dashboard_headers(),
+        Ok(Json(req)),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = &mut send => panic!("answered before the handoff"),
+            _ = gate.wait() => {}
+        }
+    })
+    .await
+    .unwrap();
+    let profile_dir = crate::session::get_profile_dir("default").unwrap();
+    let lock = tokio::task::spawn_blocking(move || {
+        crate::session::acquire_storage_flock(&profile_dir, crate::session::STORAGE_LOCK_FILENAME)
+    });
+    let lock = tokio::time::timeout(Duration::from_secs(5), lock)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (response, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(&mut send, gate.wait())
+    })
+    .await
+    .expect("the 202 waited for the receipt save");
+    assert_eq!(response.into_response().status(), StatusCode::ACCEPTED);
+    (state, prompts, lock)
+}
+
+#[tokio::test]
+async fn a_send_now_is_answered_before_its_receipt_is_saved() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "receipt-save-blocked";
+    let (state, prompts, lock) = send_now_with_a_blocked_receipt_save(id).await;
+    assert!(state
+        .session_service
+        .queued_prompt_views(id)
+        .await
+        .is_empty());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.acp_supervisor.test_flush_worker_commands(id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*prompts.lock().unwrap(), ["once"]);
+    let mut drain = std::pin::pin!(state.runtime.work.drain());
+    assert!(futures_util::poll!(drain.as_mut()).is_pending());
+
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .unwrap();
+    let rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(rows[0].queued_prompts.is_empty());
+    let receipts: Vec<_> = rows[0].prompt_receipts.iter().flatten().collect();
+    assert!(matches!(
+        receipts[..],
+        [(_, crate::acp::dispatch::PromptReceipt::Delivered)]
+    ));
+}
+
+#[tokio::test]
+async fn a_rename_waits_out_a_running_receipt_save() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "rename-during-receipt-save";
+    let (state, _prompts, lock) = send_now_with_a_blocked_receipt_save(id).await;
+    let mut rename = std::pin::pin!(crate::server::api::rename_session(
+        State(state.clone()),
+        Path(id.to_string()),
+        Default::default(),
+        Ok(Json(crate::daemon::RenameSessionBody {
+            title: Some("after".into()),
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: None,
+        })),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), &mut rename)
+            .await
+            .is_err(),
+        "the rename gave up on the receipt save"
+    );
+
+    drop(lock);
+    let renamed = tokio::time::timeout(Duration::from_secs(5), rename)
+        .await
+        .unwrap();
+    assert_eq!(renamed.into_response().status(), StatusCode::OK);
+    let rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert_eq!(rows[0].title, "after");
+}
+
 #[tokio::test]
 async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
     use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
@@ -318,6 +455,9 @@ async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
         e,
         Event::UserPromptSent { .. }
     )));
+    tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain())
+        .await
+        .unwrap();
     drop(state);
     let disk_rows = crate::session::Storage::new_unwatched("default")
         .unwrap()

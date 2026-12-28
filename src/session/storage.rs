@@ -5862,6 +5862,17 @@ mod tests {
             (fs::read(&storage.sessions_path)?, fs::read(&groups_path)?),
             before
         );
+
+        let _failure = storage.fail_writes_for_test();
+        storage.update(|_instances, groups| {
+            groups.push(Group::new("added-group", "added/path"));
+            Ok(())
+        })?;
+        assert!(
+            storage.update(|_instances, _groups| Ok(())).is_err(),
+            "an unchanged save still writes the sessions file"
+        );
+        assert_eq!(fs::read(&storage.sessions_path)?, before.0);
         Ok(())
     }
 
