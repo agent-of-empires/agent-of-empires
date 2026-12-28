@@ -269,23 +269,7 @@ fn describe_status(status: git2::Status) -> &'static str {
 /// and skips both preclean and host-side worktree removal for that
 /// path.
 pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
-    dirty_message(&list_dirty_files(worktree_path))
-}
-
-/// As [`dirty_worktree_message`], for the changed attached files at the root of a Workspace, which
-/// is no repository.
-pub fn changed_attachments_message(workspace_dir: &Path) -> Option<String> {
-    let changed = attached_files::changed(workspace_dir).map_or_else(
-        |_| vec![format!("unreadable {}", attached_files::DIR)],
-        |files| {
-            let files = files.iter();
-            files.map(|f| format!("modified {}", f.display())).collect()
-        },
-    );
-    dirty_message(&changed)
-}
-
-fn dirty_message(dirty: &[String]) -> Option<String> {
+    let dirty = list_dirty_files(worktree_path);
     if dirty.is_empty() {
         return None;
     }
@@ -452,6 +436,18 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
+/// Leaves the attached files at the root of a Workspace. No repository there shows a changed one, and
+/// the host removes the others.
+fn preclean_command(instance: &Instance) -> Vec<&'static str> {
+    let mut command = vec!["find", ".", "-mindepth", "1"];
+    if instance.workspace_info.is_some() {
+        command.extend(["!", "-path", "./.aoe-attachments"]);
+        command.extend(["!", "-path", "./.aoe-attachments/*"]);
+    }
+    command.push("-delete");
+    command
+}
+
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
     let container = DockerContainer::from_session_id(&instance.id);
     match container.exists() {
@@ -496,7 +492,7 @@ pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
             ));
         }
     }
-    match container.exec(&["find", ".", "-mindepth", "1", "-delete"]) {
+    match container.exec(&preclean_command(instance)) {
         Ok(output) if output.status.success() => SandboxCleanup::Cleaned,
         Ok(output) => SandboxCleanup::Blocked(format!(
             "Worktree preclean in {:?} container {} at {} exited with {}. AoE did not remove the container or restart the sandbox.",
@@ -747,6 +743,32 @@ mod tests {
             .to_string()
             .contains("refusing to delete"));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn the_preclean_leaves_a_workspaces_attached_files() {
+        let root = tempfile::TempDir::new().unwrap();
+        let attached = root.path().join(".aoe-attachments/1/q3.xlsx");
+        let mut instance = Instance::new("s", root.path().to_str().unwrap());
+        for in_workspace in [true, false] {
+            for folder in [attached.parent().unwrap(), &root.path().join("api/src")] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            std::fs::write(&attached, "filled in").unwrap();
+            instance.workspace_info = in_workspace.then(|| crate::session::WorkspaceInfo {
+                branch: "work".into(),
+                workspace_dir: instance.project_path.clone(),
+                repos: Vec::new(),
+                created_at: crate::time::Timestamp::now(),
+                cleanup_on_delete: true,
+            });
+            let command = preclean_command(&instance);
+            let mut find = std::process::Command::new(command[0]);
+            find.args(&command[1..]).current_dir(root.path());
+            assert!(find.status().unwrap().success());
+            assert_eq!(attached.exists(), in_workspace);
+            assert!(!root.path().join("api").exists());
+        }
     }
 
     // Missing `.git` permits recursive sandbox cleanup only for an unshared root.

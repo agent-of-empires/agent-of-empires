@@ -2250,15 +2250,6 @@ fn stage_collect_preserved_worktrees(
                 preserved_worktree_paths.insert(path);
             }
         }
-        // No repository shows these, and the preclean would delete them. Without it they stay.
-        let workspace = request.instance.workspace_info.as_ref();
-        if let Some(workspace) = workspace.filter(|_| request.instance.is_sandboxed()) {
-            let root = Path::new(&workspace.workspace_dir);
-            if let Some(msg) = crate::git::cleanup::changed_attachments_message(root) {
-                errors.push(format!("Workspace: {msg}"));
-                preserved_worktree_paths.insert(root.into());
-            }
-        }
     }
 
     preserved_worktree_paths
@@ -6032,43 +6023,6 @@ mod tests {
             let result = perform_deletion(&request);
             assert!(result.success, "{:?}", result.errors);
             assert!(!worktree.exists());
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn a_changed_attachment_at_a_sandboxed_workspaces_root_is_kept() {
-            let _home = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let tmp = tempfile::TempDir::new().unwrap();
-            let (workspace, repos) = workspace_with_worktrees(tmp.path(), &["one"]);
-            let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
-            let sandbox = serde_json::json!({"enabled": true, "image": "", "container_name": ""});
-            instance.sandbox_info = serde_json::from_value(sandbox).unwrap();
-            instance.workspace_info = Some(crate::session::WorkspaceInfo {
-                branch: "work".into(),
-                workspace_dir: workspace.to_string_lossy().into_owned(),
-                repos,
-                created_at: Timestamp::now(),
-                cleanup_on_delete: true,
-            });
-            instance.attachment_roots = vec![AttachmentRoot::new(&workspace).unwrap()];
-            save_in(&workspace, &instance.id, Some("notes.txt"));
-            let changed = save_in(&workspace, &instance.id, Some("q3.xlsx"));
-            std::fs::write(&changed, "filled in").unwrap();
-
-            let mut request = test_request(instance);
-            request.delete_worktree = true;
-            // The second try finds it too.
-            for _ in 0..2 {
-                let stages = run_with_capture(|| {
-                    let errors = perform_deletion(&request).errors.join("; ");
-                    assert!(errors.contains("q3.xlsx"), "{errors}");
-                    assert!(!errors.contains("notes.txt"), "only what changed: {errors}");
-                });
-                assert!(!stages.contains(&"sandbox_worktree_preclean".into()));
-                assert_eq!(std::fs::read(&changed).unwrap(), b"filled in");
-            }
         }
 
         /// Regression for the silent-data-destruction bug introduced by
