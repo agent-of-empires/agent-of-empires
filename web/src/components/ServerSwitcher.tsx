@@ -64,7 +64,7 @@ export function ServerSwitcher({
         </MenuItem>
       ))}
       {shown.some((s) => sharesSignIn(s.address)) && (
-        <div id={reasonId} className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted">
+        <div id={reasonId} className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted wrap-anywhere">
           Other servers at {hostname} can't open from here: signing in there can sign you out of this one. Open this
           dashboard at another of its addresses first.
         </div>

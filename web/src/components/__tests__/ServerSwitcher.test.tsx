@@ -36,6 +36,8 @@ it.each([
   ["localhost:8080", "http://localhost:8080"],
   ["mini:8080", "http://mini:8080"],
   ["mini.local:8080", "http://mini.local:8080"],
+  ["mini.local.:8080", "http://mini.local.:8080"],
+  ["mini:443", "https://mini"],
   ["work.example.com:8443", "https://work.example.com:8443"],
   ["7.example.com", "https://7.example.com"],
 ])("reads %s as %s", (typed, address) => expect(typedAddress(typed)).toBe(address));

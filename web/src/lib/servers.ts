@@ -127,12 +127,17 @@ function originOf(address: string): string | null {
 }
 
 /** The origin of a typed or pasted address; a pasted access link loses its token. Without a scheme, an IP
- *  address, a name without a dot and a `.local` name get http, since they usually have no certificate. */
+ *  address, a name without a dot and a `.local` name get http, since they usually have no certificate, except at
+ *  port 443. */
 export function typedAddress(typed: string): string | null {
   const text = typed.trim();
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return originOf(text);
   const plain = originOf(`http://${text}`);
-  if (plain && /^([^.]+|[\d.]+|.*\.local)$/.test(new URL(plain).hostname)) return plain;
+  if (plain) {
+    const { hostname, port } = new URL(plain);
+    const local = /^([^.]+\.?|[\d.]+|.*\.local\.?)$/.test(hostname);
+    if (local && port !== "443") return plain;
+  }
   return originOf(`https://${text}`);
 }
 
