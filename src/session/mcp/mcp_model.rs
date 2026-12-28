@@ -665,10 +665,32 @@ pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Res
 
 /// The drift-store identity of a native config file, lossless for any path.
 pub fn store_key(path: &Path) -> String {
-    // One key per file: a symlinked config directory must not get a second snapshot.
-    let resolved = follow_links(path)
-        .map(|p| crate::session::capture::canonicalize_allowing_missing_leaf(&p).unwrap_or(p));
-    let path = resolved.as_deref().unwrap_or(path);
+    match resolve_config_path(path, false) {
+        Ok(resolved) => encode_key(&resolved),
+        Err(_) => encode_key(path),
+    }
+}
+
+/// [`store_key`], but fails where that one guesses, for a key that gets persisted.
+pub(crate) fn try_store_key(path: &Path) -> std::io::Result<String> {
+    resolve_config_path(path, true).map(|resolved| encode_key(&resolved))
+}
+
+// One key per file: a symlinked config directory must not get a second snapshot.
+fn resolve_config_path(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
+    let followed = follow_links(path, strict)?;
+    if strict {
+        // The fallback below climbs past any error, not only a missing file.
+        if let Err(error) = followed.canonicalize() {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+    }
+    Ok(crate::session::capture::canonicalize_allowing_missing_leaf(&followed).unwrap_or(followed))
+}
+
+fn encode_key(path: &Path) -> String {
     match path.to_str() {
         Some(path) => path.to_owned(),
         // Hex has no separator and a joined config path does, so no UTF-8 key equals this.
@@ -696,24 +718,31 @@ pub(crate) fn native_config_path(
 }
 
 /// Replaces each symlink with its target, dangling ones too, so deleting a
-/// target does not change the store key. `None` when `..` follows a non-directory:
-/// that path cannot be opened, so it must not share another file's key.
-fn follow_links(path: &Path) -> Option<PathBuf> {
+/// target does not change the store key. Fails when `..` follows a non-directory:
+/// that path cannot be opened, so it must not share another file's key. `strict`
+/// also fails on a link that cannot be looked up or is past the budget.
+fn follow_links(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     // One budget for the whole path, so link loops end.
-    push_following(&mut resolved, path, &mut 32)?;
-    Some(resolved)
+    push_following(&mut resolved, path, &mut 32, strict)?;
+    Ok(resolved)
 }
 
-fn push_following(resolved: &mut PathBuf, path: &Path, hops: &mut u8) -> Option<()> {
+fn push_following(
+    resolved: &mut PathBuf,
+    path: &Path,
+    hops: &mut u8,
+    strict: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     for part in path.components() {
         match part {
             Component::CurDir => {}
             // The prefix holds no links, so popping it is safe.
             Component::ParentDir => match resolved.components().next_back() {
                 Some(Component::Normal(_)) => {
-                    if !resolved.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                        return None;
+                    if !resolved.symlink_metadata()?.is_dir() {
+                        return Err(Error::other("`..` follows a non-directory"));
                     }
                     resolved.pop();
                 }
@@ -724,18 +753,29 @@ fn push_following(resolved: &mut PathBuf, path: &Path, hops: &mut u8) -> Option<
             Component::Prefix(_) | Component::RootDir => resolved.push(part),
             Component::Normal(name) => {
                 resolved.push(name);
-                if *hops == 0 {
-                    continue;
-                }
-                if let Ok(target) = std::fs::read_link(&resolved) {
-                    *hops -= 1;
-                    resolved.pop();
-                    push_following(resolved, &target, hops)?;
+                match std::fs::read_link(&resolved) {
+                    Ok(target) if *hops > 0 => {
+                        *hops -= 1;
+                        resolved.pop();
+                        push_following(resolved, &target, hops, strict)?;
+                    }
+                    Ok(_) if strict => return Err(Error::other("too many symbolic links")),
+                    // `InvalidInput` means not a link.
+                    Err(error)
+                        if strict
+                            && !matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::InvalidInput
+                            ) =>
+                    {
+                        return Err(error)
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    Some(())
+    Ok(())
 }
 
 /// Enabled native servers under an injected `home`.

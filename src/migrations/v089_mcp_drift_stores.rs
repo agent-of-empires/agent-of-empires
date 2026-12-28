@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use tracing::{info, warn};
 
-use crate::session::mcp::mcp_model::{native_config_path, store_key};
+use crate::session::mcp::mcp_model::{native_config_path, store_key, try_store_key};
 use crate::session::mcp::project_mcp::ProjectMcpServer;
 use crate::session::LockedDataFile;
 
@@ -86,10 +86,23 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
         let Some(file) = native_config_path(&agent, home, None) else {
             continue;
         };
+        // A guessed key would lose pending items once the path works again, so
+        // fail before anything is written.
+        let key = if snapshot.is_empty() {
+            store_key(&file)
+        } else {
+            try_store_key(&file).with_context(|| {
+                format!(
+                    "AoE could not look up {}. Nothing was changed. \
+                     Fix access to that path, then start AoE again.",
+                    file.display()
+                )
+            })?
+        };
         stores
             .entry(agent)
             .or_default()
-            .entry(store_key(&file))
+            .entry(key)
             .or_insert(snapshot);
     }
     state.insert("store_snapshots".into(), json!(stores));
@@ -131,6 +144,50 @@ mod tests {
         std::fs::create_dir(dir.path().join("mcp_state.json")).unwrap();
 
         assert!(run_in(dir.path(), Path::new("/aoe-v089-test/u")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_config_path_that_cannot_be_looked_up_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        // macOS links /var, which would change the expected keys.
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        let state = json!({"native_snapshots": {"claude": {"fs": stdio("fs")}}}).to_string();
+        let path = root.join("mcp_state.json");
+        // (home, `.claude.json` link target, migrated file or `None` if it blocks)
+        for (i, (home, link, key)) in [
+            ("a", Some("../file/../x"), None),
+            ("b", Some("../missing/../x"), None),
+            ("c", Some(".claude.json"), None),
+            ("file", None, None),
+            ("d", Some("../away/x"), Some("away/x")),
+            ("missing", None, Some("missing/.claude.json")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let home = root.join(home);
+            if let Some(link) = link {
+                std::fs::create_dir(&home).unwrap();
+                std::os::unix::fs::symlink(link, home.join(".claude.json")).unwrap();
+            }
+            std::fs::write(&path, &state).unwrap();
+
+            let result = run_in(&root, &home);
+
+            let after = std::fs::read_to_string(&path).unwrap();
+            match key {
+                None => assert!(result.is_err() && after == state, "case {i}"),
+                Some(key) => {
+                    result.unwrap();
+                    let after: Value = serde_json::from_str(&after).unwrap();
+                    let key = root.join(key);
+                    let stores = &after["store_snapshots"]["claude"];
+                    assert!(stores.get(key.to_str().unwrap()).is_some(), "case {i}");
+                }
+            }
+        }
     }
 
     #[test]
