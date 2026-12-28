@@ -1252,11 +1252,15 @@ fn prompt_above(
 }
 
 /// A prompt, but not an answer to the agent's own question.
-pub(super) fn is_prompt(row: &TranscriptRow) -> bool {
+fn is_prompt(row: &TranscriptRow) -> bool {
     matches!(
         row.kind,
         TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
     )
+}
+
+pub(super) fn is_sent_prompt(row: &TranscriptRow) -> bool {
+    is_prompt(row) && !was_refused(row)
 }
 
 /// Whether the agent never got the prompt.

@@ -2463,7 +2463,7 @@ async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
     let error = load_tail_rows(state).await;
     let older = async {
         for _ in 0..5 {
-            let has_prompt = state.transcript.rows().iter().any(render::is_prompt);
+            let has_prompt = state.transcript.rows().iter().any(render::is_sent_prompt);
             if has_prompt
                 || !state.transcript.has_more_older
                 || load_older_page(state).await.is_err()
@@ -3735,13 +3735,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_answer_opens_with_its_prompt() {
+        use crate::acp::state::test_support;
         let event = |seq| match seq {
-            500 => crate::acp::state::test_support::prompt("Fix the build"),
+            301 => test_support::prompt("Fix the build"),
+            1301 => test_support::prompt("Not sent"),
+            1302 => test_support::handoff_failed(1301),
             _ => chunk_event(seq),
         };
         let (mut state, queries, server) = history_server_of(2300, event).await;
         assert_eq!(load_newest_turn(&mut state).await, None);
-        assert!(state.transcript.rows().iter().any(render::is_prompt));
+        assert!(state.transcript.rows().iter().any(render::is_sent_prompt));
         assert_eq!(queries.lock().unwrap().len(), 2, "no page more than needed");
         server.abort();
     }
