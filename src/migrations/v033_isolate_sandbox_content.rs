@@ -1090,10 +1090,10 @@ fn receipt_agent(
     if let Some((ran, _)) = recorded_agent(row, &receipt.tool, launched)? {
         return Ok(Some(ran));
     }
-    let detected = receipt
-        .retired_identity
-        .get("detect_as")
-        .and_then(Value::as_str);
+    // The row's detection is that of its current tool, not of a parked one.
+    let planned = &receipt.retired_identity;
+    let text = |key: &str| planned.get(key).and_then(Value::as_str);
+    let detected = text("detect_as").filter(|_| text("tool") == Some(&receipt.tool));
     let native = crate::agents::native_definition(&receipt.tool).map(|agent| agent.name);
     Ok(native
         .filter(|name| detected.is_none_or(|detected| detected.is_empty() || detected == *name)))
@@ -5868,11 +5868,15 @@ mod tests {
 
     /// v1.31.0 refused no second agent and certified a store for every agent set
     /// to its directory, so only a launch that added one left a receipt.
-    fn admit_as_v1_31(instance: &crate::session::Instance, config: &crate::session::Config) {
+    fn admit_as_v1_31(
+        instance: &crate::session::Instance,
+        launched: &str,
+        config: &crate::session::Config,
+    ) {
         let app = crate::session::get_app_dir().unwrap();
         let home = dirs::home_dir().unwrap();
         let row = serde_json::to_value(instance).unwrap();
-        let mut root = instance_roots(instance).unwrap().remove(0);
+        let mut root = row_roots(&row, launched, &home, config).unwrap().remove(0);
         for tool in ["claude", "codex"] {
             let other = row_roots(&row, tool, &home, config).unwrap().remove(0);
             if other.path == root.path && !root.roles.contains(&other.roles[0]) {
@@ -5881,10 +5885,10 @@ mod tests {
         }
         root.roles.sort();
         let roots = [root];
-        if roots_ready(&app, &instance.id, &instance.tool, &roots).unwrap() {
+        if roots_ready(&app, &instance.id, launched, &roots).unwrap() {
             return;
         }
-        let (path, mut receipt) = checked_receipt(&app, &row, &instance.tool, &roots).unwrap();
+        let (path, mut receipt) = checked_receipt(&app, &row, launched, &roots).unwrap();
         fs::create_dir_all(&roots[0].path).unwrap();
         receipt.roots[0].published = identity(&roots[0].path).unwrap();
         receipt.phase = Phase::Committed;
@@ -5896,8 +5900,9 @@ mod tests {
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
     /// directory, `=` the shared one again, `~` has the custom agents run Codex,
-    /// `*` launches as v1.31.0 did, `!` marks a refusal. Only `work` has
-    /// a recorded conversation.
+    /// `*` launches as v1.31.0 did, `!` marks a refusal. `&` has v1.31.0
+    /// set up a parked agent while the current one is detected as Codex. Only
+    /// `work` has a recorded conversation.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
@@ -5912,6 +5917,7 @@ mod tests {
             "*work work codex! ~work! claude",
             "*view view! ~view! claude! -view",
             "~*work *claude work claude!",
+            "-view &claude claude",
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -5945,7 +5951,7 @@ mod tests {
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '&', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
@@ -5955,12 +5961,17 @@ mod tests {
                 } else if launch.starts_with('~') {
                     work_runs("codex");
                 }
-                let mut next = instance.clone();
-                next.swap_tool(tool);
                 let config = crate::session::Config::load().unwrap();
+                let mut next = instance.clone();
+                if launch.starts_with('&') {
+                    next.detect_as = "codex".into();
+                    admit_as_v1_31(&next, tool, &config);
+                    continue;
+                }
+                next.swap_tool(tool);
                 let selection = container_config::ContainerAgentSelection::new(tool, None);
                 let admitted = if launch.contains('*') {
-                    admit_as_v1_31(&next, &config);
+                    admit_as_v1_31(&next, tool, &config);
                     Ok(())
                 } else {
                     check_launched_agent(&next, selection, &config)
