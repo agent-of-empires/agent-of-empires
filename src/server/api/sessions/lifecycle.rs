@@ -5295,11 +5295,6 @@ async fn prepare_agent_session_inner(
                         if worker_state.shutdown.is_cancelled() {
                             return Err(LifecycleTargetError::Busy.into());
                         }
-                        // With the write that commits to the launch: earlier, a stop during
-                        // admission would use up the attempt; later, a crash could repeat it.
-                        crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(
-                            &row.id,
-                        ));
                     }
                     return Ok(Some(row.clone()));
                 }
@@ -5365,6 +5360,11 @@ async fn prepare_agent_session_inner(
         let Some(mut started) = started.take() else {
             return Ok(None);
         };
+        if startup_recovery {
+            // After the row is stored and before anything launches: a failed write must not use
+            // up the attempt, and a crash in between repeats an admission that launched nothing.
+            crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(&started.id));
+        }
         let restart_admission = restart_before.map(|before| (before, Box::new(started.clone())));
         if let Some(claim) = &worker_claim {
             claim.owned_generation.store(
