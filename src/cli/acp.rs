@@ -461,27 +461,27 @@ fn launches(
         .as_deref()
         .and_then(|tool| command_override_for_spawn(tool, &session.resolve_tool_command(tool)));
     let tool = row.paired_tool.as_deref().unwrap_or(&row.id);
-    let own = row.launch_names().map(|name| (tool, name, name));
+    let own = row.launch_names().map(|name| (tool, name));
     let custom = session
         .agent_detect_as
-        .iter()
-        .map(|(name, base)| (name.as_str(), name.as_str(), base.as_str()));
+        .keys()
+        .map(|name| (name.as_str(), name.as_str()));
     own.chain(custom)
-        .filter(|(_, name, _)| {
+        .filter(|(_, name)| {
             registry
                 .launched_row(name, session)
                 .is_some_and(|launched| launched.id == row.id)
         })
-        .map(|(tool, name, native)| {
-            let config_dir = session
+        .map(|(tool, name)| {
+            let has_config_dir = session
                 .agent_config_dir
-                .get(declared_config_key(session, tool, name, native));
+                .get(declared_config_key(session, tool, name, name))
+                .is_some_and(|dir| is_resolvable_agent_config_dir(dir));
             let mut spec = row.spec.clone();
             if let Some(command_override) = &command_override {
                 // A malformed command leaves the spec as it is; the session reports it.
                 let _ = apply_agent_command_override(name, true, command_override, &mut spec);
             }
-            let has_config_dir = config_dir.is_some_and(|dir| is_resolvable_agent_config_dir(dir));
             (spec, has_config_dir)
         })
         .collect()
@@ -1779,7 +1779,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn doctor_judges_a_path_tool_by_its_probe_unless_another_copy_may_run() {
-        use std::os::unix::fs::PermissionsExt;
         let _app = crate::session::test_support::isolate_app_dir();
         let reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
@@ -1805,10 +1804,8 @@ mod tests {
             let sets = declaring(&[], &[("ACME_OPENCODE", session)]);
             let wrapper = dir.path().join(host).join("opencode");
             std::fs::create_dir(wrapper.parent().unwrap()).unwrap();
-            let script =
-                format!("#!/bin/sh\necho \"${{GEMINI_API_KEY:-${{ACME_OPENCODE:-{host}}}}}\"\n");
-            std::fs::write(&wrapper, script).unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!("echo \"${{GEMINI_API_KEY:-${{ACME_OPENCODE:-{host}}}}}\"");
+            crate::session::test_support::write_script(&wrapper, &script);
             let same = wrapper.to_str().unwrap();
             let with_args = format!("{same} --profile modern");
             for (row, exported, (tool, command), deferred) in [
@@ -1856,12 +1853,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn doctor_defers_a_path_tool_only_when_every_launch_has_its_own_config_dir() {
-        use std::os::unix::fs::PermissionsExt;
         let _app = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
         let command = dir.path().join("wraptool");
-        std::fs::write(&command, "#!/bin/sh\necho 1.0.0\n").unwrap();
-        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::session::test_support::write_script(&command, "echo 1.0.0");
         let mut reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
         let base = reg.resolved("claude-code").unwrap().clone();
@@ -1869,21 +1864,24 @@ mod tests {
         row.source = AcpAgentSource::Plugin {
             plugin_id: "acme".into(),
         };
-        row.id = "acme".into();
         row.aliases.clear();
-        row.paired_tool = Some("acme".into());
         row.spec.command = command.to_str().unwrap().into();
         row.spec.env_allowlist = None;
-        reg.agents.insert(row.id.clone(), row.clone());
-        for (replaced, wrapped, (name, config_dir), deferred) in [
-            (false, false, ("acme", "/opt/acme"), true),
-            (false, false, ("acme", "rel/dir"), false),
-            (false, false, ("claude", "/opt/acme"), false),
-            (true, true, ("wrapper", "/opt/acme"), true),
-            (true, true, ("acme", "/opt/acme"), false),
-            (false, true, ("wrapper", "/opt/acme"), false),
-            (false, true, ("acme", "/opt/acme"), false),
+        reg.agents
+            .retain(|_, agent| agent.paired_tool.as_deref() != Some("claude"));
+        for (id, replaced, wrapped, (name, config_dir), deferred) in [
+            ("acme", false, false, ("acme", "/opt/acme"), true),
+            ("acme", false, false, ("acme", "rel/dir"), false),
+            ("acme", false, false, ("claude", "/opt/acme"), false),
+            ("claude-code", false, false, ("claude", "/opt/acme"), true),
+            ("acme", true, true, ("wrapper", "/opt/acme"), true),
+            ("acme", true, true, ("acme", "/opt/acme"), false),
+            ("acme", false, true, ("wrapper", "/opt/acme"), false),
+            ("acme", false, true, ("acme", "/opt/acme"), false),
         ] {
+            row.id = id.into();
+            row.paired_tool = Some(if id == "acme" { id } else { "claude" }.into());
+            reg.agents.insert(row.id.clone(), row.clone());
             let mut config = crate::session::Config::default();
             let session = &mut config.session;
             if replaced {
@@ -1894,7 +1892,8 @@ mod tests {
             }
             session.agent_config_dir = [(name.into(), config_dir.into())].into();
             let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
-            let label = format!("{replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
+            let label =
+                format!("{id} {replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
             assert_eq!(notes.len(), usize::from(deferred), "{label}");
         }
@@ -1971,6 +1970,7 @@ mod tests {
                 ..Default::default()
             };
             config.session.agent_command_override = [("omp".into(), command.into())].into();
+            config.session.agent_config_dir = [("omp".into(), "/opt/omp".into())].into();
             let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
             let label = format!("{aliases:?} {command:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");

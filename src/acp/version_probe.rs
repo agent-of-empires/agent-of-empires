@@ -99,13 +99,8 @@ async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[cfg(unix)]
-    fn write_script(path: &std::path::Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    use crate::session::test_support::write_script;
 
     #[cfg(unix)]
     async fn probe_script(body: &str) -> ProbeStatus {
