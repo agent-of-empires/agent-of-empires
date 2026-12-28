@@ -951,7 +951,6 @@ impl NewSessionDialog {
         }
         if !self.selected_tool_host_only() {
             self.worktree_enabled = worktree;
-            self.worktree_dirty = true;
             if sandbox && self.docker_available {
                 self.set_sandbox_enabled(true);
                 self.sandbox_dirty = true;
@@ -1053,18 +1052,6 @@ impl NewSessionDialog {
                     &mut self.prefill.command,
                     session.resolve_tool_command(&selected),
                 );
-                // Untouched toggles follow too, once the path's defaults are the ones shown.
-                if self.scratch || self.overrides_resolved_for == Some(path_key(self.path.value()))
-                {
-                    // Entries typed for the sandbox are a choice to keep it.
-                    self.sandbox_dirty |=
-                        self.extra_env_overridden || !self.hook_env.entries.is_empty();
-                    if self.scratch {
-                        self.seed_sandbox(&config, None);
-                    } else {
-                        self.seed_defaults_for_path();
-                    }
-                }
             }
         } else {
             // Nothing was picked yet.
