@@ -4641,6 +4641,58 @@ fn build_rename_test_state(
     (storage, state)
 }
 
+/// A pinned endpoint that does not answer: the route asks and changes nothing, then goes on
+/// with consent, forgets the pin and says the container was left.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unreachable_pin_is_left_behind_only_on_consent() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let root = tempfile::tempdir()?;
+    let (_path, _containers) = container_files_runtime(root.path(), ":");
+    let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
+    row.status = Status::Stopped;
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+    }))?);
+    let down = "Cannot connect to the Docker daemon";
+    row.sandbox_pin = Some(fake_sandbox_pin(root.path(), &name, 1, down).0);
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for remove_container in [false, true] {
+        let body = SetWorktreeNameBody {
+            name: "next".into(),
+            rename_branch: false,
+            expected_profile: None,
+            remove_container,
+        };
+        let response = set_worktree_name(State(state.clone()), Path(id.clone()), Ok(Json(body)));
+        let response = response.await.into_response();
+        let status = response.status();
+        let body = start_response_json(response).await;
+        let saved = storage.load()?.remove(0);
+        assert_eq!(saved.sandbox_pin.is_none(), remove_container, "{body}");
+        assert_eq!(
+            root.path().join("next").exists(),
+            remove_container,
+            "{body}"
+        );
+        if remove_container {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.to_string().contains("AoE left"), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "container_removal_required", "{body}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> anyhow::Result<()> {

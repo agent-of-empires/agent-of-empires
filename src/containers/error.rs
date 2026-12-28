@@ -76,6 +76,9 @@ pub enum DockerError {
     /// words.
     #[error("{0}")]
     PinnedUnreachable(String),
+    /// The pinned endpoint answered, but not with the container's state.
+    #[error("{0}")]
+    PinnedRefused(String),
 
     #[error("Cancelled: {0}")]
     Cancelled(String),

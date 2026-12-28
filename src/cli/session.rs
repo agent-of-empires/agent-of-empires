@@ -2291,7 +2291,8 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
             ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
             ApiErrorCode::AttachBranchExists
-            | ApiErrorCode::AttachProjectRefused => {
+            | ApiErrorCode::AttachProjectRefused
+            | ApiErrorCode::SandboxUnreachable => {
                 let mut message = error.to_string();
                 message.retain(|ch| ch == '\n' || !ch.is_control());
                 return anyhow::anyhow!(message);

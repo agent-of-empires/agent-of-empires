@@ -321,10 +321,11 @@ pub fn agree_to_new_mounts(
 
 fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
     match error {
-        DockerError::ContainerRemovalRequired(reason) => {
+        // An unreachable pin asks the same way, with the same consent.
+        DockerError::ContainerRemovalRequired(reason) | DockerError::PinnedUnreachable(reason) => {
             return RenameRefusal::ContainerRemovalRequired(reason)
         }
-        DockerError::PinnedUnreachable(reason) => return RenameRefusal::SandboxUnreachable(reason),
+        DockerError::PinnedRefused(reason) => return RenameRefusal::SandboxUnreachable(reason),
         _ => {}
     }
     tracing::warn!(target: "containers.runtime", session = %session_id, %error,
@@ -804,8 +805,9 @@ mod tests {
     fn a_pinned_refusal_loses_nothing() {
         use crate::session::test_support::{container_file_names, container_files_runtime};
         let _app = crate::session::test_support::isolate_app_dir();
-        // (whether the pinned endpoint answers; its container runs)
-        for reachable in [true, false] {
+        // (whether the pinned endpoint answers, with its container running; else what it says)
+        let down = "Cannot connect to the Docker daemon";
+        for (reachable, said) in [(true, ""), (false, down), (false, "internal error")] {
             let root = tempfile::tempdir().unwrap();
             let id = "0123456789abcdef";
             let name = DockerContainer::generate_name(id);
@@ -813,12 +815,8 @@ mod tests {
             std::fs::write(pinned.join(&name), "true").unwrap();
             let (_ambient, containers) = container_files_runtime(&root.path().join("ambient"), ":");
             std::fs::write(containers.join(&name), "false").unwrap();
-            let (mut pin, _) = crate::session::test_support::fake_sandbox_pin(
-                root.path(),
-                &name,
-                1,
-                "connection refused",
-            );
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(root.path(), &name, 1, said);
             if reachable {
                 pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
             }
@@ -827,8 +825,8 @@ mod tests {
                 .err()
                 .expect("refused");
             assert_eq!(
-                matches!(refused, RenameRefusal::SandboxUnreachable(_)),
-                !reachable,
+                matches!(refused, RenameRefusal::ContainerRemovalRequired(_)),
+                said == down,
                 "{refused}"
             );
             assert_eq!(container_file_names(&containers), [name.as_str()]);
@@ -846,11 +844,14 @@ mod tests {
             assert_eq!(message == "Container removed", reachable, "{message}");
 
             // Only an endpoint that does not answer can be left behind.
-            assert_eq!(unreachable_pin(&row).is_some(), !reachable);
-            if !reachable {
+            assert_eq!(unreachable_pin(&row).is_some(), said == down);
+            if said == down {
                 let asked =
                     agree_to_container_loss(id, true, row.sandbox_pin.as_ref(), false, false);
-                assert!(matches!(asked, Err(RenameRefusal::SandboxUnreachable(_))));
+                assert!(matches!(
+                    asked,
+                    Err(RenameRefusal::ContainerRemovalRequired(_))
+                ));
                 assert_eq!(container_file_names(&containers), [name.as_str()]);
 
                 assert!(leave_unreachable_pin(&mut row).is_some());

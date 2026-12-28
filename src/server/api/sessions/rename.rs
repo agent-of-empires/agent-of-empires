@@ -390,6 +390,9 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
                             RenameRefusal::ContainerRemovalRequired(reason).into()
                         }
                         Ok(DockerError::PinnedUnreachable(reason)) => {
+                            RenameRefusal::ContainerRemovalRequired(reason).into()
+                        }
+                        Ok(DockerError::PinnedRefused(reason)) => {
                             RenameRefusal::SandboxUnreachable(reason).into()
                         }
                         _ => RenameRefusal::ContainerHoldsWorktree.into(),
@@ -1382,12 +1385,14 @@ fn session_edit_error(
                 ApiErrorCode::SessionRunning
             }
             RenameRefusal::ContainerRemovalRequired(_) => ApiErrorCode::ContainerRemovalRequired,
-            // The same question, with the same consent.
-            RenameRefusal::SandboxUnreachable(_) => ApiErrorCode::ContainerRemovalRequired,
+            RenameRefusal::SandboxUnreachable(_) => ApiErrorCode::SandboxUnreachable,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
         // Clients read the message only under a code they know.
-        let carries_message = matches!(code, ApiErrorCode::ContainerRemovalRequired);
+        let carries_message = matches!(
+            code,
+            ApiErrorCode::ContainerRemovalRequired | ApiErrorCode::SandboxUnreachable
+        );
         return if typed_worktree_errors || carries_message {
             api_error_with_code_header(code, refusal.to_string())
         } else {
@@ -1634,6 +1639,9 @@ pub async fn attach_session_project(
                     ApiErrorCode::ContainerRemovalRequired,
                     reason.clone(),
                 ),
+                AttachError::SandboxUnreachable(reason) => {
+                    api_error_with_code_header(ApiErrorCode::SandboxUnreachable, reason.clone())
+                }
                 AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)
