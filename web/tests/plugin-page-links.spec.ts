@@ -98,7 +98,8 @@ onload = () => {
     if (window !== top) return;
     const { saw } = window as unknown as { saw: (what: unknown) => void };
     addEventListener("message", (e) => saw(e.data));
-    document.addEventListener("load", (e) => e.target instanceof HTMLIFrameElement && saw("load"), true);
+    // Posted too, so a load comes after what the frame reported before it.
+    document.addEventListener("load", (e) => e.target instanceof HTMLIFrameElement && postMessage("load", "*"), true);
   });
   await page.goto("/parent");
   // WebKit also applies the page's `frame-ancestors` and shows no such document, so there it must report nothing.
