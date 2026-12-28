@@ -24,6 +24,7 @@ pub use container_interface::{
 use error::Result;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
+pub(crate) use execution::PinMove;
 pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
 pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};

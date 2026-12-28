@@ -381,9 +381,7 @@ fn ensure_container_blocking(
     // Before the hook below, the provider pick and any undo: a refusal changes nothing.
     let lease = exclusion.state.acp_supervisor.running_lease(&instance.id);
     if lease.is_none() || instance.terminal_destination_preflight {
-        let path = instance.repo_config_path();
-        let config = <dyn SessionStore>::launch_configuration(&**store, path)?;
-        instance.ensure_sandbox_endpoint(&config)?;
+        instance.settle_sandbox_endpoint(&**store)?;
     }
     instance.ensure_sandbox_launchable_for(
         &**store,
@@ -915,39 +913,25 @@ mod tests {
         use crate::session::test_support::{container_files_runtime, fake_sandbox_pin, EnvGuard};
         const PINNED: &str = "fake://pinned";
         const HERE: &str = "fake://launch";
-        // (case, pinned endpoint, container there, endpoint answers, configured, expected)
+        // (case, pinned endpoint, container there, endpoint answers, configured,
+        //  configured holds the same ID, what a restart does first, expected)
         // Two entry points over one set of fakes, so the table is longer than the guard.
+        use crate::session::OldContainer;
+        use OldContainer::{Discard, Keep};
+        let replace = || OldContainer::Replace { built_for: None };
+        #[rustfmt::skip]
         let cases = [
-            ("present", Some(PINNED), true, true, Some(HERE), "refused"),
-            (
-                "unreachable",
-                Some(PINNED),
-                true,
-                false,
-                Some(HERE),
-                "refused",
-            ),
-            ("gone", Some(PINNED), false, true, Some(HERE), "built"),
-            (
-                "same endpoint",
-                Some(HERE),
-                false,
-                true,
-                Some(HERE),
-                "built",
-            ),
-            (
-                "another address",
-                Some(PINNED),
-                true,
-                true,
-                Some(HERE),
-                "reused",
-            ),
-            ("unidentified", Some(PINNED), true, true, None, "built"),
-            ("no pin", None, false, true, Some(HERE), "built"),
+            ("present", Some(PINNED), true, true, Some(HERE), false, Keep, "refused"),
+            ("unreachable", Some(PINNED), true, false, Some(HERE), false, Keep, "refused"),
+            ("gone", Some(PINNED), false, true, Some(HERE), false, Keep, "built"),
+            ("same endpoint", Some(HERE), false, true, Some(HERE), false, Keep, "built"),
+            ("other address", Some(PINNED), true, true, Some(HERE), true, Keep, "reused"),
+            ("switch, old address dead", Some(PINNED), true, false, Some(HERE), true, replace(), "built"),
+            ("recreate, old address dead", Some(PINNED), true, false, Some(HERE), true, Discard, "built"),
+            ("unidentified", Some(PINNED), true, true, None, false, Keep, "built"),
+            ("no pin", None, false, true, Some(HERE), false, Keep, "built"),
         ];
-        for (case, pinned, present, answers, configured, expected) in cases {
+        for (case, pinned, present, answers, configured, same_id, old, expected) in cases {
             for structured in [false, true] {
                 let case = format!("{case}, structured={structured}");
                 let _app = crate::session::test_support::isolate_app_dir();
@@ -984,12 +968,32 @@ mod tests {
                         std::fs::write(containers.join(&sandbox.container_name), "true").unwrap();
                     }
                     instance.sandbox_pin = Some(pin);
-                    // The configured address reaches the engine that holds the pinned one.
-                    if expected == "reused" {
+                    if same_id {
                         seed_running_resource(runtime.path(), "old", &sandbox.container_name);
                     }
                 }
                 let before = instance.sandbox_pin.clone();
+                if old != Keep {
+                    crate::server::test_support::seed_instances_on_disk_for_test(
+                        "default",
+                        vec![instance.clone()],
+                    );
+                    let old = old.clone();
+                    instance = tokio::task::spawn_blocking(move || {
+                        let store = crate::session::Storage::new_unwatched("default").unwrap();
+                        let launch = crate::session::LifecycleOperation::Launch;
+                        let generation = instance
+                            .acquire_lifecycle_reservation(&store, launch, None)
+                            .unwrap();
+                        instance
+                            .clear_reserved_restart_container(&store, generation, old)
+                            .unwrap();
+                        instance.release_lifecycle_reservation_if_owned(launch, generation);
+                        instance
+                    })
+                    .await
+                    .unwrap();
+                }
                 let error = if structured {
                     let (state, store) = native(&instance).await;
                     let exclusion = LaunchExclusion::acquire(state, &instance.id, false)

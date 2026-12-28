@@ -3874,6 +3874,8 @@ async fn admit_restart_sandbox_login(
             Some(target) => open(target)?,
             None => source,
         };
+        // Here, not under the locks: it may wait on an address that does not answer.
+        row.ensure_local_sandbox_endpoint()?;
         row.resolve_before_start_for_restart(&launch_store, false)?;
         row.ensure_sandbox_launchable_strict(&launch_store)
     })
@@ -3978,7 +3980,6 @@ fn reserve_structured_restart(
                 .as_ref()
                 .map_or(&native as &dyn SessionStore, |target| target),
         )?;
-        gated.ensure_local_sandbox_endpoint()?;
         if switches_agent(instance, body) {
             gated.ensure_agent_can_change()?;
         }
@@ -5388,7 +5389,6 @@ async fn prepare_agent_session_inner(
                             target
                         }),
                 )?;
-                probe.ensure_local_sandbox_endpoint()?;
                 if switches_agent(&instance, body) {
                     probe.ensure_agent_can_change()?;
                 }

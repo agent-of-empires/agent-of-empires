@@ -5,6 +5,15 @@ use serde_json::Value;
 use super::runtime::RuntimeKind;
 use super::ContainerRuntime;
 
+/// What a start that is not refused does with the recorded endpoint.
+pub(crate) enum PinMove {
+    Keep,
+    /// The container is gone there, so nothing is left to track.
+    Forget,
+    /// The configured endpoint holds the same container: one engine under another address.
+    Repoint(Box<RuntimeExecutionSnapshot>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeExecutionSnapshot {
     pub kind: crate::session::ContainerRuntimeName,
@@ -137,26 +146,30 @@ impl RuntimeExecutionSnapshot {
 
     /// Refuses a start that would build a second container while `name`, built as `id`, is or
     /// may be on this endpoint. A configured endpoint that cannot be identified does not count as
-    /// another one, and neither does another address that holds the same container.
+    /// another one.
     pub(crate) fn ensure_start_reaches(
         &self,
         configured: &ContainerRuntime,
         inherit: &[(String, String)],
         name: &str,
         id: &str,
-    ) -> super::error::Result<()> {
-        let elsewhere = Self::capture_with(configured, inherit)
-            .is_ok_and(|now| now.kind != self.kind || now.endpoint != self.endpoint);
-        if !elsewhere
-            || configured
-                .inspect_container_id(name)
-                .is_ok_and(|found| found == id)
+    ) -> super::error::Result<PinMove> {
+        let Ok(now) = Self::capture_with(configured, inherit) else {
+            return Ok(PinMove::Keep);
+        };
+        if now.kind == self.kind && now.endpoint == self.endpoint {
+            return Ok(PinMove::Keep);
+        }
+        // Asked first: this needs nothing from an old address that may be gone.
+        if configured
+            .inspect_container_id_with_command(name, &mut now.command(&[]))
+            .is_ok_and(|found| found == id)
         {
-            return Ok(());
+            return Ok(PinMove::Repoint(Box::new(now)));
         }
         let place = self.place();
         let refusal = match self.exists_under_any_name(name) {
-            Ok(false) => return Ok(()),
+            Ok(false) => return Ok(PinMove::Forget),
             Ok(true) => format!(
                 "AoE did not start this session. Its sandbox container is still on {place}, and \
                  AoE now builds containers somewhere else. Nothing has changed. Point AoE back at \

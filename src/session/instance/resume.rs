@@ -883,7 +883,7 @@ impl Instance {
         planned
             .and_then(|()| match old_container {
                 OldContainer::Keep => Ok(()),
-                _ => self.ensure_local_sandbox_endpoint(),
+                _ => self.settle_sandbox_endpoint(storage),
             })
             .and_then(|()| self.clear_old_sandbox_container(old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
@@ -914,7 +914,10 @@ impl Instance {
             && self.is_sandboxed()
             && !self.is_structured()
         {
-            let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
+            // Settled before the pane is killed.
+            let result = self
+                .settle_sandbox_endpoint(storage)
+                .and_then(|()| self.retire_terminal_sandbox(revival.as_ref(), old_container));
             match result {
                 Ok((publication, aside)) => {
                     set_aside = aside;
@@ -1561,8 +1564,6 @@ impl Instance {
             DockerContainer::from_session_id(&self.id)
                 .yields_to_agent(&self.container_agent_identity()?)?;
         }
-        // Before the pane is killed.
-        self.ensure_local_sandbox_endpoint()?;
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
         let set_aside = self.clear_old_sandbox_container(old_container)?;
