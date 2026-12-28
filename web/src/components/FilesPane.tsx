@@ -57,8 +57,12 @@ const filterBySession = new Map<string, string>();
 /** The mounted panes' project index reloads per session: a move or delete can land after its pane remounted. */
 const indexReloads = new Map<string, Set<() => void>>();
 
-/** Whether `path`'s row may still appear: a folder on its way down is open and loading. */
-function mayStillList(path: string, rows: TreeRow[], status: (dir: string) => string | null) {
+/**
+ * Whether `path`'s row may still appear: a folder on its way down is open and loading, or, while filtering, the
+ * project index has not answered.
+ */
+function mayStillList(path: string, rows: TreeRow[], status: (dir: string) => string | null, indexPending: boolean) {
+  if (indexPending) return true;
   const dirs = path.split("/").slice(0, -1);
   for (let depth = 0; ; depth++) {
     if (status(dirs.slice(0, depth).join("/")) === "loading") return true;
@@ -125,6 +129,8 @@ function ProjectTree({
   const filterRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
+  const query = filter.trim().toLowerCase();
+
   // An effect, since the row takes focus only once the viewer is gone, a phone's tree is no longer inert, and a
   // reopened sheet has listed the row's folder.
   useEffect(() => {
@@ -137,12 +143,11 @@ function ProjectTree({
       return;
     }
     const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(focusPath)}"]`);
-    if (!row && mayStillList(focusPath, rows, status)) return;
+    if (!row && mayStillList(focusPath, rows, status, !!query && index.loading)) return;
     (row ?? filterRef.current)?.focus();
     onFocused?.();
-  }, [focusPath, onFocused, rows, status]);
+  }, [focusPath, onFocused, rows, status, query, index.loading]);
 
-  const query = filter.trim().toLowerCase();
   const matches: TreeRow[] = useMemo(() => {
     if (!query) return [];
     const known = new Map(loaded.map((entry) => [entry.path, entry.kind]));

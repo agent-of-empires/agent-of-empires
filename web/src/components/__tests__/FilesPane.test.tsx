@@ -340,6 +340,23 @@ describe("FilesPane", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Filter files" }));
   });
 
+  it("waits for the project index before giving a filtered row's focus to the filter", async () => {
+    const { unmount } = render(<FilesPane sessionId="s20" onOpenFile={vi.fn()} />);
+    fireEvent.change(await screen.findByRole("textbox", { name: "Filter files" }), { target: { value: "new" } });
+    await screen.findByRole("button", { name: "src/new.rs" });
+    unmount();
+
+    // Back remounts the pane, whose root lists before its index answers.
+    let release!: () => void;
+    vi.mocked(globalThis.fetch).mockImplementation(() => new Promise((r) => (release = () => r(indexResponse()))));
+    const onFocused = vi.fn();
+    render(<FilesPane sessionId="s20" onOpenFile={vi.fn()} focusPath="src/new.rs" onFocused={onFocused} />);
+    await act(async () => {});
+    expect(onFocused).not.toHaveBeenCalled();
+    await act(async () => release());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "src/new.rs" })));
+  });
+
   it("waits for every open folder above the row, not only its parent", async () => {
     const tree: Record<string, api.DirEntry[]> = {
       "": [{ name: "src", kind: "dir" }],
