@@ -1544,7 +1544,7 @@ pub fn close_descriptors_on_exec(cmd: &mut Command) {
 
 /// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
 /// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
-/// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
+/// their own way (a `/proc` scan on Linux, the kernel process list on macOS).
 fn collect_descendants_from_map(
     pid: u32,
     children_map: &HashMap<u32, Vec<u32>>,

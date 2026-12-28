@@ -1612,36 +1612,25 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-fn try_children_map(
-    timeout: std::time::Duration,
-    deadline: Option<std::time::Instant>,
-) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
-    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-
-    let Ok(Some(output)) = crate::process::run_with_timeout(
-        Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
-        timeout,
-    ) else {
+/// Parent to children from the kernel process list (#7826), so starting `ps` cannot stall
+/// the pre-signal capture past its deadline (#7821). `None` when the table is unavailable
+/// or `deadline` has already passed; the flag is false when the read ends past `deadline`.
+fn try_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let Ok(processes) = list_processes() else {
         return None;
     };
-
-    if !output.status.success() {
-        return None;
+    let complete = std::time::Instant::now() < deadline;
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for process in processes {
+        children_map
+            .entry(process.parent)
+            .or_default()
+            .push(process.pid);
     }
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Some((children_map, false));
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let (Ok(child_pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                children_map.entry(ppid).or_default().push(child_pid);
-            }
-        }
-    }
-
-    Some((children_map, true))
+    Some((children_map, complete))
 }
 
 /// Capture holds audit tokens, not descriptors.
@@ -1650,7 +1639,7 @@ pub(super) fn descriptor_budget() -> usize {
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    try_children_map(std::time::Duration::from_secs(5), None)
+    try_children_map(std::time::Instant::now() + std::time::Duration::from_secs(5))
         .map(|(map, _)| map)
         .unwrap_or_default()
 }
@@ -1660,14 +1649,10 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let (children_map, parsed) = try_children_map(
-        remaining.min(std::time::Duration::from_secs(5)),
-        Some(deadline),
-    )?;
+    let (children_map, complete) = try_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
-    Some((pids, parsed && walked))
+    Some((pids, complete && walked))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
@@ -3123,6 +3108,42 @@ mod tests {
         assert_eq!(row(grandchild), (child, root, false));
         assert_eq!(row(1).0, 0, "launchd belongs to root");
         finished.wait().unwrap();
+    }
+
+    /// The pre-signal capture reads the kernel process list, not `ps`, and finds a child.
+    #[test]
+    fn descendant_capture_reads_the_kernel_process_list() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Group(std::process::Child);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                // SAFETY: the unreaped leader still owns its group id.
+                unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        let mut shell = Group(
+            Command::new("sh")
+                .args(["-c", "sleep 300 & echo $!; wait"])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = shell.0.id();
+        let child = std::io::BufReader::new(shell.0.stdout.take().unwrap())
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (pids, complete) = collect_descendant_pids(root, deadline).unwrap();
+        assert!(complete);
+        assert!(pids.contains(&child), "child {child} missing from {pids:?}");
     }
 
     /// For some milliseconds after a kill, a process is listed as running although its identity
