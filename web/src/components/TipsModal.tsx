@@ -31,15 +31,6 @@ export function TipsModal({ tips, startIndex, enabled, onMarkSeen, onSetEnabled,
     closeRef.current?.focus();
   }, []);
 
-  // Esc closes, matching the other dashboard modals.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   // The initially shown tip is marked seen by the opener (App); navigation
   // marks the rest, so mark-on-view never runs from an effect.
   const go = (next: number) => {

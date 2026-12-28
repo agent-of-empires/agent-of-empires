@@ -2088,6 +2088,19 @@ fn validate_agent_store(
             "agent_integrations[{i}].store.pin_per_conversation must be true; the host has no unpinned store route"
         ),
     );
+    check(
+        store.transcript.is_none()
+            || store.transcript_layout().is_some_and(|layout| {
+                declaration_rel_path_ok(layout.directory)
+                    && !layout.directory.contains(['{', '}'])
+                    && layout.suffix.starts_with('.')
+                    && layout.suffix.len() <= 32
+                    && !layout
+                        .suffix
+                        .contains(|c: char| c.is_control() || matches!(c, '/' | '{' | '}'))
+            }),
+        format!("agent_integrations[{i}].store.transcript must be <dir>/{{cwd}}/{{id}}<suffix>"),
+    );
 }
 
 /// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
@@ -3055,6 +3068,14 @@ impl PluginManifest {
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
+            check(
+                self.api_version >= 75
+                    || integration
+                        .store
+                        .as_ref()
+                        .is_none_or(|store| store.transcript.is_none()),
+                format!("agent_integrations[{i}].store.transcript requires api_version >= 75"),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -3135,6 +3156,12 @@ impl PluginManifest {
                             .is_none_or(|adapter| adapter.agent_cli.is_none()),
                     format!(
                         "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || acp.transcript_shared_with_cli.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.transcript_shared_with_cli requires api_version >= 75"
                     ),
                 );
                 check(
@@ -3773,6 +3800,14 @@ impl PluginManifest {
                 "the speech.input capability requires api_version >= 74".into(),
             );
         }
+        for cap in ["suggestions.read", "suggestions.write"] {
+            if self.capabilities.iter().any(|c| c.as_str() == cap) {
+                check(
+                    self.api_version >= 75,
+                    format!("the {cap} capability requires api_version >= 75"),
+                );
+            }
+        }
         if self.api_version < 29 {
             check(
                 self.ui.iter().all(|u| !u.lazy),
@@ -3909,6 +3944,23 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
+
+    #[test]
+    fn suggestion_capabilities_need_api_75() {
+        for cap in ["suggestions.read", "suggestions.write"] {
+            let manifest = format!(
+                "{HEAD}74\ncapabilities = [\"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+            );
+            let error = PluginManifest::from_toml_str(&manifest)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("requires api_version >= 75"), "{error}");
+            let manifest = format!(
+                "{HEAD}75\ncapabilities = [\"runtime.worker\", \"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+            );
+            PluginManifest::from_toml_str(&manifest).expect("API 75 accepts the capability");
+        }
+    }
 
     #[test]
     fn declared_pane_rules_need_api_39_and_one_matcher_each() {

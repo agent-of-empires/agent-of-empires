@@ -168,6 +168,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .epoch()
     }
 
+    /// Make an installed fake worker's proxy claim `rate_limit`.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn test_claim_rate_limit(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .test_claim_rate_limit();
+    }
+
     /// The turn tracker of an installed fake worker.
     pub async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
         let client = self
@@ -777,6 +786,31 @@ pub fn save_agent_record(
         ))
         .unwrap()
     })
+}
+
+/// A `sleep` child recorded as the session's runner, in its own process group so stopping the
+/// runner signals only the child. Dropping it reaps the child.
+pub struct RecordedChild(pub std::process::Child);
+
+impl Drop for RecordedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn save_child_record(session_id: &str) -> RecordedChild {
+    use std::os::unix::process::CommandExt;
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let socket = worker_registry::socket_path_for(session_id).unwrap();
+    let mut record = worker_record(session_id, child.id(), socket);
+    record.runner_identity = None;
+    worker_registry::save(&record).unwrap();
+    RecordedChild(child)
 }
 
 #[cfg(test)]

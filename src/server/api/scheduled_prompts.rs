@@ -121,6 +121,12 @@ pub(crate) async fn scheduled_prompts_update(
                 "This saved message changed. Review its current text and delivery status before trying again.",
             );
         }
+        Err(ScheduledPromptError::Sandbox(refused)) => {
+            return crate::server::api::text_error_with_code_header(
+                refused.code(),
+                refused.to_string(),
+            );
+        }
         Err(ScheduledPromptError::NotPersisted) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not save the scheduled messages",

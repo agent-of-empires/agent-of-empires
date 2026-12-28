@@ -56,6 +56,7 @@ pub(crate) async fn project_sessions(
         // CityHall cannot expose terminal sessions.
         .filter(|inst| !state.cityhall_mode || inst.is_structured())
         .collect();
+    let pinned = crate::session::pinned_workspaces(instances.iter());
     let mut resume_configs: std::collections::HashMap<String, crate::session::ResumeProfileConfig> =
         std::collections::HashMap::new();
     let acp_registry = crate::acp::AgentRegistry::with_defaults();
@@ -103,6 +104,8 @@ pub(crate) async fn project_sessions(
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            let unused_since = state.unused.since(inst, &pinned);
+            session.unused_since = unused_since.map(|at| at.to_rfc3339());
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
@@ -145,8 +148,18 @@ pub(crate) async fn project_sessions(
                         tool_name: approval.tool_call.name,
                         destructive: approval.destructive,
                         choice: approval.choice,
+                        accepted_decision: None,
+                        retry: false,
                     })
                     .collect();
+            } else if !inst.is_archived() && !inst.is_trashed() {
+                // A pane runtime answers through its plugin, so its pending prompt is
+                // published here for whichever Client is attached, not only the one
+                // that read the snapshot file.
+                session.pending_approvals =
+                    crate::server::api::acp::pane_published_approval(inst, &state.pane_approvals)
+                        .into_iter()
+                        .collect();
             }
             session
         })
@@ -194,8 +207,10 @@ pub(crate) async fn project_sessions(
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or(&inst.tool);
-        let needs_identity = inst.tool != "claude"
-            && matches!(resp.acp_agent.as_deref(), Some("claude" | "claude-code"));
+        let needs_identity = resp
+            .acp_agent
+            .as_deref()
+            .is_some_and(|agent| inst.needs_execution_identity(&acp_registry, agent));
         if !resp.acp_capable || needs_identity {
             let cfg = session_cfg_cache.resolve(
                 &inst.source_profile,
@@ -203,11 +218,13 @@ pub(crate) async fn project_sessions(
             );
             if !resp.acp_capable {
                 resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
-                resp.acp_can_fork = inst.is_structured()
-                    && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
             }
-            resp.keeps_context =
-                inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);
+            resp.acp_can_fork = crate::session::fork::offers_structured_fork(inst, cfg);
+            resp.keeps_context = inst.acp_transcript_cli_resumable_with(
+                &acp_registry,
+                &inst.effective_acp_agent_with(|| cfg),
+                cfg,
+            );
         }
         // The solo commands of the agent that classifies this session's prompts, resolved as the
         // queue and publication resolve it, so a custom agent's declared reset is advertised.
@@ -1621,6 +1638,7 @@ mod workspace_ordering_tests {
             hidden: false,
             hidden_group: None,
             snoozed_until: None,
+            unused_since: None,
             unread: false,
         }
     }

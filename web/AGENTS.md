@@ -63,5 +63,5 @@ Timer counts do not prove completion; `act` may close the race being exercised.
 
 [When a test is worth having](../AGENTS.md#when-a-test-is-worth-having) applies
 here too. `tests/coverage-matrix.json` has one entry per feature, not per
-change: edit it for a new feature, a new component file, or a spec file that
-moves or goes away.
+change: edit it for a new feature, a new component file, or a spec file or
+listed path (Rust ones too) that moves or goes away.

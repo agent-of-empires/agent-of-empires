@@ -1,7 +1,7 @@
 import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
-import { shellLabel } from "../lib/pairedShells";
+import { shellLabel, type ShellOwner } from "../lib/pairedShells";
 import { linkPeerAccess, linkPeerTitle } from "../lib/aoeTools";
 import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
@@ -61,7 +61,7 @@ interface Props {
   /** Opens the wizard for a Session like that one; undefined on a read-only server. */
   newSessionLike?: (session: SessionResponse) => NewSessionLike | undefined;
   /** The shell the paired view shows, which may be another Session's, and its mode. */
-  pairedShell: { session: SessionResponse | null; index: number };
+  pairedShell: { session: ShellOwner | null; index: number };
   shellMode: ShellMode;
   onShellModeChange: (mode: ShellMode) => void;
   pairedMounted: boolean;
@@ -71,6 +71,7 @@ interface Props {
   cardSessions: ReadonlySet<string>;
   activeSession: SessionResponse | null;
   activeSessionId: string | null;
+  missingCreating?: boolean;
   sessions: SessionResponse[];
   webSettings: Pick<
     WebSettings,
@@ -134,6 +135,7 @@ export function MobileMainPane({
   cardSessions,
   activeSession,
   activeSessionId,
+  missingCreating,
   sessions,
   webSettings,
   selectedFilePath,
@@ -191,6 +193,7 @@ export function MobileMainPane({
               onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
+              missingCreating={missingCreating}
               sessions={structuredCandidates(sessions, cardSessions)}
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
@@ -199,6 +202,7 @@ export function MobileMainPane({
                   active={active}
                   selected={selected}
                   feedOnly={session.view !== "structured"}
+                  paneApprovals={session.pending_approvals}
                   sessionId={session.id}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
@@ -217,6 +221,7 @@ export function MobileMainPane({
                   tool={session.tool}
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
+                  sessionStopped={session.status === "Stopped"}
                   acpProvider={session.acp_provider ?? null}
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}
@@ -247,6 +252,7 @@ export function MobileMainPane({
                 onDeleteCreating={onDeleteSession}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
+                missingCreating={missingCreating}
                 sessions={sessions.filter((session) => session.view !== "structured")}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}

@@ -54,26 +54,31 @@ pub struct CheckpointHead {
 
 impl EventStore {
     pub fn load_checkpoint(&self, session_id: &str) -> Option<StoredCheckpoint> {
-        self.reader()
-            .query_row(
-                &format!(
-                    "SELECT last_seq, fold_version, state_json FROM {CHECKPOINT_TABLE}
-                     WHERE session_id = ?1"
-                ),
-                [session_id],
-                |row| {
-                    Ok(StoredCheckpoint {
-                        last_seq: row.get::<_, i64>(0)? as u64,
-                        fold_version: row.get::<_, i64>(1)? as u32,
-                        state_json: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", session = %session_id, "load checkpoint: {e}");
-                None
-            })
+        Self::try_load_checkpoint(&self.reader(), session_id).unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "load checkpoint: {e}");
+            None
+        })
+    }
+
+    pub(super) fn try_load_checkpoint(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+    ) -> rusqlite::Result<Option<StoredCheckpoint>> {
+        conn.query_row(
+            &format!(
+                "SELECT last_seq, fold_version, state_json FROM {CHECKPOINT_TABLE}
+                 WHERE session_id = ?1"
+            ),
+            [session_id],
+            |row| {
+                Ok(StoredCheckpoint {
+                    last_seq: row.get::<_, i64>(0)? as u64,
+                    fold_version: row.get::<_, i64>(1)? as u32,
+                    state_json: row.get(2)?,
+                })
+            },
+        )
+        .optional()
     }
 
     /// Every checkpoint's summary, without its state, keyed by session.
@@ -163,6 +168,23 @@ impl EventStore {
 
     pub fn delete_checkpoint(&self, session_id: &str) {
         delete(&self.conn(), session_id);
+    }
+
+    pub(in crate::acp) fn discard_checkpoint(&self, session_id: &str, stale: &StoredCheckpoint) {
+        if let Err(e) = self.conn().execute(
+            &format!(
+                "DELETE FROM {CHECKPOINT_TABLE} WHERE session_id = ?1
+                 AND last_seq = ?2 AND fold_version = ?3 AND state_json = ?4"
+            ),
+            params![
+                session_id,
+                stale.last_seq as i64,
+                stale.fold_version,
+                stale.state_json
+            ],
+        ) {
+            warn!(target: "acp.event_store", session = %session_id, "discard stale checkpoint: {e}");
+        }
     }
 }
 

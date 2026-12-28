@@ -66,8 +66,9 @@ jobs:
       - name: Push bump branch and open PR
         if: steps.ver.outputs.changed == 'true'
         env:
-          # A PAT, not GITHUB_TOKEN, so the PR's push triggers CI.
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          # agent-of-empires-bot's PAT, not GITHUB_TOKEN, so the PR's push triggers CI.
+          # RELEASE_TOKEN stands in while the secret is unset.
+          GH_TOKEN: ${{ secrets.BOT_PR_TOKEN || secrets.RELEASE_TOKEN }}
           BASE_REPO: ${{ github.repository }}
           CURRENT: ${{ steps.ver.outputs.current }}
           LATEST: ${{ steps.ver.outputs.latest }}
@@ -78,14 +79,16 @@ jobs:
           git diff --exit-code --quiet rust-toolchain.toml && { echo "::error::toolchain editor did not change rust-toolchain.toml"; exit 1; }
 
           REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${BASE_REPO}.git"
-          BOT_EMAIL="github-actions[bot]@users.noreply.github.com"
+          BOT_EMAIL="360795709+agent-of-empires-bot@users.noreply.github.com"
+          # The author of bump commits before the bot account.
+          OLD_BOT_EMAIL="github-actions[bot]@users.noreply.github.com"
           # Preserve human authors, committers and racing pushes.
           OBSERVED_SHA=""
           if git ls-remote --exit-code "$REMOTE" "refs/heads/${HEAD_BRANCH}" >/dev/null; then
             git fetch --quiet "$REMOTE" "refs/heads/${HEAD_BRANCH}"
             OBSERVED_SHA="$(git rev-parse FETCH_HEAD)"
             IDENTITIES="$(git log --format='%ae%n%ce' HEAD.."$OBSERVED_SHA")"
-            if printf '%s' "$IDENTITIES" | grep -vxF "$BOT_EMAIL" >/dev/null; then
+            if printf '%s' "$IDENTITIES" | grep -vxF -e "$BOT_EMAIL" -e "$OLD_BOT_EMAIL" >/dev/null; then
               echo "::warning::${HEAD_BRANCH} has commits from someone else; not overwriting it with ${LATEST}"
               exit 0
             fi
@@ -96,7 +99,7 @@ jobs:
               exit "$STATUS"
             fi
           fi
-          git config user.name "github-actions[bot]"
+          git config user.name "agent-of-empires-bot"
           git config user.email "$BOT_EMAIL"
           git checkout -B "$HEAD_BRANCH"
           git commit -am "chore: bump Rust toolchain to ${LATEST}"
@@ -140,7 +143,7 @@ jobs:
               --title "chore: bump Rust toolchain to ${LATEST}" \
               --body-file /tmp/pr-body.md
           else
-            gh pr edit "$PR_NUMBER" \
-              --title "chore: bump Rust toolchain to ${LATEST}" \
-              --body-file /tmp/pr-body.md
+            # `gh pr edit` also reads the review requests, which the token may not.
+            gh api --silent --method PATCH "repos/$BASE_REPO/pulls/$PR_NUMBER" \
+              -f "title=chore: bump Rust toolchain to ${LATEST}" -F "body=@/tmp/pr-body.md"
           fi

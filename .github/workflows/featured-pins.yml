@@ -252,8 +252,9 @@ jobs:
       - name: Open or update the pin pull request
         if: steps.superseded.outputs.superseded != 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          # agent-of-empires-bot; RELEASE_TOKEN stands in while the secret is unset.
+          GH_TOKEN: ${{ secrets.BOT_PR_TOKEN || secrets.RELEASE_TOKEN }}
+          TOKEN: ${{ secrets.BOT_PR_TOKEN || secrets.RELEASE_TOKEN }}
           BRANCH: featured-pin/${{ matrix.id }}
           ID: ${{ matrix.id }}
           PIN: ${{ runner.temp }}/pin
@@ -293,8 +294,8 @@ jobs:
           if [ "$CARRIED" = true ]; then
             echo "::notice::The pin branch already carries this pin set."
           else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git config user.name "agent-of-empires-bot"
+            git config user.email "360795709+agent-of-empires-bot@users.noreply.github.com"
             git switch -c "$BRANCH"
             git add plugins/featured.toml
             # A hash is not reviewable, so the commit body names each pinned

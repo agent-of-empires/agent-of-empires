@@ -31,7 +31,7 @@ const MAX_PENDING_UPDATES: usize = MAX_CONTROL_QUEUE_FRAMES;
 const MAX_PENDING_BYTES: usize = MAX_CONTROL_QUEUE_BYTES;
 
 // Bounds the child routes one connection holds at once.
-pub(super) const MAX_CHILDREN: usize = 256;
+pub(in crate::acp) const MAX_CHILDREN: usize = 256;
 
 // Only the daemon control reader writes this synthetic transport field.
 pub(super) const CONTROL_FRAME_BYTES_FIELD: &str = "__aoe_control_frame_bytes";
@@ -202,7 +202,7 @@ fn is_adapter_frame(notification: &SessionNotification) -> bool {
 
 /// Evicted child ids with their `cancel_capable`, bounded at `MAX_CHILDREN`.
 #[derive(Default)]
-struct Tombstones {
+pub(in crate::acp) struct Tombstones {
     order: VecDeque<SessionId>,
     capable: HashMap<SessionId, bool>,
 }
@@ -292,7 +292,7 @@ impl Admitted {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ChildRoute {
+pub(in crate::acp) struct ChildRoute {
     pub(super) parent: SessionId,
     pub(super) cancel_capable: bool,
     /// Stamp of when its delivered state went idle; only idle leaves may be
@@ -316,7 +316,7 @@ pub(super) enum RequestPolicy {
 /// and no loop can form. An evicted id may be re-announced under any admitted
 /// parent; an announcement that omits capabilities then inherits the evicted
 /// route's. Returns true when the cap refused a new child.
-fn register_child(
+pub(in crate::acp) fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
     evicted: &mut Tombstones,
     root: Option<&SessionId>,
@@ -387,6 +387,31 @@ fn register_child(
         route.idle_since = None;
     }
     false
+}
+
+/// The delivery half of [`SessionIngress::mark_delivered`].
+pub(in crate::acp) fn stamp_delivered(
+    children: &mut HashMap<SessionId, ChildRoute>,
+    idle_clock: &mut u64,
+    parent: &SessionId,
+    update: &SubagentUpdate,
+) {
+    let Some(route) = children
+        .get_mut(&update.session_id)
+        .filter(|route| route.parent == *parent)
+    else {
+        return;
+    };
+    match &update.state {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Value(StateUpdate::Idle(_)) => {
+            if route.idle_since.is_none() {
+                *idle_clock += 1;
+                route.idle_since = Some(*idle_clock);
+            }
+        }
+        MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
+    }
 }
 
 fn cancel_capable(update: &SubagentUpdate, current: bool) -> bool {
@@ -617,22 +642,7 @@ impl SessionIngress {
             idle_clock,
             ..
         } = &mut *state;
-        let Some(route) = children
-            .get_mut(&update.session_id)
-            .filter(|route| route.parent == *parent)
-        else {
-            return;
-        };
-        match &update.state {
-            MaybeUndefined::Undefined => {}
-            MaybeUndefined::Value(StateUpdate::Idle(_)) => {
-                if route.idle_since.is_none() {
-                    *idle_clock += 1;
-                    route.idle_since = Some(*idle_clock);
-                }
-            }
-            MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
-        }
+        stamp_delivered(children, idle_clock, parent, update);
     }
 
     /// Frames the runner numbered before this connection received any: they

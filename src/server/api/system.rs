@@ -805,7 +805,18 @@ fn apply_machine_patch(
                 targets.clone()
             };
         }
-        let updated: crate::session::Config = serde_json::from_value(current)?;
+        let mut updated: crate::session::Config = serde_json::from_value(current)?;
+        if patch.pointer("/serve/remote").is_some() {
+            updated.serve.tunnel_opt_in = updated.serve.remote;
+        }
+        if patch.pointer("/serve/enabled").is_some()
+            && !updated.serve.enabled
+            && updated.serve.bootstrap.take().is_some()
+            && patch.pointer("/serve/remote").is_none()
+        {
+            updated.serve.remote = false;
+            updated.serve.tunnel_opt_in = false;
+        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;
@@ -907,7 +918,8 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let unused_sessions = patch.0.pointer("/session/unused_sessions").is_some();
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -916,7 +928,55 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    if unused_sessions {
+        // So the list a Client reads next has the marks this setting gives. A tmux that hangs
+        // doesn't hold up the answer.
+        let look = crate::server::unused::look(&state);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
+    }
+    response
+}
+
+/// Stage an exposure change that must outlive the Daemon serving this request.
+pub(crate) async fn update_serve_settings(
+    State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
+    Json(change): Json<crate::cli::serve::ServeSettingsChange>,
+) -> axum::response::Response {
+    use crate::daemon::{lifecycle::TransactionBusy, ApiErrorCode};
+
+    if let Some(response) = super::cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if !principal.is_some_and(|Extension(principal)| principal.is_local_peer()) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Web serving settings require the local Daemon owner",
+        );
+    }
+
+    match tokio::task::spawn_blocking(move || crate::cli::serve::stage_serve_settings(change)).await
+    {
+        Ok(Ok((id, child))) => {
+            tokio::spawn(crate::cli::serve::reap_serve_settings_helper(id, child));
+            (StatusCode::ACCEPTED, Json(id)).into_response()
+        }
+        Ok(Err(error)) if error.is::<TransactionBusy>() => {
+            super::api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string())
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", "Web serving settings handoff refused: {error:#}");
+            super::api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", "Web serving settings handoff failed: {error}");
+            internal_error()
+        }
+    }
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
@@ -1372,28 +1432,78 @@ fn parse_bundle(
 
 /// `POST /api/cityhall/apply` applies a TOML bundle to this install and returns
 /// the `ApplyReport`. Applying writes settings, the git identity and the
-/// project registry, and clones repositories on this host.
+/// project registry, and clones repositories on this host. Plugins are installed
+/// under the plugin lifecycle admission and only with candidate-bound consent.
 pub async fn apply_cityhall_bundle(
     _guard: super::mutation_guard::ElevatedMutationGuard,
+    State(state): State<Arc<AppState>>,
     loopback: Option<axum::Extension<Principal>>,
     body: String,
 ) -> axum::response::Response {
     let local_owner = authorize(loopback.as_deref(), Capability::SkipElevation);
-    let applied = tokio::task::spawn_blocking(move || {
-        let bundle = parse_bundle(&body, local_owner)
-            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_bundle", e))?;
-        crate::session::cityhall_bundle::apply(&bundle)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "apply_failed", e))
-    })
-    .await;
-    match applied {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err((status, code, e))) => {
-            tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
-            api_error(status, code, format!("{e:#}"))
-        }
+    let parsed = tokio::task::spawn_blocking(move || parse_bundle(&body, local_owner)).await;
+    let bundle = match parsed {
+        Ok(Ok(bundle)) => bundle,
+        Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, "bad_bundle", format!("{e:#}")),
         Err(e) => {
-            tracing::error!(target: "http.api.system", "CityHall bundle apply panicked: {e}");
+            tracing::error!(target: "http.api.system", "CityHall bundle parse panicked: {e}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Internal server error",
+            );
+        }
+    };
+    if bundle.plugins.is_empty() {
+        let applied = tokio::task::spawn_blocking(move || {
+            crate::session::cityhall_bundle::apply_base(&bundle)
+        })
+        .await;
+        return match applied {
+            Ok(Ok(report)) => Json(report).into_response(),
+            Ok(Err(e)) => {
+                tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "apply_failed",
+                    format!("{e:#}"),
+                )
+            }
+            Err(e) => {
+                tracing::error!(target: "http.api.system", "CityHall bundle apply panicked: {e}");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Internal server error",
+                )
+            }
+        };
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // The job runs on Daemon work and settles under plugin admission even if this request drops.
+    if !super::plugins::start_bundle_apply_job(
+        state.clone(),
+        bundle,
+        crate::session::cityhall_bundle::PluginApproval::Interactive,
+        Some(sender),
+    ) {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::PluginJobActive,
+            "Another plugin operation is already running",
+        );
+    }
+    match receiver.await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "http.api.system", "CityHall bundle plugin apply failed: {e:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "apply_failed",
+                format!("{e:#}"),
+            )
+        }
+        Err(_) => {
+            tracing::error!(target: "http.api.system", "CityHall bundle plugin task ended without a result");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -3463,6 +3573,9 @@ pub async fn get_session_agent_default_model(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let Some(instance) = super::find_instance(&state, &id).await else {
         return super::session_not_found();
     };
@@ -3836,7 +3949,7 @@ mod tests {
         let mut request = tokio::spawn(crate::server::api::stop_acp_worker(
             State(state.clone()),
             Path(a.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         ));
         tokio::select! {
             result = &mut request => {
@@ -3911,7 +4024,7 @@ mod tests {
             crate::server::api::stop_acp_worker(
                 State(state.clone()),
                 Path(a.id.clone()),
-                Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+                Ok(Json(StopAcpWorkerBody::stop(0))),
             ),
         )
         .await?;

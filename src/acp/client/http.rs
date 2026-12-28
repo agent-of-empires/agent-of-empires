@@ -20,10 +20,12 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The plugins' answer waits for this one, so a slow tmux must not hold it up.
+const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
 const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
@@ -35,10 +37,12 @@ const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
 /// installed on the TUI's own machine, so its local registry cannot resolve or
 /// execute it. Mirrors the server's `PluginCommandView`; only the execution
 /// fields are kept.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PluginCommandView {
     pub fqid: String,
     pub plugin_id: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub keybinds: Vec<String>,
     #[serde(default)]
@@ -127,6 +131,8 @@ pub struct HttpClient {
 pub enum HttpError {
     #[error("daemon HTTP request or response failed")]
     Transport,
+    #[error("plugin command not sent")]
+    NotSent,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
     #[error(
@@ -137,6 +143,10 @@ pub enum HttpError {
         "the selected Daemon does not support stopping an exact ACP worker; upgrade and restart it on its host"
     )]
     AcpWorkerStopUnsupported,
+    #[error(
+        "the selected Daemon does not support Worker-only ACP kill; upgrade and restart it on its host"
+    )]
+    AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
     AcpWorkerRetirementPending,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
@@ -161,6 +171,16 @@ pub enum HttpError {
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
+    #[error(
+        "The command did not run: its plugin is not running. Open Manage plugins to check it."
+    )]
+    PluginWorkerNotRunning,
+    #[error("The command did not run: its plugin no longer offers it.")]
+    PluginCommandNotFound,
+    #[error("The command did not run: the session no longer exists.")]
+    PluginCommandSessionNotFound,
+    #[error("The command did not run: plugins are not running on the daemon.")]
+    PluginHostNotRunning,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
     #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
@@ -607,6 +627,28 @@ impl HttpClient {
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
     }
 
+    /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
+    /// predates it.
+    pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
+        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
+        let res = self.execute(request).await?;
+        if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
+        // An older Daemon answers an unknown path with the dashboard's page.
+        let json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if !json {
+            return Ok(None);
+        }
+        let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
+        Ok(Some(TerminalPage::home_terminal(shells.tmux_session)))
+    }
+
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached
     /// registry check.
     /// `image` empty: the Daemon's configured default.
@@ -925,21 +967,23 @@ impl HttpClient {
     pub async fn stop_acp_worker(
         &self,
         session_id: &str,
-        timeout_secs: u64,
+        body: StopAcpWorkerBody,
     ) -> Result<Option<u32>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/stop-worker",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self
-            .execute(
-                self.http
-                    .post(url)
-                    .json(&StopAcpWorkerBody { timeout_secs }),
-            )
-            .await?;
+        let res = self.execute(self.http.post(url).json(&body)).await?;
         match res.status() {
+            // Older Daemons deny unknown fields before they can stop anything.
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::UNPROCESSABLE_ENTITY
+                if body.worker_only =>
+            {
+                return Err(HttpError::AcpWorkerKillUnsupported);
+            }
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
                 return Err(HttpError::AcpWorkerStopUnsupported);
             }
@@ -1240,7 +1284,7 @@ impl HttpClient {
             option_id,
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// `POST /api/sessions/{id}/acp/elicitations/{nonce}`. The native TUI
@@ -1260,7 +1304,7 @@ impl HttpClient {
             path_segment(nonce)?
         );
         let res = self.execute(self.http.post(&url).json(resolution)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// Read sessions with the endpoint's bearer token or passphrase session,
@@ -1828,11 +1872,22 @@ fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, Http
     }
 }
 
-fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
+async fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
     if res.status().is_success() {
-        Ok(())
-    } else {
-        Err(status_error(&res, Some(session_id), true))
+        return Ok(());
+    }
+    let status = res.status();
+    let headers = res.headers().clone();
+    let text = res.text().await.unwrap_or_default();
+    let code = crate::daemon::ApiErrorCode::from_headers(status, &headers, true);
+    let error = classify_code(status, code, Some(session_id), true);
+    // Keep the Daemon's message when it sent one, so a refused approval names why.
+    match error {
+        HttpError::Server { status, body } => Err(HttpError::Server {
+            status,
+            body: brief_body(status, body, &text),
+        }),
+        other => Err(other),
     }
 }
 
@@ -1878,6 +1933,10 @@ fn classify_code(
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
+        (_, Some(ApiErrorCode::NoWorker)) => HttpError::PluginWorkerNotRunning,
+        (_, Some(ApiErrorCode::UnknownCommand)) => HttpError::PluginCommandNotFound,
+        (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
+        (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
@@ -1921,7 +1980,11 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = HttpClient::new(endpoint(&url, None)).unwrap();
-        let stop = tokio::spawn(async move { client.stop_acp_worker("test", 120).await });
+        let stop = tokio::spawn(async move {
+            client
+                .stop_acp_worker("test", StopAcpWorkerBody::stop(120))
+                .await
+        });
         seen.acquire().await.unwrap().forget();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -2074,6 +2137,47 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn plugin_command_refusals_explain_why_the_command_did_not_run() {
+        use crate::daemon::ApiErrorCode;
+        use axum::{routing::post, Router};
+
+        for (code, message) in [
+            (
+                ApiErrorCode::NoWorker,
+                "The command did not run: its plugin is not running. Open Manage plugins to check it.",
+            ),
+            (
+                ApiErrorCode::UnknownCommand,
+                "The command did not run: its plugin no longer offers it.",
+            ),
+            (
+                ApiErrorCode::UnknownSession,
+                "The command did not run: the session no longer exists.",
+            ),
+            (
+                ApiErrorCode::NoHost,
+                "The command did not run: plugins are not running on the daemon.",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/api/plugins/commands/{fqid}/invoke",
+                post(move || async move { (code.status(), code.header()) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client
+                .invoke_plugin_command("plugin.acme.gate.status", "s1")
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(error.to_string(), message, "{code:?}");
+        }
     }
 
     #[tokio::test]

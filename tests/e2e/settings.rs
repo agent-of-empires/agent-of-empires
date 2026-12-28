@@ -15,7 +15,9 @@ fn settings_changes_sidebar_position_and_persists_it() {
     h.wait_for_ready();
     let title_column = |screen: &str| {
         let top = screen.lines().next().expect("home title row");
-        top.find(" aoe ").expect("list title")
+        // Count columns: the preview's border before it has three bytes per column, its title one.
+        let byte = top.find(" aoe ").expect("list title");
+        unicode_width::UnicodeWidthStr::width(&top[..byte])
     };
     let left_column = title_column(&h.capture_screen());
 

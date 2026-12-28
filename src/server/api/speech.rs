@@ -13,6 +13,8 @@ use serde_json::json;
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, AppState};
 use crate::daemon::ApiErrorCode;
+use crate::server::speech::suggestions::{self, Change, Fix};
+use crate::server::speech::words::{self, SaveWord};
 use crate::server::speech::{self, ConnectRequest, Connection, SignIn, SpeechError};
 
 const HINTS_HEADER: &str = "aoe-speech-hints";
@@ -28,16 +30,35 @@ impl IntoResponse for SpeechError {
 async fn stored<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
+    stored_or(|_| "The saved speech settings cannot be used".into(), work).await
+}
+
+async fn stored_words<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    stored_or(|_| words::trouble(), work).await
+}
+
+async fn stored_suggestions<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    stored_or(suggestions::trouble, work).await
+}
+
+async fn stored_or<T: Send + 'static>(
+    message: impl FnOnce(&anyhow::Error) -> String,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result)
         .map_err(|e| {
-            tracing::error!(target: "http.api.speech", "speech connection file: {e:#}");
+            tracing::error!(target: "http.api.speech", "speech store: {e:#}");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "speech_store_failed",
-                "The saved speech connection cannot be used",
+                message(&e),
             )
         })
 }
@@ -74,8 +95,16 @@ pub async fn get_speech(State(state): State<Arc<AppState>>) -> Response {
         None if !state.read_only => speech::local_server().await,
         _ => None,
     };
+    let own = connection.as_ref().is_some_and(|c| c.strategy().my_words());
+    // Without an own server too, since only reading them forgets the old ones.
+    let suggestions = if state.read_only {
+        None
+    } else {
+        stored_suggestions(suggestions::summary).await.ok()
+    };
     Json(json!({
         "connection": connection.as_ref().map(describe),
+        "suggestions": suggestions.filter(|_| own),
         "local_server": local,
         "cloud_providers": speech::cloud_providers(),
     }))
@@ -139,6 +168,87 @@ pub async fn delete_speech(_guard: ElevatedMutationGuard) -> Response {
     }
 }
 
+pub async fn get_speech_words(State(state): State<Arc<AppState>>) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    match stored_words(words::load).await {
+        Ok(list) => Json(list.shown()).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn change_words(
+    change: impl FnOnce(&mut words::MyWords) -> Result<Option<words::Saved>, String> + Send + 'static,
+) -> Response {
+    match stored_words(|| words::change(change)).await {
+        Ok(Ok(shown)) => Json(shown).into_response(),
+        Ok(Err(refused)) => api_error(StatusCode::BAD_REQUEST, "speech_word_refused", refused),
+        Err(response) => response,
+    }
+}
+
+pub async fn put_speech_word(Json(request): Json<SaveWord>) -> Response {
+    change_words(|list| list.set(request)).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum DeleteWord {
+    Undo { undo: Vec<uuid::Uuid> },
+    Word { word: String },
+}
+
+pub async fn delete_speech_word(Json(request): Json<DeleteWord>) -> Response {
+    change_words(move |list| {
+        match request {
+            DeleteWord::Undo { undo } => undo.into_iter().rev().try_for_each(|id| list.undo(id))?,
+            DeleteWord::Word { word } => list.remove(&word),
+        }
+        Ok(None)
+    })
+    .await
+}
+
+pub async fn get_speech_suggestions(State(state): State<Arc<AppState>>) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    match stored_suggestions(suggestions::shown).await {
+        Ok(shown) => Json(shown).into_response(),
+        Err(response) => response,
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct SentFixes {
+    fixes: Vec<Fix>,
+}
+
+/// Keeps nothing unless the user's own Speech server is connected.
+pub async fn post_speech_suggestions(Json(sent): Json<SentFixes>) -> Response {
+    if let Err(response) = configured().await {
+        return response;
+    }
+    match stored_suggestions(move || speech::while_own(|| suggestions::note(&sent.fixes))).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
+    }
+}
+
+pub async fn patch_speech_suggestions(Json(change): Json<Change>) -> Response {
+    match stored_suggestions(move || suggestions::change(change)).await {
+        Ok(shown) => Json(shown).into_response(),
+        Err(response) => response,
+    }
+}
+
 pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
     if !(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(b"WAVE")) {
         return api_error(
@@ -151,7 +261,6 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
         .get(HINTS_HEADER)
         .map(|value| percent_encoding::percent_decode(value.as_bytes()).decode_utf8_lossy())
         .unwrap_or_default();
-    let hints = speech::clean_hints(&shown);
     let connection = match configured().await {
         Ok(connection) => connection,
         Err(response) => return response,
@@ -166,10 +275,34 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
             "The Speech server was changed during the recording. Try again to use the new one",
         );
     }
-    match speech::transcribe(&connection, wav.to_vec(), &hints).await {
-        Ok(text) => Json(json!({ "text": text })).into_response(),
-        Err(e) => e.into_response(),
-    }
+    // Without a list that can be read, dictation still works.
+    let use_my_words = connection.strategy().my_words();
+    let my_words = if use_my_words {
+        stored_words(words::load).await.unwrap_or_default().hints()
+    } else {
+        Vec::new()
+    };
+    let hints = speech::clean_hints(&my_words, &shown);
+    let text = match speech::transcribe(&connection, wav.to_vec(), &hints).await {
+        Ok(text) => text,
+        Err(e) => return e.into_response(),
+    };
+    let text = if use_my_words {
+        let heard = text.clone();
+        match stored_words(move || words::apply(&heard)).await {
+            Ok((text, used)) => {
+                if !used.is_empty() {
+                    // Not waited for: a slow disk must not hold the text back.
+                    tokio::task::spawn_blocking(move || words::mark_used(&used));
+                }
+                text
+            }
+            Err(_) => text,
+        }
+    } else {
+        text
+    };
+    Json(json!({ "text": text })).into_response()
 }
 
 #[cfg(test)]

@@ -628,9 +628,8 @@ async fn admit_and_create(
         worktree_branch: None,
         create_new_branch: false,
         base_branch: None,
-        // The plugin opts into sandboxing; the host resolves the image from its
-        // own config (a plugin cannot pick an image). Sandboxing only contains
-        // the agent, so it rides on session.create.
+        // The host resolves the image (a plugin cannot pick one), and `create_structured_session`
+        // applies `sandbox.required`.
         sandbox: req.sandbox,
         sandbox_image: None,
         pull_latest_image: false,
@@ -757,6 +756,9 @@ fn map_create_error(e: anyhow::Error) -> DispatchError {
             e.to_string(),
         );
     }
+    if let Some(required) = e.downcast_ref() {
+        return sandbox_required_error(required);
+    }
     if e.downcast_ref::<crate::server::api::sessions::HooksNeedTrust>()
         .is_some()
     {
@@ -868,6 +870,12 @@ async fn sessions_turn_send(
                     blocked.code(),
                     blocked.to_string(),
                 ));
+            }
+            PromptTouch::Sandbox(refused) => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(sandbox_refusal_error(refused));
             }
             PromptTouch::Ignored => {
                 if marked_pending {
@@ -1138,7 +1146,7 @@ async fn append_transcript(
     let _fence = fence.lock().await;
     // The switch that retires a pane takes this same instance lock before it writes the new
     // runtime, so a row read under it is not changing runtime under this append.
-    let (pane, owner) = {
+    let (pane, owner, handoff_pending) = {
         let instances = deps.session_service.instances.read().await;
         let inst = instances
             .iter()
@@ -1148,6 +1156,7 @@ async fn append_transcript(
             !inst.is_structured(),
             crate::plugin::agent_integration::transcript_provider(inst)
                 .map(|agent| agent.plugin_id().to_string()),
+            inst.terminal_handoff.is_some(),
         )
     };
     if !pane {
@@ -1165,6 +1174,15 @@ async fn append_transcript(
             codes::FORBIDDEN,
             "plugin_not_declaring",
             "only the plugin whose agent integration provides this session's agent may record its transcript",
+        ));
+    }
+    // A worker-to-Terminal handoff still owes deletion of the old structured topic.
+    // Do not acknowledge a provider turn until that cleanup is settled.
+    if handoff_pending {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "handoff_pending",
+            "the terminal handoff is not settled; retry the same turn after it finishes",
         ));
     }
     let events = transcript_events(req);
@@ -1538,6 +1556,7 @@ async fn deliver_structured(
         PromptTouch::RevivalRefused => return Err(map_send_error(SendTurnError::RevivalRefused)),
         PromptTouch::WorkerNotReady => return Err(map_send_error(SendTurnError::WorkerNotReady)),
         PromptTouch::Blocked(blocked) => return Err(blocked_error(blocked)),
+        PromptTouch::Sandbox(refused) => return Err(sandbox_refusal_error(refused)),
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1807,8 +1826,25 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
     }
 }
 
+fn sandbox_required_error(required: &crate::session::config::SandboxRequired) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        "sandbox_required",
+        required.to_string(),
+    )
+}
+
+fn sandbox_refusal_error(refused: crate::server::session_service::SandboxRefusal) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        refused.code().as_str(),
+        refused.to_string(),
+    )
+}
+
 fn map_send_error(e: SendTurnError) -> DispatchError {
     match e {
+        SendTurnError::Sandbox(refused) => sandbox_refusal_error(refused),
         SendTurnError::SessionNotFound => DispatchError::with_kind(
             codes::INVALID_PARAMS,
             "session_not_found",
@@ -2135,6 +2171,25 @@ mod tests {
         .expect_err("unattended without the grant must be refused");
         assert_eq!(err.code, codes::POLICY_DENIED);
         assert_eq!(kind(&err), "unattended_grant_required");
+    }
+
+    /// A plugin cannot ask for no sandbox, so `sandbox.required` sandboxes its session: this
+    /// one gets as far as finding no container runtime.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_sandboxes_a_plugin_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let _runtime = crate::session::test_support::unavailable_container_runtime(root.path());
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        crate::session::Storage::new_unwatched("test").unwrap();
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let create = serde_json::json!({"agent_id": "claude", "project_path": "/tmp"});
+        let ctx = ctx_with(&["session.create"]);
+        let err = dispatch(&deps, &ctx, "sessions.create", &create)
+            .await
+            .expect_err("no container runtime");
+        assert!(err.message.contains("runtime is not installed"), "{err:?}");
     }
 
     /// A payload smuggling an unknown field (a would-be bypass flag) is
@@ -3905,6 +3960,105 @@ command = "pane-cli"
         .expect_err("only the declaring plugin may append");
         assert_eq!(kind(&err), "plugin_not_declaring");
         assert_eq!(deps.session_service.acp_event_store.highest_seq("pane"), 0);
+    }
+
+    /// The handoff deletes the old topic before it clears the durable intent. Reuse that
+    /// cleanup and the native commit while holding the same instance lock as the driver.
+    async fn settle_transcript_handoff(state: &Arc<crate::server::AppState>, id: &str) {
+        let _fence = state.instance_lock(id).await.lock_owned().await;
+        let (state, id) = (state.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            crate::server::api::sessions::forget_structured_topic(&state, &id, true).unwrap();
+            let native =
+                crate::server::session_store::NativeSessionStore::open(state, "default", None)
+                    .unwrap();
+            (&native as &dyn crate::session::SessionStore)
+                .update(|rows, _| {
+                    rows.iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .terminal_handoff = None;
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcript_append_waits_until_terminal_handoff_cleanup_settles() {
+        use crate::session::TerminalHandoffStage;
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = declaring_registry();
+        let stages = [
+            ("launch-owed", TerminalHandoffStage::TerminalLaunchOwed),
+            ("cleanup-owed", TerminalHandoffStage::ProjectionCleanupOwed),
+        ];
+        let rows = stages
+            .iter()
+            .map(|(id, stage)| {
+                let mut row = declared_pane(id);
+                let mut intent = crate::session::test_support::launch_owed_handoff(&row);
+                intent.stage = *stage;
+                row.terminal_handoff = Some(Box::new(intent));
+                row
+            })
+            .collect();
+        let (deps, state, _dir) = test_deps_native(rows).await;
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        for (id, _) in stages {
+            state
+                .acp_event_store
+                .record(id, 1, &Event::ThinkingStarted)
+                .unwrap();
+            state.acp_supervisor.observe_stored_seq(id, 1);
+            let mut frames = state.acp_events_tx.subscribe();
+            let params = append_params(
+                id,
+                "same-turn",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            );
+            let refused = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .expect_err("an acknowledged turn would be erased by cleanup");
+            assert_eq!(refused.code, codes::FAILED_PRECONDITION);
+            assert_eq!(kind(&refused), "handoff_pending");
+            assert_eq!(
+                state.acp_event_store.highest_seq(id),
+                1,
+                "the former topic must not gain a turn"
+            );
+            assert!(
+                frames.try_recv().is_err(),
+                "a refused turn must not publish"
+            );
+            settle_transcript_handoff(&state, id).await;
+            assert_eq!(state.acp_event_store.highest_seq(id), 0);
+            let retried = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .unwrap();
+            assert_eq!(retried["appended"], true);
+            assert_eq!(
+                state.acp_event_store.highest_seq(id),
+                retried["last_seq"].as_u64().unwrap()
+            );
+            let published: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
+                .map(|frame| frame.seq)
+                .collect();
+            assert_eq!(
+                published,
+                (1..=retried["last_seq"].as_u64().unwrap()).collect::<Vec<_>>()
+            );
+            let duplicate = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .unwrap();
+            assert_eq!(
+                duplicate,
+                serde_json::json!({"appended": false, "last_seq": 0})
+            );
+            assert!(frames.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

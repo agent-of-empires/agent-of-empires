@@ -192,7 +192,7 @@ Run without arguments to launch the TUI dashboard.
 * `sounds` — Test the built-in sound effects
 * `theme` — Manage color themes (list, export, customize)
 * `settings` — Inspect resolved settings and their provenance
-* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers)
+* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
 * `telemetry` — Manage anonymous opt-in usage telemetry
 * `mcp` — Inspect the effective MCP server set (provenance, conflicts, drift)
 * `skill` — Query and manage agent skills
@@ -252,7 +252,7 @@ Add a new session
 * `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
-* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Cannot be combined with --fork-from
+* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Refused while `sandbox.required` is on. Cannot be combined with --fork-from
 * `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
@@ -725,11 +725,11 @@ Set the resume target for a session; an agent whose exact native resume AoE cann
 ###### **Arguments:**
 
 * `<IDENTIFIER>` — Session ID or title
-* `<SESSION_ID>` — Conversation to resume. An empty string requests a one-shot fresh start, which only a terminal session can take: a structured session keeps its ACP conversation and needs the native ID plus an explicit `--store` and a bound Claude conversation
+* `<SESSION_ID>` — Conversation to resume. An empty string requests a one-shot fresh start, which only a terminal session can take: a structured session keeps its ACP conversation and needs the native ID plus an explicit `--store`, for an agent that supports it (Claude Code does)
 
 ###### **Options:**
 
-* `--store <STORE>` — Assert the native store: the Claude config root (the directory containing `projects/`), or a Pi/OMP transcript file
+* `--store <STORE>` — Where the agent saved the conversation: its settings folder (for Claude, the one that contains `projects/`), or a Pi/OMP transcript file
 
 
 
@@ -1600,14 +1600,14 @@ Explain where a setting's effective value comes from. KEY is a core `section.fie
 
 ## `aoe cityhall`
 
-Export and apply the CityHall config bundle (settings, projects, MCP servers)
+Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
 
 **Usage:** `aoe cityhall <COMMAND>`
 
 ###### **Subcommands:**
 
 * `export` — Write a bundle describing this install's settings and projects
-* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
+* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install plugins and the git identity)
 
 
 
@@ -1625,7 +1625,7 @@ Write a bundle describing this install's settings and projects
 
 ## `aoe cityhall apply`
 
-Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
+Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install plugins and the git identity)
 
 **Usage:** `aoe cityhall apply <FILE>`
 
@@ -2058,9 +2058,7 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
 * `--core-only` — Serve the private local API without opening TCP or a dashboard
 * `--port <PORT>` — Port to listen on. Falls back to the `AOE_SERVE_PORT` environment variable, then `[serve] port` in config.toml, then 8080 (debug builds default to 8081 so a `cargo run` instance does not collide with an installed release `aoe`)
-* `--host <HOST>` — Host/IP to bind to (use 0.0.0.0 for LAN/VPN access)
-
-  Default value: `127.0.0.1`
+* `--host <HOST>` — Host/IP to bind to (defaults to 127.0.0.1; use 0.0.0.0 for LAN/VPN access)
 * `--auth <AUTH>` — Authentication mode: `token` (default, random URL token), `passphrase` (no token URL, passphrase login wall only), or `none` (no auth at all, requires --behind-proxy or --tailnet). Mutually exclusive with --no-auth (which aliases --auth=none)
 
   Possible values: `token`, `passphrase`, `none`
@@ -2168,7 +2166,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `lint-stream` — Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
 * `stop` — Stop an agent worker and settle its owned native processes. Unlike `aoe serve --stop`, this ends the worker rather than detaching
 * `recover` — Retire unprovable worker ownership after external shutdown confirmation
-* `kill` — SIGKILL the runner, then settle its native workers
+* `kill` — Stop a Worker without a grace period through the selected Daemon
 * `logs` — Tail the runner's log file for an agent session
 * `restart` — Restart a worker, or start a stopped one through `aoe serve`
 * `history` — Print the persisted transcript for an agent session
@@ -2263,13 +2261,13 @@ Retire unprovable worker ownership after external shutdown confirmation
 
 ## `aoe acp kill`
 
-SIGKILL the runner, then settle its native workers
+Stop a Worker without a grace period through the selected Daemon
 
 **Usage:** `aoe acp kill <SESSION>`
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to kill
+* `<SESSION>` — Exact Session ID. Marks the Session Stopped and drops prompts still queued in the Worker
 
 
 

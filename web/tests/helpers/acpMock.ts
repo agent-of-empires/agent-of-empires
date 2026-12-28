@@ -57,6 +57,8 @@ export interface AcpSessionMock {
   pushEvents: (events: unknown[]) => void;
   /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
   sendReducedState: (patch: Record<string, unknown>) => void;
+  /** Replace fields on the listed Session row that the next poll returns. */
+  setSessionFields: (patch: Record<string, unknown>) => void;
   /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
   dropSocket: (refuse: boolean) => void;
   /** Redials connect again; counts the connections made since. */
@@ -97,6 +99,15 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.ConversationCompactionSummary) {
+    return {
+      id: `compaction-summary-${String(ev.ConversationCompactionSummary.compaction_id)}`,
+      group_id: nextGroup(),
+      kind: "compaction_summary",
+      at: now,
+      text: String(ev.ConversationCompactionSummary.text ?? ""),
+    };
+  }
   if (ev.AgentThoughtChunk) {
     return {
       id: `think-${seq}`,
@@ -151,6 +162,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   const sessionId = opts.sessionId ?? "sess-1";
   const title = opts.title ?? "acp-mock";
   const agent = opts.agent ?? "fake-agent";
+  const sessionFieldPatch: Record<string, unknown> = {};
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
@@ -192,6 +204,9 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     telemetryPings: [],
     pushEvents,
     sendReducedState: (patch) => ws?.send(JSON.stringify({ kind: "reduced_state", state: snapshot(patch) })),
+    setSessionFields: (patch) => {
+      Object.assign(sessionFieldPatch, patch);
+    },
     dropSocket: (refuse) => {
       refuseSockets = refuse;
       void ws?.close();
@@ -283,6 +298,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
       agent_profile: profileFor(agent),
       ...opts.sessionFields,
+      ...sessionFieldPatch,
     };
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
@@ -295,6 +311,23 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       },
     });
   });
+  // A structured mock Session is a Worker (no terminal); a terminal one is a pane.
+  await page.route("**/api/sessions/*/surfaces", (r) =>
+    r.fulfill({
+      json:
+        opts.sessionFields?.view === "terminal"
+          ? {
+              runtime: "pane",
+              terminal: { keys: true, live_send: "single", attachment: "many" },
+              structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+            }
+          : {
+              runtime: "worker",
+              terminal: null,
+              structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+            },
+    }),
+  );
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   // Registered first: later, more specific routes win.
   await page.route("**/api/sessions/*/acp/**", (r) => r.fulfill({ json: {} }));

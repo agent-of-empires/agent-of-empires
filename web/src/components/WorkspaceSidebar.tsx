@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { usePluginAttention, usePluginUiEntries } from "../lib/pluginUiContext";
 import { pluginSortSpecs } from "../lib/pluginUi";
 import type { ProjectInfo, RepoGroup, Workspace } from "../lib/types";
@@ -48,10 +48,12 @@ import { SidebarToolbar } from "./sidebar/SidebarToolbar";
 import { FilterMenu } from "./sidebar/FilterMenu";
 import { FilterChips } from "./sidebar/FilterChips";
 import { useMenuFilters } from "./sidebar/useMenuFilters";
+import { loadFilterBar, saveFilterBar } from "./sidebar/savedFilterBar";
 import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
+import { UnusedLine } from "./sidebar/UnusedLine";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
 import { useSidebarWidth } from "./sidebar/useSidebarWidth";
@@ -96,8 +98,8 @@ interface Props {
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
   onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
-  /** Reloads the list once New group has moved its Sessions. */
-  onGroupCreated?: () => void;
+  /** Reads the list now, after New group or the unused line has changed several Sessions. */
+  onRefresh?: () => void;
   /** Opens the command palette from the sidebar's Search row. */
   onOpenPalette?: () => void;
   /** Phone: the list is a drawer from the left, opened and closed through `open`. */
@@ -115,10 +117,14 @@ interface Props {
   savedProjects: RepoGroup[];
   /** Every registered Project, which names the Filter menu's Project options. */
   projects?: ProjectInfo[];
+  /** Sessions, Projects and plugin entries are all there, so a saved filter can be checked against them. */
+  listsLoaded?: boolean;
   onAddProject: () => void;
   onEditProject: (project: ProjectInfo) => void;
   onRemoveProject: (group: RepoGroup) => void;
   onSettings: () => void;
+  /** Beside Settings; left out on the compact rail. */
+  serverSwitcher?: ReactNode;
   onDeleteSession?: (sessionIds: string[]) => void;
   /** Receives every session id of the trashed workspace. */
   onRestoreSession?: (sessionIds: string[]) => void;
@@ -126,7 +132,7 @@ interface Props {
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onStopSession?: (sessionId: string) => void;
   onStartSession?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   readOnly?: boolean;
   /** False in CityHall client mode, where the Daemon refuses grouping, sort and Custom order writes. Group moves
    *  stay allowed under Custom. */
@@ -164,7 +170,8 @@ export function WorkspaceSidebar(props: Props) {
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginSorts = useMemo(() => pluginSortSpecs(pluginUiEntries), [pluginUiEntries]);
-  const facets = useFacetFilter(pluginUiEntries);
+  const [saved] = useState(loadFilterBar);
+  const facets = useFacetFilter(pluginUiEntries, saved?.facets);
   const pluginSortActive =
     props.pluginSortRef != null &&
     pluginSorts.some((s) => s.pluginId === props.pluginSortRef!.pluginId && s.entryId === props.pluginSortRef!.entryId);
@@ -172,11 +179,10 @@ export function WorkspaceSidebar(props: Props) {
   const dragClickGuard = useRef<DragClickGuard>(newDragClickGuard());
   useSuppressClickAfterDrag(dragClickGuard);
 
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [filterQuery, setFilterQuery] = useState("");
+  const [filterOpen, setFilterOpen] = useState(saved !== null);
+  const [filterQuery, setFilterQuery] = useState(saved?.text ?? "");
   const [newGroupOpen, setNewGroupOpen] = useState(false);
-  // A momentary triage view of this browser, so it is in memory only and clears with the filter panel.
-  const [needsYou, setNeedsYou] = useState(false);
+  const [needsYou, setNeedsYou] = useState(saved?.needsYou ?? false);
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
   const filterRef = useRef<HTMLInputElement>(null);
@@ -207,7 +213,17 @@ export function WorkspaceSidebar(props: Props) {
     (s: Workspace["sessions"][number]) => sessionNeedsYou(s, pluginAttention, unreadCounts),
     [pluginAttention, unreadCounts],
   );
-  const menu = useMenuFilters(everyGroup, props.projects ?? [], facets);
+  const menu = useMenuFilters(everyGroup, props.projects ?? [], facets, saved?.menu);
+  // Only the saved picks are checked: one whose last Session goes while you look keeps its chip.
+  const [unchecked, setUnchecked] = useState(saved !== null);
+  if (unchecked && props.listsLoaded) {
+    setUnchecked(false);
+    if (filterOpen) menu.dropGone();
+  }
+  useEffect(() => {
+    const bar = { text: filterQuery, needsYou, menu: menu.selection, facets: facets.selection };
+    saveFilterBar(filterOpen ? bar : null);
+  }, [filterOpen, filterQuery, needsYou, menu.selection, facets.selection]);
   // Like the text, menu picks stop applying on the compact rail, which has no bar.
   const menuOn = menu.chips.length > 0 && !compact;
   const sessionTests = useMemo(
@@ -281,6 +297,12 @@ export function WorkspaceSidebar(props: Props) {
     onSelect: props.onSelect,
   });
   const { onBulkArchive } = selection;
+  const unusedIds = useMemo(() => {
+    const unused = rows.flatMap((v) => v.workspace.sessions).filter((s) => s.unused_since);
+    return [...new Set(unused.map((s) => s.id))];
+  }, [rows]);
+  // CityHall, which decides the view, also refuses archiving them in one go.
+  const showUnused = unusedIds.length > 0 && !compact && !hasFilter && !readOnly && props.canArrangeView !== false;
 
   // Archiving a whole group is a bigger hammer than one row, so it confirms first, like the TUI.
   const onArchiveGroup = useCallback(
@@ -348,7 +370,8 @@ export function WorkspaceSidebar(props: Props) {
   // A saved Project has no Session, so no Session or menu filter can keep it.
   const savedProjectsShown = savedProjectsMatchQuery && !activeNeedsYou && !menuOn;
   const hasResults = (isNested ? filteredNested.length : filteredGroups.length) > 0 || savedProjectsShown;
-  const noMatches = hasFilter && !hasResults;
+  // With no rows at all there is nothing to match, also while the list still loads under a saved filter.
+  const noMatches = hasFilter && !hasResults && rows.length > 0;
   // Under a filter the Projects section lists only Projects the text matches, so with none it would only be noise.
   const showProjects = !hasFilter || savedProjectsShown;
   const sunk = activeNeedsYou
@@ -363,7 +386,7 @@ export function WorkspaceSidebar(props: Props) {
     : props.canArrangeView === false
       ? "Managed by CityHall."
       : null;
-  const pluginDecides = pluginSortActive || facets.activeFacets.length > 0;
+  const pluginDecides = pluginSortActive || (menuOn && facets.activeFacets.length > 0);
   const rowsDisabled = viewLocked || pluginDecides;
   const drag: DragOptions = {
     rowsDisabled,
@@ -421,7 +444,7 @@ export function WorkspaceSidebar(props: Props) {
   // it has slid back. It runs the full height on a solid colour, which iOS 26 extends under its bars. Only hiding is
   // delayed: a visibility transition starts hidden, so an opening one would refuse focus for its first frame.
   const phoneClass = props.drawer
-    ? `max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-0 max-md:!w-[var(--aoe-drawer-w)] max-md:pt-[env(safe-area-inset-top)] max-md:bg-surface-950 ${
+    ? `max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-0 max-md:!w-[var(--aoe-drawer-w)] max-md:pt-(--page-top) max-md:bg-surface-950 ${
         open ? "" : `max-md:invisible max-md:transition-[visibility] ${DRAWER_MOTION}`
       }`
     : "max-md:hidden";
@@ -470,7 +493,7 @@ export function WorkspaceSidebar(props: Props) {
               filterOpen={filterOpen}
               onToggleFilter={toggleFilter}
               onHome={props.onHome}
-              phoneMenu={props.menuItems && <OverflowMenu items={props.menuItems} phoneFloating appMenu />}
+              phoneMenu={props.menuItems && <OverflowMenu items={props.menuItems} phoneFloating />}
             />
 
             {filterOpen && !compact && (
@@ -560,7 +583,8 @@ export function WorkspaceSidebar(props: Props) {
               </div>
             )}
           </div>
-          <div className="px-2 pt-1">
+          <div className={`pt-1 ${compact ? "px-[4px]" : "px-2"}`}>
+            {showUnused && <UnusedLine ids={unusedIds} offline={offline} onRefresh={props.onRefresh} />}
             {isNested ? (
               <NestedGroupList
                 ctx={ctx}
@@ -650,7 +674,7 @@ export function WorkspaceSidebar(props: Props) {
             )}
 
             {/* Unreachable, the list is unknown rather than empty; the banner above says why. */}
-            {!hasResults && !hasFilter && !offline && (
+            {!hasResults && !noMatches && !offline && (
               <div className="px-4 py-10 text-center" data-testid="sidebar-empty-state">
                 <p className="text-sm font-medium text-text-secondary">No sessions yet</p>
                 <p className="mt-1 text-[13px] md:text-body text-text-muted">
@@ -677,6 +701,7 @@ export function WorkspaceSidebar(props: Props) {
             compact ? "flex-col gap-2" : "gap-1"
           }`}
         >
+          {!compact && props.serverSwitcher}
           {(trashedWorkspaces.length > 0 || (props.trashedCount ?? 0) > 0) && (
             <TrashMenu
               trashedWorkspaces={trashedWorkspaces}
@@ -759,7 +784,7 @@ export function WorkspaceSidebar(props: Props) {
           onCancel={() => setNewGroupOpen(false)}
           onCreated={() => {
             setNewGroupOpen(false);
-            props.onGroupCreated?.();
+            props.onRefresh?.();
           }}
         />
       )}
@@ -768,7 +793,7 @@ export function WorkspaceSidebar(props: Props) {
       <div
         data-testid="sidebar-resize-handle"
         {...handleProps}
-        className={`${open ? "hidden md:block" : "hidden"} relative z-10 w-1 cursor-col-resize shrink-0 touch-none hover:bg-brand-600/50 focus-visible:bg-brand-600/50 focus-visible:outline-none pointer-coarse:before:absolute pointer-coarse:before:inset-y-0 pointer-coarse:before:left-0 pointer-coarse:before:-right-2 pointer-coarse:before:content-[''] transition-colors duration-75`}
+        className={`${open ? "hidden md:block" : "hidden"} relative z-20 w-1 cursor-col-resize shrink-0 touch-none hover:bg-brand-600/50 focus-visible:bg-brand-600/50 focus-visible:outline-none pointer-coarse:before:absolute pointer-coarse:before:inset-y-0 pointer-coarse:before:left-0 pointer-coarse:before:-right-2 pointer-coarse:before:content-[''] transition-colors duration-75`}
       />
     </SidebarCompactContext.Provider>
   );

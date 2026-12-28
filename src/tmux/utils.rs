@@ -1206,12 +1206,71 @@ pub fn probe_pane(session_name: &str) -> PaneProbe {
     probe_pane_at(&first, &deadline)
 }
 
+/// The first `len` hex digits of the parts' SHA-256, for tmux names that must not collide.
+pub(crate) fn name_digest(parts: &[&str], len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(parts.join("\0"));
+    let mut hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex.truncate(len);
+    hex
+}
+
+/// The identity of the session's first pane, while its program runs.
+pub fn input_pane(name: &str) -> Option<crate::session::LegacyToolObservation> {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let (pane, state, _) = observe_pane(name, &deadline).ok()??;
+    (state == PaneProbe::Alive).then_some(pane)
+}
+
+/// The tmux sessions of `kind` whose name starts with `prefix`, each with whether its program
+/// ended. `None` when that can't be told: without tmux, or without a folder for its output.
+pub(crate) fn running_by_kind(
+    kind: crate::tmux::SessionKind,
+    prefix: &str,
+) -> Result<Option<std::collections::HashMap<String, bool>>> {
+    let output =
+        match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{@aoe_kind}|#{pane_dead}|#{session_name}",
+        ])) {
+            Ok(output) if output.status.success() => output,
+            Ok(output) if crate::tmux::tmux_no_server_running(&output.stderr) => {
+                return Ok(Some(Default::default()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(output) => anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+            Err(error) => return Err(error.into()),
+        };
+    // An agent's title can give it a name with this prefix. The program has the first pane, as in
+    // `probe_pane`; reversed, so that it is the one kept.
+    let running = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once('|'))
+        .filter(|(marker, _)| crate::tmux::SessionKind::from_marker(marker) == Some(kind))
+        .filter_map(|(_, view)| view.split_once('|'))
+        .filter(|(_, name)| name.starts_with(prefix))
+        .map(|(dead, name)| (name.to_owned(), dead == "1"))
+        .collect();
+    Ok(Some(running))
+}
+
 /// Whether the session's program is known to have ended; false when tmux did not answer.
 pub fn pane_ended(session_name: &str) -> bool {
     matches!(
         probe_pane(session_name),
         PaneProbe::Missing | PaneProbe::Dead
     )
+}
+
+/// Whether `pane` still is the session's first pane and its program runs. An error when tmux did
+/// not answer.
+pub fn is_input_pane(name: &str, pane: &crate::session::LegacyToolObservation) -> Result<bool> {
+    let current = input_pane(name);
+    anyhow::ensure!(current.is_some() || pane_ended(name), "tmux did not answer");
+    Ok(current.as_ref() == Some(pane))
 }
 
 /// [`probe_pane`] of the pane `target` names.
@@ -1469,6 +1528,53 @@ pub(crate) fn pane_current_command_at(target: &str) -> Option<String> {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn shell_pane_screen(
+    target: &str,
+    command_override: bool,
+    bare_prompt: bool,
+) -> Option<String> {
+    let header = format!(
+        "#{{pane_pid}}\t#{{pane_current_command}}\t#{{m:*{PANE_ENV_FILE_PREFIX}*,#{{pane_start_command}}}}"
+    );
+    let output = super::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        &header,
+        ";",
+        "capture-pane",
+        "-t",
+        target,
+        "-p",
+        "-e",
+    ]))
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let (metadata, screen) = std::str::from_utf8(&output.stdout).ok()?.split_once('\n')?;
+    let mut fields = metadata.splitn(3, '\t');
+    let pid = fields.next()?;
+    let command = fields.next()?;
+    let protected = fields.next()? != "0";
+    if !is_shell_command(command) {
+        return None;
+    }
+    if command_override || protected {
+        let pid = pid.parse().ok()?;
+        if !bare_prompt
+            || crate::process::foreground_group_leader(pid)
+                .ok()
+                .flatten()?
+                == pid
+        {
+            return None;
+        }
+    }
+    Some(strip_ansi(screen))
 }
 
 /// How many rows the pane `target` shows.

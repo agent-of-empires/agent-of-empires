@@ -18,9 +18,11 @@ use tokio::task::JoinSet;
 
 use super::AppState;
 use crate::acp::event_store::EventStore;
+use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
+pub(crate) use idle::holds_worker;
 pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
 pub(crate) use rate_limit::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
@@ -38,6 +40,7 @@ use resume::{resume_one, ResumeTarget};
 /// Crash-loop budget (#1945): temporary admission and capacity refusals refund their entry.
 /// Exhaustion parks a session until explicit retry.
 const RECONCILER_MAX_RESPAWNS_IN_WINDOW: usize = 5;
+const PARK_NOTICE_ATTEMPTS: usize = 5;
 const RECONCILER_RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 
 /// Parallel resume cap; each claude-agent-acp boot is memory-heavy (#1088).
@@ -100,6 +103,47 @@ fn park_message(project_path: &str) -> String {
     } else {
         format!("{base} Retry from the dashboard once the underlying issue is fixed.")
     }
+}
+
+/// Publishes the park notice, unless the newest startup error names a folder to fix or a missing
+/// sign-in: the notice would replace the only banner that says how. The seq check covers the
+/// auto-spawn after a create, whose error is published without the instance lock.
+async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
+    let supervisor = &state.acp_supervisor;
+    let notice = crate::acp::Event::AgentStartupError {
+        message,
+        cause: None,
+        scheduled_wake: false,
+    };
+    for _ in 0..PARK_NOTICE_ATTEMPTS {
+        let Some(seq) = supervisor.settled_seq(id) else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        let newest = query_flushed(
+            supervisor,
+            &state.acp_event_store,
+            id,
+            "startup error",
+            EventStore::unassigned_startup_error,
+        )
+        .await
+        .flatten();
+        #[cfg(test)]
+        crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#park")).await;
+        if matches!(
+            newest,
+            Some((
+                _,
+                _,
+                Some(StartupCause::SandboxConfigUnreadable { .. } | StartupCause::AuthRequired)
+            ))
+        ) || supervisor.publish_if_seq(id, &notice, seq)
+        {
+            return;
+        }
+    }
+    tracing::warn!(target: "acp.supervisor", session = %id, "park notice not published");
 }
 
 /// Banner for a session whose queued prompts wait behind a durable stop.
@@ -357,6 +401,14 @@ pub async fn reconcile_acp_workers(
     let login = &state.session_service.sandbox_login;
     for id in release_logged_in(state, login.held_ids()).await {
         login.release(&id);
+        let seq = crate::time::Timestamp::now().as_millis();
+        let (push_state, held_id) = (Arc::clone(state), id.clone());
+        state
+            .runtime
+            .work
+            .spawn("server.push_clear_login", async move {
+                crate::server::push::clear_sandbox_login_push(&push_state, &held_id, seq).await;
+            });
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
         // A turn kept for the login waits on this resume; a rate-limit park must not strand it.
         if with_queued_prompts.contains(&id) {
@@ -545,14 +597,16 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                crate::server::api::publish_startup_error_if_current(
+                let admission = crate::server::api::admit_startup_error(
                     state,
                     &id,
                     &target.source_profile,
                     target.lifecycle_generation,
-                    park_message(&target.project_path),
                 )
                 .await;
+                if admission.is_some() {
+                    publish_park_notice(state, &id, park_message(&target.project_path)).await;
+                }
             }
             attempted.insert(id);
             continue;
@@ -1036,6 +1090,26 @@ mod tests {
         );
     }
 
+    /// The launch's caller publishes the newest error, so it has to repeat the typed cause.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_resume_keeps_the_typed_cause() {
+        use crate::server::test_support as fixtures;
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Idle);
+        let id = row.id.clone();
+        let launcher = fixtures::unauthenticated_launcher();
+        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+        fixtures::seed_native_rows_for_test(&state).await;
+
+        Tick::default().run(&state).await;
+
+        assert_eq!(
+            test_fixtures::newest_startup_cause(&state, &id),
+            Some(StartupCause::AuthRequired)
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -1060,6 +1134,7 @@ mod tests {
         );
         tick.run(&state).await;
         assert!(tick.parked.contains(&id));
+        assert_eq!(test_fixtures::startup_errors(&state, &id), 1, "park notice");
 
         restart_fixture(state.clone(), &id).await;
         assert_eq!(
@@ -1554,6 +1629,46 @@ mod tests {
         }
     }
 
+    /// A purge keeps the session's guards until the resume it cancels drops its lease.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_purge_cancels_a_resume_that_waits_for_its_guards() {
+        use crate::daemon::{DeleteSessionBody, PurgeOutcome};
+        use crate::server::api::sessions::purge_session_artifacts;
+
+        let id = "s-purge-guards";
+        let (_home, state, _project) = test_state(id);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&app_dir).unwrap();
+        crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let row = state.instances.read().await[0].clone();
+        let _diag = crate::test_diag::on_panic("a purge that meets a waiting resume", || {
+            format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
+        });
+        let _guard = state.instance_lock(id).await.lock_owned().await;
+        let tick = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { Tick::default().run(&state).await }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
+            assert!(Instant::now() < deadline, "the resume was never admitted");
+            tokio::task::yield_now().await;
+        }
+
+        let body = DeleteSessionBody::default();
+        let outcome = purge_session_artifacts(&state, id, row, &body, None, None, None)
+            .await
+            .unwrap();
+
+        let PurgeOutcome::Deleted { cleanup_errors, .. } = outcome else {
+            panic!("the purge kept the session");
+        };
+        assert!(cleanup_errors.is_empty(), "{cleanup_errors:?}");
+        tick.await.unwrap();
+    }
+
     /// An unreadable event log neither spawns nor pins the session: it stays
     /// eligible, uncharged, and resumes on the first pass after the log recovers.
     #[tokio::test]
@@ -1812,6 +1927,96 @@ mod tests {
                 state.acp_supervisor.test_flush_worker_commands(name).await;
                 assert!(commands.lock().unwrap().contains(&"reset_session"));
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_folder_the_daemon_cannot_open_is_named_in_the_startup_error() {
+        use crate::server::acp_sandbox::test_support as docker;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let id = "s-unreadable-config";
+        let store = format!(".claude/sandbox-v2/{id}");
+        let inside = format!("{store}/sessions");
+        let mut failures = Vec::new();
+        for (folder, parks) in [
+            (&*inside, true),
+            (&*store, false),
+            (".claude/projects/blocked", false),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let (_runtime, _path) = docker::construction_runtime();
+            let _hooks = docker::ConstructionHookCleanup(id.into());
+            let project = tempfile::TempDir::new().unwrap();
+            let project_path = project.path().to_string_lossy();
+            let inst = test_fixtures::sandboxed_instance(home.path(), id, &project_path, true);
+            let blocked =
+                crate::session::test_support::block_config_folder(home.path(), &inst, folder);
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            let path = blocked.0.to_str().unwrap();
+            let cause = serde_json::json!({"kind": "sandbox_config_unreadable", "path": path});
+            let newest = || {
+                let (message, _, got) =
+                    (state.acp_event_store.unassigned_startup_error(id)).unwrap_or_default();
+                let got = serde_json::to_value(got).unwrap();
+                let named = message.contains(path) && message.contains("Permission denied");
+                (!(named && got == cause)).then(|| format!("{message:?} cause {got}"))
+            };
+
+            let mut tick = Tick::default();
+            tick.run(&state).await;
+            failures.extend(newest().map(|e| format!("{folder}: {e}")));
+            if parks {
+                for _ in 0..RECONCILER_MAX_RESPAWNS_IN_WINDOW + 1 {
+                    state.acp_supervisor.note_startup_failure(id);
+                    tick.run(&state).await;
+                }
+                assert!(tick.parked.contains(id), "the respawn budget parks it");
+                failures.extend(newest().map(|e| format!("after the park: {e}")));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_park_keeps_the_fix_of_a_retry_that_fails_meanwhile() {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let folder = StartupCause::SandboxConfigUnreadable {
+            path: "/blocked".into(),
+            repair: None,
+        };
+        for (id, cause) in [
+            ("s-park-race", folder),
+            ("s-park-auth", StartupCause::AuthRequired),
+        ] {
+            let project = tempfile::TempDir::new().unwrap();
+            let inst = test_fixtures::structured_instance(id, &project.path().to_string_lossy());
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            let mut tick = Tick::default();
+            let spent = vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW];
+            tick.respawn_history.insert(id.into(), spent);
+
+            let (gate, read) = RevertGate::arm(&format!("{id}#park"));
+            tokio::join!(tick.run(&state), async {
+                read.await.unwrap();
+                (state.acp_supervisor).publish_launch_error(
+                    id,
+                    "blocked".into(),
+                    Some(cause.clone()),
+                    false,
+                );
+                gate.release();
+            });
+
+            assert!(tick.parked.contains(id));
+            let newest = state.acp_event_store.unassigned_startup_error(id).unwrap();
+            assert_eq!((newest.0.as_str(), newest.2), ("blocked", Some(cause)));
         }
     }
 

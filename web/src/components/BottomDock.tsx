@@ -27,7 +27,7 @@ interface Props extends DockControls {
   renderBody: (id: string) => ReactNode;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
-  onMove: (id: string, dock: DockLocation) => void;
+  onMove?: (id: string, dock: DockLocation) => void;
 }
 
 /** Full-width bottom dock: a height-resizable strip below the main+right-dock row. */

@@ -261,6 +261,11 @@ pub struct AppState {
     pub(crate) plugin_prompts: super::plugin_prompts::PluginPrompts,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
+    /// The decision each pane Session's published approval has taken, so a second
+    /// answer under the same nonce is refused instead of replacing the reply the
+    /// provider is about to read. It persists to `pane_approvals.json` so an accepted
+    /// decision survives a restart; the reply file is the primary record.
+    pub(crate) pane_approvals: super::api::PaneApprovals,
     /// Disk config resolutions performed by `list_sessions`, one per unique
     /// `(profile, project_path)` per request, accumulated monotonically.
     /// Every cache a request opens reports here, so the shared-cache
@@ -346,6 +351,9 @@ pub struct AppState {
     pub lifecycle: Arc<super::lifecycle_feed::LifecycleFeed>,
     /// Web Push state; absent when web notifications are disabled.
     pub push: Option<Arc<PushState>>,
+    /// Orders login sign-out against subscription registration, so a refresh authenticated
+    /// before logout cannot store a row after logout removes that login's subscriptions.
+    pub(crate) push_login_gate: tokio::sync::Mutex<()>,
     /// Cached value of `web.notifications_enabled` at startup. Changes
     /// to the config flag require a server restart to take effect; this
     /// is a documented limitation of the toggle for v1.
@@ -383,6 +391,8 @@ pub struct AppState {
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
     pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
     pub mcp_callback_base: Option<String>,
+    /// The Tunnel's address, while it answers.
+    pub(super) remote_serve_url: Option<Arc<super::startup::RemoteServeUrl>>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.
@@ -393,6 +403,7 @@ pub struct AppState {
     /// not treat ordinary polling or a backgrounded PWA as evidence that
     /// somebody is looking at the dashboard.
     pub web_presence: std::sync::Mutex<std::collections::HashMap<WebPresenceKey, WebPresence>>,
+    pub(crate) unused: super::unused::Unused,
     /// Packed sleep-inhibit reconciler snapshot for read-only status reporting:
     /// bit `SLEEP_INHIBIT_SNAPSHOT_ENABLED` is the
     /// `prevent_sleep_when_active` toggle as the reconciler last read it, bit

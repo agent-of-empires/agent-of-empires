@@ -180,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -399,6 +404,9 @@ pub(crate) struct ServerConfig<'a> {
     /// Operator-supplied `--allowed-origin` entries (normalized to the browser
     /// `Origin` form), for reverse proxies on nonstandard ports. See #2735.
     pub extra_allowed_origins: Vec<String>,
+    /// Plugin sources from the startup CityHall bundle, provisioned as a tracked plugin job
+    /// after readiness so a slow first install does not block startup.
+    pub cityhall_plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
 }
 
 /// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
@@ -589,6 +597,7 @@ pub(crate) async fn start_server(
         open_browser,
         extra_allowed_hosts,
         extra_allowed_origins,
+        cityhall_plugins,
     } = config;
 
     // Before anything can create a session scope.
@@ -1219,6 +1228,10 @@ pub(crate) async fn start_server(
         access_requests: Default::default(),
         plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: match crate::session::get_app_dir() {
+            Ok(dir) => super::api::PaneApprovals::with_store(dir.join("pane_approvals.json")),
+            Err(_) => Default::default(),
+        },
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1263,12 +1276,15 @@ pub(crate) async fn start_server(
             listener.as_ref().map(|_| local_port),
             behind_proxy,
         ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -1283,6 +1299,9 @@ pub(crate) async fn start_server(
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    if let Some(host) = &plugin_host {
+        host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
+    }
 
     let app = build_router(state.clone());
 
@@ -1359,6 +1378,11 @@ pub(crate) async fn start_server(
                     }
                 }
             });
+    }
+
+    if !state.read_only {
+        let work = &state.runtime.work;
+        work.spawn("server.unused", super::unused::watch(state.clone()));
     }
 
     // Trash retention sweep.
@@ -1555,6 +1579,9 @@ pub(crate) async fn start_server(
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
+    // Signal completion so bundle provisioning can wait out the sweep before taking the
+    // plugin storage lock.
+    let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1563,11 +1590,12 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            crate::plugin::auto_update::run_if_enabled(
+            let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
             )
             .await;
+            let _ = auto_update_complete_tx.send(());
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1585,7 +1613,6 @@ pub(crate) async fn start_server(
                 "server.token_rotation",
                 remote_rotation_loop(
                     state.token_manager.clone(),
-                    state.push.clone(),
                     state.shutdown.clone(),
                     remote_serve_url,
                 ),
@@ -1645,6 +1672,25 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
+    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+    // slow first install never holds the readiness deadline. The job waits out the auto-update
+    // sweep itself, so the daemon is not blocked while plugins download/build.
+    if !cityhall_plugins.is_empty() {
+        let started = super::api::plugins::start_bundle_plugins_job(
+            state.clone(),
+            cityhall_plugins,
+            crate::session::cityhall_bundle::PluginApproval::Publisher,
+            crate::session::cityhall_bundle::ApplyReport::default(),
+            None,
+            Some(auto_update_complete_rx),
+        );
+        if !started {
+            tracing::warn!(
+                target: "serve.cityhall",
+                "another plugin operation is running; CityHall bundle plugins were not provisioned"
+            );
+        }
+    }
     // Publish counts after readiness so its initial status cannot overwrite them.
     super::systemd_reconcile::push_status(&state).await;
 
@@ -1652,12 +1698,12 @@ pub(crate) async fn start_server(
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
+    let unix_app = app.clone();
     let serve_result = tokio::try_join!(
         async {
             axum::serve(
                 unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
             )
             .with_graceful_shutdown(unix_shutdown.cancelled_owned())
             .await
@@ -1666,7 +1712,7 @@ pub(crate) async fn start_server(
             if let Some(listener) = listener {
                 axum::serve(
                     listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
                 .await
@@ -1825,16 +1871,13 @@ fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
-/// the grace window before clearing the previous token and dropping the push
-/// subscriptions bound only to its hash.
+/// the grace window before clearing the previous token.
 ///
 /// Runs here rather than in `TokenManager::spawn_rotation_task` so rotation can
-/// also refresh `serve.url` and prune the push store. Both deadlines come from
-/// the manager, so the previous token's state and its subscriptions cannot
-/// outlive the window `validate` accepts it in.
+/// also refresh `serve.url`. The deadline comes from the manager, so the previous
+/// token cannot outlive the window `validate` accepts it in.
 async fn remote_rotation_loop(
     token_manager: Arc<TokenManager>,
-    push: Option<Arc<PushState>>,
     shutdown: CancellationToken,
     serve_url: Option<Arc<RemoteServeUrl>>,
 ) {
@@ -1845,43 +1888,12 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
 
-        // Capture the hashes of the current and (about-to-be) previous tokens BEFORE
-        // rotating, so we know which owner-hashes are still valid in the store.
-        let pre_rotate_current = token_manager.current_token().await;
         let grace_expires = token_manager.rotate().await;
-        let post_rotate_current = token_manager.current_token().await;
 
         // Refresh `serve.url` so the TUI display and the QR-code URL stay in sync with the
         // rotated token.
-        if let (Some(serve_url), Some(_)) = (serve_url.as_ref(), post_rotate_current.as_ref()) {
+        if let Some(serve_url) = serve_url.as_ref() {
             serve_url.publish(&token_manager).await;
-        }
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = &post_rotate_current {
-                valid_hashes.push(push::sha256_token(t));
-            }
-            if let Some(t) = &pre_rotate_current {
-                // The old token is still inside the grace window, so devices
-                // that have not picked up the new one keep receiving pushes.
-                valid_hashes.push(push::sha256_token(t));
-            }
-            // In no-auth mode the token is None and we use a zero hash;
-            // preserve that so zero-hash subs survive.
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            match push.store.retain_owners(&valid_hashes).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(target: "http.middleware",
-                    removed = n,
-                    "push: dropped subscriptions whose owner-hash is no longer valid after rotation"
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed")
-                }
-            }
         }
 
         tokio::select! {
@@ -1891,19 +1903,6 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
         token_manager.clear_previous().await;
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = token_manager.current_token().await {
-                valid_hashes.push(push::sha256_token(&t));
-            }
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            if let Err(e) = push.store.retain_owners(&valid_hashes).await {
-                tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed");
-            }
-        }
     }
 }
 
@@ -2767,47 +2766,31 @@ mod tests {
             grace,
         ));
 
-        let dir = tempfile::tempdir().unwrap();
-        let push = Arc::new(PushState::init(dir.path()).unwrap());
-        push.store
-            .upsert(push::Subscription {
-                endpoint: "https://push.example.test/old".to_string(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: push::sha256_token("old_token"),
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example.test".into(),
-                client: None,
-            })
-            .await
-            .unwrap();
-
-        // Stands in for slow push-store I/O.
-        let store_lock = push.store.hold_for_test().await;
+        // Stands in for a slow write of `serve.url`.
+        let base_url = "https://aoe.example.test".to_string();
+        let url = RemoteServeUrl::new(base_url, 8080, None, FunnelReach::Ours);
+        let url = Arc::new(url);
+        let slow_write = url.write.lock().await;
         let deadline = tokio::time::Instant::now() + lifetime + grace;
         let shutdown = CancellationToken::new();
         let rotation = tokio::spawn(remote_rotation_loop(
             manager.clone(),
-            Some(push.clone()),
             shutdown.clone(),
-            None,
+            Some(url.clone()),
         ));
 
         tokio::time::sleep(lifetime + stall).await;
         assert!(manager.holds_previous().await, "rotation has happened");
-        drop(store_lock);
+        drop(slow_write);
 
         // Just before the deadline.
         tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
         assert!(manager.validate("old_token").await.0);
         assert!(manager.holds_previous().await);
-        assert_eq!(push.store.snapshot().await.len(), 1);
 
         // Validation and cleanup agree.
         tokio::time::timeout_at(deadline + stall / 2, async {
-            while manager.holds_previous().await || !push.store.snapshot().await.is_empty() {
+            while manager.holds_previous().await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

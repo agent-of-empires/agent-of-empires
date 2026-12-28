@@ -319,7 +319,7 @@ pub struct UiSnapshot {
     pub terminal_pages: Vec<TerminalPage>,
 }
 
-/// A page with a terminal view, which the TUI lists above the sessions.
+/// A page with a terminal view, which the TUI lists in a row of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPage {
     pub plugin_id: String,
@@ -338,6 +338,23 @@ pub enum TerminalPageState {
     /// The plugin's worker gave up, or the view's program ended.
     Stopped,
     NeedsApproval,
+}
+
+impl TerminalPage {
+    /// The row of the home terminal, which belongs to no plugin.
+    pub fn home_terminal(tmux_session: Option<String>) -> Self {
+        Self {
+            plugin_id: String::new(),
+            id: "terminal".into(),
+            title: "Terminal".into(),
+            state: TerminalPageState::Ready,
+            tmux_session,
+        }
+    }
+
+    pub fn is_home_terminal(&self) -> bool {
+        self.plugin_id.is_empty()
+    }
 }
 
 impl UiSnapshot {

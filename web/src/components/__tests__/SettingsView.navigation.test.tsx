@@ -4,7 +4,16 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { NavigationType } from "react-router-dom";
 import { SettingsView } from "../SettingsView";
-import { fetchPlugins, fetchSettings, type PluginView } from "../../lib/api";
+import {
+  fetchDevices,
+  fetchPlugins,
+  fetchSettings,
+  fetchSpeech,
+  fetchThemes,
+  type DeviceSession,
+  type PluginView,
+  type ThemeChoice,
+} from "../../lib/api";
 
 const { SETTINGS } = vi.hoisted(() => ({
   SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
@@ -31,6 +40,7 @@ const SCHEMA = [
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchAgents: vi.fn(() => Promise.resolve(null)),
@@ -96,6 +106,73 @@ describe("SettingsView navigation", () => {
     expect(heading()).toBe("Notifications");
   });
 
+  it("clears phone-list labels while reloading and after a failed visit, then shows fresh values", async () => {
+    localStorage.setItem("aoe-settings-last-tab", "layout");
+    const device = {
+      session_id: "device",
+      user_agent: "Browser",
+      created_ip: "127.0.0.1",
+      created_at: "",
+      last_seen: "",
+      current: true,
+    } satisfies DeviceSession;
+    const pendingDevices = Promise.withResolvers<DeviceSession[] | null>();
+    const pendingThemes = Promise.withResolvers<ThemeChoice[]>();
+    const staleDevices = Promise.withResolvers<DeviceSession[] | null>();
+    const staleThemes = Promise.withResolvers<ThemeChoice[]>();
+    vi.mocked(fetchDevices)
+      .mockClear()
+      .mockResolvedValueOnce([device])
+      .mockReturnValueOnce(pendingDevices.promise)
+      .mockReturnValueOnce(staleDevices.promise)
+      .mockResolvedValueOnce([]);
+    vi.mocked(fetchThemes)
+      .mockClear()
+      .mockResolvedValueOnce([{ name: "zinc", label: "Zinc" }])
+      .mockReturnValueOnce(pendingThemes.promise)
+      .mockReturnValueOnce(staleThemes.promise)
+      .mockResolvedValueOnce([{ name: "zinc", label: "Fresh theme" }]);
+    const view = (tab: string | null) => (
+      <SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+    );
+    const row = (label: RegExp) =>
+      within(screen.getByTestId("settings-section-list")).getByRole("button", { name: label });
+    const devices = () => row(/^Devices & passkeys/);
+    const theme = () => row(/^Theme/);
+    const { rerender } = render(view(null));
+    await within(devices()).findByText("1");
+    await within(theme()).findByText("Zinc");
+
+    rerender(view("layout"));
+    expect(screen.queryByTestId("settings-section-list")).toBeNull();
+    rerender(view(null));
+    expect(fetchDevices).toHaveBeenCalledTimes(2);
+    expect(fetchThemes).toHaveBeenCalledTimes(2);
+    expect(devices().textContent).toBe("Devices & passkeys");
+    expect(theme().textContent).toBe("Theme");
+    await act(async () => {
+      pendingDevices.resolve(null);
+      pendingThemes.resolve([]);
+    });
+    expect(devices().textContent).toBe("Devices & passkeys");
+    expect(theme().textContent).toBe("Theme");
+
+    rerender(view("layout"));
+    rerender(view(null));
+    expect(fetchDevices).toHaveBeenCalledTimes(3);
+    expect(fetchThemes).toHaveBeenCalledTimes(3);
+    rerender(view("layout"));
+    rerender(view(null));
+    await within(devices()).findByText("0");
+    await within(theme()).findByText("Fresh theme");
+    await act(async () => {
+      staleDevices.resolve([device]);
+      staleThemes.resolve([{ name: "zinc", label: "Stale theme" }]);
+    });
+    expect(within(devices()).getByText("0")).toBeTruthy();
+    expect(within(theme()).getByText("Fresh theme")).toBeTruthy();
+  });
+
   it.each([
     ["layout", "tree file", "diff-tree"],
     ["devices", "sign out", "connected-devices"],
@@ -114,6 +191,28 @@ describe("SettingsView navigation", () => {
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
+  });
+
+  it("says at Speech how many suggested words wait, and finds their switch", async () => {
+    const suggestions = { on: true, waiting: 3, phrases: [] };
+    vi.mocked(fetchSpeech).mockResolvedValueOnce({
+      connection: null,
+      local_server: null,
+      cloud_providers: [],
+      suggestions,
+    });
+    renderView("theme");
+    expect(await screen.findByRole("button", { name: /^Speech, suggested words: ?3$/ })).toBeTruthy();
+    const find = async () =>
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "fix twice" } });
+    await find();
+    expect(await screen.findByTestId("settings-search-hit-row-suggest-words")).toBeTruthy();
+
+    // Without an own server there is no such switch.
+    cleanup();
+    renderView("theme");
+    await find();
+    expect(screen.queryByTestId("settings-search-hit-row-suggest-words")).toBeNull();
   });
 
   it("reads the installed plugins again on return to their page, and not for another page", async () => {

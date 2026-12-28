@@ -153,15 +153,15 @@ pub fn summarize_defs<'a>(defs: impl IntoIterator<Item = &'a ProjectMcpServer>) 
         .join(", ")
 }
 
-/// The valued static `environment` entries a host session of `profile` launches
-/// with. Spawn passes its full minted environment instead (includes `before_session`).
+/// Static assignments and bare `HOME` overrides for native discovery.
+/// Spawn also includes values from `before_session`.
 pub fn session_env_for_discovery(profile: Option<&str>) -> Vec<(String, String)> {
-    let valued: Vec<String> = resolved_profile_config(profile)
+    let entries: Vec<String> = resolved_profile_config(profile)
         .environment
         .into_iter()
-        .filter(|entry| entry.contains('='))
+        .filter(|entry| entry.contains('=') || entry == "HOME")
         .collect();
-    crate::session::environment::resolve_host_environment_pairs(&valued)
+    crate::session::environment::resolve_host_environment_pairs(&entries)
 }
 
 fn resolved_profile_config(profile: Option<&str>) -> crate::session::config::Config {
@@ -178,8 +178,9 @@ fn or_warn<T: Default>(result: Result<T>, source: &str) -> T {
     })
 }
 
-/// The set forwarded to the agent for this session context. Project-local servers
-/// are included only when the repo is trusted at the file's current fingerprint.
+/// The agent's servers for this session context. Launch forwards them, except native ones
+/// the adapter loads itself. Project-local servers are included only when the repo is
+/// trusted at the file's current fingerprint.
 pub fn resolve_effective(
     agent_key: &str,
     profile: Option<&str>,
@@ -286,7 +287,7 @@ pub fn resolve_disabled(
 }
 
 pub struct McpSurfaceView {
-    /// Same set [`resolve_effective`] forwards.
+    /// The [`resolve_effective`] set.
     pub effective: Vec<ResolvedMcpServer>,
     /// Not forwarded until the user keeps (promotes to global) or drops them.
     pub kept_on_removal: Vec<ResolvedMcpServer>,
@@ -666,7 +667,13 @@ pub fn load_native_mcp_servers_checked_from_home(
     native_config_override: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<NativeRead> {
-    let home = dirs::home_dir().context("could not resolve home dir for native MCP config")?;
+    let home = session_env
+        .iter()
+        .rfind(|(key, _)| key == "HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|home| home.is_absolute())
+        .or_else(dirs::home_dir)
+        .context("could not resolve home dir for native MCP config")?;
     let explicit = resolved_profile_config(profile)
         .session
         .agent_config_dir_for(agent_key, &home);
@@ -942,6 +949,40 @@ mod tests {
             .and_set("HOME", dir.path())
             .and_set("XDG_CONFIG_HOME", dir.path().join(".config"));
         (dir, guard)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_servers_follow_the_profile_home() {
+        let (home, _env) = set_tmp_home();
+        let office = home.path().join("office");
+        write(
+            home.path(),
+            ".claude.json",
+            r#"{"mcpServers":{"personal-docs":{"command":"/bin/true"}}}"#,
+        );
+        write(
+            &office,
+            ".claude.json",
+            r#"{"mcpServers":{"office-docs":{"command":"/bin/true"}}}"#,
+        );
+        let assignment = format!("HOME={}", office.display());
+        for (profile, entries, expected) in [
+            ("office", vec![assignment.as_str()], "office-docs"),
+            (
+                "inherited",
+                vec![assignment.as_str(), "HOME"],
+                "personal-docs",
+            ),
+        ] {
+            write(
+                &crate::session::get_profile_dir(profile).unwrap(),
+                "config.toml",
+                &format!("environment = {entries:?}"),
+            );
+            let view = resolve_surface("claude", Some(profile), home.path(), None);
+            assert_eq!(resolved_names(&view.effective), vec![expected], "{profile}");
+        }
     }
 
     #[test]

@@ -184,7 +184,7 @@ export function useCommandActions({
       const other = deviceSurface.surface === "structured" ? "terminal" : "structured";
       actions.push({
         id: "action:choose-device-surface",
-        title: other === "structured" ? "Default this device to cards" : "Default this device to the terminal",
+        title: other === "structured" ? "Default this device to structured view" : "Default this device to terminal",
         subtitle: "every Session on this browser",
         group: "Actions",
         keywords: ["view", "surface", "structured", "terminal", "cards", "device", "phone", "desktop", "switch"],
@@ -247,7 +247,7 @@ export function useCommandActions({
       id: "action:help",
       title: "Show help",
       group: "Actions",
-      keywords: ["help", "keys", "shortcuts", "gestures", "?"],
+      keywords: ["help", "keys", "shortcuts", "gestures", "symbols", "legend", "glyphs", "?"],
       shortcut: "?",
       perform: onOpenHelp,
     });

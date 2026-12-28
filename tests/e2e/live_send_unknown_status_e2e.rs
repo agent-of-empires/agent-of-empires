@@ -310,7 +310,10 @@ exec cat -v
         r#"[session]
 default_tool = "offline-probe"
 custom_agents = { offline-probe = "omp" }
-agent_detect_as = { offline-probe = "omp" }"#,
+
+[[agents.offline-probe.status_rules]]
+status = "error"
+contains = "Offline request failed""#,
     );
     let project = h.project_path();
     let id = h.add_session(&[project.to_str().unwrap(), "-t", TITLE, "--launch"]);
@@ -487,10 +490,7 @@ agent_detect_as = { offline-probe = "omp" }"#,
         String::from_utf8_lossy(&respawn.stderr)
     );
     h.wait_for_timeout("Live mode ended", Duration::from_secs(10));
-    let screen = h.capture_screen();
-    assert!(
-        screen.contains("original pane") && !screen.contains("LIVE"),
-        "{screen}"
-    );
+    h.wait_for_absent("LIVE", Duration::from_secs(10));
+    h.assert_screen_contains("original pane");
     assert!(h.capture_session_screen(other).contains(OTHER));
 }

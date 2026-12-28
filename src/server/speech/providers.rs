@@ -37,6 +37,11 @@ pub trait Strategy: Sync {
         false
     }
 
+    /// Whether My words apply. They may name private things, so no cloud provider gets them.
+    fn my_words(&self) -> bool {
+        false
+    }
+
     /// Whether it lists its models; a cloud provider has the one aoe picked.
     fn lists_models(&self) -> bool {
         false
@@ -109,6 +114,10 @@ struct Own;
 
 impl Strategy for Own {
     fn live_drafts(&self) -> bool {
+        true
+    }
+
+    fn my_words(&self) -> bool {
         true
     }
 
