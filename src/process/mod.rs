@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -1294,10 +1295,12 @@ struct StreamCapture {
     writer: std::io::PipeWriter,
     kept: VecDeque<u8>,
     retain: Retain,
+    /// Names the command in the over-limit error.
+    program: String,
 }
 
 impl StreamCapture {
-    fn new(retain: Retain) -> std::io::Result<Self> {
+    fn new(retain: Retain, program: &OsStr) -> std::io::Result<Self> {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
         let (reader, writer) = std::io::pipe()?;
         // Only this end: the child gets the other one, which has to block.
@@ -1307,6 +1310,11 @@ impl StreamCapture {
             writer,
             kept: VecDeque::new(),
             retain,
+            program: Path::new(program)
+                .file_name()
+                .unwrap_or(program)
+                .to_string_lossy()
+                .into_owned(),
         })
     }
 
@@ -1341,9 +1349,17 @@ impl StreamCapture {
             self.kept.extend(&buf[..n]);
             match self.retain {
                 Retain::All(limit) if self.kept.len() > limit => {
+                    let size = match limit >> 20 {
+                        0 => format!("{limit} bytes"),
+                        mib => format!("{mib} MiB"),
+                    };
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::FileTooLarge,
-                        format!("command output exceeded {limit} bytes"),
+                        format!(
+                            "`{}` printed more than {size}, so AoE stopped it and did not use \
+                             its output. Run it in a terminal to see what it prints.",
+                            self.program
+                        ),
                     ));
                 }
                 Retain::All(_) => {}
@@ -1393,8 +1409,8 @@ fn run_with_timeout_inner(
         return Ok(None);
     }
     let streams = [
-        StreamCapture::new(retain[0])?,
-        StreamCapture::new(retain[1])?,
+        StreamCapture::new(retain[0], cmd.get_program())?,
+        StreamCapture::new(retain[1], cmd.get_program())?,
     ];
     cmd.stdout(Stdio::from(streams[0].writer.try_clone()?));
     cmd.stderr(Stdio::from(streams[1].writer.try_clone()?));
@@ -4700,6 +4716,9 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+        assert!(error
+            .to_string()
+            .starts_with("`yes` printed more than 4096 bytes"));
     }
 
     #[test]
