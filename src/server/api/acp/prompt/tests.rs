@@ -2565,6 +2565,9 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
         e,
         Event::UserPromptSent { origin_plugin: Some(p), .. } if p == "cron"
     )));
+    tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain())
+        .await
+        .unwrap();
     assert!(state
         .session_service
         .queued_prompts_snapshot(id)
@@ -2866,6 +2869,9 @@ async fn send_now_delivers_the_rows_stored_attachments_not_the_requests() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].name.as_deref(), Some("shot.png"));
     assert_eq!(sent[0].size, 6);
+    tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain())
+        .await
+        .unwrap();
     assert!(state
         .session_service
         .queued_prompts_snapshot(id)

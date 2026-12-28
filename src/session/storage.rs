@@ -2964,7 +2964,7 @@ impl Storage {
     {
         let (mut instances, mut groups) = self.load_bundle(policy)?;
         let groups_before = groups.clone();
-        let instances_before = serde_json::to_vec_pretty(&instances)?;
+        let rows_before = instances.clone();
         let observed = super::lifecycle::observing().then(|| {
             let profile = super::config::effective_profile(&self.profile);
             let before = super::lifecycle::rows_of(&instances, &profile);
@@ -2975,7 +2975,8 @@ impl Storage {
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
         let groups_changed = groups != groups_before;
-        let instances_changed = instances_buf != instances_before;
+        let write_sessions =
+            !groups_changed || instances_buf != serde_json::to_vec_pretty(&rows_before)?;
         let write_groups = |groups: &[Group]| -> Result<()> {
             let buf = serde_json::to_vec_pretty(groups)?;
             let path = self.sessions_path.with_file_name("groups.json");
@@ -2993,7 +2994,7 @@ impl Storage {
         // Groups first: partial commits leave orphan groups, not missing targets. A group the
         // rows are leaving keeps its place and its hide until they are written.
         let mut staged = groups.clone();
-        if instances_changed {
+        if write_sessions {
             for old in &groups_before {
                 match staged.iter_mut().find(|group| group.path == old.path) {
                     Some(group) => group.hidden_at = group.hidden_at.or(old.hidden_at),
@@ -3006,7 +3007,7 @@ impl Storage {
             #[cfg(test)]
             test_crash_point("update-groups");
         }
-        if instances_changed || !groups_changed {
+        if write_sessions {
             if let Err(error) = self.replace_sessions(policy, &instances_buf) {
                 if groups_changed {
                     write_groups(&groups_before).with_context(|| {
