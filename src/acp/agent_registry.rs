@@ -423,7 +423,7 @@ impl AgentRegistry {
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
-    /// ([`LEGACY_AGENT`] included), so a takeover that removed the built-in rows still
+    /// (`LEGACY_AGENT` included), so a takeover that removed the built-in rows still
     /// answers to their persisted names.
     pub fn resolved(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
