@@ -1584,7 +1584,7 @@ impl ProjectionState {
                     })
             });
             let already_blocked = matches!(&row.acp_establishment,
-                Some(AcpEstablishment::Blocked { attempt, reason })
+                Some(AcpEstablishment::Blocked { attempt, reason, .. })
                     if attempt.same_source(&delivery.attempt)
                         && *reason == blocked_reason
                         && attempt.context == destination.context

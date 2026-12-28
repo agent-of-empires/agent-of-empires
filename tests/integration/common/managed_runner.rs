@@ -256,76 +256,6 @@ impl RunnerInspection {
     }
 }
 
-async fn observe_pending_original(shared: &RunnerShared) -> serde_json::Value {
-    use crate::acp::establishment::NativeRequestScope;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let snapshot = {
-                let handshake = shared.handshake.lock().await;
-                let cache = handshake
-                    .session
-                    .as_ref()
-                    .expect("actual original native cache");
-                assert!(cache.result.is_none() && !cache.collector_finished);
-                let native = shared.native_channel.lock().unwrap();
-                assert!(native.loss.is_none());
-                assert!(native
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|receipt| Arc::ptr_eq(receipt, &cache.receipt)));
-                let mut originals = native.calls.iter().filter(|(_, call)| {
-                    let super::NativeReplyTarget::Handshake(_) = &call.target else {
-                        return false;
-                    };
-                    let NativeRequestScope::Original {
-                        attempt,
-                        owner,
-                        store,
-                        ..
-                    } = &call.scope
-                    else {
-                        return false;
-                    };
-                    attempt.as_ref() == cache.receipt.attempt.as_ref()
-                        && *owner == cache.receipt.owner
-                        && cache.receipt.same_store(store.as_deref())
-                });
-                let (request_id, call) = originals
-                    .next()
-                    .expect("actual original establishment waiter");
-                assert!(
-                    originals.next().is_none(),
-                    "one original establishment waiter"
-                );
-                if matches!(call.write, super::NativeWriteProgress::Complete) {
-                    let super::NativeReplyTarget::Handshake(sender) = &call.target else {
-                        unreachable!()
-                    };
-                    assert!(
-                        !sender.is_closed(),
-                        "original collector still owns its receiver"
-                    );
-                    assert!(call
-                        .receipt
-                        .as_ref()
-                        .is_some_and(|receipt| Arc::ptr_eq(receipt, &cache.receipt)));
-                    Some(serde_json::json!({
-                        "request_id":request_id, "scope":&call.scope, "receipt":&cache.receipt,
-                    }))
-                } else {
-                    None
-                }
-            };
-            if let Some(snapshot) = snapshot {
-                return snapshot;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("actual original Native write completes before inspection")
-}
-
 async fn outbound_observation(shared: &RunnerShared) -> serde_json::Value {
     use sha2::{Digest, Sha256};
     let channel = shared.control.lock().await;
@@ -463,7 +393,6 @@ pub async fn child_if_requested(test_name: &str) -> bool {
                     *probe = Some(ProducerProbe::default());
                     serde_json::json!({"observing": true})
                 }
-                "pending-original" => observe_pending_original(&shared).await,
                 "outbound-observation" => outbound_observation(&shared).await,
                 "producer-snapshot" => {
                     let events = shared

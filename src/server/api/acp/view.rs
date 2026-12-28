@@ -5734,8 +5734,8 @@ mod tests {
     #[serial_test::serial]
     async fn switch_without_saved_conversation_commits_new_but_keeps_saved_load() {
         use crate::acp::establishment::{
-            EstablishmentTarget, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
-            NativeReplayClosure,
+            EstablishmentBlockReason, EstablishmentTarget, NativeEstablishmentOutcome,
+            NativeEstablishmentReceipt, NativeReplayClosure,
         };
 
         let _app = crate::session::test_support::isolate_app_dir();
@@ -5773,7 +5773,7 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(rows);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-        for (mut row, saved) in [(fresh, false), (retained, true)] {
+        for (mut row, saved) in [(retained, true), (fresh, false)] {
             let generation = row.lifecycle_generation;
             let namespace = state.profile_namespace.clone().read_owned().await;
             let (_, reservation) =
@@ -5836,6 +5836,37 @@ mod tests {
                 assert_eq!(choice.choice.session_id.as_deref(), Some(terminal_id));
                 assert_eq!(choice.choice.binding.as_ref(), Some(&terminal_binding));
                 assert_eq!(choice.choice.intent, ResumeIntent::Default);
+
+                // Also switch back after a failed Structured start, with no receipt
+                // to restore the earlier Terminal choice. Archive so no pane is owed.
+                let mut failed = persisted;
+                failed
+                    .block_acp_establishment(&storage, attempt, EstablishmentBlockReason::Rejected)
+                    .unwrap();
+                failed.status = Status::Error;
+                failed.archived_at = Some(crate::time::Timestamp::now());
+                drop(reservation);
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    vec![failed.clone()],
+                );
+                let state =
+                    crate::server::test_support::build_native_test_app_state(vec![failed]).await;
+                let response = acp_disable(
+                    State(state),
+                    Path(row.id.clone()),
+                    axum::body::Bytes::from_static(br#"{"conversation":"continue"}"#),
+                )
+                .await
+                .into_response();
+                let (status, body) = response_json(response).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let restored = storage.load_instances_complete().unwrap().remove(0);
+                assert_eq!(restored.view, View::Terminal);
+                assert_eq!(
+                    restored.conversation_target(),
+                    Some((terminal_id, Some(&terminal_binding), false))
+                );
             }
         }
     }
@@ -7600,6 +7631,7 @@ mod tests {
         row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Blocked {
             attempt: Box::new(attempt),
             reason: crate::acp::establishment::EstablishmentBlockReason::OutcomeUnknown,
+            dispatch_owner: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let (state, launches) = state_recording_launches(row.clone()).await;

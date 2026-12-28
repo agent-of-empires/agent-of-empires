@@ -50,7 +50,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn main_v89_retains_history_identity_without_granting_authority() -> anyhow::Result<()> {
-        use super::super::{get_current_version, run_migrations, set_version};
+        use super::super::{get_current_version, run_migrations, set_version, CURRENT_VERSION};
 
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir()?;
@@ -85,7 +85,7 @@ mod tests {
 
         for _ in 0..2 {
             run_migrations()?;
-            assert_eq!(get_current_version(), 90);
+            assert_eq!(get_current_version(), CURRENT_VERSION);
             assert_eq!(fs::read(&sessions)?, original.as_slice());
             assert_eq!(identity()?, before);
             let retained: (String, i64, Option<String>) = conn.query_row(

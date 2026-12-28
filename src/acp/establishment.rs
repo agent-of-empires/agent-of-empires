@@ -195,6 +195,8 @@ pub enum AcpEstablishment {
     Blocked {
         attempt: Box<EstablishmentAttempt>,
         reason: EstablishmentBlockReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
     },
     Applied {
         attempt_id: AttemptId,
@@ -2340,11 +2342,11 @@ impl NativeEstablishmentReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EstablishmentRefusal {
     #[error(
-        "We could not confirm which conversation can receive messages. Open this session in the web dashboard and choose Start fresh to continue in a new conversation."
+        "We could not confirm which conversation can receive messages. Open this session in the web dashboard and choose Retry if it is offered, or Start fresh to continue in a new conversation."
     )]
     Unresolved,
     #[error(
-        "We could not confirm a saved conversation. Your saved messages are unchanged. Open the web dashboard and choose Retry if it is offered, or Start fresh to begin without the earlier context."
+        "We could not confirm a saved conversation. Your saved messages are unchanged. Open the web dashboard and choose Start fresh to begin without the earlier context."
     )]
     NoSelection,
     #[error("The conversation changed while this was running. Check the conversation before trying again.")]
@@ -2685,7 +2687,7 @@ impl Instance {
                 };
                 Ok(attempt.as_ref().clone())
             }
-            _ => self.arm_establishment(storage, false, recovery, false),
+            _ => self.arm_establishment(storage, false, recovery, true),
         }
     }
 
@@ -2962,7 +2964,7 @@ impl Instance {
             expected: EstablishmentExpected::capture(self, storage)?,
             action: EstablishmentRecoveryAction::Fresh,
         };
-        let mut attempt = self.arm_acp_establishment(storage, Some(&recovery))?;
+        let mut attempt = self.arm_establishment(storage, false, Some(&recovery), false)?;
         attempt.switch_source = switch_source;
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
@@ -3017,6 +3019,7 @@ impl Instance {
             Some(AcpEstablishment::Blocked {
                 attempt,
                 reason: EstablishmentBlockReason::NotIssued,
+                ..
             }) => {
                 expected.same_source(attempt)
                     && expected.destination.same_selection(&attempt.destination)
@@ -3064,15 +3067,28 @@ impl Instance {
     }
 
     fn clear_acp_selection_for_fresh(&mut self, retain_terminal_conversation: bool) {
+        use crate::session::ResumeIntent;
+
         self.acp_session_id = None;
         self.fork_pending = None;
         self.import_pending = None;
+
+        // A pending Native New does not replace the saved Terminal conversation.
+        // On success the receipt's launch-time sharing policy decides whether it
+        // changes that conversation. Drop any explicit ACP selection meanwhile.
+        self.resume_intent = if retain_terminal_conversation
+            && self.agent_session_id.is_some()
+            && self.resume_intent != ResumeIntent::Cleared
+        {
+            ResumeIntent::Default
+        } else {
+            ResumeIntent::Cleared
+        };
         if !retain_terminal_conversation {
             self.set_agent_conversation(None, None, None);
         }
         self.resume_binding = None;
         self.active_execution = None;
-        self.resume_intent = crate::session::ResumeIntent::Cleared;
     }
 
     /// Install one already captured proposal; never allocate another attempt id.
@@ -3103,7 +3119,7 @@ impl Instance {
                     Some(AcpEstablishment::Applied { attempt_id }) if attempt_id != proposed.id),
             EstablishmentRefusal::Superseded
         );
-        self.clear_acp_selection_for_fresh(false);
+        self.clear_acp_selection_for_fresh(true);
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(proposed.clone())));
         anyhow::ensure!(
             proposed.matches_pending(self, storage)?,
@@ -3276,6 +3292,13 @@ impl Instance {
             expected.matches_pending(self, storage)?,
             EstablishmentRefusal::Superseded
         );
+        let dispatch_owner = match &self.acp_establishment {
+            Some(AcpEstablishment::Pending {
+                dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(owner)),
+                ..
+            }) => Some(*owner),
+            _ => None,
+        };
         let mut attempt = expected.clone();
         attempt.destination.authority = Some(AuthorityKey {
             id: attempt.id,
@@ -3284,6 +3307,7 @@ impl Instance {
         self.acp_establishment = Some(AcpEstablishment::Blocked {
             attempt: Box::new(attempt),
             reason,
+            dispatch_owner,
         });
         Ok(())
     }
@@ -3606,6 +3630,8 @@ mod tests {
         row.view = View::Structured;
         row.status = Status::Idle;
         row.acp_session_id = Some("original".into());
+        row.agent_session_id = Some("terminal-original".into());
+        row.resume_intent = crate::session::ResumeIntent::Use("original".into());
         row.acp_establishment = Some(AcpEstablishment::Applied {
             attempt_id: AttemptId(Uuid::new_v4()),
         });
@@ -3626,6 +3652,10 @@ mod tests {
         row.install_prepared_acp_fresh(&storage, &expected, &attempt, producer)
             .unwrap();
         assert!(row.acp_session_id.is_none());
+        assert_eq!(
+            row.conversation_target().map(|(id, _, _)| id),
+            Some("terminal-original")
+        );
         let mut superseded = row.clone();
         superseded.lifecycle_generation += 1;
         assert!(superseded

@@ -3059,6 +3059,7 @@ mod tests {
                                 row.acp_establishment = Some(AcpEstablishment::Blocked {
                                     attempt: Box::new(attempt),
                                     reason: EstablishmentBlockReason::OutcomeUnknown,
+                                    dispatch_owner: None,
                                 });
                                 Ok(())
                             })
