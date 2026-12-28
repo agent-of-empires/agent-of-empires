@@ -17,6 +17,8 @@ import { parseUserAgent } from "../lib/userAgent";
 import { CancelButton, CloseButton, ConfirmButton, Dialog, Spinner } from "./Dialog";
 
 const POLL_MS = 1000;
+/** A longer gap between two answers may hide a restarted Daemon: the page slept, or `fetch` tried again after a pause. */
+const MISSED_MS = 2_500;
 
 type Claimed = Extract<DeviceCodeStatus, { state: "claimed" }>;
 
@@ -92,8 +94,9 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     };
   }, [start]);
 
-  const allow = useCallback(async (id: string, device: Claimed) => {
-    const claimed = { kind: "claimed", id, device, busy: false, confirm: false, lost: false } as const;
+  const allow = useCallback(async (asked: Extract<Phase, { kind: "claimed" }>) => {
+    const { id, device } = asked;
+    const claimed = { ...asked, busy: false, confirm: false };
     setPhase({ ...claimed, busy: true });
     const result = await allowDevice(id);
     if (!mounted.current) return;
@@ -103,6 +106,7 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     if (result.ok) after = { kind: "signing_in", id, device };
     else if (result.code === "elevation_required") after = { ...claimed, confirm: true };
     else if (result.code === null) after = { ...claimed, lost: true };
+    else if (asked.lost && result.code === "device_code_ended") after = ended(true);
     else after = { kind: "refused", code: result.code, message: result.error };
     // A poll may have seen the outcome first.
     setPhase((now) => (now.kind === "claimed" && now.id === id ? after : now));
@@ -111,7 +115,7 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
   useEffect(() => {
     const goOn = () => {
       if (phase.kind === "confirm") void start();
-      else if (phase.kind === "claimed" && phase.confirm) void allow(phase.id, phase.device);
+      else if (phase.kind === "claimed" && phase.confirm) void allow(phase);
     };
     window.addEventListener(ELEVATION_CONFIRMED_EVENT, goOn);
     return () => window.removeEventListener(ELEVATION_CONFIRMED_EVENT, goOn);
@@ -122,11 +126,15 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     if (!watched) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
+    /** When the Daemon last answered "allowed", unless an answer was missed since. */
+    let allowedAt = -Infinity;
     const poll = async () => {
       const seen = await fetchDeviceCodeStatus(watched);
       if (!live) return;
       if (seen.ok && (seen.value.state === "allowed" || seen.value.state === "signed_in")) openCode.current = null;
-      setPhase((now) => next(now, seen));
+      const unused = Date.now() - allowedAt < MISSED_MS;
+      allowedAt = seen.ok && seen.value.state === "allowed" ? Date.now() : -Infinity;
+      setPhase((now) => next(now, seen, unused));
       timer = setTimeout(() => void poll(), POLL_MS);
     };
     timer = setTimeout(() => void poll(), POLL_MS);
@@ -153,7 +161,7 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
       <>
         {/* Closing ends the code, which refuses the device. */}
         <CancelButton onClick={onClose} label="Not mine" />
-        <ConfirmButton busy={phase.busy} onClick={() => void allow(phase.id, phase.device)}>
+        <ConfirmButton busy={phase.busy} onClick={() => void allow(phase)}>
           Allow
         </ConfirmButton>
       </>
@@ -193,12 +201,19 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
   );
 }
 
-/** What a poll changes. A failed poll changes nothing unless the Daemon says the code has ended. */
-function next(now: Phase, seen: Awaited<ReturnType<typeof fetchDeviceCodeStatus>>): Phase {
-  if (!seen.ok)
-    return seen.code === "device_code_ended"
-      ? { kind: "refused", code: seen.code, message: "This code has ended." }
-      : now;
+const ended = (maybeSignedIn: boolean): Phase => ({
+  kind: "refused",
+  code: "device_code_ended",
+  message: maybeSignedIn
+    ? "That device may be signed in. Look in Settings, Devices & passkeys."
+    : "This code has ended.",
+});
+
+/** What a poll changes. A failed poll changes nothing unless the Daemon says the code has ended. `unused` says that the
+ *  code was allowed a moment ago: the Daemon shows a sign-in for minutes, so none happened. */
+function next(now: Phase, seen: Awaited<ReturnType<typeof fetchDeviceCodeStatus>>, unused: boolean): Phase {
+  if (!seen.ok && seen.code !== "device_code_ended") return now;
+  if (!seen.ok) return ended(now.kind === "signing_in" ? !unused : now.kind === "claimed" && (now.busy || now.lost));
   const status = seen.value;
   if (status.state === "open") return now.kind === "code" ? { ...now, secsLeft: status.expires_in_secs } : now;
   if (status.state === "claimed")
@@ -287,7 +302,7 @@ function Body({ phase }: { phase: Phase }) {
             Allow it only if your new device shows the same number. It can then type into your sessions.
           </p>
           {phase.confirm && <p className={`${NOTE_TEXT} mt-3`}>Confirm your passphrase, then choose Allow.</p>}
-          {phase.lost && (
+          {phase.lost && !phase.busy && !phase.confirm && (
             <p ref={takeFocus} tabIndex={-1} className={`${NOTE_TEXT} mt-3 outline-none`}>
               No answer from the Daemon. If nothing changes here, choose Allow again. The device may be signed in
               already; look in Settings, Devices &amp; passkeys.
