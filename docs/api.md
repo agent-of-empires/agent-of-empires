@@ -1210,12 +1210,12 @@ profiles run the same registry adapter. A sandboxed fork also needs the new prof
 to run the `tool` as that adapter's agent. A fork on the host also needs it to use
 the Claude folder recorded with the conversation. When none is recorded, the
 source's current settings stand in, so a folder changed since then isn't noticed.
-Each side is judged by its profile and its repository's config. The host fork is
-refused when only the launch settles the new session's folder: its profile has a
-`before_session` hook, or a relative `CLAUDE_CONFIG_DIR` that no `agent_config_dir`
-overrides and the session runs in a worktree or scratch folder. A source with that
-hook and no recorded folder is refused too. These refusals are `400
-fork_unsupported` for `fork_from` and `409 fork_unsupported` for `fork_session_id`.
+Each side is judged by its profile, its repository's config and the checkout,
+workspace and command the new session will launch with, before any checkout is
+created. A host fork is refused when its profile has a `before_session` hook, which
+can change the folder at launch, and so is a source with that hook and no recorded
+folder. These refusals are `400 fork_unsupported` for `fork_from` and
+`409 fork_unsupported` for `fork_session_id`.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

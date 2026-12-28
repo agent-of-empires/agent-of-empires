@@ -50,11 +50,12 @@ pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'s
 pub fn sandbox_fork_refusal_for(
     tool: &str,
     agent_name: Option<&str>,
+    command: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static str> {
     let agent = structured_fork_native_agent(tool, agent_name, session);
     let mounted =
-        crate::session::config::container_config::resolve_active_agent(tool, None, session);
+        crate::session::config::container_config::resolve_active_agent(tool, command, session);
     if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
         return Some(SWITCHED_AGENT_SANDBOXED_FORK);
     }
@@ -71,6 +72,7 @@ pub fn sandbox_fork_refusal_in(
     sandbox_fork_refusal_for(
         tool,
         agent_name,
+        None,
         &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             profile,
             project_path,
@@ -300,128 +302,100 @@ pub fn custom_structured_fork_capable(
             .is_some_and(|base| structured_fork_capable(base, None))
 }
 
-/// Where a structured fork's checkout will be, as far as its create request settles it.
-#[derive(Debug, Clone, Copy)]
-pub enum ForkPlacement<'a> {
-    InPlace(&'a std::path::Path),
-    /// A new or reused checkout of the repository at this path.
-    Worktree(&'a std::path::Path),
-    Scratch,
+/// A structured fork into another profile that might not find the conversation there.
+#[derive(Debug, thiserror::Error)]
+#[error("The fork was not created, because the new session might not find the conversation from this profile: its agent or Claude folder may differ. Create it in the profile of the session it forks.")]
+pub struct ForkProfileMismatch;
+
+/// Where the launch of the planned `child` reads its repository config. A checkout that isn't
+/// provisioned yet reads what any linked worktree of its repository does.
+fn planned_config_source(child: &crate::session::Instance) -> std::path::PathBuf {
+    let checkout = child.repo_config_path();
+    let main_repo = match &child.workspace_info {
+        Some(workspace) => workspace.repos.first().map(|repo| &repo.main_repo_path),
+        None => child
+            .worktree_info
+            .as_ref()
+            .map(|info| &info.main_repo_path),
+    };
+    main_repo
+        .filter(|_| !checkout.exists())
+        .and_then(|repo| {
+            crate::git::GitWorktree::linked_worktree_main_repo(std::path::Path::new(repo))
+        })
+        .unwrap_or_else(|| crate::session::config::repo_config::repo_config_source_path(checkout))
 }
 
-impl ForkPlacement<'_> {
-    /// Every path whose repository config the launch may read. A reused checkout can be the
-    /// main one or a linked one, and those can resolve to different config directories.
-    fn config_paths(&self, parent: &crate::session::Instance) -> Vec<std::path::PathBuf> {
-        use crate::git::GitWorktree;
-        match self {
-            Self::InPlace(path) => match &parent.workspace_info {
-                Some(workspace) if workspace.is_inherited_at(path) => {
-                    vec![parent.repo_config_path().to_path_buf()]
-                }
-                _ => vec![path.to_path_buf()],
-            },
-            Self::Worktree(repo) => std::iter::once(repo.to_path_buf())
-                .chain(GitWorktree::find_main_repo(repo).ok())
-                .chain(GitWorktree::linked_worktree_main_repo(repo))
-                .map(crate::session::path_identity::canonicalize_or_raw)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-            Self::Scratch => vec![Default::default()],
-        }
-    }
-}
-
-/// The profile and place a structured fork runs in and the agent it launches.
-#[derive(Debug, Clone, Copy)]
-pub struct ForkTarget<'a> {
-    pub profile: &'a str,
-    pub placement: ForkPlacement<'a>,
-    pub tool: &'a str,
-    pub agent_name: Option<&'a str>,
-    pub sandboxed: bool,
-}
-
-/// Whether a structured fork of `parent` may run as `child`: in the same profile, or where both
-/// launch the same adapter on the same Claude folder. The folder recorded with the parent's
-/// conversation outranks its profile's, which may have changed since. Refuses a child whose
-/// adapter or folder depends on where its checkout ends up. A sandboxed child gets a copy in its
-/// own store instead, so its sandbox has to mount the store of the agent it runs.
+/// Whether a structured fork of `parent` may launch as the planned `child`: in the same profile,
+/// or where both launch the same adapter on the same Claude folder. The folder recorded with the
+/// parent's conversation outranks its profile's, which may have changed since. A sandboxed child
+/// gets a copy in its own store instead, so its sandbox has to mount the store of the agent it runs.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
-    child: ForkTarget<'_>,
+    child: &crate::session::Instance,
 ) -> bool {
     use crate::session::config::{
-        effective_profile, repo_config::resolve_config_with_repo_or_warn,
+        effective_profile, profile_config::resolve_config_or_warn, repo_config,
     };
-    let parent_profile = effective_profile(&parent.source_profile);
-    let child_profile = effective_profile(child.profile);
-    if parent_profile == child_profile {
+    let child_profile = effective_profile(&child.source_profile);
+    if effective_profile(&parent.source_profile) == child_profile {
         return true;
     }
     if !structured_fork_capable(&parent.tool, parent.agent_name.as_deref()) {
         return false;
     }
-    if child.sandboxed {
-        // The sandbox mounts the store of `tool`, by the profile's config alone.
-        let session =
-            crate::session::config::profile_config::resolve_config_or_warn(&child_profile).session;
-        if sandbox_fork_refusal_for(child.tool, child.agent_name, &session).is_some() {
-            return false;
-        }
+    let sandboxed = child.is_sandboxed();
+    // The sandbox mounts the store of what `tool` executes, by the profile's config alone.
+    if sandboxed
+        && sandbox_fork_refusal_for(
+            &child.tool,
+            child.agent_name.as_deref(),
+            Some(&child.get_tool_command()),
+            &resolve_config_or_warn(&child_profile).session,
+        )
+        .is_some()
+    {
+        return false;
     }
     let registry = crate::acp::AgentRegistry::with_defaults();
-    let launch = |profile: &str,
-                  project: &std::path::Path,
-                  cwd: Option<&std::path::Path>,
-                  tool: &str,
-                  agent_name: Option<&str>| {
-        let cfg = resolve_config_with_repo_or_warn(profile, project);
-        let agent =
-            crate::acp::pick_acp_agent_name(&registry, &cfg.session, &cfg.acp, tool, agent_name);
+    let launch = |side: &crate::session::Instance, source: &std::path::Path| {
+        let cfg = repo_config::resolve_config_with_repo_source_or_warn(
+            &effective_profile(&side.source_profile),
+            source,
+            &crate::session::config::read_file,
+        );
+        let agent = crate::acp::pick_acp_agent_name(
+            &registry,
+            &cfg.session,
+            &cfg.acp,
+            &side.tool,
+            side.agent_name.as_deref(),
+        );
         let row = registry
             .launched_row(&agent, &cfg.session)
             .filter(|row| row.paired_tool.as_deref() == Some("claude"))?;
-        let dir = (!child.sandboxed).then(|| {
-            crate::acp::supervisor::host_claude_config_dir(
-                &registry, &row.spec, &cfg, tool, &agent, cwd,
-            )
-        });
+        let dir = crate::acp::supervisor::host_claude_config_dir(
+            &registry,
+            &row.spec,
+            &cfg,
+            &side.tool,
+            &agent,
+            std::path::Path::new(&side.project_path),
+        );
         Some((row.id.clone(), dir))
     };
-    let Some((parent_row, parent_dir)) = launch(
-        &parent_profile,
-        parent.repo_config_path(),
-        Some(std::path::Path::new(&parent.project_path)),
-        &parent.tool,
-        parent.agent_name.as_deref(),
+    let parent_source = repo_config::repo_config_source_path(parent.repo_config_path());
+    let (Some((parent_row, parent_dir)), Some((child_row, child_dir))) = (
+        launch(parent, &parent_source),
+        launch(child, &planned_config_source(child)),
     ) else {
         return false;
     };
-    let parent_dir = parent_dir.map(|current| {
-        parent
-            .recorded_acp_store()
-            .map(crate::session::capture::store::identity)
-            .or(current)
-    });
-    let child_cwd = match child.placement {
-        ForkPlacement::InPlace(path) => Some(path),
-        ForkPlacement::Worktree(_) | ForkPlacement::Scratch => None,
-    };
-    if parent_dir == Some(None) {
-        return false;
-    }
-    let expected = Some((parent_row, parent_dir));
-    child.placement.config_paths(parent).iter().all(|project| {
-        launch(
-            &child_profile,
-            project,
-            child_cwd,
-            child.tool,
-            child.agent_name,
-        ) == expected
-    })
+    let parent_dir = parent
+        .recorded_acp_store()
+        .map(crate::session::capture::store::identity)
+        .or(parent_dir);
+    parent_row == child_row && (sandboxed || (parent_dir.is_some() && parent_dir == child_dir))
 }
 
 /// Whether Fork is offered on the Structured `instance`, on the terms the create guard sets.
@@ -434,7 +408,7 @@ pub fn offers_structured_fork(
         && (structured_fork_capable(tool, agent_name)
             || custom_structured_fork_capable(tool, agent_name, session))
         && (!instance.is_sandboxed()
-            || sandbox_fork_refusal_for(tool, agent_name, session).is_none())
+            || sandbox_fork_refusal_for(tool, agent_name, None, session).is_none())
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -881,7 +855,13 @@ mod tests {
         );
     }
 
-    type ForkCase<'a> = (&'a str, &'a str, &'a str, ForkTarget<'a>, bool);
+    type ForkCase<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a crate::session::Instance,
+        bool,
+    );
 
     fn assert_forks_from_profile_a(cases: &[ForkCase<'_>]) {
         for (case, a, b, child, allowed) in cases {
@@ -889,7 +869,7 @@ mod tests {
                 let config = toml::from_str(config).unwrap();
                 crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
             }
-            let verdict = structured_fork_profile_compatible(&parent_in_a(), *child);
+            let verdict = structured_fork_profile_compatible(&parent_in_a(), child);
             assert_eq!(verdict, *allowed, "{case}");
         }
     }
@@ -905,21 +885,24 @@ mod tests {
         format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]")
     }
 
-    fn side<'a>(profile: &'a str, tool: &'a str, agent_name: Option<&'a str>) -> ForkTarget<'a> {
-        ForkTarget {
-            profile,
-            placement: ForkPlacement::InPlace(std::path::Path::new("/project")),
-            tool,
-            agent_name,
-            sandboxed: false,
-        }
+    fn side(profile: &str, tool: &str, agent_name: Option<&str>) -> crate::session::Instance {
+        let mut child = crate::session::Instance::new("child", "/project");
+        child.source_profile = profile.into();
+        child.tool = tool.into();
+        child.agent_name = agent_name.map(Into::into);
+        child
     }
 
-    fn boxed(child: ForkTarget<'_>) -> ForkTarget<'_> {
-        ForkTarget {
-            sandboxed: true,
-            ..child
-        }
+    fn boxed(child: &crate::session::Instance) -> crate::session::Instance {
+        let mut child = child.clone();
+        child.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        child
+    }
+
+    fn at(child: &crate::session::Instance, path: &str) -> crate::session::Instance {
+        let mut child = child.clone();
+        child.project_path = path.into();
+        child
     }
 
     #[cfg(unix)]
@@ -937,8 +920,11 @@ mod tests {
                        session.agent_config_dir.claude-acct = \"/acct\"";
         let codex = "session.agent_detect_as.claude-acct = \"codex\"";
         let hook = "host_hooks.before_session = \"true\"";
-        let b = side("b", "claude", None);
-        let acct = side("b", "claude-acct", Some("claude"));
+        let b = &side("b", "claude", None);
+        let acct = &side("b", "claude-acct", Some("claude"));
+        let boxed_acct = &boxed(acct);
+        let mut runs_codex = boxed(acct);
+        runs_codex.command = "codex".into();
         assert_forks_from_profile_a(&[
             ("same folder", &x, &x, b, true),
             ("other folder", &x, &y, b, false),
@@ -953,9 +939,16 @@ mod tests {
             ("declared default", &tilde, "", b, true),
             ("symlinked default", &linked, "", b, true),
             ("wrapper folder", "", wrapper, acct, false),
-            ("wrapper folder, sandboxed", "", wrapper, boxed(acct), true),
-            ("wrapper of codex, sandboxed", "", codex, boxed(acct), false),
-            ("unmapped wrapper, sandboxed", "", "", boxed(acct), false),
+            ("wrapper folder, sandboxed", "", wrapper, boxed_acct, true),
+            (
+                "wrapper running codex, sandboxed",
+                "",
+                wrapper,
+                &runs_codex,
+                false,
+            ),
+            ("wrapper of codex, sandboxed", "", codex, boxed_acct, false),
+            ("unmapped wrapper, sandboxed", "", "", boxed_acct, false),
             ("hook may set a folder", "", hook, b, false),
             ("hook in both", hook, hook, b, false),
             (
@@ -984,10 +977,8 @@ mod tests {
         std::fs::write(config, "session.agent_detect_as.claude-acct = \"claude\"").unwrap();
         let acct = |dir: &str| format!("session.agent_config_dir.claude-acct = \"{dir}\"");
         let claude = "session.agent_config_dir.claude = \"/x\"";
-        let mapped = ForkTarget {
-            placement: ForkPlacement::InPlace(repo.path()),
-            ..side("b", "claude-acct", Some("claude"))
-        };
+        let acct_side = side("b", "claude-acct", Some("claude"));
+        let mapped = &at(&acct_side, repo.path().to_str().unwrap());
         assert_forks_from_profile_a(&[
             (
                 "mapped onto the parent's folder",
@@ -1007,7 +998,7 @@ mod tests {
         parent.agent_name = Some("claude".into());
         for (project, allowed) in [(repo.path().to_str().unwrap(), true), ("/project", false)] {
             parent.project_path = project.into();
-            let verdict = structured_fork_profile_compatible(&parent, side("b", "claude", None));
+            let verdict = structured_fork_profile_compatible(&parent, &side("b", "claude", None));
             assert_eq!(verdict, allowed, "parent in {project}");
         }
         parent.project_path = "/workspace".into();
@@ -1016,20 +1007,16 @@ mod tests {
             &[("repo", repo.path())],
         );
         workspace.repos[0].worktree_path = repo.path().to_str().unwrap().into();
-        parent.workspace_info = Some(workspace);
         crate::session::config::profile_config::save_profile_config(
             "b",
             &toml::from_str(&acct("/x")).unwrap(),
         )
         .unwrap();
-        for (project, allowed) in [("/workspace", true), ("/project", false)] {
-            let child = ForkTarget {
-                placement: ForkPlacement::InPlace(std::path::Path::new(project)),
-                ..side("b", "claude-acct", Some("claude"))
-            };
-            let verdict = structured_fork_profile_compatible(&parent, child);
-            assert_eq!(verdict, allowed, "child of a workspace in {project}");
-        }
+        parent.workspace_info = Some(workspace.clone());
+        let mut child = at(&acct_side, "/workspace");
+        assert!(!structured_fork_profile_compatible(&parent, &child));
+        child.workspace_info = Some(workspace);
+        assert!(structured_fork_profile_compatible(&parent, &child));
     }
 
     #[test]
@@ -1057,32 +1044,21 @@ mod tests {
         ] {
             parent.acp_session_id = Some(acp_id.into());
             let verdict =
-                structured_fork_profile_compatible(&parent, side(profile, "claude", None));
+                structured_fork_profile_compatible(&parent, &side(profile, "claude", None));
             assert_eq!(verdict, allowed, "{acp_id} into {profile}");
         }
     }
 
     #[test]
     #[serial_test::serial]
-    fn a_structured_fork_is_refused_when_its_checkout_leaves_the_folder_open() {
-        use ForkPlacement::{InPlace, Scratch, Worktree};
+    fn a_structured_fork_resolves_a_relative_folder_where_it_will_run() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let project = std::path::Path::new("/project");
         let (inside, relative) = (claude_dir_env("/project/store"), claude_dir_env("store"));
-        let at = |placement| ForkTarget {
-            placement,
-            ..side("b", "claude", None)
-        };
-        let elsewhere = at(InPlace(std::path::Path::new("/elsewhere")));
+        let here = &side("b", "claude", None);
+        let elsewhere = &at(here, "/elsewhere");
         assert_forks_from_profile_a(&[
-            ("in place", &inside, &relative, at(InPlace(project)), true),
-            (
-                "both relative",
-                &relative,
-                &relative,
-                at(InPlace(project)),
-                true,
-            ),
+            ("in place", &inside, &relative, here, true),
+            ("both relative", &relative, &relative, here, true),
             ("elsewhere", &inside, &relative, elsewhere, false),
             (
                 "both relative elsewhere",
@@ -1091,15 +1067,7 @@ mod tests {
                 elsewhere,
                 false,
             ),
-            ("worktree", &inside, &relative, at(Worktree(project)), false),
-            ("scratch", &inside, &relative, at(Scratch), false),
-            (
-                "absolute worktree",
-                &inside,
-                &inside,
-                at(Worktree(project)),
-                true,
-            ),
+            ("absolute elsewhere", &inside, &inside, elsewhere, true),
         ]);
     }
 
@@ -1125,21 +1093,34 @@ mod tests {
                 std::fs::remove_file(repo.join(".git")).unwrap();
                 std::os::unix::fs::symlink(&admin, repo.join(".git")).unwrap();
             }
-            let acct = |placement| ForkTarget {
-                placement,
-                ..side("b", "claude-acct", Some("claude"))
-            };
-            let (in_place, worktree) = (
-                acct(ForkPlacement::InPlace(&repo)),
-                acct(ForkPlacement::Worktree(&repo)),
-            );
-            map(&repo);
-            assert_forks_from_profile_a(&[
-                ("mapped in place", a, b, in_place, true),
-                ("unmapped worktree", a, b, worktree, false),
-            ]);
-            map(&admin);
-            assert_forks_from_profile_a(&[("mapped worktree", a, b, worktree, true)]);
+            let main_repo = crate::git::GitWorktree::find_main_repo(&repo).unwrap();
+            let acct = side("b", "claude-acct", Some("claude"));
+            let in_place = &at(&acct, repo.to_str().unwrap());
+            let mut planned = at(&acct, temp.path().join("planned").to_str().unwrap());
+            planned.worktree_info = Some(crate::session::WorktreeInfo {
+                branch: "feature".into(),
+                main_repo_path: main_repo.to_str().unwrap().into(),
+                managed_by_aoe: false,
+                created_at: crate::time::Timestamp::now(),
+                base_branch: None,
+            });
+            let linked = temp.path().join("linked");
+            let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"];
+            let commit = [&commit[..], &["--allow-empty", "-m", "c"]].concat();
+            crate::git::test_support::run_git(&repo, &commit);
+            let add = ["worktree", "add", "-q", linked.to_str().unwrap()];
+            crate::git::test_support::run_git(&repo, &add);
+            let reused = &at(&planned, linked.to_str().unwrap());
+            for (mapped, unmapped) in [(&repo, &admin), (&admin, &repo)] {
+                let _ = std::fs::remove_dir_all(unmapped.join(".agent-of-empires"));
+                map(mapped);
+                let in_admin = mapped == &admin;
+                assert_forks_from_profile_a(&[
+                    ("in place", a, b, in_place, !in_admin),
+                    ("new worktree", a, b, &planned, in_admin),
+                    ("reused worktree", a, b, reused, in_admin),
+                ]);
+            }
         }
     }
 
@@ -1151,15 +1132,21 @@ mod tests {
         crate::session::test_support::take_over_claude();
         let command = "session.agent_acp_cmd.claude = \"/x/acp.sh\"";
         let codex = "session.agent_detect_as.claude = \"codex\"";
-        let b = side("b", "claude", None);
+        let b = &side("b", "claude", None);
         assert_forks_from_profile_a(&[
             ("no override", "", "", b, true),
             ("command in one", "", command, b, false),
             ("command in both", command, command, b, false),
-            ("command in one, sandboxed", "", command, boxed(b), false),
+            ("command in one, sandboxed", "", command, &boxed(b), false),
             ("another adapter", "", codex, b, false),
             ("another adapter in both", codex, codex, b, false),
-            ("same profile", command, "", side("a", "claude", None), true),
+            (
+                "same profile",
+                command,
+                "",
+                &side("a", "claude", None),
+                true,
+            ),
         ]);
         // The plugin's allowlist leaves `CLAUDE_CONFIG_DIR` out.
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);

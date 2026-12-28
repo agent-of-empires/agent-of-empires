@@ -684,6 +684,7 @@ async fn admit_and_create(
         fork_seed: None,
         mcp_toggles: Default::default(),
         fork_workspace: None,
+        fork_parents: Vec::new(),
         session_id: None,
         progress: None,
         requested: None,

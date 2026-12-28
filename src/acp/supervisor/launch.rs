@@ -2218,15 +2218,15 @@ pub(super) fn apply_declared_config_dir(
 }
 
 /// The Claude folder a host launch reads for an `agent` that a registry row with `spec` serves;
-/// `None` when only the launch settles it: a relative folder without a `cwd`, or a
-/// `before_session` hook, which can set the folder or move the home it depends on.
+/// `None` when only the launch settles it: a `before_session` hook can set the folder or move
+/// the home it depends on.
 pub(crate) fn host_claude_config_dir(
     registry: &crate::acp::AgentRegistry,
     spec: &crate::acp::AgentSpec,
     cfg: &crate::session::Config,
     tool: &str,
     agent: &str,
-    cwd: Option<&std::path::Path>,
+    cwd: &std::path::Path,
 ) -> Option<PathBuf> {
     use crate::session::environment::{
         resolve_host_environment_pairs, resolve_host_environment_value,
@@ -2258,7 +2258,7 @@ pub(crate) fn host_claude_config_dir(
     if dir.is_absolute() {
         return Some(identity(&dir));
     }
-    Some(identity(&identity(cwd?).join(dir)))
+    Some(identity(&identity(cwd).join(dir)))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the

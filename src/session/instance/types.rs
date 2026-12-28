@@ -94,14 +94,6 @@ pub struct WorkspaceInfo {
     pub cleanup_on_delete: bool,
 }
 
-impl WorkspaceInfo {
-    /// Whether a fork launched in `path` inherits this workspace.
-    pub fn is_inherited_at(&self, path: impl AsRef<Path>) -> bool {
-        use crate::session::path_identity::canonicalize_or_raw;
-        canonicalize_or_raw(path) == canonicalize_or_raw(&self.workspace_dir)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxStoreTransitionPath {
     pub(crate) source: PathBuf,

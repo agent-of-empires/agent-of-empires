@@ -116,6 +116,8 @@ pub(crate) struct StructuredSessionSpec {
     pub fork_seed: Option<crate::session::ForkSeed>,
     pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     pub fork_workspace: Option<crate::session::WorkspaceInfo>,
+    /// The rows a Structured fork may read its conversation from.
+    pub fork_parents: Vec<Instance>,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -304,6 +306,7 @@ pub(crate) async fn spawn_structured_session(
             fork_seed,
             mcp_toggles,
             fork_workspace,
+            fork_parents,
             session_id,
             progress,
             cli,
@@ -428,7 +431,10 @@ pub(crate) async fn spawn_structured_session(
         plan.requested = requested;
         let instance = &mut plan.result.instance;
         let inherited_workspace = match fork_workspace {
-            Some(workspace) if workspace.is_inherited_at(&instance.project_path) => {
+            Some(workspace)
+                if crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
+                    == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir) =>
+            {
                 instance.workspace_info = Some(workspace);
                 true
             }
@@ -503,6 +509,13 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
+        anyhow::ensure!(
+            !instance.is_structured()
+                || fork_parents.iter().all(|parent| {
+                    crate::session::fork::structured_fork_profile_compatible(parent, instance)
+                }),
+            crate::session::fork::ForkProfileMismatch
+        );
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
         if cli.is_none() {
@@ -1486,6 +1499,7 @@ mod tests {
                 mcp_access: None,
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
+                fork_parents: Vec::new(),
                 session_id: None,
                 progress: Some(progress.clone()),
                 requested: None,
@@ -1657,6 +1671,7 @@ mod tests {
                 fork_seed: None,
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
+                fork_parents: Vec::new(),
                 progress: None,
                 requested: None,
                 cli: None,
@@ -1948,6 +1963,7 @@ mod tests {
                 fork_seed: None,
                 mcp_toggles: Default::default(),
                 fork_workspace: None,
+                fork_parents: Vec::new(),
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 requested: None,
