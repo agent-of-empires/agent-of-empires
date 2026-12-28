@@ -403,15 +403,13 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
-    struct Group(Option<std::process::Child>);
+    struct Group(std::process::Child);
 
     #[cfg(unix)]
     impl Drop for Group {
         fn drop(&mut self) {
-            if let Some(mut leader) = self.0.take() {
-                kill_process_group(leader.id());
-                let _ = leader.wait();
-            }
+            kill_process_group(self.0.id());
+            let _ = self.0.wait();
         }
     }
 
@@ -419,7 +417,7 @@ mod tests {
     fn spawn_group(script: &str) -> Group {
         use std::io::BufRead as _;
         use std::os::unix::process::CommandExt as _;
-        let mut group = Group(Some(
+        let mut group = Group(
             std::process::Command::new("bash")
                 .args(["-c", script])
                 .process_group(0)
@@ -427,8 +425,8 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap(),
-        ));
-        let stdout = group.0.as_mut().unwrap().stdout.take().unwrap();
+        );
+        let stdout = group.0.stdout.take().unwrap();
         let mut line = String::new();
         std::io::BufReader::new(stdout)
             .read_line(&mut line)
@@ -577,7 +575,7 @@ mod tests {
                 "printf 'ready\n'; read -r ignored"
             };
             let mut group = spawn_group(script);
-            let leader = group.0.as_mut().unwrap();
+            let leader = &mut group.0;
             let pid = leader.id();
             assert!(is_process_group_alive(pid), "member {member}: running");
 
@@ -625,7 +623,7 @@ mod tests {
             ),
         ] {
             let group = spawn_group(script);
-            let pid = group.0.as_ref().unwrap().id();
+            let pid = group.0.id();
             let started = Instant::now();
             let reap = reap_group_escalating(pid, grace);
             let returned = tokio::time::timeout(Duration::from_secs(5), reap).await;
