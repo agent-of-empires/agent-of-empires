@@ -2,7 +2,7 @@
 // payloads, poll adoption and the order arithmetic are unit-tested in src/hooks/__tests__/useSidebarModel.test.tsx;
 // these cover the browser-only parts: dragging and polling.
 
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
 import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
@@ -270,6 +270,25 @@ test.describe("shared sidebar view (#5896)", () => {
     await page.keyboard.press("ControlOrMeta+b");
     await expect(page.locator(TOGGLE)).toBeHidden();
     await expect(menu).toBeHidden();
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeFocused();
+  });
+
+  test("Help supersedes an open List options menu when opened with ?", async ({ page }) => {
+    const handle = await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    const groups = menu.getByTestId("sidebar-view-group-group");
+    const box = (await groups.boundingBox())!;
+    await pressShortcut(page, "?");
+    const help = page.getByRole("dialog", { name: "Help" });
+    await expect(help.getByTestId("help-symbols")).toBeVisible();
+    // Clicking over the menu option hits Help's backdrop instead of changing the view.
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(help).toBeHidden();
+    await expect(menu).toBeHidden();
+    expect(handle.viewPatches).toEqual([]);
+    await expectView(page, "project", "custom");
   });
 
   test.describe("phone drawer", () => {

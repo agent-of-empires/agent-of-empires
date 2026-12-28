@@ -114,7 +114,8 @@ export function SidebarViewMenu({
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   // Portalled and fixed, so the sidebar's scroll box and stacking context cannot clip it, and clamped to the window:
   // 15rem can outgrow a narrow sidebar or a small viewport with enlarged text. Tracked every frame while open so it
-  // follows the trigger through a scroll, a resize or a banner above; its height stops at the window's bottom edge.
+  // follows the trigger through a scroll, a resize or a banner above; its height stops at the visual viewport's bottom
+  // edge so a phone keyboard cannot cover it.
   useLayoutEffect(() => {
     const menu = menuRef.current;
     const anchor = anchorRef.current;
@@ -126,6 +127,8 @@ export function SidebarViewMenu({
         setOpen(false);
         return;
       }
+      const viewport = window.visualViewport;
+      const bottom = viewport ? Math.min(window.innerHeight, viewport.offsetTop + viewport.height) : window.innerHeight;
       const { width, height } = menu.getBoundingClientRect();
       const { x } = clampMenuPosition({
         x: a.right - width,
@@ -133,10 +136,10 @@ export function SidebarViewMenu({
         menuWidth: width,
         menuHeight: height,
         viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
+        viewportHeight: bottom,
       });
       const top = a.bottom + 4;
-      const maxHeight = Math.max(0, window.innerHeight - top - 8);
+      const maxHeight = Math.max(0, bottom - top - 8);
       setPos((p) => (p?.left === x && p.top === top && p.maxHeight === maxHeight ? p : { left: x, top, maxHeight }));
       frame = requestAnimationFrame(place);
     };
@@ -197,7 +200,8 @@ export function SidebarViewMenu({
               }
               moveMenuFocus(e);
             }}
-            className="fixed z-50 w-60 max-w-[calc(100vw-16px)]"
+            // Under z-50 dialogs such as Help, above the sidebar and phone drawer card.
+            className="fixed z-40 w-60 max-w-[calc(100vw-16px)]"
             style={pos ?? undefined}
           >
             {lockReason && (

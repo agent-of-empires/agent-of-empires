@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SidebarViewMenu } from "../sidebar/SidebarViewMenu";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 function setup(sidebarOpen = true) {
   const props = {
@@ -61,5 +64,13 @@ describe("SidebarViewMenu", () => {
     } finally {
       if (desc) Object.defineProperty(Element.prototype, "checkVisibility", desc);
     }
+  });
+
+  it("bounds its height by visualViewport so a phone keyboard cannot cover it", () => {
+    vi.stubGlobal("visualViewport", { offsetTop: 20, height: 280 });
+    const { open } = setup(true);
+    open();
+    // anchor bottom is 0 in jsdom -> top = 4, bottom = 20 + 280 = 300, maxHeight = 300 - 4 - 8 = 288.
+    expect(screen.getByTestId("sidebar-view-menu").style.maxHeight).toBe("288px");
   });
 });
