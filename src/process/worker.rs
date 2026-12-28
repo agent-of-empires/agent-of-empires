@@ -230,16 +230,22 @@ pub fn kill_own_process_group_if_leader(_own_pid: u32) -> bool {
     false
 }
 
-/// Reap a worker process group with SIGKILL escalation: SIGTERM the group,
-/// wait `grace` for it to exit, then SIGKILL the group. A bare SIGTERM can
-/// leave a grandchild that ignores it alive under PID 1, so the escalation
-/// is what actually guarantees the tree dies. `killpg` ignores ESRCH, so
-/// the SIGKILL on an already-empty group is a no-op. See #1921.
+/// SIGTERM the worker's group, then SIGKILL it only if it is still alive after
+/// `grace`: the id of a group that is gone may be reused. See #1921.
 #[cfg(unix)]
 pub async fn reap_group_escalating(pid: u32, grace: std::time::Duration) {
     terminate_process_group(pid);
-    tokio::time::sleep(grace).await;
-    kill_process_group(pid);
+    let exited = async {
+        while tokio::task::spawn_blocking(move || is_process_group_alive(pid))
+            .await
+            .unwrap_or(true)
+        {
+            tokio::time::sleep(crate::process::WAIT_POLL_INTERVAL).await;
+        }
+    };
+    if tokio::time::timeout(grace, exited).await.is_err() {
+        kill_process_group(pid);
+    }
 }
 
 /// Defense-in-depth check on a worker id before it is interpolated into
