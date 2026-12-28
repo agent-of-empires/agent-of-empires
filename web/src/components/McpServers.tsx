@@ -14,6 +14,7 @@ import {
   type McpResolveResult,
   type McpServerView,
   type McpConflictView,
+  type McpGlobalEntry,
   type McpToggleList,
   type McpToggleRow,
 } from "../lib/api";
@@ -126,15 +127,23 @@ function ServerRow({
   );
 }
 
-function shadowSentence(name: string, layer: string): string {
-  if (layer === "global") {
-    return `A global server named "${name}" also exists and wins over the native config. Keep AoE version does not replace a global server with different settings.`;
+const keepRefused = (entry?: McpGlobalEntry | null) => entry === "differs" || entry === "bundle";
+
+function globalSentence(name: string, entry: McpGlobalEntry): string {
+  const wins = "Sessions can use that one unless it is switched off.";
+  if (entry === "same") return `A global server named "${name}" already matches the AoE version. ${wins}`;
+  if (entry === "bundle") {
+    return `The CityHall config bundle owns a global server named "${name}", so AoE cannot save this one. ${wins}`;
   }
+  return `A global server named "${name}" has different settings, so AoE cannot save this one until you remove it. ${wins}`;
+}
+
+function shadowSentence(name: string, layer: string): string {
   if (layer === "project-local") {
     return `The project in the Daemon's working folder also has a server named "${name}" in its .mcp.json. Sessions in that project use that one.`;
   }
   const profile = layer.replace("profile:", "");
-  return `The "${profile}" profile also has a server named "${name}". Sessions under that profile use it unless their project defines the same name.`;
+  return `The "${profile}" profile also has a server named "${name}". Sessions under that profile use it unless their project defines the same name or it is switched off for them.`;
 }
 
 function ConflictModal({
@@ -160,11 +169,19 @@ function ConflictModal({
           Conflict: <span className="font-mono">{conflict.name}</span>
         </h3>
         <p className="text-[13px] md:text-body leading-normal text-text-secondary mb-3">
-          This server's definition in the agent's native config changed since AoE last saw it. Both choices record the
-          new definition as seen; Keep AoE version also saves the old one to the global mcp.json. AoE never writes to
-          the native config. A profile or project definition with the same name can still win in a Session.
+          This server's definition in the agent's native config changed since AoE last saw it. Accept native records the
+          new definition as seen.{" "}
+          {!keepRefused(conflict.globalEntry) &&
+            "Keep AoE version does the same and saves the old one to the global mcp.json. "}
+          AoE never writes to the native config. A profile or project definition with the same name can still win in a
+          Session.
         </p>
-        {conflict.shadowedBy && (
+        {conflict.globalEntry && (
+          <p className="text-[13px] md:text-body leading-normal text-text-primary mb-3">
+            {globalSentence(conflict.name, conflict.globalEntry)}
+          </p>
+        )}
+        {conflict.shadowedBy && conflict.shadowedBy !== "global" && (
           <p className="text-[13px] md:text-body leading-normal text-text-primary mb-3">
             {shadowSentence(conflict.name, conflict.shadowedBy)}
           </p>
@@ -186,7 +203,12 @@ function ConflictModal({
           <button type="button" disabled={busy} onClick={() => onResolve("native")} className={BUTTON_SECONDARY}>
             Accept native
           </button>
-          <button type="button" disabled={busy} onClick={() => onResolve("aoe")} className={BUTTON_PRIMARY}>
+          <button
+            type="button"
+            disabled={busy || keepRefused(conflict.globalEntry)}
+            onClick={() => onResolve("aoe")}
+            className={BUTTON_PRIMARY}
+          >
             Keep AoE version
           </button>
         </div>
@@ -538,7 +560,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       {data.keptOnRemoval.length > 0 && (
         <SettingsGroup
           title="Kept after removal from the native config"
-          description="AoE recorded these servers before they left the native config, and does not forward those copies. Keep saves a copy to the global mcp.json; Drop discards it. A profile or project definition with the same name can still win in a Session."
+          description="AoE recorded these servers before they left the native config, and does not forward those copies. Keep saves a copy to the global mcp.json unless another global server blocks it; Drop discards it. A profile or project definition with the same name can still win in a Session."
           testId="mcp-kept"
         >
           <div className={`${CARD} ${ROWS}`}>
@@ -547,12 +569,15 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
                 <div className="min-w-0">
                   <span className="text-[15px] md:text-sm text-text-primary">{s.name}</span>
                   <p className="mt-0.5 break-all font-mono text-[12px] md:text-meta text-text-secondary">{detail(s)}</p>
+                  {keepRefused(s.globalEntry) && (
+                    <p className="mt-0.5 text-meta text-text-secondary">{globalSentence(s.name, s.globalEntry!)}</p>
+                  )}
                 </div>
                 {!readOnly && (
                   <div className="flex shrink-0 gap-1">
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || keepRefused(s.globalEntry)}
                       onClick={() => onKeep(s.name)}
                       aria-label={`keep ${s.name}`}
                       className={BUTTON_PRIMARY_SM}

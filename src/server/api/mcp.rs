@@ -94,7 +94,11 @@ pub async fn get_mcp_servers(
             "agent": agent,
             "profile": known.then_some(served),
             "effective": view.effective.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
-            "keptOnRemoval": view.kept_on_removal.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
+            "keptOnRemoval": view.kept_on_removal.iter().map(|s| {
+                let mut row = serde_json::json!(s.redacted());
+                row["globalEntry"] = serde_json::json!(mcp_overrides::global_entry(&s.def));
+                row
+            }).collect::<Vec<_>>(),
             "disabled": view.disabled.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
             "conflicts": view
                 .conflicts
@@ -106,6 +110,8 @@ pub async fn get_mcp_servers(
                     "current": c.current.redacted_summary(),
                     // Optimistic-concurrency token for the resolve endpoint.
                     "fingerprint": c.fingerprint(),
+                    // Whether keeping AoE's version can write the global mcp.json.
+                    "globalEntry": mcp_overrides::global_entry(&c.previous),
                     // The layer above the native file that has this name, seen from the Daemon's cwd.
                     "shadowedBy": view
                         .effective
@@ -1050,6 +1056,7 @@ mod tests {
         let uri = "/api/mcp/servers?agent=claude";
         let view = call(&f.app, Method::GET, uri, Value::Null).await.body;
         assert_eq!(view["conflicts"][0]["shadowedBy"], "global", "{view}");
+        assert_eq!(view["conflicts"][0]["globalEntry"], "differs", "{view}");
     }
 
     #[tokio::test]

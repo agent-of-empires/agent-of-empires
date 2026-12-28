@@ -89,15 +89,15 @@ describe("McpServers conflict resolution", () => {
     },
   );
 
-  it("says when a global server keeps supplying the name", async () => {
-    fetchMcpServers.mockResolvedValue(response({ conflicts: [{ ...CONFLICT, shadowedBy: "global" }] }));
+  it("does not offer to save over a different global server, even a masked one", async () => {
+    const conflict = { ...CONFLICT, shadowedBy: "profile:work", globalEntry: "differs" };
+    fetchMcpServers.mockResolvedValue(response({ conflicts: [conflict] }));
     render(<McpServers />);
     fireEvent.click(await screen.findByLabelText("resolve fs"));
-    expect(
-      await screen.findByText(
-        /A global server named "fs" also exists.*does not replace a global server with different settings/,
-      ),
-    ).toBeTruthy();
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/A global server named "fs" has different settings/)).toBeTruthy();
+    expect(within(dialog).queryByText(/saves the old one/)).toBeNull();
+    expect((within(dialog).getByText("Keep AoE version") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("sends the agent and store the dialog opened with after the list refreshes", async () => {

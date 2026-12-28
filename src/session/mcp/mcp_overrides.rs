@@ -94,13 +94,42 @@ fn read_root(content: &str) -> Result<Map<String, Value>> {
 /// one name with different credentials.
 pub fn promote_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
     with_user_server(&server.name, |servers| {
-        if !servers.contains_key(&server.name) {
-            servers.insert(server.name.clone(), server_to_entry(server));
-        } else if stored_server(servers, &server.name).as_ref() != Some(server) {
-            return Err(McpWriteError::Exists(server.name.clone()));
+        match global_entry_in(servers, server) {
+            None => {
+                servers.insert(server.name.clone(), server_to_entry(server));
+            }
+            Some(GlobalEntry::Same) => {}
+            Some(_) => return Err(McpWriteError::Exists(server.name.clone())),
         }
         Ok(())
     })
+}
+
+/// What the global `mcp.json` already holds under a server's name. Only `Same` lets
+/// [`promote_global_server`] succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlobalEntry {
+    Same,
+    Differs,
+    Bundle,
+}
+
+fn global_entry_in(servers: &Map<String, Value>, server: &ProjectMcpServer) -> Option<GlobalEntry> {
+    Some(if is_cityhall_managed(servers.get(&server.name)?) {
+        GlobalEntry::Bundle
+    } else if stored_server(servers, &server.name).as_ref() == Some(server) {
+        GlobalEntry::Same
+    } else {
+        GlobalEntry::Differs
+    })
+}
+
+/// [`global_entry_in`] for the file as it is now, whatever layer wins or is switched off.
+pub fn global_entry(server: &ProjectMcpServer) -> Option<GlobalEntry> {
+    let content = std::fs::read_to_string(global_mcp_path().ok()?).ok()?;
+    let root = read_root(&content).ok()?;
+    global_entry_in(root.get("mcpServers")?.as_object()?, server)
 }
 
 /// Mutate the global server map under its anchored file lock.

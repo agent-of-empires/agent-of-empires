@@ -4247,7 +4247,12 @@ export interface McpServerView {
   loginAction?: McpLoginAction;
   loginSupport?: "required" | "not_required" | "unknown";
   loginSupportReason?: string;
+  /** On a kept server: what the global mcp.json holds under this name. */
+  globalEntry?: McpGlobalEntry | null;
 }
+
+/** Keeping a server is refused unless the global entry is absent or `same`. */
+export type McpGlobalEntry = "same" | "differs" | "bundle";
 
 export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
@@ -4259,6 +4264,7 @@ export interface McpConflictView {
   fingerprint: string;
   /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
   shadowedBy?: string | null;
+  globalEntry?: McpGlobalEntry | null;
 }
 
 export interface McpServersResponse {
