@@ -28,23 +28,25 @@ pub fn claude_home_for_host_environment(
     declared: Option<&Path>,
     host_env: &[String],
 ) -> Result<PathBuf> {
-    claude_home_under(dirs::home_dir().as_deref(), declared, host_env)
-}
-
-/// [`claude_home_for_host_environment`] for a launch whose `HOME` is `home`.
-pub(crate) fn claude_home_under(
-    home: Option<&Path>,
-    declared: Option<&Path>,
-    host_env: &[String],
-) -> Result<PathBuf> {
     let store =
         super::store::declared_store("claude").context("Claude declares no native store")?;
     let ambient = crate::hooks::resolve_config_dir_override(&store.config_dir_env, host_env)
         .map(PathBuf::from);
+    claude_home_under(dirs::home_dir().as_deref(), declared, ambient.as_deref())
+}
+
+/// The Claude home of a launch whose `HOME` is `home` and `CLAUDE_CONFIG_DIR` is `ambient`.
+pub(crate) fn claude_home_under(
+    home: Option<&Path>,
+    declared: Option<&Path>,
+    ambient: Option<&Path>,
+) -> Result<PathBuf> {
+    let store =
+        super::store::declared_store("claude").context("Claude declares no native store")?;
     let inputs = super::store::StoreInputs {
         recorded: None,
         declared,
-        ambient: ambient.as_deref(),
+        ambient,
         home,
         container: false,
     };

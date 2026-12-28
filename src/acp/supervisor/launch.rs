@@ -2216,12 +2216,15 @@ pub(super) fn apply_declared_config_dir(
     matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
 }
 
-/// The Claude folder a host launch reads for an `agent` that a registry row serves.
+/// The Claude folder a host launch reads for an `agent` that a registry row with `spec` serves;
+/// `None` for a relative folder when `cwd` is unknown.
 pub(crate) fn host_claude_config_dir(
     registry: &crate::acp::AgentRegistry,
+    spec: &crate::acp::AgentSpec,
     cfg: &crate::session::Config,
     tool: &str,
     agent: &str,
+    cwd: Option<&std::path::Path>,
 ) -> Option<PathBuf> {
     use crate::session::environment::{
         resolve_host_environment_pairs, resolve_host_environment_value,
@@ -2234,13 +2237,23 @@ pub(crate) fn host_claude_config_dir(
     let home = resolve_host_environment_value(&cfg.environment, "HOME")
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
+    let ambient = resolve_host_environment_value(&cfg.environment, "CLAUDE_CONFIG_DIR")
+        .or_else(|| {
+            crate::acp::acp_client::forwarded_host_env_value(spec, cfg, "CLAUDE_CONFIG_DIR")
+        })
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
     let dir = crate::session::capture::claude_home_under(
         home.as_deref(),
         declared.as_deref(),
-        &cfg.environment,
+        ambient.as_deref(),
     )
     .ok()?;
-    Some(crate::session::capture::store::identity(&dir))
+    let identity = crate::session::capture::store::identity;
+    if dir.is_absolute() {
+        return Some(identity(&dir));
+    }
+    Some(identity(&identity(cwd?).join(dir)))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the

@@ -234,19 +234,49 @@ pub fn custom_structured_fork_capable(
             .is_some_and(|base| structured_fork_capable(base, None))
 }
 
-/// The profile and project a structured fork runs in and the agent it launches.
+/// Where a structured fork's checkout will be, as far as its create request settles it.
+#[derive(Debug, Clone, Copy)]
+pub enum ForkPlacement<'a> {
+    InPlace(&'a std::path::Path),
+    /// A new or reused checkout of the repository at this path.
+    Worktree(&'a std::path::Path),
+    Scratch,
+}
+
+impl ForkPlacement<'_> {
+    /// Every path whose repository config the launch may read. A reused checkout can be the
+    /// main one or a linked one, and those can resolve to different config directories.
+    fn config_paths(&self, parent: &crate::session::Instance) -> Vec<std::path::PathBuf> {
+        use crate::git::GitWorktree;
+        match self {
+            Self::InPlace(path) => match &parent.workspace_info {
+                Some(workspace) if workspace.is_inherited_at(path) => {
+                    vec![parent.repo_config_path().to_path_buf()]
+                }
+                _ => vec![path.to_path_buf()],
+            },
+            Self::Worktree(repo) => std::iter::once(repo.to_path_buf())
+                .chain(GitWorktree::find_main_repo(repo).ok())
+                .chain(GitWorktree::linked_worktree_main_repo(repo))
+                .collect(),
+            Self::Scratch => vec![Default::default()],
+        }
+    }
+}
+
+/// The profile and place a structured fork runs in and the agent it launches.
 #[derive(Debug, Clone, Copy)]
 pub struct ForkTarget<'a> {
     pub profile: &'a str,
-    pub project_path: &'a std::path::Path,
+    pub placement: ForkPlacement<'a>,
     pub tool: &'a str,
     pub agent_name: Option<&'a str>,
 }
 
 /// Whether a structured fork of `parent` may run as `child`: in the same profile, or where both
 /// launch the same adapter on the same Claude folder. The folder recorded with the parent's
-/// conversation outranks its profile's, which may have changed since. A child in the parent's
-/// workspace directory inherits the workspace, so it reads the same repository's config.
+/// conversation outranks its profile's, which may have changed since. Refuses a child whose
+/// adapter or folder depends on where its checkout ends up.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: ForkTarget<'_>,
@@ -263,17 +293,23 @@ pub fn structured_fork_profile_compatible(
         return false;
     }
     let registry = crate::acp::AgentRegistry::with_defaults();
-    let launch =
-        |profile: &str, project: &std::path::Path, tool: &str, agent_name: Option<&str>| {
-            let cfg = resolve_config_with_repo_or_warn(profile, project);
-            let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-            let row = registry.launched_row(agent, &cfg.session)?;
-            let dir = crate::acp::supervisor::host_claude_config_dir(&registry, &cfg, tool, agent);
-            Some((row.id.clone(), dir))
-        };
+    let launch = |profile: &str,
+                  project: &std::path::Path,
+                  cwd: Option<&std::path::Path>,
+                  tool: &str,
+                  agent_name: Option<&str>| {
+        let cfg = resolve_config_with_repo_or_warn(profile, project);
+        let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+        let row = registry.launched_row(agent, &cfg.session)?;
+        let dir = crate::acp::supervisor::host_claude_config_dir(
+            &registry, &row.spec, &cfg, tool, agent, cwd,
+        );
+        Some((row.id.clone(), dir))
+    };
     let Some((parent_row, parent_dir)) = launch(
         &parent_profile,
         parent.repo_config_path(),
+        Some(std::path::Path::new(&parent.project_path)),
         &parent.tool,
         parent.agent_name.as_deref(),
     ) else {
@@ -283,15 +319,21 @@ pub fn structured_fork_profile_compatible(
         .recorded_acp_store()
         .map(crate::session::capture::store::identity)
         .or(parent_dir);
-    let child_project = match &parent.workspace_info {
-        Some(workspace) if workspace.is_inherited_at(child.project_path) => {
-            parent.repo_config_path()
-        }
-        _ => child.project_path,
+    let child_cwd = match child.placement {
+        ForkPlacement::InPlace(path) => Some(path),
+        ForkPlacement::Worktree(_) | ForkPlacement::Scratch => None,
     };
-    parent_dir.is_some()
-        && launch(&child_profile, child_project, child.tool, child.agent_name)
-            == Some((parent_row, parent_dir))
+    let expected = Some((parent_row, parent_dir));
+    expected.as_ref().is_some_and(|(_, dir)| dir.is_some())
+        && child.placement.config_paths(parent).iter().all(|project| {
+            launch(
+                &child_profile,
+                project,
+                child_cwd,
+                child.tool,
+                child.agent_name,
+            ) == expected
+        })
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -759,7 +801,7 @@ mod tests {
     fn side<'a>(profile: &'a str, tool: &'a str, agent_name: Option<&'a str>) -> ForkTarget<'a> {
         ForkTarget {
             profile,
-            project_path: std::path::Path::new("/project"),
+            placement: ForkPlacement::InPlace(std::path::Path::new("/project")),
             tool,
             agent_name,
         }
@@ -814,7 +856,7 @@ mod tests {
         let acct = |dir: &str| format!("session.agent_config_dir.claude-acct = \"{dir}\"");
         let claude = "session.agent_config_dir.claude = \"/x\"";
         let mapped = ForkTarget {
-            project_path: repo.path(),
+            placement: ForkPlacement::InPlace(repo.path()),
             ..side("b", "claude-acct", Some("claude"))
         };
         assert_forks_from_profile_a(&[
@@ -853,7 +895,7 @@ mod tests {
         .unwrap();
         for (project, allowed) in [("/workspace", true), ("/project", false)] {
             let child = ForkTarget {
-                project_path: std::path::Path::new(project),
+                placement: ForkPlacement::InPlace(std::path::Path::new(project)),
                 ..side("b", "claude-acct", Some("claude"))
             };
             let verdict = structured_fork_profile_compatible(&parent, child);
@@ -889,9 +931,72 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_structured_fork_is_refused_when_its_checkout_leaves_the_folder_open() {
+        use ForkPlacement::{InPlace, Scratch, Worktree};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, admin) = (temp.path().join("repo"), temp.path().join("admin"));
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--separate-git-dir"])
+            .args([&admin, &repo])
+            .status();
+        assert!(init.unwrap().success());
+        let env = |dir: &str| format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
+        let (inside, relative) = (env(&format!("{}/store", repo.display())), env("store"));
+        let at = |placement| ForkTarget {
+            placement,
+            ..side("b", "claude", None)
+        };
+        assert_forks_from_profile_a(&[
+            ("in place", &inside, &relative, at(InPlace(&repo)), true),
+            (
+                "elsewhere",
+                &inside,
+                &relative,
+                at(InPlace(temp.path())),
+                false,
+            ),
+            (
+                "both relative",
+                &relative,
+                &relative,
+                at(InPlace(&repo)),
+                false,
+            ),
+            ("worktree", &inside, &relative, at(Worktree(&repo)), false),
+            ("scratch", &inside, &relative, at(Scratch), false),
+            (
+                "absolute worktree",
+                &inside,
+                &inside,
+                at(Worktree(&repo)),
+                true,
+            ),
+        ]);
+
+        // A linked worktree of this repository reads its config from the admin directory.
+        let mapping = "session.agent_detect_as.claude-acct = \"claude\"";
+        let acct = |placement| ForkTarget {
+            placement,
+            ..side("b", "claude-acct", Some("claude"))
+        };
+        let b = "session.agent_config_dir.claude-acct = \"/x\"";
+        let a = "session.agent_config_dir.claude = \"/x\"";
+        for (dir, worktree) in [(&repo, false), (&admin, true)] {
+            std::fs::create_dir_all(dir.join(".agent-of-empires")).unwrap();
+            std::fs::write(dir.join(".agent-of-empires/config.toml"), mapping).unwrap();
+            assert_forks_from_profile_a(&[
+                ("mapped in place", a, b, acct(InPlace(&repo)), true),
+                ("mapped worktree", a, b, acct(Worktree(&repo)), worktree),
+            ]);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn a_taken_over_claude_forks_across_profiles_only_on_the_same_adapter() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir();
+        let home = crate::session::test_support::isolate_app_dir();
         take_over_claude();
         let command = "session.agent_acp_cmd.claude = \"/x/acp.sh\"";
         let codex = "session.agent_detect_as.claude = \"codex\"";
@@ -902,6 +1007,16 @@ mod tests {
             ("command in both", command, command, b, false),
             ("another adapter", "", codex, b, false),
             ("same profile", command, "", side("a", "claude", None), true),
+        ]);
+        // The plugin's allowlist leaves `CLAUDE_CONFIG_DIR` out.
+        let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
+        let env = |dir: &str| format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
+        let default = env(&format!("{}/.claude", home.path().display()));
+        let inherit = "session.inherit_host_environment = true";
+        assert_forks_from_profile_a(&[
+            ("daemon folder not forwarded", &env("/x"), "", b, false),
+            ("default folder", &default, "", b, true),
+            ("daemon folder inherited", &env("/x"), inherit, b, true),
         ]);
     }
 

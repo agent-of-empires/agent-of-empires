@@ -271,6 +271,24 @@ pub(super) fn adapter_default_env_pairs(spec: &AgentSpec) -> Vec<(String, String
         .collect()
 }
 
+/// What an unsandboxed adapter with `spec` gets for `key` below the profile's `environment`,
+/// in [`apply_env_filter`]'s order.
+pub(crate) fn forwarded_host_env_value(
+    spec: &AgentSpec,
+    cfg: &crate::session::Config,
+    key: &str,
+) -> Option<String> {
+    [
+        allowlisted_env_pairs_for(spec.env_allowlist.as_deref()),
+        crate::session::environment::inherited_host_env_for(cfg),
+        adapter_default_env_pairs(spec),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|(name, _)| name == key)
+    .map(|(_, value)| value)
+}
+
 /// Key names applied per layer, for the spawn log. Values are never logged.
 #[derive(Debug, Default)]
 pub(super) struct EnvKeys {

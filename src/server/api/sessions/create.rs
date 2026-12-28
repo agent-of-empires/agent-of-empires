@@ -64,6 +64,22 @@ pub(super) fn create_body_uses_worktree(body: &CreateSessionBody) -> bool {
     body.worktree_enabled || body.worktree_branch.is_some()
 }
 
+/// Where a fork made by this request would run.
+fn fork_placement<'a>(
+    path: &'a std::path::Path,
+    scratch: bool,
+    checkout: bool,
+) -> crate::session::fork::ForkPlacement<'a> {
+    use crate::session::fork::ForkPlacement;
+    if scratch {
+        ForkPlacement::Scratch
+    } else if checkout {
+        ForkPlacement::Worktree(path)
+    } else {
+        ForkPlacement::InPlace(path)
+    }
+}
+
 pub(super) fn create_body_combines_scratch_and_worktree(body: &CreateSessionBody) -> bool {
     body.scratch && create_body_uses_worktree(body)
 }
@@ -343,6 +359,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         let parent = source.clone();
         let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
         let project_path = std::path::PathBuf::from(&body.path);
+        let (scratch, checkout) = (body.scratch, create_body_uses_worktree(body));
         // The caller refuses these with the sandbox reason.
         let sandboxed = source.is_sandboxed() || body.sandbox;
         let compatible = tokio::task::spawn_blocking(move || {
@@ -351,7 +368,7 @@ pub(super) async fn resolve_canonical_fork_seed(
                     &parent,
                     crate::session::fork::ForkTarget {
                         profile: &profile,
-                        project_path: &project_path,
+                        placement: fork_placement(&project_path, scratch, checkout),
                         tool: &tool,
                         agent_name: agent_name.as_deref(),
                     },
@@ -2140,6 +2157,7 @@ pub(crate) async fn create_session_with(
             let profile = validation_profile.to_string();
             let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
             let project_path = std::path::PathBuf::from(&body.path);
+            let (scratch, checkout) = (body.scratch, create_body_uses_worktree(&body));
             let sandboxed = body.sandbox;
             match tokio::task::spawn_blocking(move || {
                 structured_fork_agent_name(
@@ -2147,7 +2165,7 @@ pub(crate) async fn create_session_with(
                     &parent_id,
                     crate::session::fork::ForkTarget {
                         profile: &profile,
-                        project_path: &project_path,
+                        placement: fork_placement(&project_path, scratch, checkout),
                         tool: &tool,
                         agent_name: agent_name.as_deref(),
                     },

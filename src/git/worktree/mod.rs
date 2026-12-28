@@ -224,6 +224,12 @@ impl GitWorktree {
         Some(git_or_bare_dir.to_path_buf())
     }
 
+    /// What [`Self::find_main_repo`] returns for any linked worktree of the repo at `path`.
+    pub fn linked_worktree_main_repo(path: &Path) -> Option<PathBuf> {
+        let repo = open_repo_at(path).ok()?;
+        Self::find_main_repo_from_worktree_gitdir(&repo.commondir().join("worktrees/linked"))
+    }
+
     /// Prune stale worktree entries whose directories no longer exist on disk.
     pub fn prune_worktrees(&self) -> Result<()> {
         let output = super::command::run_git(&self.repo_path, ["worktree", "prune"])?;

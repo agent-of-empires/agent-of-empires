@@ -5008,7 +5008,9 @@ fn a_structured_fork_runs_the_parents_agent() {
     let fork = |parent: &str, profile, tool, agent_name, sandboxed| {
         let target = crate::session::fork::ForkTarget {
             profile,
-            project_path: std::path::Path::new("/project"),
+            placement: crate::session::fork::ForkPlacement::InPlace(std::path::Path::new(
+                "/project",
+            )),
             tool,
             agent_name,
         };
@@ -5147,6 +5149,53 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
             parent_acp_session_id: acp_id.into(),
         }
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let [project, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let store = format!("{}/store", project.path().display());
+    for (profile, dir) in [("work", store.as_str()), ("test", "store")] {
+        let config = format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
+        let config = toml::from_str(&config).unwrap();
+        crate::session::config::profile_config::save_profile_config(profile, &config).unwrap();
+    }
+    let acp_id = "11111111-1111-4111-8111-111111111111";
+    let mut parent = make_test_instance();
+    parent.id = "parent".into();
+    parent.source_profile = "work".into();
+    parent.view = crate::session::View::Structured;
+    parent.acp_session_id = Some(acp_id.into());
+    crate::server::test_support::seed_instances_on_disk_for_test("work", vec![parent.clone()]);
+    let (launcher, _) = crate::server::test_support::counting_failing_launcher();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for (field, source, path, want) in [
+        ("fork_from", acp_id, &elsewhere, StatusCode::BAD_REQUEST),
+        (
+            "fork_session_id",
+            "parent",
+            &elsewhere,
+            StatusCode::CONFLICT,
+        ),
+        ("fork_from", acp_id, &project, StatusCode::CREATED),
+        ("fork_session_id", "parent", &project, StatusCode::CREATED),
+    ] {
+        let mut request = serde_json::json!({
+            "path": path.path(), "tool": "claude", "view": "structured",
+        });
+        request[field] = source.into();
+        let (status, _, body) = post_create_raw(&state, request).await;
+        assert_eq!(status, want, "{field}: {body}");
+        if want != StatusCode::CREATED {
+            assert_eq!(body["error"], "fork_unsupported", "{field}: {body}");
+        }
+    }
 }
 
 #[tokio::test]
