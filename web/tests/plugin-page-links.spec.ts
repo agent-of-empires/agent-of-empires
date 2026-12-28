@@ -71,3 +71,38 @@ test("a page saves a file under the dashboard's policy, and stays open", async (
   expect(await file.failure()).toBeNull();
   await expect(save).toBeVisible();
 });
+
+// Its own parent, since the dashboard drops a frame that loads a second document. The frame has no `sandbox`, so the
+// opaque origin can only come from the page's policy.
+test("a blob: document of the page keeps the page's policy and opaque origin", async ({ page, browserName }) => {
+  const inner = `<script>
+parent.postMessage(origin, "*");
+fetch("https://example.org/", { mode: "no-cors" })
+  .then(() => "answered", () => "refused")
+  .then((result) => parent.postMessage(result, "*"));
+</script>`;
+  const outer = `<template>${inner}</template><script>
+onload = () => {
+  const html = document.querySelector("template").innerHTML;
+  location.href = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+};
+</script>`;
+  const serve = (url: string, csp: string, body: string) =>
+    page.route(url, (r) => r.fulfill({ contentType: "text/html", headers: { "content-security-policy": csp }, body }));
+  await serve("**/parent", DASHBOARD_CSP, `<iframe src="${PAGE.url}"></iframe>`);
+  await serve(`**${PAGE.url}`, PLUGIN_LINK_PAGE_CSP, outer);
+  await serve("https://example.org/", "", "");
+  const seen: unknown[] = [];
+  await page.exposeFunction("saw", (what: unknown) => void seen.push(what));
+  await page.addInitScript(() => {
+    if (window !== top) return;
+    const { saw } = window as unknown as { saw: (what: unknown) => void };
+    addEventListener("message", (e) => saw(e.data));
+    document.addEventListener("load", (e) => e.target instanceof HTMLIFrameElement && saw("load"), true);
+  });
+  await page.goto("/parent");
+  // WebKit also applies the page's `frame-ancestors` and shows no such document, so there it must report nothing.
+  const reports = browserName === "webkit" ? [] : ["null", "refused"];
+  await expect.poll(() => seen.filter((s) => s === "load").length).toBe(2);
+  await expect.poll(() => seen.filter((s) => s !== "load")).toEqual(reports);
+});
