@@ -173,6 +173,7 @@ impl Instance {
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,
+            moves_to: None,
             replace_sandbox_container: false,
             planned_launch: None,
             launch_plan: None,

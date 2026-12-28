@@ -132,7 +132,13 @@ pub(crate) async fn attach_project(
             if restarts && running() {
                 // The conversion replaces the container. A hook runs for the moved project,
                 // so what waits for one is left to the restart.
-                instance.preflight_relaunch(storage, true)?;
+                let mut moved = instance.clone();
+                moved.moves_to = Some(if plan.moves_session {
+                    plan.workspace_dir().to_path_buf()
+                } else {
+                    PathBuf::from(&instance.project_path)
+                });
+                moved.preflight_relaunch(storage, true)?;
             }
             Ok((instance, plan, restarts, original_identity))
         })
@@ -608,38 +614,57 @@ mod tests {
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
     }
 
-    /// A login only the hook brings is left to the restart, which runs it for the moved project.
+    /// A login only the hook brings is left to the restart, which runs it for the moved project,
+    /// and one the user's settings pass on is not refused for what the project left says.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn an_attachment_runs_no_before_start_hook_for_the_project_it_leaves() {
+    async fn an_attachment_is_not_refused_a_login_the_moved_project_has() -> anyhow::Result<()> {
         use crate::session::test_support;
-        let home = test_support::isolate_app_dir();
-        let _auth = test_support::unset_claude_auth_routes();
-        let (_runtime, _) = test_support::removable_container_runtime(home.path(), "claude");
-        let (main, _) = crate::git::test_support::init_repo();
-        let (added, _) = crate::git::test_support::init_repo();
-        let mut row = crate::session::Instance::new("Hooked", main.path().to_str().unwrap());
-        test_support::sandbox_needing_login(home.path(), &mut row);
-        row.view = crate::session::View::Structured;
-        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = support::build_test_app_state(vec![row.clone()]);
-        support::refresh_canonical_metadata_for_test(&state).await;
-        state.acp_supervisor.test_insert_worker(&row.id).await;
-        let runs = home.path().join("runs");
-        crate::session::update_config(|config| {
-            let path = runs.display();
-            let hook = format!("echo $AOE_PROJECT_PATH >> '{path}'; echo ANTHROPIC_API_KEY=key");
-            config.host_hooks.before_start = vec![hook];
-        })
-        .unwrap();
+        for hooked in [true, false] {
+            let home = test_support::isolate_app_dir();
+            let _auth = test_support::unset_claude_auth_routes();
+            let (_runtime, _) = test_support::removable_container_runtime(home.path(), "claude");
+            let (main, _) = crate::git::test_support::init_repo();
+            let (added, _) = crate::git::test_support::init_repo();
+            let mut row = crate::session::Instance::new("Login", main.path().to_str().unwrap());
+            test_support::sandbox_needing_login(home.path(), &mut row);
+            row.view = crate::session::View::Structured;
+            let runs = home.path().join("runs");
+            let _key =
+                (!hooked).then(|| test_support::EnvGuard::set(&[("ANTHROPIC_API_KEY", "sk-host")]));
+            if !hooked {
+                // Only Claude's adapter passes the host's key on.
+                row.agent_name = Some("wrapper".into());
+                let dir = main.path().join(".agent-of-empires");
+                std::fs::create_dir(&dir)?;
+                let remap = "[session.agent_detect_as]\nwrapper = \"codex\"\n";
+                std::fs::write(dir.join("config.toml"), remap)?;
+                let git = |args: &[&str]| crate::git::test_support::run_git(main.path(), args);
+                git(&["add", "."]);
+                git(&["commit", "-m", "remap"]);
+            }
+            crate::session::update_config(|config| {
+                let remaps = &mut config.session.agent_detect_as;
+                remaps.insert("wrapper".into(), "claude".into());
+                let path = runs.display();
+                let hook =
+                    format!("echo $AOE_PROJECT_PATH >> '{path}'; echo ANTHROPIC_API_KEY=key");
+                config.host_hooks.before_start = hooked.then_some(hook).into_iter().collect();
+            })?;
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let state = support::build_test_app_state(vec![row.clone()]);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            state.acp_supervisor.test_insert_worker(&row.id).await;
 
-        let result =
-            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
-        assert!(result.is_ok(), "{result:?}");
-        let runs = std::fs::read_to_string(&runs).unwrap_or_default();
-        let left = main.path().display().to_string();
-        assert!(!runs.lines().any(|path| path == left), "{runs}");
+            let refuse = ExistingBranch::Refuse;
+            let result = attach_project(&state, &row.id, added.path(), refuse, false).await;
+            assert!(result.is_ok(), "hooked={hooked}: {result:?}");
+            let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+            let left = main.path().display().to_string();
+            assert!(!runs.lines().any(|path| path == left), "{runs}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

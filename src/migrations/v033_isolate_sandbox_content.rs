@@ -2278,16 +2278,34 @@ fn content_deferral(
 }
 
 /// What would defer [`migrate_instance`] for `tool` once `id`'s own container
-/// is stopped, and its structured runner too when `worker_stops`; or refuse the
-/// launch's own admission. Changes nothing.
-pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Result<Option<String>> {
+/// is stopped; or refuse the launch's own admission. `launched` is the row that launch will
+/// save, when it is not stored yet; its structured runner is then stopped too. Changes
+/// nothing.
+pub(crate) fn launch_deferral(
+    id: &str,
+    tool: &str,
+    launched: Option<&crate::session::Instance>,
+) -> Result<Option<String>> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
+    let mut rows = Vec::new();
     for path in layout::registry_paths(&app)? {
-        let Some(row) = read_row(&path, id)? else {
-            continue;
-        };
-        let profile = layout::profile_for_registry(&app, &path);
+        if let Some(row) = read_row(&path, id)? {
+            rows.push((layout::profile_for_registry(&app, &path), row));
+        }
+    }
+    let mut outgoing = None;
+    if let (Some(launched), Some((_, stored))) = (launched, rows.first()) {
+        outgoing = stored
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        rows = vec![(
+            launched.effective_profile(),
+            serde_json::to_value(launched)?,
+        )];
+    }
+    for (profile, row) in rows {
         let config = crate::session::config::profile_config::resolve_config(&profile)?;
         let mut roots = row_roots(&row, tool, &home, &config)?;
         if roots.is_empty() || roots_ready(&app, id, tool, &roots)? {
@@ -2319,7 +2337,10 @@ pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Resul
             let Some(journal) = read_receipt(&receipt_path(&app, id, other)?)? else {
                 continue;
             };
-            if journal.phase == Phase::Planned
+            // The stop may still find the outgoing tool's conversation, and so park that tool
+            // on the row, whose move then finishes its journal.
+            if outgoing.as_ref() == Some(other)
+                || journal.phase == Phase::Planned
                 || (journal.phase == Phase::Staged && !mid_publication(&app, &journal)?)
             {
                 cleared.insert(other.clone());
@@ -2341,9 +2362,11 @@ pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Resul
                 private_recovery_root(&root.host)?;
             }
         }
-        let writes = |_: &str| Ok(!worker_stops && detached_writer_live(&app, id)?);
+        // An attachment removes the container before the launch.
+        let attaching = launched.is_some_and(|row| row.moves_to.is_some());
+        let writes = |_: &str| Ok(launched.is_none() && detached_writer_live(&app, id)?);
         let exposure = |member: &str| match member == id {
-            true if legacy => Ok(Vec::new()),
+            true if legacy || attaching => Ok(Vec::new()),
             true => declared_bind_sources(id),
             false => live_bind_sources(member),
         };

@@ -3820,7 +3820,14 @@ fn reserve_structured_restart(
         probe.source_profile = target.storage().profile().to_owned();
     }
     // Under the locks, before the caller stops the worker.
-    preflight_restart(&probe, store, body, instance, hook_resolved)?;
+    match preflight_restart(&probe, store, body, instance, hook_resolved) {
+        // No agent runs to be kept: the launch refuses, and the session shows why.
+        Err(error)
+            if error.is::<crate::migrations::SandboxMigrationError>()
+                && !restart_replaces_container(body, instance)
+                && !state.acp_supervisor.has_unstopped_worker(&instance.id) => {}
+        checked => checked?,
+    }
     let reserved = (&native as &dyn SessionStore).update(|rows, _| {
         let row = rows
             .iter_mut()
@@ -6496,6 +6503,44 @@ mod durable_stop_tests {
             assert!(current.lifecycle_reservation.is_none());
             assert_eq!(current.sandbox_store_generation, 0);
             assert!(private.exists());
+        }
+        Ok(())
+    }
+
+    /// The move is planned from the row the restart will save, and a kept container that is not
+    /// running moves its store too.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_store_move_keeps_the_agent_the_restart_would_stop() -> anyhow::Result<()> {
+        for change in ["none", "tool", "profile"] {
+            let fixture = MigrationFixture::new("deferred")?;
+            let mut row = fixture.row.clone();
+            row.view = crate::session::View::Structured;
+            row.status = Status::Running;
+            crate::session::create_profile("other")?;
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            crate::server::test_support::seed_instances_on_disk_for_test("other", vec![]);
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            state.acp_supervisor.test_insert_worker(&row.id).await;
+            let body = crate::daemon::RestartSessionBody {
+                tool: (change == "tool").then(|| "claude".into()),
+                profile: (change == "profile").then(|| "other".into()),
+                ..Default::default()
+            };
+            let (app, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = restart_session(app, id, HeaderMap::new(), Ok(Some(Json(body)))).await;
+            let code = crate::daemon::ApiErrorCode::SandboxMigrationDeferred;
+            assert_eq!(response.status(), code.status(), "{change}");
+            let sent = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+            assert_eq!(sent, code.as_str(), "{change}");
+            assert!(state.acp_supervisor.is_running(&row.id).await, "{change}");
+            let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert_eq!(stored.tool, row.tool, "{change}");
+            assert_eq!(stored.status, Status::Running, "{change}");
         }
         Ok(())
     }

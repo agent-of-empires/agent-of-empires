@@ -39,6 +39,7 @@
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
 use super::*;
+use crate::containers::error::DockerError;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -639,7 +640,7 @@ impl Instance {
                     store,
                     container.runtime(),
                     plan.declaration.tool(),
-                    false,
+                    None,
                 )?;
                 // Also refuses a superseded launch.
                 let _launch_locks = launch_generation
@@ -1200,12 +1201,19 @@ impl Instance {
         }
     }
 
+    /// Where the login check of the next launch reads the project's settings.
+    fn admission_project(&self) -> &Path {
+        self.moves_to
+            .as_deref()
+            .unwrap_or(Path::new(&self.project_path))
+    }
+
     fn admission_config(
         &self,
         store: &dyn SessionStore,
     ) -> anyhow::Result<crate::session::LaunchConfig> {
         store
-            .launch_configuration(Path::new(&self.project_path))
+            .launch_configuration(self.admission_project())
             .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
     }
 
@@ -1325,27 +1333,45 @@ impl Instance {
                     .as_ref()
                     .is_some_and(|sandbox| sandbox.provider != self.agent_provider);
         let hook_due = self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN);
-        if let Err(error) = self.ensure_sandbox_launchable_strict(store) {
-            if !hook_due {
-                return Err(error);
-            }
-            self.ensure_launch_resolves(store, false)?;
-            return Ok(true);
+        let login = self.ensure_sandbox_launchable_strict(store);
+        if login.is_err() && !hook_due {
+            return login.map(|()| false);
         }
-        let comes_up = replaces || self.container_must_come_up(&config);
+        let observed = self.container_must_come_up(&config);
+        let comes_up = replaces || matches!(observed, Ok(true));
         self.ensure_launch_resolves(store, comes_up)?;
-        if replaces {
-            self.check_store_can_move(store, &config)
-                .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))?;
+        observed
+            .map_err(anyhow::Error::from)
+            .and_then(|_| self.check_workspace_mount(store, replaces))
+            .and_then(|()| match comes_up {
+                true => self.check_store_can_move(store, &config),
+                false => Ok(()),
+            })
+            .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))?;
+        Ok(login.is_err() || (comes_up && hook_due))
+    }
+
+    /// Refuse a workspace mount an ACP launch would refuse. Any other error is left to it.
+    fn check_workspace_mount(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
+        // An attachment changes the mounts.
+        if !self.is_structured() || self.moves_to.is_some() {
+            return Ok(());
         }
-        Ok(comes_up && hook_due)
+        match self.ensure_workspace_mount_is_project(store, replaces) {
+            Err(error) if error.is::<super::WorkspaceMountedElsewhere>() => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Whether the next launch creates or starts the container rather than attaching to it.
-    /// A runtime that does not answer is left to the launch.
-    fn container_must_come_up(&self, config: &crate::session::LaunchConfig) -> bool {
+    /// `Err` only for a runtime no launch can use; a probe that fails otherwise is left to the
+    /// launch.
+    fn container_must_come_up(
+        &self,
+        config: &crate::session::LaunchConfig,
+    ) -> Result<bool, DockerError> {
         let Some(sandbox) = &self.sandbox_info else {
-            return false;
+            return Ok(false);
         };
         let container = DockerContainer::new(
             &self.id,
@@ -1353,9 +1379,14 @@ impl Instance {
             config.global.sandbox.container_runtime.into(),
         );
         match container.is_running() {
-            Ok(true) => self.must_replace(&container).unwrap_or(false),
-            Ok(false) => true,
-            Err(_) => false,
+            Ok(true) => Ok(self.must_replace(&container).unwrap_or(false)),
+            Ok(false) => Ok(true),
+            Err(
+                error @ (DockerError::NotInstalled
+                | DockerError::DaemonNotRunning
+                | DockerError::PermissionDenied),
+            ) => Err(error),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1447,6 +1478,10 @@ impl Instance {
         let commands = &config.profile.host_hooks.before_start;
         if self.sandbox_info.is_none() || commands.is_empty() {
             return false;
+        }
+        if self.moves_to.is_some() {
+            // It runs for the project as the attachment leaves it.
+            return true;
         }
         let fingerprint = self.hook_fingerprint(config);
         let slot = resolution_slot(&self.id);
@@ -1708,7 +1743,7 @@ impl Instance {
                     resolved =
                         crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                             profile,
-                            std::path::Path::new(&self.project_path),
+                            self.admission_project(),
                         )
                         .session;
                     &resolved
@@ -2059,19 +2094,14 @@ impl Instance {
         launched.check_container_config(&config, &plan.declaration)
     }
 
-    /// Refuse a replacement whose store move would be deferred. The move is planned from the
-    /// stored row, so a row not yet stored as it launches is left to the launch.
+    /// Refuse a come-up whose store move would be deferred, planned from this row as the
+    /// launch will save it.
     fn check_store_can_move(
         &self,
         store: &dyn SessionStore,
         config: &crate::session::LaunchConfig,
     ) -> Result<()> {
-        if !self.sandbox_store_move_pending()
-            || !store
-                .load()?
-                .iter()
-                .any(|row| row.id == self.id && row.tool == self.tool)
-        {
+        if !self.sandbox_store_move_pending() {
             return Ok(());
         }
         crate::migrations::ensure_sandbox_store_can_move(
@@ -2079,7 +2109,7 @@ impl Instance {
             store,
             &config.global.sandbox.container_runtime.into(),
             super::LaunchPlan::for_instance(self)?.declaration.tool(),
-            true,
+            Some(self),
         )
     }
 
@@ -2160,12 +2190,11 @@ impl Instance {
         let project = Path::new(&self.project_path);
         let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if resolved(&mounted) != resolved(project) {
-            anyhow::bail!(
-                "the workspace {} is mounted from {} instead (check `extra_volumes`); \
-                 correct it first, since recreating the container with the same mount fails the same way",
-                project.display(),
-                mounted.display(),
-            );
+            return Err(super::WorkspaceMountedElsewhere {
+                project: project.to_path_buf(),
+                mounted,
+            }
+            .into());
         }
         Ok(())
     }
