@@ -171,6 +171,7 @@ pub fn fake_sandbox_pin(
             global_arguments: Vec::new(),
         },
         container_id: container_id.into(),
+        store: None,
     };
     (pin, calls)
 }

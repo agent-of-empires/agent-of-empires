@@ -1190,6 +1190,11 @@
               "string"
             ]
           ]
+        },
+        "store": {
+          "driver": "string",
+          "graph_root": "string",
+          "run_root": "string"
         }
       },
       "sandbox_store_generation": "number",

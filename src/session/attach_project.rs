@@ -2368,10 +2368,12 @@ fn set_aside_sandbox_container(
     let mut container = crate::containers::DockerContainer::from_session_id(session_id);
     // First, so a failure there leaves nothing to put back here.
     if let Some(pin) = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref()) {
-        pin.runtime.exists_under_any_name(&container.name)?;
-        pin.runtime.stop_container(&pin.container_id)?;
-        pin.runtime
-            .release_stopped_slot(&container.name, &pin.container_id, true, remove)?;
+        let route = pin.route();
+        route.exists_under_any_name(&container.name)?;
+        route.stop_container(&pin.container_id)?;
+        if route.release_stopped_slot(&container.name, &pin.container_id, true, remove)? {
+            super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+        }
     }
     if container.is_running()? {
         container.stop()?;
@@ -2553,6 +2555,44 @@ mod tests {
                 "{before} remove={remove} attached={attached}"
             );
         }
+    }
+
+    /// The pinned container is deleted, then the configured runtime refuses its own removal.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_later_refusal_still_forgets_the_deleted_pinned_container() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+        let (_path, containers) = container_files_runtime(root.path(), "exit 1");
+        let mut row = Instance::new("Attach", "/tmp/p");
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        std::fs::write(pinned.join(&name), "false").unwrap();
+        std::fs::write(containers.join(&name), "false").unwrap();
+        row.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "fixture", "container_name": name,
+            }))
+            .unwrap(),
+        );
+        let (mut pin, _) =
+            crate::session::test_support::fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+        row.sandbox_pin = Some(pin);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(set_aside_sandbox_container(&storage, &row, true).is_err());
+        assert!(container_file_names(&pinned).is_empty());
+        assert_eq!(container_file_names(&containers), [name.as_str()]);
+        assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
     }
 
     fn workspace_instance() -> Instance {

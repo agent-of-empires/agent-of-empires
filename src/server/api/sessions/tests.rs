@@ -4656,13 +4656,18 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
         "enabled": true, "image": "fixture", "container_name": "c1",
     }))?);
     let (pin, _) = fake_sandbox_pin(root.path(), "c1", 0, "");
-    std::fs::write(&pin.runtime.program, "#!/bin/sh\nexec sleep 300\n")?;
+    let program = pin.runtime.program.clone();
     row.sandbox_pin = Some(pin);
     let id = row.id.clone();
     let (_storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-    for attempt in ["first", "repeated"] {
+    // Silent from the start, then silent only once asked to stop.
+    for (attempt, script) in [
+        ("first", "exec sleep 300"),
+        ("repeated", "case \"$1\" in stop) exec sleep 300;; esac"),
+    ] {
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n"))?;
         let asked = std::time::Instant::now();
         let body = TrashSessionBody {
             kill_pane: false,
@@ -4670,11 +4675,17 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
         };
         let response = trash_session(State(state.clone()), Path(id.clone()), Some(Json(body)));
         let body = start_response_json(response.await.into_response()).await;
-        assert!(asked.elapsed().as_secs() < 12, "{attempt}: {body}");
+        assert!(asked.elapsed().as_secs() < 13, "{attempt}: {body}");
         let relocation = &body["outcome"]["relocation"];
         assert_eq!(relocation["status"], "failed", "{attempt}: {body}");
         let reason = relocation["reason"].as_str().unwrap();
         assert!(reason.contains("may still run"), "{attempt}: {body}");
+        // Kept for a client that gave up on the request.
+        let kept = state.instances.read().await[0]
+            .last_error
+            .as_deref()
+            .map(str::to_owned);
+        assert_eq!(kept.as_deref(), Some(reason), "{attempt}");
     }
     Ok(())
 }
@@ -9236,7 +9247,16 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
             .as_str()
             .unwrap()
             .contains("sandbox container had already been removed"));
-        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        // The failed edit still forgets the deleted container. Put it back for the next one.
+        let saved = storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(saved.sandbox_pin, None);
+        assert_eq!(saved.sandbox_info.unwrap().container_id, None);
+        std::fs::write(storage.sessions_path(), &before)?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         if code == "superseded" {
             std::fs::remove_dir(&moved)?;
             std::fs::rename(root.path().join("saved-checkout"), &moved)?;

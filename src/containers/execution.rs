@@ -35,6 +35,58 @@ pub(crate) fn persisted_sample() -> Value {
 /// 15 s a client waits for a rename or a restore, so it gets the question and not a timeout.
 const RECORDED_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// For everything a stop does on a recorded endpoint, so its report beats the client's 15 s.
+pub(crate) const RECORDED_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Where a local Podman keeps its containers. An edit of `containers.conf` or `storage.conf`
+/// changes it under an unchanged environment, so a pin records it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PodmanStore {
+    pub(crate) graph_root: String,
+    pub(crate) run_root: String,
+    pub(crate) driver: String,
+}
+
+impl crate::session::SandboxPin {
+    /// Whether the configured runtime does not reach the pinned container.
+    pub fn is_elsewhere(&self) -> bool {
+        let Some(store) = &self.store else {
+            return self.runtime.is_elsewhere();
+        };
+        let Ok(ambient) = RuntimeExecutionSnapshot::capture(&super::get_container_runtime()) else {
+            return true;
+        };
+        ambient.kind != self.runtime.kind
+            || ambient.endpoint != self.runtime.endpoint
+            || ambient
+                .podman_store()
+                .is_none_or(|now| now.graph_root != store.graph_root)
+    }
+
+    /// The recorded runtime, told to use the recorded store when its own configuration has
+    /// since moved to another.
+    pub fn route(&self) -> std::borrow::Cow<'_, RuntimeExecutionSnapshot> {
+        let mut route = std::borrow::Cow::Borrowed(&self.runtime);
+        if let Some(store) = &self.store {
+            let current = self.runtime.podman_store();
+            if current.is_none_or(|now| now.graph_root != store.graph_root) {
+                route.to_mut().global_arguments.extend(
+                    [
+                        "--root",
+                        &store.graph_root,
+                        "--runroot",
+                        &store.run_root,
+                        "--storage-driver",
+                        &store.driver,
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+        }
+        route
+    }
+}
+
 /// The routing keys that pick which store a local Podman uses.
 const PODMAN_STORE_KEYS: &[&str] = &[
     "HOME",
@@ -121,17 +173,30 @@ impl RuntimeExecutionSnapshot {
         for key in PODMAN_STORE_KEYS {
             saved.set(key, self.value(key).map(str::to_owned));
         }
-        saved
-            .store()
-            .is_none_or(|store| ambient.store() != Some(store))
+        saved.podman_store().is_none_or(|store| {
+            ambient
+                .podman_store()
+                .is_none_or(|now| now.graph_root != store.graph_root)
+        })
     }
 
-    /// The local Podman store this route reaches, when it answers.
-    fn store(&self) -> Option<Vec<u8>> {
-        let args = ["info", "--format", "{{json .Store.GraphRoot}}"].map(str::to_owned);
+    /// The store this route reaches, when it is a local Podman that answers.
+    pub(crate) fn podman_store(&self) -> Option<PodmanStore> {
+        if self.endpoint != "local://podman" {
+            return None;
+        }
+        let format = "{{.Store.GraphRoot}}\n{{.Store.RunRoot}}\n{{.Store.GraphDriverName}}";
+        let args = ["info", "--format", format].map(str::to_owned);
         let runtime = self.asking();
         let output = runtime.base.probe_output(&mut self.command(&args)).ok()?;
-        output.status.success().then_some(output.stdout)
+        let text = String::from_utf8(output.stdout).ok()?;
+        let mut lines = text.lines().map(str::to_owned);
+        let store = PodmanStore {
+            graph_root: lines.next()?,
+            run_root: lines.next()?,
+            driver: lines.next()?,
+        };
+        output.status.success().then_some(store)
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
@@ -197,13 +262,17 @@ impl RuntimeExecutionSnapshot {
 
     /// Whether this endpoint has a container under any of `name`'s names.
     pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
-        let runtime = self.asking();
+        let mut runtime = self.asking();
+        let deadline = std::time::Instant::now() + RECORDED_PROBE_LIMIT;
         let exists = || -> super::error::Result<bool> {
-            Ok(
-                runtime.does_container_exist_with_command(name, &mut self.command(&[]))?
-                    || !super::aside::list(&runtime, &mut self.command(&[]), name)?.is_empty(),
-            )
+            if runtime.does_container_exist_with_command(name, &mut self.command(&[]))? {
+                return Ok(true);
+            }
+            runtime.base.probe_limit =
+                deadline.saturating_duration_since(std::time::Instant::now());
+            Ok(!super::aside::list(&runtime, &mut self.command(&[]), name)?.is_empty())
         };
+        let mut exists = exists;
         exists().map_err(|error| self.unreachable(error))
     }
 
@@ -229,18 +298,28 @@ impl RuntimeExecutionSnapshot {
     }
 
     /// [`Self::stop_container`] for an endpoint the configured runtime does not reach, which may
-    /// be gone: one that does not answer the first question in time is not asked to stop.
-    pub(crate) fn stop_container_elsewhere(&self, id: &str) -> anyhow::Result<()> {
-        self.stop(id, Some(RECORDED_PROBE_LIMIT))
+    /// be gone: all of it ends by `deadline`, and one that does not answer the first question in
+    /// time is not asked to stop.
+    pub(crate) fn stop_container_elsewhere(
+        &self,
+        id: &str,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        self.stop(id, Some(deadline))
     }
 
-    fn stop(&self, id: &str, reach: Option<std::time::Duration>) -> anyhow::Result<()> {
+    fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<()> {
         let runtime = self.runtime();
+        let left = |limit: std::time::Duration| {
+            deadline.map_or(limit, |deadline| {
+                limit.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            })
+        };
         let mut answered = None;
         let args = super::runtime_base::stop_args_for(id, |args, timeout| {
             let timeout = match answered {
-                None => reach.unwrap_or(timeout),
-                Some(_) => timeout,
+                None if deadline.is_some() => left(RECORDED_PROBE_LIMIT),
+                _ => left(timeout),
             };
             let output = runtime
                 .base
@@ -249,10 +328,13 @@ impl RuntimeExecutionSnapshot {
             output.ok()
         });
         anyhow::ensure!(
-            reach.is_none() || answered != Some(false),
+            deadline.is_none() || answered != Some(false),
             "stop not sent: the runtime did not answer"
         );
-        let output = runtime.base.probe_output(&mut self.command(&args))?;
+        let limit = left(runtime.base.probe_limit);
+        let output = runtime
+            .base
+            .probe_output_with_timeout(&mut self.command(&args), limit)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::ensure!(
             output.status.success() || runtime.base.is_not_found(&stderr),
@@ -325,7 +407,8 @@ impl RuntimeExecutionSnapshot {
         let current = present.then_some(id);
         // A removal is not a question: it gets the full limit.
         let runtime = self.runtime();
-        for name in current.into_iter().chain(asides.iter().map(String::as_str)) {
+        // The pinned one last: an error then means it is still there.
+        for name in asides.iter().map(String::as_str).chain(current) {
             match runtime
                 .base
                 .remove_with_command(name, false, &mut self.command(&[]))

@@ -515,6 +515,8 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.sandbox_pin.as_ref(),
         &current,
         false,
+        // Without consent nothing pinned is deleted.
+        &mut false,
     ) {
         Ok(released) => released,
         Err(RenameRefusal::ContainerRemovalRequired(_)) => {

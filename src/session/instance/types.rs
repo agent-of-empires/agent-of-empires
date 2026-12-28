@@ -105,6 +105,9 @@ pub struct SandboxStoreTransitionPath {
 pub struct SandboxPin {
     pub runtime: crate::containers::RuntimeExecutionSnapshot,
     pub container_id: String,
+    /// Absent for other runtimes, and in a pin from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<crate::containers::PodmanStore>,
 }
 
 /// A directory's device and inode, so a path later pointing at another directory is detectable.

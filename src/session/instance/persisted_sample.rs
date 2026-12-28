@@ -233,7 +233,11 @@ pub(crate) fn instance() -> Value {
             "before_start_hook_env": ["B"],
             "provider": "docker",
         },
-        "sandbox_pin": {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        "sandbox_pin": {
+            "runtime": crate::containers::persisted_sample(),
+            "container_id": "cid",
+            "store": {"graph_root": "/graph", "run_root": "/run", "driver": "overlay"},
+        },
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],
         "sandbox_content_policy": 200_u8,

@@ -942,7 +942,14 @@ pub async fn trash_session(
             Ok(reserved) => reserved,
             // The first answer may not have reached its client, so ask the container again.
             Err(trashed) => {
-                let outcome = match crate::session::trash::stop_trashed_sandbox(&trashed) {
+                let stop = crate::session::trash::stop_trashed_sandbox(&trashed);
+                store.update(|rows, _| {
+                    if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
+                        record_trash_stop(row, stop.as_ref().err());
+                    }
+                    Ok(())
+                })?;
+                let outcome = match stop {
                     Ok(()) => crate::session::trash::RelocateOutcome::Skipped,
                     Err(reason) => crate::session::trash::RelocateOutcome::Failed { reason },
                 };
@@ -1019,6 +1026,14 @@ pub async fn trash_session(
                 })
             }
         };
+        // Saved on the row too: the client may have given up on this request.
+        let stop_failed = match &outcome {
+            crate::session::trash::RelocateOutcome::Failed { reason }
+            | crate::session::trash::RelocateOutcome::Relocated { warning: Some(reason), .. } => {
+                (reason == crate::session::trash::STOP_FAILED).then(|| reason.clone())
+            }
+            _ => None,
+        };
         let terminal = !retrying
             || matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. })
             || crate::session::trash::trashed_worktree_location_is_verified(&instance)
@@ -1064,6 +1079,8 @@ pub async fn trash_session(
                     .ok_or(LifecycleTargetError::Missing)?;
                 row.status = Status::Error;
                 row.last_error.set(reason.clone());
+            } else if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
+                record_trash_stop(row, stop_failed.as_ref());
             }
             Ok(())
         });
@@ -1124,6 +1141,21 @@ pub async fn trash_session(
         Some(crate::daemon::TrashOutcome { relocation }),
     )
     .await
+}
+
+/// Keeps a failed sandbox stop on the trashed row, and clears it once a stop works.
+fn record_trash_stop(row: &mut Instance, failed: Option<&String>) {
+    match failed {
+        Some(reason) => {
+            row.status = Status::Error;
+            row.last_error.set(reason.clone());
+        }
+        None if row.last_error.as_deref() == Some(crate::session::trash::STOP_FAILED) => {
+            row.status = Status::Stopped;
+            row.last_error.clear();
+        }
+        None => {}
+    }
 }
 
 pub async fn restore_session(

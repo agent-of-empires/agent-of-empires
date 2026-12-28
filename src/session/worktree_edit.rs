@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::containers::{error::DockerError, DockerContainer, Probe};
+use crate::containers::{error::DockerError, DockerContainer, Probe, RECORDED_STOP_BUDGET};
 use crate::git::error::GitError;
 use crate::git::template::sanitize_branch_name;
 use crate::git::GitWorktree;
@@ -162,6 +162,7 @@ pub fn release_sandbox_container(
     pin: Option<&SandboxPin>,
     worktree: &Path,
     remove: bool,
+    pin_removed: &mut bool,
 ) -> Result<ReleasedContainer, RenameRefusal> {
     let mut released = ReleasedContainer {
         container: None,
@@ -180,7 +181,8 @@ pub fn release_sandbox_container(
     // First, so a refusal there loses nothing here. Never set aside, since no launch would find
     // it: deleted on consent, or refused.
     if let Some(pin) = pinned_elsewhere(pin) {
-        pin.runtime
+        *pin_removed = pin
+            .route()
             .release_stopped_slot(&container.name, &pin.container_id, true, remove)
             .map_err(|error| match error.downcast::<DockerError>() {
                 Ok(error) => release_refusal(session_id, error),
@@ -203,21 +205,25 @@ pub fn release_sandbox_container(
 pub(crate) fn purge_pinned_sandbox_container(
     row: &super::Instance,
     remove: bool,
+    pin_removed: &mut bool,
 ) -> Option<String> {
     let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
     let name = DockerContainer::generate_name(&row.id);
-    let removed = pin
-        .runtime
-        .stop_container_elsewhere(&pin.container_id)
+    let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
+    let route = pin.route();
+    let removed = route
+        .stop_container_elsewhere(&pin.container_id, deadline)
         .and_then(|()| {
             if !remove {
                 return Ok(false);
             }
-            pin.runtime
-                .release_stopped_slot(&name, &pin.container_id, true, true)
+            route.release_stopped_slot(&name, &pin.container_id, true, true)
         });
     match removed {
-        Ok(removed) => removed.then(|| "Container removed".to_string()),
+        Ok(removed) => {
+            *pin_removed |= removed;
+            removed.then(|| "Container removed".to_string())
+        }
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %row.id, %error,
                 "could not stop or remove the pinned sandbox container");
@@ -240,7 +246,7 @@ pub fn leave_unreachable_pin(row: &mut super::Instance) -> Result<Option<String>
         return Ok(None);
     };
     let name = DockerContainer::generate_name(&row.id);
-    match pin.runtime.exists_under_any_name(&name) {
+    match pin.route().exists_under_any_name(&name) {
         Err(DockerError::PinnedUnreachable(_)) => {}
         Ok(true) => {
             return Err(RenameRefusal::ContainerRemovalRequired(
@@ -272,10 +278,31 @@ pub fn forget_saved_pin(store: &dyn super::SessionStore, session_id: &str) {
     }
 }
 
+/// Forgets the saved pin of a container that was deleted, whatever became of the rest of the
+/// change. A pin for another container stays.
+pub fn forget_deleted_pin(store: &dyn super::SessionStore, session_id: &str, container_id: &str) {
+    let saved = store.update(|rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.id == session_id
+                && row
+                    .sandbox_pin
+                    .as_ref()
+                    .is_some_and(|pin| pin.container_id == container_id)
+        }) {
+            row.forget_sandbox_pin();
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+            "could not forget the pin of a deleted sandbox container");
+    }
+}
+
 /// The pin, when the configured runtime does not reach its endpoint. A session whose container
 /// was built there can only be asked about it through the pin.
 pub(crate) fn pinned_elsewhere(pin: Option<&SandboxPin>) -> Option<&SandboxPin> {
-    pin.filter(|pin| pin.runtime.is_elsewhere())
+    pin.filter(|pin| pin.is_elsewhere())
 }
 
 /// Whether a sandboxed session has a container under any of its names, on the configured runtime
@@ -291,7 +318,7 @@ pub fn has_sandbox_container(
     let container = DockerContainer::from_session_id(session_id);
     Ok(container.exists_under_any_name()?
         || match pinned_elsewhere(pin) {
-            Some(pin) => pin.runtime.exists_under_any_name(&container.name)?,
+            Some(pin) => pin.route().exists_under_any_name(&container.name)?,
             None => false,
         })
 }
@@ -305,7 +332,7 @@ pub fn agree_to_new_mounts(
     let container = DockerContainer::from_session_id(session_id);
     let mut remove = container.agree_to_new_mounts(agreed)?;
     if let Some(pin) = pinned_elsewhere(pin) {
-        if pin.runtime.exists_under_any_name(&container.name)? {
+        if pin.route().exists_under_any_name(&container.name)? {
             if !agreed {
                 return Err(crate::containers::aside::needs_new_container());
             }
@@ -350,7 +377,7 @@ pub fn agree_to_container_loss(
     }
     if let Some(pin) = pinned_elsewhere(pin).filter(|_| !stops) {
         if pin
-            .runtime
+            .route()
             .is_running(&container.name)
             .map_err(|error| release_refusal(session_id, error))?
         {
@@ -369,10 +396,26 @@ pub fn stop_sandbox_container(
     if !is_sandboxed {
         return Ok(());
     }
-    let pinned = pinned_elsewhere(pin).map_or(Ok(()), |pin| {
-        pin.runtime.stop_container_elsewhere(&pin.container_id)
+    // Together, so a silent recorded endpoint does not add to the configured runtime's time.
+    let (configured, pinned) = std::thread::scope(|scope| {
+        let pinned = scope.spawn(|| stop_recorded_elsewhere(pin));
+        let configured = stop_configured_container(session_id);
+        let pinned = pinned
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (configured, pinned)
     });
-    stop_configured_container(session_id).and(pinned)
+    configured.and(pinned)
+}
+
+/// Stops the pinned container when the configured runtime does not reach it, within
+/// [`RECORDED_STOP_BUDGET`].
+pub(crate) fn stop_recorded_elsewhere(pin: Option<&SandboxPin>) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
+    pinned_elsewhere(pin).map_or(Ok(()), |pin| {
+        pin.route()
+            .stop_container_elsewhere(&pin.container_id, deadline)
+    })
 }
 
 fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
@@ -414,7 +457,11 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
     }
     match &row.sandbox_pin {
         Some(pin) if recorded == Some(pin.container_id.as_str()) => {
-            pin.runtime.stop_container(&pin.container_id)
+            if pin.is_elsewhere() {
+                stop_recorded_elsewhere(Some(pin))
+            } else {
+                pin.route().stop_container(&pin.container_id)
+            }
         }
         _ => {
             tracing::warn!(target: "containers.runtime", session = %row.id,
@@ -775,7 +822,14 @@ mod tests {
             let worktree = root.path().join("worktree");
             std::fs::create_dir(&worktree).unwrap();
 
-            match release_sandbox_container("0123456789abcdef", true, None, &worktree, remove) {
+            match release_sandbox_container(
+                "0123456789abcdef",
+                true,
+                None,
+                &worktree,
+                remove,
+                &mut false,
+            ) {
                 Ok(released) => {
                     assert!(after.is_some() || remove, "{row:?}");
                     let denied = released.still_holds("failed to move: Permission denied");
@@ -839,9 +893,10 @@ mod tests {
                 pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
             }
 
-            let refused = release_sandbox_container(id, true, Some(&pin), root.path(), true)
-                .err()
-                .expect("refused");
+            let refused =
+                release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut false)
+                    .err()
+                    .expect("refused");
             assert_eq!(
                 matches!(refused, RenameRefusal::ContainerLeaveRequired(_)),
                 silent,
@@ -858,7 +913,7 @@ mod tests {
                 .unwrap(),
             );
             row.sandbox_pin = Some(pin);
-            let message = purge_pinned_sandbox_container(&row, true).unwrap();
+            let message = purge_pinned_sandbox_container(&row, true, &mut false).unwrap();
             assert_eq!(message == "Container removed", reachable, "{message}");
 
             // Only an endpoint that does not answer can be left behind.
@@ -876,7 +931,10 @@ mod tests {
                 assert!(leave_unreachable_pin(&mut row).unwrap().is_some());
                 assert!(row.sandbox_pin.is_none());
                 let remove = agree_to_container_loss(id, true, None, false, true).unwrap();
-                assert!(release_sandbox_container(id, true, None, root.path(), remove).is_ok());
+                assert!(
+                    release_sandbox_container(id, true, None, root.path(), remove, &mut false)
+                        .is_ok()
+                );
             }
             assert_eq!(container_file_names(&pinned).is_empty(), reachable);
         }
@@ -893,12 +951,15 @@ mod tests {
         })
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        // The store is a folder `CONTAINERS_STORAGE_CONF` picks, as with real Podman.
+        // The store is a folder that `--root`, else `CONTAINERS_STORAGE_CONF`, picks, as with
+        // real Podman.
         let podman = root.path().join("podman");
         let script = format!(
-            "#!/bin/sh\nstore=${{CONTAINERS_STORAGE_CONF:-default}}\ncd '{}'/$store\n\
+            "#!/bin/sh\nstore=${{CONTAINERS_STORAGE_CONF:-default}}\n\
+             if [ \"$1\" = --root ]; then store=$2; shift 6; fi\ncd '{}'/$store\n\
              for target do :; done\ncase \"$*\" in *ServiceIsRemote*) echo false;; \
-             *GraphRoot*) echo $store;; ps*) ls;; stop*) printf false > $target;; \
+             *GraphRoot*) printf '%s\\nrun\\noverlay\\n' $store;; ps*) ls;; \
+             stop*) printf false > $target;; \
              *) [ -e $target ] || {{ echo 'no such container' >&2; exit 1; }}; cat $target;; esac\n",
             root.path().display()
         );
@@ -908,12 +969,15 @@ mod tests {
         let id = "0123456789abcdef";
         let name = DockerContainer::generate_name(id);
 
-        // (what the pin's launch overrode, the store that reaches, whether that is elsewhere)
-        for (key, store, elsewhere) in [
-            ("CONTAINERS_CONF", "default", false),
-            ("CONTAINERS_STORAGE_CONF", "other", true),
+        // (what the pin's launch overrode, the store it records, the store with the container,
+        // whether that is elsewhere)
+        for (key, recorded, store, elsewhere) in [
+            ("CONTAINERS_CONF", None, "default", false),
+            ("CONTAINERS_STORAGE_CONF", None, "other", true),
             // The same store, recorded with a program and folder since removed.
-            ("SSH_AUTH_SOCK", "default", false),
+            ("SSH_AUTH_SOCK", None, "default", false),
+            // A configuration file edited since: nothing in the environment differs.
+            ("CONTAINERS_CONF", Some("other"), "other", true),
         ] {
             // Only this row's store has the container.
             let _ = std::fs::remove_file(root.path().join("default").join(&name));
@@ -926,6 +990,11 @@ mod tests {
                 )
                 .unwrap(),
                 container_id: name.clone(),
+                store: recorded.map(|root: &str| crate::containers::PodmanStore {
+                    graph_root: root.into(),
+                    run_root: "run".into(),
+                    driver: "overlay".into(),
+                }),
             };
             if key == "SSH_AUTH_SOCK" {
                 pin.runtime.cwd = root.path().join("gone");
