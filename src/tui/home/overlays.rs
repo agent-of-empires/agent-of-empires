@@ -72,6 +72,12 @@ impl HomeView {
         changed
     }
 
+    pub(crate) fn poll_diff_scan(&mut self) -> bool {
+        self.diff_view
+            .as_mut()
+            .is_some_and(|diff| diff.land_scan(std::time::Duration::ZERO))
+    }
+
     /// Apply the Daemon's answer to a pending creation's extension offer, or a
     /// sent answer to the user. True when anything changed.
     fn poll_companion_extension(&mut self) -> bool {

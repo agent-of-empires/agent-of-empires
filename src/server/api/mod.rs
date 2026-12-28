@@ -2649,12 +2649,18 @@ mod tests {
                 |state| {
                     async move {
                         let body = serde_json::from_value(serde_json::json!({
-                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                            "agent": "claude", "store": "s", "winner": "aoe", "fingerprint": "f",
                         }))
                         .unwrap();
-                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
-                            .await
-                            .into_response()
+                        mcp::resolve_mcp_conflict(
+                            State(state),
+                            Path("srv".into()),
+                            None,
+                            None,
+                            Ok(Json(body)),
+                        )
+                        .await
+                        .into_response()
                     }
                     .boxed()
                 },

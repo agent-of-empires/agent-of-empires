@@ -5,23 +5,7 @@ use std::sync::mpsc;
 
 use crate::acp::client::HttpClient;
 use crate::daemon::{AgentExtensionDecision, AgentExtensionOffer, AgentExtensionOfferQuery};
-
-fn spawn<T: Send + 'static>(
-    name: &str,
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> mpsc::Receiver<Result<T, String>> {
-    let (tx, rx) = mpsc::channel();
-    let worker = move || {
-        let _ = tx.send(work());
-    };
-    if let Err(error) = std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(worker)
-    {
-        tracing::warn!(target: "tui.companion_extension", %error, "could not start the request worker");
-    }
-    rx
-}
+use crate::tui::worker::spawn_once;
 
 /// Ask the Daemon for the pending offer of one tool. `None` when there is
 /// nothing to ask.
@@ -31,7 +15,7 @@ pub(crate) fn fetch_offer(
     tool: String,
     sandbox: bool,
 ) -> mpsc::Receiver<Result<Option<AgentExtensionOffer>, String>> {
-    spawn("aoe-extension-offer", move || {
+    spawn_once("aoe-extension-offer", move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -62,7 +46,7 @@ pub(crate) fn fetch_offer(
 
 /// Send the user's answer for one offered extension to the Daemon.
 pub(crate) fn submit_decision(body: AgentExtensionDecision) -> mpsc::Receiver<Result<(), String>> {
-    spawn("aoe-extension-decision", move || {
+    spawn_once("aoe-extension-decision", move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
