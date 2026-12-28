@@ -1777,9 +1777,18 @@ pub(crate) struct SharedConfigDir {
     pub(crate) folder: PathBuf,
     pub(crate) earlier: &'static str,
     pub(crate) launched: &'static str,
+    pub(crate) tool: String,
 }
 
 impl SharedConfigDir {
+    /// The name `session.agent_config_dir` knows the launched agent by.
+    fn configured(&self) -> String {
+        match crate::agents::native_definition(&self.tool) {
+            Some(_) => agent_display_name(self.launched).to_owned(),
+            None => format!("`{}`", self.tool),
+        }
+    }
+
     fn problem(&self) -> String {
         format!(
             "{} cannot use the folder `{}` in this session, because the session keeps {}'s \
@@ -1793,7 +1802,7 @@ impl SharedConfigDir {
     fn fix(&self) -> String {
         format!(
             "Give {} its own folder in `session.agent_config_dir`",
-            agent_display_name(self.launched)
+            self.configured()
         )
     }
 
@@ -1802,7 +1811,7 @@ impl SharedConfigDir {
             "Changing that setting moves every sandbox session that uses it, and each leaves its \
              earlier conversation behind. AoE keeps the old files. To avoid this, leave the setting \
              as it is and start a new session for {agent}.",
-            agent = agent_display_name(self.launched),
+            agent = self.configured(),
         )
     }
 

@@ -262,6 +262,12 @@ that store can go on using it. The other one is refused if it has no such record
 giving it its own directory does not affect the first agent. If both have one, both
 go on sharing the store.
 
+A v1.31.0 record can name every agent set to the directory, which does not say what a
+custom agent ran. AoE then goes by the conversation it recorded for the custom agent in
+that store. Without one, it goes by the `session.agent_detect_as` value saved with the
+session or by the current settings, and refuses the custom agent if another agent also
+ran there. If you changed which agent such a custom agent runs, start a new session.
+
 An agent that already has a conversation in the session cannot find it after its
 directory changes. In Structured view it starts a new conversation. In a terminal,
 the first start can fail to resume the old one. For Claude, start the session
