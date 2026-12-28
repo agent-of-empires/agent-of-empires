@@ -90,15 +90,51 @@ impl RuntimeExecutionSnapshot {
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
         self.runtime()
             .is_container_running_with_command(name, &mut self.command(&[]))
+            .map_err(|error| self.unreachable(error))
+    }
+
+    /// The runtime's name, with its address when it has one a user can act on.
+    pub(crate) fn place(&self) -> String {
+        let runtime = self.runtime().display_name();
+        if self.endpoint.starts_with("local://") {
+            runtime.to_string()
+        } else {
+            format!("{runtime} at {}", self.endpoint)
+        }
+    }
+
+    /// Replaces a failure to ask this endpoint with what the user can do about it.
+    fn unreachable(&self, error: super::error::DockerError) -> super::error::DockerError {
+        use super::error::DockerError;
+        match error {
+            DockerError::NotInstalled
+            | DockerError::DaemonNotRunning
+            | DockerError::PermissionDenied
+            | DockerError::InspectFailed(_)
+            | DockerError::IoError(_) => {
+                tracing::warn!(target: "containers.runtime", endpoint = %self.endpoint, %error,
+                    "could not reach the pinned sandbox runtime");
+                DockerError::PinnedUnreachable(format!(
+                    "AoE could not reach {}, where this session's sandbox container was built. \
+                     Nothing has changed. Start {} there, then try again.",
+                    self.place(),
+                    self.runtime().display_name(),
+                ))
+            }
+            error => error,
+        }
     }
 
     /// Whether this endpoint has a container under any of `name`'s names.
     pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
         let runtime = self.runtime();
-        Ok(
-            runtime.does_container_exist_with_command(name, &mut self.command(&[]))?
-                || !super::aside::list(&runtime, &mut self.command(&[]), name)?.is_empty(),
-        )
+        let exists = || -> super::error::Result<bool> {
+            Ok(
+                runtime.does_container_exist_with_command(name, &mut self.command(&[]))?
+                    || !super::aside::list(&runtime, &mut self.command(&[]), name)?.is_empty(),
+            )
+        };
+        exists().map_err(|error| self.unreachable(error))
     }
 
     pub(crate) fn command(&self, args: &[String]) -> std::process::Command {
@@ -140,6 +176,22 @@ impl RuntimeExecutionSnapshot {
     /// has moved, so it must not run again. Without `remove`, which only the user's own consent
     /// sets, it is refused instead. `true` when there was one to delete.
     pub fn release_stopped_slot(
+        &self,
+        name: &str,
+        id: &str,
+        release: bool,
+        remove: bool,
+    ) -> anyhow::Result<bool> {
+        self.check_and_release(name, id, release, remove)
+            .map_err(
+                |error| match error.downcast::<super::error::DockerError>() {
+                    Ok(error) => self.unreachable(error).into(),
+                    Err(error) => error,
+                },
+            )
+    }
+
+    fn check_and_release(
         &self,
         name: &str,
         id: &str,

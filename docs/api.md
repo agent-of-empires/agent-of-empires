@@ -2013,6 +2013,8 @@ Move the folder of a tied worktree to `name`; `rename_branch: true` also renames
 
 Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
 
+These three routes answer `409` with `AoE-Error-Code: sandbox_unreachable`, and change nothing, while the runtime the session's container was built on cannot be reached.
+
 ## PATCH /api/sessions/{id}/diff-base
 
 Set or clear the diff base override of a session or one of its workspace repos. JSON fields:

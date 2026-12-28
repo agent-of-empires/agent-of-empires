@@ -129,6 +129,9 @@ pub enum ApiErrorCode {
     /// The change costs the session its sandbox container. A request that sets
     /// `remove_container` agrees to that.
     ContainerRemovalRequired,
+    /// The sandbox runtime a session's container was built on cannot be reached, so nothing
+    /// changed.
+    SandboxUnreachable,
     RenameBranchExists,
     RenameBranchShared,
     RenameBranchInvalid,
@@ -312,6 +315,7 @@ impl ApiErrorCode {
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
             Self::ContainerRemovalRequired => "container_removal_required",
+            Self::SandboxUnreachable => "sandbox_unreachable",
             Self::RenameBranchExists => "rename_branch_exists",
             Self::RenameBranchShared => "rename_branch_shared",
             Self::RenameBranchInvalid => "rename_branch_invalid",
@@ -425,6 +429,7 @@ impl ApiErrorCode {
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
             | Self::ContainerRemovalRequired
+            | Self::SandboxUnreachable
             | Self::RenameBranchExists
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
@@ -660,6 +665,7 @@ impl ApiErrorCode {
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
             b"container_removal_required" => Self::ContainerRemovalRequired,
+            b"sandbox_unreachable" => Self::SandboxUnreachable,
             b"rename_branch_exists" => Self::RenameBranchExists,
             b"rename_branch_shared" => Self::RenameBranchShared,
             b"rename_branch_invalid" => Self::RenameBranchInvalid,
@@ -1248,6 +1254,7 @@ mod tests {
             WorktreeNameUnchanged,
             WorktreeEditConflict,
             ContainerRemovalRequired,
+            SandboxUnreachable,
             RenameBranchExists,
             RenameBranchShared,
             RenameBranchInvalid,

@@ -1310,6 +1310,8 @@ pub fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
             .as_ref()
             .is_some_and(|sandbox| sandbox.enabled)
     {
+        // It logs what it could not remove.
+        crate::session::worktree_edit::purge_pinned_sandbox_container(&instance);
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
             tracing::warn!(target: "session.delete", session_id = %instance.id, %error,
@@ -1787,6 +1789,13 @@ fn stage_teardown_worktrees(
                     .iter()
                     .any(|owner| owner.references_path(Path::new(&workspace.workspace_dir)))
             });
+
+    // Before any folder it mounts is removed.
+    if request.delete_sandbox {
+        messages.extend(
+            crate::session::worktree_edit::purge_pinned_sandbox_container(&request.instance),
+        );
+    }
 
     let preclean = if request.delete_worktree
         && is_sandboxed

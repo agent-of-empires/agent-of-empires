@@ -72,6 +72,11 @@ pub enum DockerError {
     #[error("{0}")]
     CannotReplace(String),
 
+    /// The endpoint a session's container was built on cannot be asked. The text says so in plain
+    /// words.
+    #[error("{0}")]
+    PinnedUnreachable(String),
+
     #[error("Cancelled: {0}")]
     Cancelled(String),
 

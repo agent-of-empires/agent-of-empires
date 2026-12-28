@@ -522,6 +522,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
                 reason: HELD_IN_TRASH.into(),
             }
         }
+        Err(RenameRefusal::SandboxUnreachable(reason)) => return RestoreOutcome::Failed { reason },
         Err(_) => {
             return RestoreOutcome::Failed {
                 reason: "sandbox container still holds the worktree; stop the session first".into(),

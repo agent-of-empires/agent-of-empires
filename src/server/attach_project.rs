@@ -34,6 +34,7 @@ pub(crate) enum AttachError {
     SandboxPolicy(anyhow::Error),
     /// The attach costs the session its container, which it did not agree to; says why.
     ContainerRemovalRequired(String),
+    SandboxUnreachable(String),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -43,7 +44,8 @@ impl std::fmt::Display for AttachError {
         match self {
             AttachError::NotFound => write!(f, "session not found"),
             AttachError::Refused(code) => f.write_str(code.as_str()),
-            AttachError::ContainerRemovalRequired(reason) => f.write_str(reason),
+            AttachError::ContainerRemovalRequired(reason)
+            | AttachError::SandboxUnreachable(reason) => f.write_str(reason),
             AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
@@ -158,6 +160,9 @@ pub(crate) async fn attach_project(
             match error.downcast_ref() {
                 Some(DockerError::ContainerRemovalRequired(reason)) => {
                     AttachError::ContainerRemovalRequired(reason.clone())
+                }
+                Some(DockerError::PinnedUnreachable(reason)) => {
+                    AttachError::SandboxUnreachable(reason.clone())
                 }
                 _ => AttachError::Rejected(error),
             }

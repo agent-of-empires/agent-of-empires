@@ -172,21 +172,16 @@ pub fn release_sandbox_container(
         return Ok(released);
     }
     let mut container = DockerContainer::from_session_id(session_id);
-    let set_aside = match container.probe_running() {
+    match container.probe_running() {
         Probe::Running => return Err(RenameRefusal::ContainerHoldsWorktree),
-        Probe::NotRunning => container.set_aside_for_new_mounts(remove),
-        Probe::Unknown(error) => Err(error),
-    };
-    match set_aside {
-        Ok(set_aside) => released.set_aside = set_aside,
-        Err(error) => return Err(release_refusal(session_id, error)),
+        Probe::NotRunning => {}
+        Probe::Unknown(error) => return Err(release_refusal(session_id, error)),
     }
-    let name = container.name.clone();
-    released.container = Some(container);
+    // First, so a refusal there loses nothing here. Never set aside, since no launch would find
+    // it: deleted on consent, or refused.
     if let Some(pin) = pinned_elsewhere(pin) {
-        // Never set aside there, where no launch would find it: deleted on consent, or refused.
         pin.runtime
-            .release_stopped_slot(&name, &pin.container_id, true, remove)
+            .release_stopped_slot(&container.name, &pin.container_id, true, remove)
             .map_err(|error| match error.downcast::<DockerError>() {
                 Ok(error) => release_refusal(session_id, error),
                 Err(error) => {
@@ -196,7 +191,37 @@ pub fn release_sandbox_container(
                 }
             })?;
     }
+    released.set_aside = container
+        .set_aside_for_new_mounts(remove)
+        .map_err(|error| release_refusal(session_id, error))?;
+    released.container = Some(container);
     Ok(released)
+}
+
+/// Removes, for a purge, the container on the pinned endpoint. It never fails the purge: what it
+/// returns is for the user, and says where a container may remain.
+pub(crate) fn purge_pinned_sandbox_container(row: &super::Instance) -> Option<String> {
+    let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
+    let name = DockerContainer::generate_name(&row.id);
+    let removed = pin
+        .runtime
+        .stop_container(&pin.container_id)
+        .and_then(|()| {
+            pin.runtime
+                .release_stopped_slot(&name, &pin.container_id, true, true)
+        });
+    match removed {
+        Ok(removed) => removed.then(|| "Container removed".to_string()),
+        Err(error) => {
+            tracing::warn!(target: "containers.runtime", session = %row.id, %error,
+                "could not remove the pinned sandbox container");
+            Some(format!(
+                "AoE could not remove this session's sandbox container from {}, so it may still \
+                 be there. Remove the container {name} once it is reachable.",
+                pin.runtime.place()
+            ))
+        }
+    }
 }
 
 /// The pin, when the configured runtime does not reach its endpoint. A session whose container
@@ -243,8 +268,12 @@ pub fn agree_to_new_mounts(
 }
 
 fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
-    if let DockerError::ContainerRemovalRequired(reason) = error {
-        return RenameRefusal::ContainerRemovalRequired(reason);
+    match error {
+        DockerError::ContainerRemovalRequired(reason) => {
+            return RenameRefusal::ContainerRemovalRequired(reason)
+        }
+        DockerError::PinnedUnreachable(reason) => return RenameRefusal::SandboxUnreachable(reason),
+        _ => {}
     }
     tracing::warn!(target: "containers.runtime", session = %session_id, %error,
         "could not release the sandbox container before the worktree move; reporting the worktree as held");
@@ -712,6 +741,58 @@ mod tests {
                 expected,
                 "{row:?} {remove} {vm}"
             );
+        }
+    }
+
+    /// A pinned container that cannot be released costs the configured runtime nothing, and a
+    /// purge only reports it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pinned_refusal_loses_nothing() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        // (whether the pinned endpoint answers; its container runs)
+        for reachable in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let id = "0123456789abcdef";
+            let name = DockerContainer::generate_name(id);
+            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+            std::fs::write(pinned.join(&name), "true").unwrap();
+            let (_ambient, containers) = container_files_runtime(&root.path().join("ambient"), ":");
+            std::fs::write(containers.join(&name), "false").unwrap();
+            let (mut pin, _) = crate::session::test_support::fake_sandbox_pin(
+                root.path(),
+                &name,
+                1,
+                "connection refused",
+            );
+            if reachable {
+                pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+            }
+
+            let refused = release_sandbox_container(id, true, Some(&pin), root.path(), true)
+                .err()
+                .expect("refused");
+            assert_eq!(
+                matches!(refused, RenameRefusal::SandboxUnreachable(_)),
+                !reachable,
+                "{refused}"
+            );
+            assert_eq!(container_file_names(&containers), [name.as_str()]);
+
+            let mut row = crate::session::Instance::new("purged", "/tmp/p");
+            row.id = id.into();
+            row.sandbox_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "fixture", "container_name": name,
+                }))
+                .unwrap(),
+            );
+            row.sandbox_pin = Some(pin);
+            let message = purge_pinned_sandbox_container(&row).unwrap();
+            assert_eq!(message == "Container removed", reachable, "{message}");
+            assert_eq!(container_file_names(&pinned).is_empty(), reachable);
         }
     }
 

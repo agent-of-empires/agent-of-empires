@@ -2366,6 +2366,7 @@ fn set_aside_sandbox_container(
     let mut container = crate::containers::DockerContainer::from_session_id(session_id);
     // First, so a failure there leaves nothing to put back here.
     if let Some(pin) = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref()) {
+        pin.runtime.exists_under_any_name(&container.name)?;
         pin.runtime.stop_container(&pin.container_id)?;
         pin.runtime
             .release_stopped_slot(&container.name, &pin.container_id, true, remove)?;
