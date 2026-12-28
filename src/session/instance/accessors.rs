@@ -179,6 +179,7 @@ impl Instance {
             planned_launch: None,
             launch_plan: None,
             terminal_destination_preflight: false,
+            launches_fresh: false,
             capture_started_at: None,
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,

@@ -2093,6 +2093,10 @@ command = "prime-agent"
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
             inst.sandbox_info = sandboxed
                 .then(|| crate::session::instance::test_helpers::test_sandbox("refused", None));
+            if case == "discard root" {
+                let prior = &mut inst.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
+            }
             if case == "workspace" {
                 std::fs::create_dir(path("workspace")).unwrap();
                 inst.project_path = path("workspace").to_str().unwrap().into();
@@ -2140,7 +2144,6 @@ command = "prime-agent"
                         }
                     })
                     .unwrap();
-                    crate::session::test_support::use_config_dir_first("antigravity");
                 }
                 "discard admission" | "discard move" => {
                     if case == "discard move" {

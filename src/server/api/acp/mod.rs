@@ -409,6 +409,10 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
         return crate::server::api::launch_settings_refused_response(refused);
     }
+    if error.is::<crate::session::conversation_carry::ForkCopyRefusal>() {
+        let text = crate::server::acp_sandbox::launch_error_text(error);
+        return (StatusCode::INTERNAL_SERVER_ERROR, text).into_response();
+    }
     if let Some(failure) = error.downcast_ref::<crate::migrations::SandboxMigrationError>() {
         tracing::warn!(target: "http.api.acp", error = %format_args!("{error:#}"), "{context}");
         let code = failure.api_code();

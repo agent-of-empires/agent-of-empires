@@ -42,12 +42,14 @@ impl Instance {
         // files this row no longer owns, and a window armed for it paces an
         // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
+        let fresh = self.launches_fresh;
         let replace = self.replace_sandbox_container;
         let provider = self.sandbox_info.as_ref().and_then(|s| s.provider.clone());
         let prior = std::mem::replace(self, disk);
         self.inherit_runtime(prior, preserve_errors);
-        // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
+        // Only a launch's own reload keeps these; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
+        self.launches_fresh = fresh;
         self.replace_sandbox_container = replace;
         if let Some(sandbox) = self.sandbox_info.as_mut().filter(|_| replace) {
             // The one the replacement is built for, stored once it exists.

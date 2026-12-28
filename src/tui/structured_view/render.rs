@@ -1043,7 +1043,8 @@ fn render_mention_picker(
     let mut first = 0;
     let mut rows = 0;
     let lines = match &state.file_index {
-        FileIndex::Unloaded | FileIndex::Loading => placeholder("  loading files…".into(), dim),
+        FileIndex::Unloaded => placeholder("  keep typing to list files".into(), dim),
+        FileIndex::Loading => placeholder("  loading files…".into(), dim),
         FileIndex::Failed(err) => placeholder(
             format!("  file list unavailable: {err}"),
             Style::default().fg(theme.error),

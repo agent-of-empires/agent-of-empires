@@ -1487,10 +1487,12 @@ pub async fn switch_acp_agent(
 
     // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
     // changes only after the spawn, in `persist_agent_switch`.
+    let mut launching = instance.clone();
+    launching.launches_fresh = true;
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
-            instance.clone(),
+            launching,
             exclusion,
             Some(target.clone()),
             Vec::new(),
@@ -4345,7 +4347,8 @@ mod tests {
                 }
             })?;
             if cause == "folder" {
-                crate::session::test_support::use_config_dir_first("antigravity");
+                let prior = &mut row.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
             }
             if login {
                 crate::session::test_support::admit_sandbox_store(&row);

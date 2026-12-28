@@ -151,19 +151,22 @@ pub struct LaunchSettingsRefused {
     pub outcome: RefusedLaunch,
     problem: String,
     fix: String,
+    /// What the fix costs.
+    cost: Option<String>,
 }
 
 impl LaunchSettingsRefused {
     /// `None` when the cause of `error` is not a setting AoE can name.
     fn known(error: &anyhow::Error) -> Option<Self> {
         use crate::session::config::repo_config::RepoConfigUnusable;
-        let (problem, fix) = match error.downcast_ref::<RepoConfigUnusable>() {
+        let (problem, fix, cost) = match error.downcast_ref::<RepoConfigUnusable>() {
             Some(config) => (
                 format!(
                     "AoE could not read the project settings in `{}`.",
                     config.path.display()
                 ),
                 "Fix that file".to_owned(),
+                None,
             ),
             None => crate::session::config::container_config::refused_seeds(error)?,
         };
@@ -171,6 +174,7 @@ impl LaunchSettingsRefused {
             outcome: RefusedLaunch::NotStarted,
             problem,
             fix,
+            cost,
         })
     }
 
@@ -234,6 +238,7 @@ impl LaunchSettingsRefused {
             outcome: RefusedLaunch::NotStarted,
             problem,
             fix: fix.to_owned(),
+            cost: None,
         };
         refusal.over(session, error)
     }
@@ -261,7 +266,12 @@ impl LaunchSettingsRefused {
     /// The refusal for another action than a launch: `outcome` is a sentence, `next` what to do
     /// once the settings are fixed.
     pub fn explain(&self, outcome: &str, next: &str) -> String {
-        format!("{outcome} {} {}, then {next}.", self.problem, self.fix)
+        let cost = self.cost.iter().map(|cost| format!(" {cost}"));
+        let cost = cost.collect::<String>();
+        format!(
+            "{outcome} {} {}, then {next}.{cost}",
+            self.problem, self.fix
+        )
     }
 }
 
