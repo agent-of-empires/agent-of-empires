@@ -76,3 +76,28 @@ it("a refused save is unconfirmed only while the same edit may have landed befor
   expect(await edits.add(work), "pressed again").toBe(UNCERTAIN_ERROR);
   expect(await edits.remove(lab), "never sent before").toBe(false);
 });
+
+it.each([
+  { edit: "add", before: [LAB] },
+  { edit: "remove", before: [LAB, WORK] },
+] as const)(
+  "an unconfirmed $edit that another window undid isn't done again by a later edit",
+  async ({ edit, before }) => {
+    const has = daemon([...before]);
+    expect(await edits[edit](work)).toBe(UNCERTAIN_ERROR);
+    has.landLate();
+    has.servers = [...before];
+    has.answer = "saved";
+    expect(await edits.remove(lab)).toBe(true);
+    expect(has.servers).toEqual(before.filter((s) => s !== LAB));
+  },
+);
+
+it("an unconfirmed add that never landed doesn't refuse its address under another name", async () => {
+  const has = daemon([]);
+  expect(await edits.add({ ...work, name: "Wrok" })).toBe(UNCERTAIN_ERROR);
+  has.answer = "saved";
+  expect(await edits.add(work)).toBe(true);
+  has.landLate();
+  expect(has.servers).toEqual([WORK]);
+});

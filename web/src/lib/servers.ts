@@ -52,29 +52,21 @@ const MAX_SENDS = 2;
 /** The list after one change, or why it is refused. */
 type Edit = (now: SavedServer[]) => SavedServer[] | string;
 
-/** Edits whose save may still land, at any time. Each later save carries them too, and once one is committed the Daemon
- *  drops theirs. */
-let unconfirmed: Edit[] = [];
+/** Servers with an unconfirmed edit: its save may still land, until a newer one is committed and the Daemon drops it. */
+let inDoubt: SavedServer[] = [];
 
-function withUnconfirmed(read: SavedServer[]): SavedServer[] {
-  return unconfirmed.reduce((list, edit) => {
-    const next = edit(list);
-    return typeof next === "string" ? list : next;
-  }, read);
-}
-
-/** Applies `edit` to the list as the Daemon has it now, which another window may have changed. After an unconfirmed
- *  save it reads the list again and sends once more, even when the edit is already there. */
-async function saveEdit(edit: Edit): Promise<ServerSave> {
+/** Applies `edit`, a change of `server` alone, to the list as the Daemon has it now, which another window may have
+ *  changed. While that server is in doubt only a committed save counts, even when the edit is already there. */
+async function saveEdit(server: SavedServer, edit: Edit): Promise<ServerSave> {
   const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
   for (let sends = 0; ; sends++) {
     const settings = await fetchSettings(undefined, signal);
     if (!settings) return sends > 0 ? UNCERTAIN_ERROR : false;
-    const now = withUnconfirmed(parseServers(settings).others);
+    const now = parseServers(settings).others;
     const next = edit(now);
     if (typeof next === "string") return next;
-    const already = next.length === now.length;
-    if (already && unconfirmed.length === 0) {
+    const doubted = inDoubt.some(sameServer(server));
+    if (next.length === now.length && !doubted) {
       notifySettingsChanged();
       announceSaved(now);
       return true;
@@ -83,21 +75,21 @@ async function saveEdit(edit: Edit): Promise<ServerSave> {
     const servers = next.map((s) => `${s.name}=${s.address}`);
     const outcome = await updateSettings({ web: { servers } }, undefined, signal);
     if (outcome === "committed") {
-      unconfirmed = [];
+      inDoubt = [];
       announceSaved(next);
       return true;
     }
-    // Refused now, but an earlier save of the same edit may have landed.
-    if (outcome === "rejected") return already ? UNCERTAIN_ERROR : false;
-    if (!already) unconfirmed.push(edit);
+    // Refused now, but an earlier save of the same server may have landed.
+    if (outcome === "rejected") return doubted ? UNCERTAIN_ERROR : false;
+    inDoubt.push(server);
   }
 }
 
 let lastEdit: Promise<unknown> = Promise.resolve();
 
 /** Edits run one at a time, so a quick second one starts from the first. */
-function editServers(edit: Edit): Promise<ServerSave> {
-  const run = lastEdit.then(() => saveEdit(edit));
+function editServers(server: SavedServer, edit: Edit): Promise<ServerSave> {
+  const run = lastEdit.then(() => saveEdit(server, edit));
   lastEdit = run.catch(() => undefined);
   return run;
 }
@@ -105,13 +97,14 @@ function editServers(edit: Edit): Promise<ServerSave> {
 const sameServer = (a: SavedServer) => (b: SavedServer) => a.name === b.name && a.address === b.address;
 
 export const addServer = (server: SavedServer) =>
-  editServers((now) =>
+  editServers(server, (now) =>
     now.some(sameServer(server))
       ? now
       : (addressProblem(server.address, now, window.location.origin) ?? [...now, server]),
   );
 
-export const removeServer = (server: SavedServer) => editServers((now) => now.filter((s) => !sameServer(server)(s)));
+export const removeServer = (server: SavedServer) =>
+  editServers(server, (now) => now.filter((s) => !sameServer(server)(s)));
 
 function originOf(address: string): string | null {
   try {
