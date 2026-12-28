@@ -55,6 +55,8 @@ pub struct StructuredViewState {
     pub ws: Option<WsHandle>,
     /// The user has this view open; it began as the preview of a row.
     pub opened: bool,
+    /// The view was opened while no stream could say so.
+    pub opened_offline: bool,
     /// The reconnect running off the UI loop, if any.
     pub reconnect: JoinSet<Result<WsHandle, WsError>>,
     /// The queue refresh running off the UI loop. A newer queue change replaces it, so
@@ -505,6 +507,7 @@ impl StructuredViewState {
             selected_approval: None,
             ws,
             opened: false,
+            opened_offline: false,
             reconnect: JoinSet::new(),
             queue_refresh: JoinSet::new(),
             snapshot_fresh: false,
@@ -552,8 +555,9 @@ impl StructuredViewState {
 
     pub fn set_opened(&mut self, opened: bool) {
         self.opened = opened;
-        if let Some(ws) = &self.ws {
-            ws.set_opened(opened);
+        match &self.ws {
+            Some(ws) => ws.set_opened(opened),
+            None => self.opened_offline |= opened,
         }
     }
 
