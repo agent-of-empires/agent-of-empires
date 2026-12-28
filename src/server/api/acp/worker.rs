@@ -1398,12 +1398,9 @@ async fn agent_started(
         _ if crate::process::worker_registry::stop_requested(id) => {
             Err(SupervisorError::spawn_cancelled(id))
         }
-        // Before the lease: a runner that is still being settled keeps it.
         Ok(Err(Some(error))) => Err(SupervisorError::Acp(error)),
-        _ if state.acp_supervisor.current_lease(id).is_some() => {
-            Err(SupervisorError::spawn_cancelled(id))
-        }
-        Ok(Err(None)) | Err(_) => Err(SupervisorError::Acp(AcpError::AgentExited)),
+        // Stopped or replaced.
+        Ok(Err(None)) | Err(_) => Err(SupervisorError::spawn_cancelled(id)),
     }
 }
 
@@ -2265,24 +2262,50 @@ mod tests {
         state
     }
 
-    /// A Prime runner keeps its lease until it is settled, which must not hide why it ended.
+    /// A stop while the new agent opens its conversation is not a failure of that agent, and the
+    /// old one must not come back.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_switch_names_the_cause_while_its_runner_is_settled() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let row = crate::session::Instance::new("switched", "/tmp/acp");
-        let id = row.id.clone();
-        let state = durable_stop_state(row).await;
-        state.acp_supervisor.test_hold_stopping(&id).unwrap();
-        for (cause, named) in [
-            (Some(AcpError::AuthRequired("sign in".into())), true),
-            (None, false),
-        ] {
-            let (ended, started) = tokio::sync::oneshot::channel();
-            assert!(ended.send(Err(cause)).is_ok());
-            let error = agent_started(&state, &id, started).await.unwrap_err();
-            let kept = matches!(error, SupervisorError::Acp(AcpError::AuthRequired(_)));
-            assert_eq!(kept, named, "{error}");
+    async fn a_stop_while_a_switch_waits_for_its_agent_cancels_the_switch() {
+        use crate::server::test_support as support;
+        for (what, pick) in [("agent", "codex"), ("provider", "api")] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            let mut row = crate::session::Instance::new("claude", "/tmp");
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            // Its workers never report a conversation.
+            let launcher = support::succeeding_launcher();
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+
+            let switch = tokio::spawn(switch_for_test(state.clone(), id.clone(), what, pick));
+            let limit = std::time::Duration::from_secs(20);
+            let waits = async {
+                let supervisor = &state.acp_supervisor;
+                while !supervisor
+                    .running_lease(&id)
+                    .is_some_and(|l| l.switch_awaits_start())
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(limit, waits).await.expect(what);
+            let query = axum::extract::Query(Default::default());
+            let stop = shutdown_acp(State(state.clone()), Path(id.clone()), query).await;
+            assert!(stop.into_response().status().is_success(), "{what}");
+
+            let answer = tokio::time::timeout(limit, switch).await.expect(what);
+            let body = axum::body::to_bytes(answer.unwrap().into_body(), usize::MAX).await;
+            let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(!body.contains("exited"), "{what}: {body}");
+            let respawns = state.acp_supervisor.take_respawn_requests();
+            assert!(respawns.is_empty(), "{what}: {body}");
+            let stored = support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(stored.agent_name.as_deref(), Some("claude"), "{what}");
+            assert_eq!(stored.agent_provider, None, "{what}");
         }
     }
 

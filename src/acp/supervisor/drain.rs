@@ -165,8 +165,9 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, lease: Lease, inbound: mpsc::Receiver<Event>) {
         self.run_to_the_end(lease.clone(), inbound).await;
-        // Nothing is left that could still start the agent.
-        lease.answer_switch(Err(self.startup_error.take()));
+        // Nothing is left that could still start the agent. A stop has answered already.
+        let error = self.startup_error.take().unwrap_or(AcpError::AgentExited);
+        lease.answer_switch(Err(Some(error)));
     }
 
     async fn run_to_the_end(&mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
@@ -178,6 +179,7 @@ impl<S: BroadcastSink> Drain<S> {
                     .detaching
                     .load(std::sync::atomic::Ordering::Acquire)
             {
+                lease.answer_switch(Err(None));
                 return;
             }
             warn!(
@@ -253,6 +255,8 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "sandbox container is gone; parking session instead of respawning"
                 );
+                // The stop below would answer that the user ended it.
+                lease.answer_switch(Err(Some(AcpError::AgentExited)));
                 self.drop_handle(&lease, Some("user_stopped"), Some(container_gone_error()))
                     .await;
                 return;

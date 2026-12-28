@@ -168,7 +168,8 @@ pub enum StopTerminal {
     Published,
 }
 
-/// How the agent of a switch started: the conversation it reported, or why it ended before that.
+/// How the agent of a switch started: the conversation it reported, or why it ended before that,
+/// `None` when it was stopped or replaced.
 pub type SwitchStart = Result<String, Option<crate::acp::acp_client::AcpError>>;
 
 struct Construction {
@@ -766,7 +767,7 @@ impl Lease {
     }
 
     /// Whether a switch still waits for this launch to start its agent.
-    pub(crate) fn switch_awaits_start(&self) -> bool {
+    pub fn switch_awaits_start(&self) -> bool {
         self.construction
             .switch_start
             .lock()
@@ -1475,6 +1476,8 @@ impl LifecycleTable {
         if matches!(entry.phase, Phase::RetirementComplete) {
             return StopDecision::NotOwned;
         }
+        // Before the teardown ends the agent, which would then look like its own failure.
+        lease.answer_switch(Err(None));
         // Freeze retirement authority before waking an attaching observer.
         lease.claim_runner_ownership();
         lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
@@ -1522,6 +1525,7 @@ impl LifecycleTable {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => cancel,
             _ => return false,
         };
+        lease.answer_switch(Err(None));
         cancel.get_or_insert_with(|| reason.to_owned());
         lease.claim_runner_ownership();
         lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
