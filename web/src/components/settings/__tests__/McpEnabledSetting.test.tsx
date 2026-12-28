@@ -17,6 +17,7 @@ const MCP_ENABLED = descriptor({
 });
 
 vi.mock("../../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),

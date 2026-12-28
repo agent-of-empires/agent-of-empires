@@ -53,13 +53,15 @@ export function StateCard({
 }
 
 /** A stopped Worker. Each way back is offered only where the server allows it: a send where it takes prompts, Start
- *  where it allows a restart. */
+ *  where it allows a restart, and neither where `sandbox.required` refuses this host Session. */
 export function StoppedCard({
   start,
   agent,
   restartFailure,
-  canRestart,
+  canRestart: restartAllowed,
   canSend,
+  hostRefused = false,
+  startRef,
 }: {
   /** The Start request, owned by the view so its failure outlives the card (see StartFailedLine). */
   start: { state: RespawnState; respawn: () => Promise<boolean> };
@@ -67,17 +69,23 @@ export function StoppedCard({
   restartFailure: string | null;
   canRestart: boolean;
   canSend: boolean;
+  hostRefused?: boolean;
+  /** Moves the focus on when Start goes away with it. */
+  startRef?: React.RefCallback<HTMLButtonElement>;
 }) {
   const { state: startState, respawn } = start;
   // A message sent while the Daemon is unreachable may never arrive, so the start line promises no delivery then.
   const daemonDown = useServerDown();
-  const sentence = canSend
-    ? canRestart
-      ? STOPPED_COPY.sendOrStart
-      : STOPPED_COPY.send
-    : canRestart
-      ? STOPPED_COPY.start
-      : null;
+  const canRestart = restartAllowed && !hostRefused;
+  const sentence = hostRefused
+    ? STOPPED_COPY.hostRefused
+    : canSend
+      ? canRestart
+        ? STOPPED_COPY.sendOrStart
+        : STOPPED_COPY.send
+      : canRestart
+        ? STOPPED_COPY.start
+        : null;
   return (
     <StateCard
       kind="stopped"
@@ -85,6 +93,7 @@ export function StoppedCard({
       actions={
         canRestart && (
           <button
+            ref={startRef}
             type="button"
             onClick={() => void respawn()}
             disabled={startState === "retrying"}

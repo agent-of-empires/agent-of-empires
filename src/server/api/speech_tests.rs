@@ -479,6 +479,43 @@ async fn a_provider_switch_applies_to_the_next_recording_and_my_words_stay_home(
 }
 
 #[tokio::test]
+async fn an_edit_or_undo_keeps_what_another_client_saved_meanwhile() {
+    let fixture = fixture();
+    let add = json!({ "word": "Ratatui", "heard": ["rat a tooey", "ratty"] });
+    // Begun before "ratty" went away and "rata tooy" came.
+    let edit = json!({ "word": "ratatui", "heard": ["ratty", "rat a two E", "Rat a tooey"],
+        "replaces": "Ratatui", "was": ["rat a tooey", "ratty"] });
+    let undo = json!({ "undo": [] });
+    let rest = json!({ "word": "ratatui" });
+    let meanwhile =
+        json!({ "word": "Ratatui", "heard": ["rat a tooey", "rata tooy"], "replaces": "Ratatui" });
+    let mut ids = Vec::new();
+    for (method, mut change, left) in [
+        (Method::PUT, add, json!(["rat a tooey", "ratty"])),
+        (Method::PUT, meanwhile, json!(["rat a tooey", "rata tooy"])),
+        (
+            Method::PUT,
+            edit,
+            json!(["rat a two E", "Rat a tooey", "rata tooy"]),
+        ),
+        (Method::DELETE, undo, json!(["rata tooy"])),
+        (Method::DELETE, rest, json!(null)),
+    ] {
+        if change["undo"].is_array() {
+            // The first and the last.
+            change["undo"] = json!([ids[0], ids[2]]);
+        }
+        let (status, body) = fixture
+            .call(method, "/api/speech/words", "", change.to_string())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list["words"][0]["heard"], left, "{change}");
+        ids.push(list["saved"]["id"].clone());
+    }
+}
+
+#[tokio::test]
 async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
     let fixture = fixture();
     let app = axum::Router::new().route(
@@ -488,6 +525,7 @@ async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
                 word: "kubectl".into(),
                 heard: vec!["cube control".into()],
                 replaces: None,
+                was: None,
             };
             assert!(words::change(|list| list.set(word)).unwrap().is_ok());
             Json(json!({ "text": "cube control" }))
@@ -508,7 +546,7 @@ async fn a_replacement_saved_during_a_recording_counts_for_its_text() {
 }
 
 #[tokio::test]
-async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
+async fn my_words_and_suggestions_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
     let mut fixture = fixture();
     let modes: [fn(&mut AppState); 2] = [|s| s.read_only = true, |s| s.cityhall_mode = true];
     for mode in modes {
@@ -519,8 +557,100 @@ async fn my_words_are_not_shown_by_a_read_only_or_a_cityhall_daemon() {
             None,
             mode,
         ));
-        let (status, body) = fixture.call(Method::GET, "/api/speech/words", "", "").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        for path in ["/api/speech/words", "/api/speech/suggestions"] {
+            let (status, body) = fixture.call(Method::GET, path, "", "").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_fix_is_kept_as_two_texts_a_count_and_a_date_and_only_with_an_own_server() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = runtime.block_on(async { fixture() });
+    let connect = |provider| {
+        let connection = Connection {
+            provider,
+            address: "http://127.0.0.1:9".into(),
+            model: "asr".into(),
+            sign_in: SignIn::None,
+        };
+        assert!(speech::save(&connection, speech::changes()).unwrap());
+    };
+    let path = "/api/speech/suggestions";
+    let file = crate::session::get_app_dir()
+        .unwrap()
+        .join("speech-fixes.json");
+    // A Client that sends more than the two texts must not get the rest stored.
+    let fix = json!({ "heard": "crown job", "wanted": "cron job", "message": "Fix the crown job" });
+    let send = || {
+        let body = json!({ "fixes": [&fix], "message": "Fix the crown job" }).to_string();
+        let (status, body) = runtime.block_on(fixture.call(Method::POST, path, "", body));
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    };
+
+    connect(Provider::Xai);
+    send();
+    assert!(!file.exists(), "a cloud provider is connected");
+    connect(Provider::Own);
+    let log = capture_log(|| {
+        send();
+        send();
+    });
+    assert!(!log.contains("crown") && !log.contains("cron"), "{log}");
+
+    let (_, body) = runtime.block_on(fixture.call(Method::GET, path, "", ""));
+    let shown: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let waiting = json!([{ "heard": "crown job", "wanted": "cron job", "times": 2 }]);
+    assert_eq!(
+        shown,
+        json!({ "on": true, "waiting": waiting, "dismissed": [] })
+    );
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(stored["fixes"][0]["last"].take().is_u64());
+    let kept = json!({
+        "heard": "crown job", "wanted": "cron job", "times": 2, "last": null, "dismissed": false,
+    });
+    assert_eq!(stored, json!({ "fixes": [kept] }));
+
+    let off = json!({ "on": false }).to_string();
+    let (_, body) = runtime.block_on(fixture.call(Method::PATCH, path, "", off));
+    let shown: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(shown["on"], false);
+    let config = crate::session::Config::load().unwrap();
+    assert!(!config.speech.suggest_words, "in config.toml");
+}
+
+#[tokio::test]
+async fn old_fixes_are_forgotten_after_the_own_server_is_gone() {
+    let fixture = fixture();
+    let cloud = Connection {
+        provider: Provider::Xai,
+        address: "http://127.0.0.1:9".into(),
+        model: "asr".into(),
+        sign_in: SignIn::None,
+    };
+    assert!(speech::save(&cloud, speech::changes()).unwrap());
+    let file = crate::session::get_app_dir()
+        .unwrap()
+        .join("speech-fixes.json");
+    let old = json!({ "fixes": [{
+        "heard": "crown job", "wanted": "cron job", "times": 2, "last": 0, "dismissed": false,
+    }] });
+    for (stored, left) in [
+        (old.to_string(), Some(json!({ "fixes": [] }))),
+        ("damaged".into(), None),
+    ] {
+        crate::util::secure_store::write_private(&file, stored.as_bytes()).unwrap();
+        let (status, body) = fixture.call(Method::GET, "/api/speech", "", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""suggestions":null"#), "{body}");
+        let kept = std::fs::read(&file).unwrap();
+        assert_eq!(serde_json::from_slice(&kept).ok(), left, "{stored}");
     }
 }
 
@@ -538,11 +668,14 @@ fn a_damaged_list_is_named_and_its_words_stay_out_of_the_log() {
     crate::util::secure_store::write_private(&path, damaged.as_bytes()).unwrap();
     let mut answer = None;
     let log = capture_log(|| {
-        answer = Some(runtime.block_on(fixture.call(Method::GET, "/api/speech/words", "", "")));
+        let paths = ["/api/speech/words", "/api/speech/suggestions"];
+        answer = Some(paths.map(|path| runtime.block_on(fixture.call(Method::GET, path, "", ""))));
     });
-    let (status, body) = answer.unwrap();
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    for text in [&log, &body] {
+    let answers = answer.unwrap();
+    for (status, body) in &answers {
+        assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+    for text in [&log, &answers[0].1, &answers[1].1] {
         assert!(
             text.contains("speech-words.json") && !text.contains("cube control"),
             "{text}"

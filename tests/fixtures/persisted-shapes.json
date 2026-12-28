@@ -353,6 +353,9 @@
         "server_volume": "number",
         "server_waiting_enabled": "boolean"
       },
+      "speech": {
+        "suggest_words": "boolean"
+      },
       "status_hooks": {
         "enabled": "boolean",
         "on_change": "string",
@@ -412,6 +415,10 @@
         "notify_on_wake_fire": "boolean",
         "notify_show_request_details": "boolean",
         "notify_wait_for_response_secs": "number",
+        "server_name": "string",
+        "servers": [
+          "string"
+        ],
         "show_sidebar_counts": "boolean"
       },
       "worktree": {
