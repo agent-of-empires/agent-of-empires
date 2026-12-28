@@ -18,6 +18,7 @@ import {
   endTurn,
   openSession,
   postAcp,
+  replayFrames,
   replayJson,
   sessionIdByTitle,
   spawnAcpAgent,
@@ -166,6 +167,11 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   expect(refusedSid).toBe(savedSid);
   await info.attach("refused-load-retry-same", { body: await page.screenshot(), contentType: "image/png" });
 
+  // Keep the failed attempt in history, but wait only on failures from this retry.
+  const refusedFrontier = (await replayFrames(serve.baseUrl, sessionId)).reduce<number>((cursor, frame) => {
+    const seq = (frame as { seq?: number } | null)?.seq;
+    return typeof seq === "number" ? Math.max(cursor, seq) : cursor;
+  }, 0);
   const restarted = page.waitForResponse(
     (r) => r.url().endsWith(`/api/sessions/${sessionId}/acp/restart`) && r.request().method() === "POST",
   );
@@ -178,7 +184,7 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   await expect(recovery).toBeHidden();
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
 
-  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home, refusedFrontier);
   await expect(composer).toHaveValue(draft);
   await expect(send).toBeEnabled();
   const loadedSid = await currentSid();

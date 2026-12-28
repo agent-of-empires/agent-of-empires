@@ -82,6 +82,9 @@ fn resting_on_a_row_previews_its_pane_until_a_key() {
     }
     h.spawn_tui();
     h.wait_for_runtime_ready();
+    // The plugin UI loads separately from runtime readiness. Its Terminal row
+    // shifts both session rows, so wait for it before sampling mouse coordinates.
+    h.wait_for_timeout("❯ Terminal", STARTUP);
     h.wait_for_timeout("pane-of-", STARTUP);
     let other = if h.capture_screen().contains("pane-of-alpha") {
         "beta"
