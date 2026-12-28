@@ -75,10 +75,17 @@ struct CommitData {
 }
 
 impl CommitData {
+    fn version_matches_receipt(&self) -> bool {
+        matches!(
+            (self.version, self.receipt.transcript_shared_with_cli),
+            (1, None) | (2, Some(_))
+        )
+    }
+
     fn decode(json: &str, session_id: &str) -> Result<Self> {
         let data: Self = serde_json::from_str(json).context(EstablishmentRefusal::Unconfirmed)?;
         anyhow::ensure!(
-            data.version == 1
+            data.version_matches_receipt()
                 && data.receipt.attempt.session_id == session_id
                 && data.first <= data.through
                 && match (data.first_seq, data.last_seq) {
@@ -214,7 +221,7 @@ pub struct EstablishmentSeal(CommitData);
 
 impl EstablishmentSeal {
     pub fn matches(&self, receipt: &NativeEstablishmentReceipt) -> bool {
-        self.0.version == 1
+        self.0.version_matches_receipt()
             && self.0.receipt == *receipt
             && self.0.receipt.same_store(receipt.store.as_ref())
             && receipt.owner.birth_fingerprint.is_some()
@@ -822,11 +829,12 @@ impl EventStore {
                 && replay.matches(&delivery.attempt)
                 && receipt.attempt.as_ref() == delivery.attempt.as_ref()
                 && replay.first == delivery.first
-                && replay.next == delivery.through,
+                && replay.next == delivery.through
+                && receipt.transcript_shared_with_cli.is_some(),
             EstablishmentRefusal::Unconfirmed
         );
         let data = CommitData {
-            version: 1,
+            version: 2,
             receipt: receipt.as_ref().clone(),
             first: replay.first,
             through: replay.next,

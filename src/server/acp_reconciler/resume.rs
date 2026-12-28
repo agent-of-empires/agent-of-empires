@@ -786,11 +786,12 @@ async fn build_spawn_request(
             &config_path,
         )
         .await;
+    let registry = supervisor.registry_snapshot().await;
     let sandbox_continuation = if instance.is_sandboxed()
         && seed_history_replay
         && target.stored_acp_session_id.as_deref().is_some_and(|id| {
             instance.agent_session_id.as_deref() == Some(id)
-                && crate::agents::acp_transcript_cli_resumable(&tool, &agent)
+                && instance.acp_transcript_cli_resumable(&registry, &agent)
         }) {
         crate::acp::supervisor::SandboxContinuation::ImportTerminal
     } else {

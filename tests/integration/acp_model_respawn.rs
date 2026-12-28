@@ -70,6 +70,7 @@ fn spawn_config(
         execution: None,
         adapter_compat: None,
         admitted: None,
+        transcript_cli_agent: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,

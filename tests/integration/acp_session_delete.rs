@@ -64,6 +64,7 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         execution: None,
         adapter_compat: None,
         admitted: None,
+        transcript_cli_agent: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,

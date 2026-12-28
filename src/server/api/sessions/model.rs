@@ -254,6 +254,7 @@ pub(super) fn session_response_from_instance_with_plan(
         // the web dashboard and native TUI stop mirroring the gate.
         // Config-free; the list overlay refines it from its cached config.
         keeps_context: crate::agents::acp_transcript_cli_resumable(
+            registry,
             &inst.tool,
             &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),

@@ -322,6 +322,18 @@ impl Instance {
         Ok(())
     }
 
+    /// [`Self::swap_tool`] for a row whose `agent_name` may still launch another account
+    /// (`launched`). Parking the row's own tool then files the conversation under the account
+    /// that holds it, and drops that name.
+    pub fn swap_tool_from(&mut self, new_tool: &str, launched: bool) {
+        if launched && new_tool == self.tool {
+            if let Some(account) = self.agent_name.take() {
+                self.tool = account;
+            }
+        }
+        self.swap_tool(new_tool);
+    }
+
     /// Switch tools, parking completed conversations per tool.
     /// Pending forks retain their target for launch-time namespace validation.
     pub fn swap_tool(&mut self, new_tool: &str) {

@@ -498,6 +498,9 @@ async fn poll_runner_spawn(
         cmd.arg("--stored-acp-session-id").arg(stored);
     }
     cmd.arg("--generation").arg(config.generation.to_string());
+    if let Some(agent) = config.transcript_cli_agent.as_deref() {
+        cmd.arg("--transcript-cli-agent").arg(agent);
+    }
     if let Some(admission) = config
         .launch_lease
         .as_ref()

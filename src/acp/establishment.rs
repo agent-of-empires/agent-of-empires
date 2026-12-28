@@ -349,6 +349,9 @@ pub struct NativeEstablishmentReceipt {
     pub attempt: std::sync::Arc<EstablishmentAttempt>,
     pub owner: crate::acp::runner_lifecycle::RunnerIdentity,
     pub store: Option<crate::session::ExecutionBinding>,
+    /// Absent in receipts from before the launch recorded transcript sharing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_shared_with_cli: Option<bool>,
     pub outcome: NativeEstablishmentOutcome,
     pub replay: NativeReplayClosure,
 }
@@ -2322,6 +2325,7 @@ impl NativeEstablishmentReceipt {
             self.store.as_ref(),
             choice.sandboxed,
             matches!(self.attempt.target, EstablishmentTarget::Load { .. }),
+            self.transcript_shared_with_cli,
         );
         Ok(EstablishmentPostimage {
             attempt_id: self.attempt.id,

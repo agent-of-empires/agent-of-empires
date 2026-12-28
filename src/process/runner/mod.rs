@@ -116,6 +116,9 @@ pub struct AcpRunnerArgs {
     pub establishment_attempt: crate::acp::establishment::AttemptId,
     #[arg(long)]
     pub establishment_producer: uuid::Uuid,
+    /// Native identity the launching daemon authorized this runner to share.
+    #[arg(long)]
+    pub transcript_cli_agent: Option<String>,
     /// Exact transient unit created by this launch, absent for an unscoped runner.
     #[arg(long)]
     pub systemd_scope: Option<String>,
@@ -309,7 +312,9 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         });
     }
 
-    let shared = Arc::new(RunnerShared::new(Some((args.session_id.clone(), our_pid))));
+    let mut shared = RunnerShared::new(Some((args.session_id.clone(), our_pid)));
+    shared.transcript_cli_agent = args.transcript_cli_agent.clone();
+    let shared = Arc::new(shared);
 
     // Shared, never split: closing stdin makes an ACP adapter exit.
     let agent_stdin = Arc::new(Mutex::new(agent_stdin));
@@ -877,6 +882,7 @@ mod tests {
             lifecycle_generation: Some(5),
             establishment_attempt: attempt.id,
             establishment_producer: producer,
+            transcript_cli_agent: None,
             systemd_scope: None,
             prime_runtime: None,
             proxy: None,

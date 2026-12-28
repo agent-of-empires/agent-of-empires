@@ -71,14 +71,18 @@ pub(crate) struct OwnedNativeFixture {
 
 impl OwnedNativeFixture {
     pub(crate) fn load(sid: &str) -> Self {
-        Self::selected(sid, false)
+        Self::selected(sid, false, true, None)
     }
 
     pub(crate) fn fork(parent: &str) -> Self {
-        Self::selected(parent, true)
+        Self::selected(parent, true, true, None)
     }
 
-    fn selected(sid: &str, fork: bool) -> Self {
+    pub(crate) fn fork_with_terminal_conversation(parent: &str, shared: bool) -> Self {
+        Self::selected(parent, true, shared, Some("terminal-original"))
+    }
+
+    fn selected(sid: &str, fork: bool, shared: bool, terminal: Option<&str>) -> Self {
         assert!(!sid.is_empty());
         let home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
@@ -106,6 +110,18 @@ impl OwnedNativeFixture {
             provenance: ConversationProvenance::Asserted,
             transcript_path: None,
         });
+        if let Some(terminal) = terminal {
+            row.set_agent_conversation(
+                Some(terminal.into()),
+                Some(ConversationBinding {
+                    session_id: terminal.into(),
+                    execution: Some(store.clone()),
+                    provenance: ConversationProvenance::Observed,
+                    transcript_path: None,
+                }),
+                None,
+            );
+        }
         if fork {
             row.fork_pending = Some(sid.into());
         } else {
@@ -151,8 +167,13 @@ impl OwnedNativeFixture {
         );
         let stdin = tokio::process::ChildStdin::from_std(child.0.stdin.take().unwrap()).unwrap();
         let output = tokio::process::ChildStdout::from_std(child.0.stdout.take().unwrap()).unwrap();
+        let shared_transcript_agent = shared.then(|| store.agent.clone());
         Self {
-            shared: Arc::new(RunnerShared::new(Some((row.id, record.pid)))),
+            shared: {
+                let mut shared = RunnerShared::new(Some((row.id, record.pid)));
+                shared.transcript_cli_agent = shared_transcript_agent;
+                Arc::new(shared)
+            },
             stdin: Arc::new(Mutex::new(stdin)),
             attempt,
             store,

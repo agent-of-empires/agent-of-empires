@@ -95,6 +95,7 @@ async fn list_with_spec(
         execution: None,
         adapter_compat: None,
         admitted: None,
+        transcript_cli_agent: None,
         command_override: None,
         claude_store_pin: None,
         base_host_environment,

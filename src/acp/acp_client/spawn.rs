@@ -134,6 +134,8 @@ pub struct SpawnConfig {
     /// The plugin registry row this launch was prepared from, which it runs only while that
     /// row stands unchanged. `None` for a built-in or custom agent.
     pub admitted: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
+    /// The native identity this launch is authorized to share transcripts with.
+    pub transcript_cli_agent: Option<String>,
 }
 
 impl SpawnConfig {

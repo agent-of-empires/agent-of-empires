@@ -192,6 +192,7 @@ async fn native_binding_checkpoint_rejects_a_successor_and_never_enriches_its_se
                 attempt: Arc::clone(&attempt),
                 owner,
                 store: Some(observed),
+                transcript_shared_with_cli: Some(true),
                 outcome: NativeEstablishmentOutcome::Succeeded {
                     session_id: "selected-native".into(),
                 },

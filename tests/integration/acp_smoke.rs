@@ -74,6 +74,7 @@ async fn shim_agent_round_trips_approval_allow() {
                 execution: None,
                 adapter_compat: None,
                 admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -211,6 +212,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
                 execution: None,
                 adapter_compat: None,
                 admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -345,6 +347,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
                 execution: None,
                 adapter_compat: None,
                 admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -457,6 +460,7 @@ async fn shim_agent_round_trips_fs() {
                 execution: None,
                 adapter_compat: None,
                 admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -572,6 +576,7 @@ async fn shim_agent_round_trips_terminal() {
                 base_host_environment: vec![],
                 command_override: None,
                 admitted: None,
+                transcript_cli_agent: None,
             };
 
             let mut client = scope.spawn(config, "term").await.expect("spawn shim");
@@ -693,6 +698,7 @@ async fn shim_agent_set_mode_emits_current_mode_changed() {
                 base_host_environment: vec![],
                 command_override: None,
                 admitted: None,
+                transcript_cli_agent: None,
             };
 
             let mut client = scope
@@ -800,6 +806,7 @@ async fn shim_agent_emits_rate_limit_event() {
                 base_host_environment: vec![],
                 command_override: None,
                 admitted: None,
+                transcript_cli_agent: None,
             };
 
             let mut client = scope.spawn(config, "rl").await.expect("spawn shim agent");
@@ -916,6 +923,7 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
                 base_host_environment: vec![],
                 command_override: None,
                 admitted: None,
+                transcript_cli_agent: None,
             };
             let mut client = scope.spawn(config, "usage-schema").await
                 .expect("managed original Node session");

@@ -1224,11 +1224,12 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             }
         }
-        if let Some(admission) = req.launch_admission.as_mut() {
+        let admitted_row = if let Some(admission) = req.launch_admission.as_mut() {
             if admission.establishment.is_none() {
                 admission.establishment = reservation.establishment.clone();
             }
-            self.prepare_launch_admission(admission, &mut reservation, None)
+            let row = self
+                .prepare_launch_admission(admission, &mut reservation, None)
                 .await?;
             if let Some(attempt) = &admission.establishment {
                 use crate::acp::establishment::EstablishmentTarget;
@@ -1250,7 +1251,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-        }
+            Some(row)
+        } else {
+            None
+        };
         lease.set_admission(req.launch_admission.clone());
         match await_resume_to_completion(
             reservation.cancellation(),
@@ -1272,7 +1276,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let (mut config, context_reset, mcp_notices, mut resolved) =
             match await_resume_to_completion(
                 reservation.cancellation(),
-                self.spawn_config(req, lease.epoch()),
+                self.spawn_config_for_row(req, lease.epoch(), admitted_row.as_ref()),
             )
             .await
             {
@@ -1631,10 +1635,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         Some(lock.lock_owned().await)
     }
 
-    async fn spawn_config(
+    async fn spawn_config_for_row(
         &self,
         req: &SpawnRequest,
         generation: u64,
+        row: Option<&crate::session::Instance>,
     ) -> Result<
         (
             SpawnConfig,
@@ -1660,6 +1665,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 resolved,
                 wrapper_substitution,
                 admitted,
+                registry,
+                spec_from_registry,
             },
         ) = launch_definition(
             &req.agent,
@@ -1674,6 +1681,16 @@ impl<S: BroadcastSink> Supervisor<S> {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
         }
 
+        let transcript_cli_agent = row
+            .filter(|row| {
+                spec_from_registry
+                    && row.acp_transcript_cli_resumable_with(
+                        &registry,
+                        &req.agent,
+                        &resolved_cfg.session,
+                    )
+            })
+            .and_then(|_| registry.resolved(&req.agent)?.paired_tool.clone());
         let acp_defaults = resolved_cfg.acp.acp_defaults_for(&req.agent);
         let (model, effort) = crate::session::config::resolve_spawn_model_effort(
             acp_defaults,
@@ -1869,6 +1886,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 degraded: None,
                 execution: Some(resolved.execution.clone()),
                 admitted,
+                transcript_cli_agent,
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
@@ -1882,6 +1900,23 @@ impl<S: BroadcastSink> Supervisor<S> {
             mcp_notices,
             resolved,
         ))
+    }
+
+    #[cfg(test)]
+    async fn spawn_config(
+        &self,
+        req: &SpawnRequest,
+        generation: u64,
+    ) -> Result<
+        (
+            SpawnConfig,
+            Option<PendingContextReset>,
+            Vec<Event>,
+            crate::acp::agent_profiles::SessionProfile,
+        ),
+        SupervisorError,
+    > {
+        self.spawn_config_for_row(req, generation, None).await
     }
 
     /// Install a launched client under the reservation's lease, or retire it
@@ -2997,6 +3032,8 @@ async fn launch_definition(
         resolved,
         wrapper_substitution,
         admitted,
+        registry,
+        spec_from_registry,
     };
     Ok((resolved_cfg, definition))
 }
@@ -3037,6 +3074,14 @@ pub(super) async fn redefine(
     config.proxy = current.proxy;
     config.command_override = current.command_override;
     config.execution = Some(current.resolved.execution.clone());
+    config.transcript_cli_agent = config.transcript_cli_agent.take().filter(|native| {
+        current.spec_from_registry
+            && crate::agents::acp_transcript_cli_resumable(
+                &current.registry,
+                native,
+                &config.agent_key,
+            )
+    });
     config.admitted = current.admitted;
     config.degraded = None;
     refresh_spawn_model_effort(config, resolved_cfg.acp.acp_defaults_for(&config.agent_key));
@@ -3108,6 +3153,8 @@ struct LaunchDefinition {
     wrapper_substitution: Option<(String, String)>,
     /// The plugin row the launch runs, which its startup checks again.
     admitted: Option<Box<ResolvedAcpAgent>>,
+    registry: crate::acp::AgentRegistry,
+    spec_from_registry: bool,
 }
 
 pub(super) enum AdapterSetup {
@@ -3255,6 +3302,7 @@ pub(super) fn boot_neutral(config: &mut SpawnConfig, name: &str) -> Result<(), A
         return Err(definition_changed_error(config.admitted.as_deref()));
     }
     drop_failed_proxy(config)?;
+    config.transcript_cli_agent = None;
     config.degraded = Some(name.to_string());
     Ok(())
 }
