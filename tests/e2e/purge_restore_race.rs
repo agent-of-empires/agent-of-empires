@@ -197,9 +197,7 @@ async fn daemon_purge_keeps_peer_retrash_when_only_identity_is_stale() {
     let id = selected.id.clone();
     let original_identity = selected.trash_lifecycle_id.clone().unwrap();
     let epoch = snapshot.cursor.epoch.clone();
-    sdk.restore_session(&id, &Default::default(), &epoch)
-        .await
-        .unwrap();
+    sdk.restore_session(&id, &epoch).await.unwrap();
     sdk.trash_session(&id, &TrashSessionBody::default(), &epoch)
         .await
         .unwrap();

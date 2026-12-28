@@ -590,7 +590,7 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s1/restore",
     () => api.restoreSession("s1"),
-    { body: {}, respond: runtimeJson(session), result: { session, cursor } },
+    { respond: runtimeJson(session), result: { session, cursor } },
   ],
   ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
   [
@@ -1845,11 +1845,7 @@ describe("login", () => {
 describe("session mutation messages", () => {
   it.each([
     ["trashSession", () => api.trashSession("s1"), { relocation: { status: "relocated", warning: "w" } }],
-    [
-      "restoreSession",
-      async () => ((await api.restoreSession("s1")) as { session: unknown } | null)?.session,
-      { status: "restored", warning: "w" },
-    ],
+    ["restoreSession", async () => (await api.restoreSession("s1"))?.session, { status: "restored", warning: "w" }],
   ])("%s folds a degraded move warning into warnings", async (_name, call, outcome) => {
     fetchSpy.mockResolvedValueOnce(runtimeJson({ ...session, outcome }));
     expect((await call())?.warnings).toEqual(["w"]);

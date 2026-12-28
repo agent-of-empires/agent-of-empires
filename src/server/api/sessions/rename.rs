@@ -1235,7 +1235,8 @@ async fn edit_session(
                 return Err(error);
             }
         }
-        if left_behind.is_some() {
+        // One that was only set aside keeps its pin.
+        if left_behind.is_some() || removed_flag.load(std::sync::atomic::Ordering::SeqCst) {
             let store = target.as_ref().unwrap_or(&native);
             worktree_edit::forget_saved_pin(store, &changes[0].0.id);
         }

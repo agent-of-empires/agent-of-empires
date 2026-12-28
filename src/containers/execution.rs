@@ -42,6 +42,10 @@ pub(crate) fn persisted_sample() -> Value {
     })
 }
 
+/// For asking a recorded endpoint about a container, which may be gone for good. Well under the
+/// 15 s a client waits for a rename or a restore, so it gets the question and not a timeout.
+const RECORDED_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(super) const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
@@ -64,25 +68,6 @@ pub(super) const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
-/// Whether a client's error is the network's or SSH's, which no runtime words as its own.
-fn failed_to_connect(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    [
-        "connection refused",
-        "connection timed out",
-        "operation timed out",
-        "i/o timeout",
-        "context deadline exceeded",
-        "no such host",
-        "could not resolve hostname",
-        "no route to host",
-        "host is down",
-        "network is unreachable",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-}
-
 impl RuntimeExecutionSnapshot {
     fn runtime(&self) -> ContainerRuntime {
         match self.kind {
@@ -98,6 +83,13 @@ impl RuntimeExecutionSnapshot {
     pub(crate) fn runtime_here(&self) -> ContainerRuntime {
         let mut runtime = self.runtime();
         runtime.base.endpoint = Some(std::sync::Arc::new(self.clone()));
+        runtime
+    }
+
+    /// [`Self::runtime`] with the short limit, for questions about a container's state.
+    fn asking(&self) -> ContainerRuntime {
+        let mut runtime = self.runtime();
+        runtime.base.probe_limit = RECORDED_PROBE_LIMIT;
         runtime
     }
 
@@ -125,7 +117,7 @@ impl RuntimeExecutionSnapshot {
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
-        self.runtime()
+        self.asking()
             .is_container_running_with_command(name, &mut self.command(&[]))
             .map_err(|error| self.unreachable(error))
     }
@@ -153,22 +145,29 @@ impl RuntimeExecutionSnapshot {
     /// Replaces a failure to ask this endpoint with what the user can do about it.
     fn unreachable(&self, error: super::error::DockerError) -> super::error::DockerError {
         use super::error::DockerError;
-        let error = match error {
-            DockerError::InspectFailed(stderr) if failed_to_connect(&stderr) => {
-                DockerError::DaemonNotRunning
+        let no_answer = match &error {
+            DockerError::NotInstalled | DockerError::DaemonNotRunning | DockerError::IoError(_) => {
+                true
             }
-            error => error,
+            // How Docker words an `ssh://` or `tcp://` host it cannot connect to. A refused
+            // SSH login comes in the same line.
+            DockerError::InspectFailed(said) => {
+                said.contains("error during connect")
+                    && !said.to_lowercase().contains("permission denied")
+            }
+            _ => false,
         };
         match error {
-            DockerError::NotInstalled | DockerError::DaemonNotRunning | DockerError::IoError(_) => {
+            error if no_answer => {
                 tracing::warn!(target: "containers.runtime", endpoint = %self.endpoint, %error,
                     "could not reach the pinned sandbox runtime");
                 DockerError::PinnedUnreachable(format!(
                     "AoE could not reach {}, where this session's sandbox container was built, so \
-                     it cannot stop or remove it. The container stays there with its files and may \
-                     still be running on the session's folder. Nothing has changed. To have AoE \
-                     remove it, check that {} is running there, then try again. If you go on \
-                     instead, AoE leaves it there.",
+                     it cannot stop that container. Nothing has changed yet. If you go on, the \
+                     session gets a new container when it next starts. The old one stays there, \
+                     with the files the session wrote outside its mounted folders. If it is still \
+                     running, programs in it can keep changing this session's folder. To avoid \
+                     that, start {} there, then try again.",
                     self.place(),
                     self.runtime().display_name(),
                 ))
@@ -223,7 +222,7 @@ impl RuntimeExecutionSnapshot {
 
     /// Whether this endpoint has a container under any of `name`'s names.
     pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
-        let runtime = self.runtime();
+        let runtime = self.asking();
         let exists = || -> super::error::Result<bool> {
             Ok(
                 runtime.does_container_exist_with_command(name, &mut self.command(&[]))?
@@ -366,10 +365,12 @@ impl RuntimeExecutionSnapshot {
         remove: bool,
     ) -> anyhow::Result<bool> {
         use super::error::DockerError;
-        let runtime = self.runtime();
+        let runtime = self.asking();
+        let exists =
+            |name: &str| runtime.does_container_exist_with_command(name, &mut self.command(&[]));
         let apple = runtime.kind == RuntimeKind::AppleContainer;
         let mut present = false;
-        if !apple || self.container_exists(name)? {
+        if !apple || exists(name)? {
             match runtime.inspect_container_id_with_command(name, &mut self.command(&[])) {
                 Ok(observed) => {
                     anyhow::ensure!(observed == id, "sandbox container was replaced");
@@ -379,7 +380,7 @@ impl RuntimeExecutionSnapshot {
                 Err(error) => return Err(error.into()),
             }
         }
-        if apple && !self.container_exists(id)? {
+        if apple && !exists(id)? {
             return Ok(false);
         }
         let running = || runtime.is_container_running_with_command(id, &mut self.command(&[]));
@@ -398,6 +399,8 @@ impl RuntimeExecutionSnapshot {
         }
         // By id: another container can have taken the name since the check.
         let current = present.then_some(id);
+        // A removal is not a question: it gets the full limit.
+        let runtime = self.runtime();
         for name in current.into_iter().chain(asides.iter().map(String::as_str)) {
             match runtime
                 .base
@@ -417,16 +420,19 @@ impl RuntimeExecutionSnapshot {
     }
 
     fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        const PROBE_LIMIT: usize = 2 * 1024 * 1024;
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let output = self.runtime().base.probe_output(&mut self.command(&args))?;
+        let mut command = self.command(&args);
+        let output = self.runtime().base.probe_output(&mut command)?;
         anyhow::ensure!(
             output.status.success(),
             "runtime context probe failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
         anyhow::ensure!(
-            output.stdout.len() <= 2 * 1024 * 1024,
-            "runtime context probe exceeded its size limit"
+            output.stdout.len() <= PROBE_LIMIT,
+            "{}, so AoE did not use its output",
+            crate::process::printed_too_much(command.get_program(), PROBE_LIMIT)
         );
         Ok(output.stdout)
     }

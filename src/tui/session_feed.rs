@@ -158,9 +158,7 @@ pub(crate) enum SessionRequest {
         expected_epoch: String,
     },
     Purge(crate::daemon::DeleteSessionBody),
-    Restore {
-        leave_container: bool,
-    },
+    Restore,
     Rename(crate::daemon::RenameSessionBody),
     SetWorktreeName(crate::daemon::SetWorktreeNameBody),
     AttachProject(crate::daemon::AttachProjectBody),
@@ -194,12 +192,7 @@ impl SessionRequest {
 
     /// This request with the user's consent to leave an unreachable container where it is.
     fn leaving_container(&self) -> Option<Self> {
-        match self {
-            Self::Restore { .. } => Some(Self::Restore {
-                leave_container: true,
-            }),
-            _ => self.consenting(|_, leave| *leave = true),
-        }
+        self.consenting(|_, leave| *leave = true)
     }
 
     pub(crate) fn leaves_container(&self) -> bool {
@@ -207,7 +200,6 @@ impl SessionRequest {
             Self::Rename(body) => body.leave_container,
             Self::SetWorktreeName(body) => body.leave_container,
             Self::AttachProject(body) => body.leave_container,
-            Self::Restore { leave_container } => *leave_container,
             _ => false,
         }
     }
@@ -1003,12 +995,8 @@ async fn run_queued_command(
                     .purge_session(&id, &body, epoch)
                     .await
                     .map(CommandReply::Purge),
-                SessionRequest::Restore { leave_container } => client
-                    .restore_session(
-                        &id,
-                        &crate::daemon::RestoreSessionBody { leave_container },
-                        epoch,
-                    )
+                SessionRequest::Restore => client
+                    .restore_session(&id, epoch)
                     .await
                     .map(CommandReply::Restore),
                 SessionRequest::Rename(body) => client
@@ -2290,8 +2278,8 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
-    /// Start the program of a row above the sessions, or find the running one. It belongs to no
-    /// session, so it doesn't wait in a session's queue.
+    /// Start the program of a plugin page or the home terminal, or find the running one. It
+    /// belongs to no session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
         &self,
         page: TerminalPage,
@@ -3515,9 +3503,7 @@ mod tests {
                 },
                 expected_epoch: "test".into(),
             },
-            || SessionRequest::Restore {
-                leave_container: false,
-            },
+            || SessionRequest::Restore,
             || SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
             || {
                 SessionRequest::Mutation(SessionMutation::Archive(

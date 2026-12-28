@@ -947,12 +947,10 @@ impl HomeView {
             self.flash_status("Select a session under Trash to restore it");
             return;
         };
-        if let Err(error) = self.session_feed.submit_request(
-            id,
-            crate::tui::session_feed::SessionRequest::Restore {
-                leave_container: false,
-            },
-        ) {
+        if let Err(error) = self
+            .session_feed
+            .submit_request(id, crate::tui::session_feed::SessionRequest::Restore)
+        {
             self.info_dialog = Some(InfoDialog::new("Restore Failed", &error.to_string()));
         }
     }
@@ -979,12 +977,10 @@ impl HomeView {
         if ids.is_empty() {
             return;
         }
-        if let Err(error) = self.session_feed.submit_batch(ids.into_iter().map(|id| {
-            let request = crate::tui::session_feed::SessionRequest::Restore {
-                leave_container: false,
-            };
-            (id, request)
-        })) {
+        if let Err(error) = self.session_feed.submit_batch(
+            ids.into_iter()
+                .map(|id| (id, crate::tui::session_feed::SessionRequest::Restore)),
+        ) {
             self.info_dialog = Some(InfoDialog::new("Restore Failed", &error.to_string()));
         }
     }

@@ -115,6 +115,10 @@ pub fn commit_trash_relocation(
     }
     row.project_path = relocation.new_project_path.clone();
     row.pre_trash_project_path = relocation.pre_trash_project_path.clone();
+    // A worktree moves to the trash folder only once no container was found for it.
+    if row.pre_trash_project_path.is_some() {
+        row.forget_sandbox_pin();
+    }
     row.release_lifecycle_reservation_if_owned(LifecycleOperation::Trash, generation);
     RelocationCommit::Persisted
 }
@@ -185,6 +189,9 @@ mod tests {
                 now,
             )
             .unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        row.sandbox_pin =
+            Some(crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "").0);
         let mut instances = vec![row];
 
         assert_eq!(
@@ -197,6 +204,7 @@ mod tests {
             RelocationCommit::Persisted,
         );
         assert_eq!(instances[0].project_path, "/tmp/.aoe-trash/session");
+        assert_eq!(instances[0].sandbox_pin, None);
         assert_eq!(instances[0].lifecycle_reservation, None);
     }
 

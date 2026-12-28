@@ -724,7 +724,7 @@ async fn empty_trash_confirm_purges_every_trashed_row() {
                 };
                 assert_eq!(serde_json::to_value(captured).unwrap(), body);
             } else {
-                assert!(matches!(request, SessionRequest::Restore { .. }));
+                assert!(matches!(request, SessionRequest::Restore));
             }
         }
         view.apply_session_feed();

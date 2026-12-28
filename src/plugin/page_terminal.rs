@@ -512,7 +512,7 @@ mod tests {
         *lock() = true;
         {
             let gone = home.path().join("gone");
-            let _tmpdir = EnvGuard::set(&[("TMPDIR", &gone)]);
+            let _path = EnvGuard::set(&[("PATH", &gone)]);
             stop_undeclared();
         }
         assert_eq!(probe_pane(off.name()), PaneProbe::Alive);

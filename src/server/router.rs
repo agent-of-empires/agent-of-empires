@@ -293,10 +293,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/trash",
             post(api::trash_session).layer(read_only.clone()),
         )
-        .route(
-            "/api/sessions/{id}/restore",
-            post(api::restore_session).layer(read_only.clone()),
-        )
+        .route("/api/sessions/{id}/restore", post(api::restore_session))
         .route(
             "/api/sessions/{id}/purge/abandon",
             post(api::abandon_purge).layer(read_only.clone()),

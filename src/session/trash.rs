@@ -888,11 +888,7 @@ fn reconcile_trashed_batch(
                 Instance::LIFECYCLE_RESERVATION_TTL,
                 now,
             ) {
-                Ok(generation) => {
-                    // Saved by this write, ahead of the move.
-                    stored.record_checkout_identity();
-                    reserved.push((generation, stored.clone()))
-                }
+                Ok(generation) => reserved.push((generation, stored.clone())),
                 Err(error) => tracing::debug!(
                     target: "session.trash",
                     session = %snapshot.id,
@@ -1008,6 +1004,8 @@ pub fn reconcile_trashed_transition(
             Instance::LIFECYCLE_RESERVATION_TTL,
             Timestamp::now(),
         )?;
+        // Saved by this write, ahead of the move.
+        stored.record_checkout_identity();
         Ok((generation, stored.clone()))
     })?;
 
@@ -1037,6 +1035,9 @@ pub fn reconcile_trashed_transition(
         Ok(())
     })?;
     durable.lifecycle_reservation = None;
+    if changed && durable.pre_trash_project_path.is_some() {
+        durable.forget_sandbox_pin();
+    }
     *inst = durable;
     Ok(changed)
 }
@@ -1723,6 +1724,31 @@ mod tests {
             generations(&stored),
             "a consistent profile is left untouched"
         );
+    }
+
+    /// A row trashed by an earlier version has no record of its checkout.
+    #[test]
+    #[serial_test::serial]
+    fn the_daemon_start_records_the_checkout_before_it_moves_it() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        let (_tmp, mut inst) = real_worktree_instance();
+        inst.trash();
+        inst.checkout_identity = None;
+        inst.source_profile = "default".into();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(reconcile_trashed_transition(&storage, &mut inst).unwrap());
+        assert!(storage.load().unwrap()[0].checkout_identity.is_some());
     }
 
     fn sandboxed_trashed_instance() -> (tempfile::TempDir, Instance) {

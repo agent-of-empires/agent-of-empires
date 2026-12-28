@@ -104,7 +104,7 @@ pub enum SessionCommands {
 
     /// Restore a trashed session, returning it to its prior bucket with its
     /// transcript and metadata intact. See #2489.
-    Restore(RestoreArgs),
+    Restore(SessionIdArgs),
 
     /// Import existing Claude Code sessions from disk. Scans the given
     /// path(s) (default: current directory) for Claude Code conversations
@@ -214,16 +214,6 @@ pub struct WaitArgs {
 pub struct SessionIdArgs {
     /// Session ID or title
     identifier: String,
-}
-
-#[derive(Args)]
-pub struct RestoreArgs {
-    /// Session ID or title
-    identifier: String,
-    /// Go on when the runtime the session's sandbox container was built on does not answer, and
-    /// leave the container there. It may still be running. This never removes a container.
-    #[arg(long)]
-    leave_container: bool,
 }
 
 #[derive(Args)]
@@ -573,17 +563,11 @@ async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()>
     Ok(())
 }
 
-async fn restore_session(profile: &str, args: RestoreArgs) -> Result<()> {
+async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let (daemon, info, row) =
         daemon_row(Some(profile), |rows| pick_trashed(rows, &args.identifier)).await?;
     let receipt = daemon
-        .restore_session(
-            &row.id,
-            &crate::daemon::RestoreSessionBody {
-                leave_container: args.leave_container,
-            },
-            &info.epoch,
-        )
+        .restore_session(&row.id, &info.epoch)
         .await
         .map_err(restore_refusal)?;
     println!("Restored: {}", super::terminal_text(&row.title));
@@ -759,13 +743,6 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
 
 /// Names the worktree reason the Daemon's refusal body carries, when it is readable.
 fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
-    if let DaemonClientError::Status {
-        code: Some(ApiErrorCode::ContainerLeaveRequired),
-        ..
-    } = &error
-    {
-        return container_leave_required(&error);
-    }
     if let DaemonClientError::Status {
         code: Some(ApiErrorCode::WorktreeRestoreFailed),
         body,
@@ -1908,7 +1885,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
             &info.epoch,
         )
         .await
-        .map_err(rename_mutation_error)?
+        .map_err(|error| rename_mutation_error(error, args.leave_container))?
         .outcome;
     let receipt = outcome.cli.context(RENAME_UNCONFIRMED)?;
     use super::terminal_text;
@@ -1941,10 +1918,15 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
 const RENAME_UNCONFIRMED: &str =
     "Rename outcome unconfirmed; check the session and worktree before retrying";
 
-/// The Daemon's refusal says what the removal loses.
-fn container_removal_required(error: &DaemonClientError) -> anyhow::Error {
+/// The Daemon's refusal says what the removal loses. `left`: the command had `--leave-container`.
+fn container_removal_required(error: &DaemonClientError, left: bool) -> anyhow::Error {
+    let without = if left {
+        ", without --leave-container"
+    } else {
+        ""
+    };
     anyhow::anyhow!(
-        "{} If you agree, run the command again with --remove-container, without --leave-container.",
+        "{} If you agree, run the command again with --remove-container{without}.",
         super::terminal_text(&error.to_string())
     )
 }
@@ -1957,14 +1939,14 @@ fn container_leave_required(error: &DaemonClientError) -> anyhow::Error {
     )
 }
 
-fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
+fn rename_mutation_error(error: DaemonClientError, left: bool) -> anyhow::Error {
     use reqwest::StatusCode;
 
     match &error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ContainerRemovalRequired),
             ..
-        } => container_removal_required(&error),
+        } => container_removal_required(&error, left),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ContainerLeaveRequired),
             ..
@@ -2092,7 +2074,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
             &info.epoch,
         )
         .await
-        .map_err(worktree_name_mutation_error)?
+        .map_err(|error| worktree_name_mutation_error(error, args.leave_container))?
         .outcome;
     let path = outcome.new_path.context(
         "Worktree edit outcome is unconfirmed; check the session and worktree before retrying",
@@ -2111,7 +2093,7 @@ fn worktree_name_terminal_error(error: impl std::fmt::Display) -> anyhow::Error 
     anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
 }
 
-fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
+fn worktree_name_mutation_error(error: DaemonClientError, left: bool) -> anyhow::Error {
     let message = || worktree_name_terminal_error(&error);
     use reqwest::StatusCode;
 
@@ -2119,7 +2101,7 @@ fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ContainerRemovalRequired),
             ..
-        } => container_removal_required(&error),
+        } => container_removal_required(&error, left),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ContainerLeaveRequired),
             ..
@@ -2299,7 +2281,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     let outcome = daemon
         .attach_session_project(&row.id, &body, &info.epoch)
         .await
-        .map_err(|error| add_project_error(error, &row.id))?
+        .map_err(|error| add_project_error(error, &row.id, args.leave_container))?
         .outcome;
     let attached = outcome.attached;
     println!(
@@ -2339,10 +2321,10 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     Ok(())
 }
 
-fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
+fn add_project_error(error: DaemonClientError, id: &str, left: bool) -> anyhow::Error {
     let message = match error {
         DaemonClientError::Status { code: Some(code), .. } => match code {
-            ApiErrorCode::ContainerRemovalRequired => return container_removal_required(&error),
+            ApiErrorCode::ContainerRemovalRequired => return container_removal_required(&error, left),
             ApiErrorCode::ContainerLeaveRequired => return container_leave_required(&error),
             ApiErrorCode::ProfileMismatch => "Session changed profiles; no project was attached",
             ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",

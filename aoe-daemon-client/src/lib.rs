@@ -1057,7 +1057,6 @@ impl DaemonClient {
     pub async fn restore_session(
         &self,
         session_id: &str,
-        body: &RestoreSessionBody,
         epoch: &str,
     ) -> Result<MutationReceipt<RestoreOutcome>, DaemonClientError> {
         let url = format!(
@@ -1070,7 +1069,7 @@ impl DaemonClient {
             outcome: RestoreOutcome,
         }
         let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .request_mutation_with_outcome(self.http.post(url), epoch)
             .await?;
         Ok(MutationReceipt {
             cursor: receipt.cursor,

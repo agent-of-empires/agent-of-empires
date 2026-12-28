@@ -1196,12 +1196,22 @@ ACP agent. This field is mutually exclusive with `fork_from` (a provider ID)
 and `import_acp_session_id`. A missing row returns `404`, an active lifecycle
 reservation returns `409`, and a missing conversation or incompatible provider
 returns `400`. CityHall mode refuses canonical forks with `403`. An idempotent
-replay still succeeds when the parent row has since been removed. A Structured
-view fork through `fork_from` or `fork_session_id` returns `400 fork_unsupported`
-when its source or the new session is sandboxed. For a Structured `fork_from`,
-the source counts as sandboxed when every session that records the conversation
-is. An ID no session records does not count as sandboxed, so forking it on the
-host is accepted, and fails when the agent starts if the host does not have that
+replay still succeeds when the parent row has since been removed.
+
+A Structured view fork (`"view": "structured"` with `fork_from` or
+`fork_session_id`) runs where its source does. A fork of a sandboxed session is
+sandboxed, with the source's image, extra env and hook env, and gets the
+source's conversation when its agent first starts. Leave `sandbox`,
+`sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
+while `"sandbox": false` or any of the other three returns `400
+fork_unsupported`. So do a `tool` other than the source's, a source whose
+sandbox store hasn't moved to its own folder yet or whose conversation is
+waiting to be reset, and an agent whose integration names no conversation file. A fork of a host session runs on the
+host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
+`fork_from`, the source is on the host when any session on the host records the
+conversation, and otherwise it is the recording session with the lowest ID whose
+store is ready. An ID no session records counts as on the host, so the fork is
+accepted and fails when the agent starts if the host does not have that
 conversation.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
@@ -1624,7 +1634,7 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
-While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`, except for a Structured view fork of a sandboxed session, which follows its source.
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
@@ -1924,7 +1934,7 @@ invalidates the failure marker.
 
 ## POST /api/sessions/{id}/restore
 
-Restore a trashed session and move its worktree back. The body is optional, and an empty one is the default: `leave_container: true` agrees to restore while the runtime the session's container was built on does not answer (see [attaching a project](#post-apisessionsidprojects) and the paragraph under it). A restore never removes a container. The outcome is `restored`, with a `warning` when there is one, or `already_restored`.
+Restore a trashed session and move its worktree back. It takes no body. A restore never removes a container. If the runtime the session's container was built on does not answer while the worktree has to move back, the restore goes on, and the `warning` says where the container was left. The outcome is `restored`, with a `warning` when there is one, or `already_restored`.
 
 ## POST /api/sessions/{id}/trash
 
@@ -2011,15 +2021,15 @@ A successful response includes the published Session, its runtime cursor headers
 
 ## PATCH /api/sessions/{id}/worktree-name
 
-Move the folder of a tied worktree to `name`; `rename_branch: true` also renames the branch. When the session has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`, as for `PATCH /api/sessions/{id}`: repeat the request with `remove_container: true` to go on, and what the container holds outside its mounts is lost.
+Move the folder of a worktree that is not tied to the session name to `name`; `rename_branch: true` also renames the branch. When the session has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`, as for `PATCH /api/sessions/{id}`: repeat the request with `remove_container: true` to go on, and what the container holds outside its mounts is lost.
 
 ## POST /api/sessions/{id}/projects
 
 Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
 
-These three routes, and `POST /api/sessions/{id}/restore` when it has to move the worktree back, answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, while the runtime the session's container was built on does not answer. The `message` says that AoE cannot stop or remove the container, and that it may still be running on the folder. Repeat the request with `leave_container: true` to go on: the container is left there, AoE forgets it, and the result's warnings say so.
+These three routes answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, while the runtime the session's container was built on does not answer. The `message` says that AoE cannot stop the container, that going on loses the session the files it wrote outside its mounted folders, and that a container that still runs can keep changing the session's folder. Repeat the request with `leave_container: true` to go on: the container is left there, AoE forgets it, and the result's warnings say so.
 
-`leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container` (a restore stays in the trash instead). One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
+`leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container`. One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
 
 A runtime that answers still refuses a running or replaced container. One that answers with an error instead of the container's state, or denies permission, gives `409` with `AoE-Error-Code: sandbox_unreachable` on the first three routes and `worktree_restore_failed` on restore, which no consent skips.
 

@@ -2428,8 +2428,9 @@ async fn the_terminal_row_shows_a_shell_only_from_the_daemons_tmux_server() {
         .unwrap();
 
         env.view.plugin_ui.snapshot.terminal_pages = vec![row];
+        env.view.show_terminal_row = true;
         env.view.refresh_projection_presentation();
-        env.view.cursor = 0;
+        env.view.cursor = env.view.flat_items.len() - 1;
         env.view.update_selected();
         // The preview and the passive resize both take their target from here.
         let shown = env.view.displayed_pane_tmux_name();
@@ -3089,7 +3090,7 @@ async fn keyboard_palette_recovery_executes_captured_commands_and_preserves_file
         let captured = capture().expect("palette recovery submitted");
         assert_eq!(captured.id, id);
         let (suffix, body, request_epoch) = match &captured.request {
-            SessionRequest::Restore { .. } => ("restore", serde_json::json!({}), epoch.as_str()),
+            SessionRequest::Restore => ("restore", serde_json::json!({}), epoch.as_str()),
             SessionRequest::Trash {
                 body,
                 expected_epoch,
@@ -3131,7 +3132,7 @@ async fn keyboard_palette_recovery_executes_captured_commands_and_preserves_file
         assert_eq!(cursor.epoch, epoch);
         assert!(cursor.revision > 0);
         match &captured.request {
-            SessionRequest::Restore { .. } => captured.finish(Ok(SessionCommandOutcome::Restored(
+            SessionRequest::Restore => captured.finish(Ok(SessionCommandOutcome::Restored(
                 crate::daemon::MutationReceipt {
                     cursor,
                     outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),

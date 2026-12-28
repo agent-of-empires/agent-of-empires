@@ -1114,10 +1114,9 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
         assert_eq!(stored.status, Status::Error);
         assert!(stored.lifecycle_reservation.is_none());
         if restore_first {
-            let response =
-                restore_session(State(state.clone()), Path(id.clone()), Default::default())
-                    .await
-                    .into_response();
+            let response = restore_session(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response();
             assert_eq!(response.status(), StatusCode::OK);
         }
         let response = delete_session(State(state), Path(id.clone()), None)
@@ -1436,7 +1435,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         for (restore, force_delete) in [(true, false), (false, false), (false, true)] {
             let before = std::fs::read(storage.sessions_path())?;
             let response = if restore {
-                restore_session(State(state.clone()), Path(id.clone()), Default::default())
+                restore_session(State(state.clone()), Path(id.clone()))
                     .await
                     .into_response()
             } else {
@@ -1485,10 +1484,9 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             assert_eq!(body["outcome"]["relocation"]["status"], "failed");
             assert_eq!(std::fs::read(holding.join("unrelated"))?, b"keep holding");
             assert_eq!(std::fs::read(worktree.join("payload"))?, b"retained");
-            let response =
-                restore_session(State(state.clone()), Path(id.clone()), Default::default())
-                    .await
-                    .into_response();
+            let response = restore_session(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response();
             assert_eq!(response.status(), StatusCode::OK);
             let response = delete_session(State(state.clone()), Path(id.clone()), None)
                 .await
@@ -1530,10 +1528,9 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 assert!(!pending.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()));
                 assert_eq!(pending.lifecycle_generation, generation + 1);
                 generation = pending.lifecycle_generation;
-                let response =
-                    restore_session(State(state.clone()), Path(id.clone()), Default::default())
-                        .await
-                        .into_response();
+                let response = restore_session(State(state.clone()), Path(id.clone()))
+                    .await
+                    .into_response();
                 assert_eq!(response.status(), StatusCode::CONFLICT);
                 let response = delete_session(State(state.clone()), Path(id.clone()), None)
                     .await
@@ -1595,10 +1592,9 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
         if recreated {
-            let response =
-                restore_session(State(state.clone()), Path(id.clone()), Default::default())
-                    .await
-                    .into_response();
+            let response = restore_session(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
             assert_eq!(std::fs::read(worktree.join("unrelated"))?, b"keep me");
             assert_eq!(
@@ -1616,7 +1612,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             std::fs::remove_file(worktree.join("unrelated"))?;
             std::fs::remove_dir(&worktree)?;
         }
-        let response = restore_session(State(state), Path(id), Default::default())
+        let response = restore_session(State(state), Path(id))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1697,11 +1693,9 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
             )
             .await
             .into_response(),
-            "restore" => {
-                restore_session(State(state.clone()), Path(id.clone()), Default::default())
-                    .await
-                    .into_response()
-            }
+            "restore" => restore_session(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response(),
             _ => unreachable!(),
         };
         assert_eq!(response.status(), StatusCode::CONFLICT, "{action}");
@@ -2944,7 +2938,7 @@ mod restored_shell_recovery {
         fixture.observe().await?;
 
         let peer = TmuxTestSession::new("restore-sharing-peer");
-        tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
+        crate::tmux::test_helpers::create_grouped_session(peer.name(), name);
         assert!(captured
             .move_aside(name, &destination)
             .unwrap_err()
@@ -3812,7 +3806,7 @@ async fn trash_restore_receipts_publish_complete_peer_bundles() -> anyhow::Resul
                 .await
                 .into_response()
             } else {
-                restore_session(State(worker_state), Path(worker_id), Default::default())
+                restore_session(State(worker_state), Path(worker_id))
                     .await
                     .into_response()
             }
@@ -4101,7 +4095,7 @@ async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() ->
     assert_eq!(body["busy"][0]["id"], id.as_str());
     assert_eq!(storage.load()?.len(), 1);
 
-    let restore = restore_session(State(state.clone()), Path(id.clone()), Default::default())
+    let restore = restore_session(State(state.clone()), Path(id.clone()))
         .await
         .into_response();
     assert_eq!(restore.status(), StatusCode::CONFLICT);
@@ -4722,6 +4716,46 @@ async fn consent_to_leave_a_pinned_container_never_deletes_it() -> anyhow::Resul
     Ok(())
 }
 
+/// An earlier version moved this worktree to the trash and may have left a container elsewhere.
+/// A restore removes none, so it goes on and says where.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restore_leaves_an_unreachable_pinned_container_and_says_so() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (_path, _containers) = container_files_runtime(root.path(), ":");
+    let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
+    row.status = Status::Stopped;
+    let original = row.project_path.clone();
+    row.trash();
+    assert!(matches!(
+        crate::session::trash::relocate_worktree_to_trash(&mut row),
+        crate::session::trash::RelocateOutcome::Relocated { .. }
+    ));
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+    }))?);
+    let down = "Cannot connect to the Docker daemon";
+    row.sandbox_pin = Some(fake_sandbox_pin(root.path(), "c1", 1, down).0);
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = restore_session(State(state), Path(id))
+        .await
+        .into_response();
+    let status = response.status();
+    let body = start_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("AoE left"), "{body}");
+    assert_eq!(storage.load()?[0].project_path, original);
+    assert_eq!(storage.load()?[0].sandbox_pin, None);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> anyhow::Result<()> {
@@ -5279,72 +5313,304 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_refusal_body(refusal, "fork_unsupported").await;
-    let (seed, _) = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
+    let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
         .await
         .unwrap();
     assert_eq!(
         seed,
         crate::session::ForkSeed::Structured {
             parent_acp_session_id: acp_id.into(),
+            source_store: None,
         }
     );
 }
 
+/// Installs a plugin that takes over `claude` and declares no store of its own.
+fn claude_takeover() -> crate::plugin::TestRegistryGuard {
+    let manifest = "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
+         api_version = 68\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+         [agent_integrations.launch]\n";
+    let guard = crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+        manifest: toml::from_str(manifest).unwrap(),
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Featured,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    }]);
+    assert!(
+        crate::agents::get_agent("claude").is_none(),
+        "not taken over"
+    );
+    guard
+}
+
+/// A claude Structured row recording `acp`, whose store is ready when it is sandboxed.
+fn fork_source(id: &str, acp: &str, sandboxed: bool) -> Instance {
+    let mut row = make_test_instance();
+    row.id = id.into();
+    row.source_profile = "test".into();
+    row.view = crate::session::View::Structured;
+    row.acp_session_id = Some(acp.into());
+    if sandboxed {
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            image: "source:1".into(),
+            extra_env: Some(vec!["FOO=bar".into()]),
+            before_start_hook_env: vec!["HOOK=1".into()],
+            ..crate::session::test_support::sandbox_fixture()
+        });
+        row.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        crate::session::test_support::admit_sandbox_store(&row);
+        let home = dirs::home_dir().unwrap();
+        let folder =
+            crate::session::config::container_config::sandbox_store_dir("claude", &home, None, id);
+        let folder = folder.unwrap().unwrap().join("projects/p");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{acp}.jsonl")), "{}\n").unwrap();
+    }
+    row
+}
+
+fn with_pending_reset(row: Instance) -> Instance {
+    let pending = serde_json::json!({"pending": true, "generation": null});
+    let mut value = serde_json::to_value(&row).unwrap();
+    value["sandbox_content_resets"] = serde_json::json!([{
+        "slot": "s", "transaction": "t", "tool": "claude", "agent": "claude",
+        "roots": [], "recovery": [], "terminal": pending, "structured": pending,
+        "retired_terminal": null, "retired_structured": [], "retired_import": false,
+    }]);
+    let mut reset: Instance = serde_json::from_value(value).unwrap();
+    reset.source_profile = row.source_profile;
+    reset
+}
+
+const CREATING_DOCKER: &str = "#!/bin/sh\ncase \"$*\" in\n\
+    'container inspect '*) echo 'Error: No such container' >&2; exit 1 ;;\nesac\necho abc123\n";
+
+#[derive(Debug, Clone, Copy)]
+enum ForkOutcome {
+    /// Sandboxed, on the settings and store of the `b-boxed` row.
+    Boxed,
+    Host,
+    /// `fork_unsupported`, with a reason containing this.
+    Refused(&'static str),
+}
+
+fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
+    if row.fork_pending.as_deref() != Some(parent) {
+        return false;
+    }
+    if matches!(want, ForkOutcome::Host) {
+        return !row.is_sandboxed() && row.fork_source_store.is_none();
+    }
+    let home = dirs::home_dir().unwrap();
+    let store = crate::session::config::container_config::sandbox_store_dir(
+        "claude", &home, None, "b-boxed",
+    );
+    row.sandbox_info.as_ref().is_some_and(|sandbox| {
+        sandbox.enabled
+            && sandbox.image == "source:1"
+            && sandbox.extra_env == Some(vec!["FOO=bar".into()])
+            && sandbox.before_start_hook_env == ["HOOK=1"]
+    }) && row.fork_source_store == store.unwrap()
+        && row.mcp_toggles.get("kept") == Some(&false)
+        && row.mcp_toggles.len() == 1
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
-async fn create_refuses_a_structured_fork_across_a_sandbox() {
-    use crate::session::fork::{
-        SANDBOXED_CHILD_STRUCTURED_FORK as CHILD, SANDBOXED_SOURCE_STRUCTURED_FORK as SOURCE,
-    };
+async fn a_structured_fork_follows_the_sources_sandbox() {
+    use ForkOutcome::{Boxed, Host, Refused};
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    let (_runtime, _) = crate::session::test_support::failing_container_runtime(home.path());
+    let _runtime = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        CREATING_DOCKER,
+    );
+    crate::session::config::update_config(|c| c.sandbox.enabled_by_default = true).unwrap();
     let project = tempfile::tempdir().unwrap();
-    let [boxed, host, shared] =
-        ["1", "2", "3"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
-    let row = |id: &str, acp: &str, sandboxed: bool| {
-        let mut inst = make_test_instance();
-        inst.id = id.into();
-        inst.source_profile = "test".into();
-        inst.tool = "claude".into();
-        inst.view = crate::session::View::Structured;
-        inst.acp_session_id = Some(acp.into());
-        inst.sandbox_info = sandboxed.then(crate::session::test_support::sandbox_fixture);
-        inst
-    };
+    let [boxed, host, shared, unmoved, resetting, switched] =
+        ["1", "2", "3", "4", "5", "7"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
+    // The lowest id recording `boxed` has a store that never moved.
+    let mut stale = fork_source("a-stale", &boxed, true);
+    stale.sandbox_store_generation = 0;
+    stale.sandbox_info.as_mut().unwrap().image = "stale:1".into();
+    stale.mcp_toggles.insert("stale".into(), false);
+    let mut source = fork_source("b-boxed", &boxed, true);
+    source.mcp_toggles.insert("kept".into(), false);
+    let mut not_moved = fork_source("unmoved", &unmoved, true);
+    not_moved.sandbox_store_generation = 0;
+    let mut was_codex = fork_source("switched", &switched, true);
+    was_codex.tool = "codex".into();
+    was_codex.agent_name = Some("claude".into());
     let rows = vec![
-        row("boxed", &boxed, true),
-        row("host", &host, false),
-        row("shared-boxed", &shared, true),
-        row("shared-host", &shared, false),
+        stale,
+        was_codex,
+        source,
+        fork_source("host", &host, false),
+        fork_source("shared-boxed", &shared, true),
+        fork_source("shared-host", &shared, false),
+        not_moved,
+        with_pending_reset(fork_source("resetting", &resetting, true)),
     ];
     crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
     let (launcher, _) = crate::server::test_support::counting_failing_launcher();
     let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let unrecorded = "41111111-1111-4111-8111-111111111111";
-    for (field, source, sandbox, refusal) in [
-        ("fork_from", boxed.as_str(), false, SOURCE),
-        ("fork_from", boxed.as_str(), true, SOURCE),
-        ("fork_session_id", "boxed", false, SOURCE),
-        ("fork_session_id", "shared-boxed", false, SOURCE),
-        ("fork_from", host.as_str(), true, CHILD),
-        ("fork_session_id", "host", true, CHILD),
-        ("fork_from", shared.as_str(), true, CHILD),
-        ("fork_from", unrecorded, true, CHILD),
-    ] {
-        let mut request = serde_json::json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "sandbox": sandbox,
-        });
-        request[field] = source.into();
+    let storage = Storage::new("test", state.file_watch.clone()).unwrap();
+
+    let none = || serde_json::json!({});
+    let with = |key: &str, value: serde_json::Value| serde_json::json!({ key: value });
+    let from = |id: &str| ("fork_from", id.to_string());
+    let row = |id: &str| ("fork_session_id", id.to_string());
+    let env = || serde_json::json!(["OWN=1"]);
+    // (source, what the request adds, `sandbox.required`, takeover, outcome)
+    let cases = [
+        (from(&boxed), none(), false, false, Boxed),
+        (row("b-boxed"), none(), false, false, Boxed),
+        (from(&boxed), none(), true, false, Boxed),
+        (row("b-boxed"), none(), true, false, Boxed),
+        (from(&boxed), none(), false, true, Boxed),
+        (
+            from(&boxed),
+            with("sandbox", true.into()),
+            false,
+            false,
+            Boxed,
+        ),
+        (
+            from(&boxed),
+            with("sandbox", false.into()),
+            false,
+            false,
+            Refused("sets `sandbox: false`"),
+        ),
+        (
+            row("b-boxed"),
+            with("sandbox_image", "own:1".into()),
+            false,
+            false,
+            Refused("sets a sandbox image"),
+        ),
+        (
+            from(&boxed),
+            with("extra_env", env()),
+            false,
+            false,
+            Refused("sets extra env"),
+        ),
+        (
+            row("b-boxed"),
+            with("hook_env", env()),
+            false,
+            false,
+            Refused("sets hook env"),
+        ),
+        (
+            from(&boxed),
+            serde_json::json!({"tool": "codex", "agent_name": "claude"}),
+            false,
+            false,
+            Refused("must run the agent"),
+        ),
+        (from(&unmoved), none(), false, false, Refused("aoe migrate")),
+        (row("unmoved"), none(), false, false, Refused("aoe migrate")),
+        (
+            from(&resetting),
+            none(),
+            false,
+            false,
+            Refused("waiting to be reset"),
+        ),
+        (
+            row("resetting"),
+            none(),
+            false,
+            false,
+            Refused("waiting to be reset"),
+        ),
+        (
+            from(&switched),
+            none(),
+            false,
+            false,
+            Refused("switched to another agent"),
+        ),
+        (from(&host), none(), false, false, Host),
+        (row("host"), none(), false, false, Host),
+        (from(&shared), none(), false, false, Host),
+        (
+            from(&host),
+            with("sandbox", true.into()),
+            false,
+            false,
+            Refused("Fork without a sandbox"),
+        ),
+        (
+            row("host"),
+            with("sandbox", true.into()),
+            false,
+            false,
+            Refused("Fork without a sandbox"),
+        ),
+        (
+            from("61111111-1111-4111-8111-111111111111"),
+            with("sandbox", true.into()),
+            false,
+            false,
+            Refused("no session has this conversation"),
+        ),
+    ];
+    let mut problems = Vec::new();
+    for ((field, source), extra, required, taken_over, want) in cases {
+        crate::session::config::update_config(|c| c.sandbox.required = required).unwrap();
+        let _takeover = taken_over.then(claude_takeover);
+        let mut request = extra.clone();
+        request["path"] = project.path().to_str().unwrap().into();
+        if request["tool"].is_null() {
+            request["tool"] = "claude".into();
+        }
+        request["view"] = "structured".into();
+        request[field] = source.clone().into();
+        let ids = || storage.load().unwrap().into_iter().map(|row| row.id);
+        let before: std::collections::HashSet<_> = ids().collect();
         let (status, _, body) = post_create_raw(&state, request).await;
-        let case = format!("{field} {source}, sandbox {sandbox}: {body}");
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
-        assert_eq!(body["error"], "fork_unsupported", "{case}");
-        assert_eq!(body["message"], refusal, "{case}");
-        assert_eq!(state.instances.read().await.len(), 4, "{case}");
+        let mut made = storage.load().unwrap();
+        made.retain(|row| !before.contains(&row.id));
+        let ok = match (want, made.as_slice()) {
+            (Refused(says), []) => {
+                let message = body["message"].as_str().unwrap_or_default();
+                status == StatusCode::BAD_REQUEST
+                    && body["error"] == "fork_unsupported"
+                    && message.contains(says)
+            }
+            (Boxed | Host, [fork]) => {
+                let parent = match source.as_str() {
+                    "b-boxed" => &boxed,
+                    "host" => &host,
+                    id => id,
+                };
+                status == StatusCode::CREATED && created_fork_is(fork, want, parent)
+            }
+            _ => false,
+        };
+        if !ok {
+            problems.push(format!(
+                "{field} {source} {extra} required={required} takeover={taken_over}, \
+                 want {want:?}: {status} {} {}, created {}",
+                body["error"],
+                body["message"],
+                made.len(),
+            ));
+        }
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[tokio::test]
@@ -5381,11 +5647,15 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     terminal_wrapper.view = crate::session::View::Terminal;
     let mut builtin = mk("claude-builtin", None);
     builtin.tool = "claude".into();
-    let mut boxed_wrapper = mk("claude-wrapper-sandboxed", Some("claude-acct"));
+    let mut boxed_wrapper = mk("claude-wrapper-sandboxed", None);
+    boxed_wrapper.tool = "claude-acct".into();
     boxed_wrapper.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let mut boxed_builtin = mk("claude-builtin-sandboxed", None);
     boxed_builtin.tool = "claude".into();
     boxed_builtin.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+    let mut boxed_switched = mk("codex-switched-to-claude-sandboxed", Some("claude"));
+    boxed_switched.tool = "codex".into();
+    boxed_switched.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let state = crate::server::test_support::build_test_app_state(vec![
         mk("named-agent", Some("acp-helper")),
         mk("tool-only", None),
@@ -5394,36 +5664,42 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
         builtin,
         boxed_wrapper,
         boxed_builtin,
+        boxed_switched,
     ]);
 
-    let response = list_sessions(
-        axum::extract::State(state),
-        axum::extract::Query(ListSessionsQuery { state: None }),
-        axum::http::HeaderMap::new(),
-    )
-    .await
-    .into_response();
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+    for taken_over in [false, true] {
+        let _takeover = taken_over.then(claude_takeover);
+        let response = list_sessions(
+            axum::extract::State(state.clone()),
+            axum::extract::Query(ListSessionsQuery { state: None }),
+            axum::http::HeaderMap::new(),
+        )
         .await
-        .unwrap();
-    let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
-    let capable: Vec<_> = envelope
-        .sessions
-        .iter()
-        .map(|s| (s.id.as_str(), s.acp_capable, s.acp_can_fork))
-        .collect();
-    assert_eq!(
-        capable,
-        [
-            ("named-agent", true, false),
-            ("tool-only", false, false),
-            ("claude-wrapper", true, true),
-            ("claude-wrapper-terminal", true, false),
-            ("claude-builtin", true, true),
-            ("claude-wrapper-sandboxed", true, false),
-            ("claude-builtin-sandboxed", true, false),
-        ]
-    );
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
+        let capable: Vec<_> = envelope
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s.acp_capable, s.acp_can_fork))
+            .collect();
+        assert_eq!(
+            capable,
+            [
+                ("named-agent", true, false),
+                ("tool-only", false, false),
+                ("claude-wrapper", true, true),
+                ("claude-wrapper-terminal", true, false),
+                ("claude-builtin", true, true),
+                ("claude-wrapper-sandboxed", true, true),
+                ("claude-builtin-sandboxed", true, true),
+                ("codex-switched-to-claude-sandboxed", true, false),
+            ],
+            "taken over: {taken_over}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -9523,6 +9799,7 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
     assert_response_status(edited, StatusCode::OK, "stopped sandbox").await;
     assert!(removed()?);
     assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert_eq!(storage.load()?[0].sandbox_pin, None);
     assert_eq!(checkout.head()?.shorthand()?, "new");
     Ok(())
 }
@@ -9654,9 +9931,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                     let reason = relocation["reason"].as_str().unwrap();
                     assert!(reason.contains("stays where it is"), "{case}: {body}");
                     assert!(storage.load()?[0].is_trashed(), "{case}");
-                    restore_session(state, id, Default::default())
-                        .await
-                        .into_response()
+                    restore_session(state, id).await.into_response()
                 }
             };
             let status = response.status();

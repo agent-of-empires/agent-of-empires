@@ -375,7 +375,7 @@ fn ensure_container_blocking(
     if !instance.is_sandboxed() {
         return Ok(None);
     }
-    // Before the hook below, the provider pick and any undo: a refusal changes nothing.
+    // First, so the undo below asks the endpoint the launch uses.
     let lease = exclusion.state.acp_supervisor.running_lease(&instance.id);
     if lease.is_none() || instance.terminal_destination_preflight {
         instance.settle_sandbox_endpoint(&**store)?;

@@ -866,15 +866,11 @@ Unarchive a session, returning it to its place in the list
 
 Restore a trashed session, returning it to its prior bucket with its transcript and metadata intact. See #2489
 
-**Usage:** `aoe session restore [OPTIONS] <IDENTIFIER>`
+**Usage:** `aoe session restore <IDENTIFIER>`
 
 ###### **Arguments:**
 
 * `<IDENTIFIER>` — Session ID or title
-
-###### **Options:**
-
-* `--leave-container` — Go on when the runtime the session's sandbox container was built on does not answer, and leave the container there. It may still be running. This never removes a container
 
 
 

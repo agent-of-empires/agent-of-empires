@@ -338,9 +338,9 @@ pub(crate) async fn attach_project(
     };
     // Every write above has already adopted a complete canonical profile.
     // There is no hand-patched cache row and no second unlocked disk read.
-    if let Some(note) = left_behind {
+    // Before the restart below builds the new container and pins it.
+    if remove_container || left_behind.is_some() {
         let pin_id = id.to_owned();
-        // Before the restart below builds the new container and pins it.
         let forgotten = run_blocking(state, &profile, id, move |storage| {
             crate::session::worktree_edit::forget_saved_pin(storage, &pin_id);
             Ok(())
@@ -348,10 +348,10 @@ pub(crate) async fn attach_project(
         .await;
         if let Err(error) = forgotten {
             tracing::warn!(target: "session.attach", session = %id, %error,
-                "could not forget the sandbox pin that was left behind");
+                "could not forget the sandbox pin of a container that is gone or left behind");
         }
-        outcome.warnings.push(note);
     }
+    outcome.warnings.extend(left_behind);
     if !restarts {
         return Ok((outcome, WorkerOutcome::NotRunning));
     }
@@ -634,6 +634,39 @@ mod tests {
                 .workspace_info
                 .is_none()
         );
+        Ok(())
+    }
+
+    /// The attach reads the row again, where the pin the user agreed to leave is still saved.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attach_never_asks_about_a_pin_the_caller_left_behind() -> anyhow::Result<()> {
+        use crate::session::attach_project::{attach_planned, plan};
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir()?;
+        let (_path, _containers) = container_files_runtime(root.path(), ":");
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Feature", main.path().to_str().unwrap());
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "fixture",
+        }))?);
+        let (pin, calls) = fake_sandbox_pin(root.path(), "c1", 0, "");
+        row.sandbox_pin = Some(pin);
+        let id = row.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        run_blocking(&state, "default", &id, move |storage| {
+            let planned = plan(&row, "default", added.path(), ExistingBranch::Refuse)?;
+            row.forget_sandbox_pin();
+            attach_planned(storage, &row.id, &row, planned, None, true)
+        })
+        .await?;
+        assert!(!calls.exists(), "the left container's endpoint was asked");
         Ok(())
     }
 

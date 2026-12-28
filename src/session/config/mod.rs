@@ -1234,6 +1234,18 @@ pub struct SessionConfig {
     )]
     pub show_diagnostics_pane: bool,
 
+    /// List the home terminal, a shell on this computer that belongs to no
+    /// session, as the last row of the TUI session list. The command palette
+    /// opens it either way.
+    #[serde(default)]
+    #[setting(
+        label = "Terminal row",
+        widget = "toggle",
+        tui_only,
+        summary = "A shell on this computer, at the bottom of the sidebar. The command palette opens it either way."
+    )]
+    pub show_terminal_row: bool,
+
     /// Side of the TUI session list. Narrow terminals keep the list above the preview.
     #[serde(default)]
     #[setting(
@@ -2297,6 +2309,7 @@ impl Default for SessionConfig {
             pre_trust_agent_folders: false,
             plugin_staging_sandbox: false,
             show_diagnostics_pane: false,
+            show_terminal_row: false,
             sidebar_position: SidebarPosition::default(),
             narrow_layout: NarrowLayout::default(),
             narrow_breakpoint: default_narrow_breakpoint(),

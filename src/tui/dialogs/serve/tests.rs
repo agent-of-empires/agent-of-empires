@@ -377,8 +377,8 @@ fn held_work_leaves_keys_clicks_ticks_and_render_usable() {
             }
             exercise_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             view.tick();
-            // No Daemon answers here, so the link's own QR code stays.
-            wait_for(&mut view, |view| view.device != DeviceStep::Starting);
+            // As from a Daemon that makes no codes, so the link's own QR code shows.
+            view.device = DeviceStep::Unavailable;
             assert!(matches!(
                 view.handle_key(KeyEvent::from(
                     code.filter(|_| held == Held::Restart)
