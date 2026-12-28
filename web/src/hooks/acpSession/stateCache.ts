@@ -74,7 +74,8 @@ function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): b
     return (
       queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q.id)) ||
       rejectedPrompts.some((p) => !hasStored(rejectedPrefix(sessionId) + p.id)) ||
-      dismissedLabels.some((l) => !hasStored(labelledKey(sessionId, l)))
+      // An older dashboard didn't renew these, so they can expire before the transcript.
+      dismissedLabels.some((l) => (storedAt(labelledKey(sessionId, l)) ?? 0) < savedAt)
     );
   } catch {
     // Malformed, so it doesn't load either.
@@ -219,6 +220,8 @@ export function onQueueClearRelease(sessionId: string, release: (ids: readonly s
   return () => window.removeEventListener("storage", onStorage);
 }
 
+const storedAt = (key: string) => parseEntry<{ savedAt: number }>(window.localStorage.getItem(key))?.savedAt;
+
 function hasStored(key: string): boolean {
   try {
     return window.localStorage.getItem(key) !== null;
@@ -309,8 +312,13 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (ids.has(id)) continue;
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
       if (!writeDoneMark(sessionId, id)) {
-        known.add(id);
-        continue;
+        // In full storage the entry makes room by giving up its row, which must not come back.
+        const entry = pendingPrefix(sessionId) + id;
+        if (hasStored(entry)) safeSetItem(entry, JSON.stringify({ savedAt: Date.now() }));
+        if (!writeDoneMark(sessionId, id)) {
+          known.add(id);
+          continue;
+        }
       }
       retired = true;
       window.localStorage.removeItem(pendingPrefix(sessionId) + id);
@@ -361,7 +369,7 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
 }
 
 // A replay reads only the latest events, so a rejected prompt has its own entry too, and leaves the transcript once that
-// is stored. Retry and Dismiss remove only that entry.
+// is stored. Dismiss, and the next turn, remove only that entry.
 interface RejectedEntry {
   savedAt: number;
   prompt: RejectedPrompt;
@@ -387,10 +395,15 @@ function syncRejectedPrompts(sessionId: string, prompts: readonly RejectedPrompt
   storedRejected.set(sessionId, ids);
 }
 
+/** Reading renews the entries, as for dismissed labels. */
 function withStoredRejectedPrompts(sessionId: string, state: AcpState): AcpState {
-  const stored = keysOf(rejectedPrefix(sessionId))
-    .map((k) => parseEntry<RejectedEntry>(window.localStorage.getItem(k)))
-    .flatMap((entry) => (entry?.prompt && Date.now() - entry.savedAt <= STATE_TTL_MS ? [entry.prompt] : []));
+  const stored: RejectedPrompt[] = [];
+  for (const k of keysOf(rejectedPrefix(sessionId))) {
+    const entry = parseEntry<RejectedEntry>(window.localStorage.getItem(k));
+    if (!entry?.prompt || Date.now() - entry.savedAt > STATE_TTL_MS) continue;
+    safeSetItem(k, JSON.stringify({ savedAt: Date.now(), prompt: entry.prompt } satisfies RejectedEntry));
+    stored.push(entry.prompt);
+  }
   const ids = new Set(stored.map((p) => p.id));
   storedRejected.set(sessionId, ids);
   const rejectedPrompts = [...state.rejectedPrompts.filter((p) => !ids.has(p.id)), ...stored].sort((a, b) =>

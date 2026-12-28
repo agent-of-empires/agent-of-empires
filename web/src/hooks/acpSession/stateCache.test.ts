@@ -16,6 +16,7 @@ import {
   PENDING_KEY_PREFIX,
   QUEUE_CLEAR_PAUSE_KEY_PREFIX,
   STORAGE_KEY_PREFIX,
+  UNSENT_KEY_PREFIX,
 } from "../../lib/acpStateStorage";
 import {
   cacheGet,
@@ -432,7 +433,9 @@ describe("pending queued rows", () => {
   it("evicts a transcript only when a replay or entries of their own can bring everything back", () => {
     const { rejectedPrompts: _none, ...older } = withRows(row("a"));
     writeEntry("pr-row", older);
-    writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] });
+    // An older dashboard marked the dismissal, and saved the transcript again later.
+    localStorage.setItem(UNSENT_KEY_PREFIX + "pr-label:d", JSON.stringify({ savedAt: T - 1, dismissed: true }));
+    writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] }, T);
     writeEntry("pr-rejected", rejected);
     // Too old to load again, so it holds nothing.
     writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
@@ -493,6 +496,14 @@ describe("pending queued rows", () => {
     expect(rejectedIds("pr-race")).toEqual(["rejected-7"]);
   });
 
+  it("removes a waiting prompt for good when storage has no room for its mark", () => {
+    cacheSet("pr-full", withRows(row("a", { text: "x".repeat(200) })));
+    leaveRoom(20);
+    cacheSet("pr-full", withRows());
+    expect(loadPersistedState("pr-full")).toBeUndefined();
+    expect(isQueuedReplayBlocked("pr-full", "a")).toBe(true);
+  });
+
   it("throws nothing when the browser refuses storage", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new DOMException("denied", "SecurityError");
@@ -501,14 +512,18 @@ describe("pending queued rows", () => {
     expect(() => flushPersist("pr-denied")).not.toThrow();
   });
 
-  it("removes a rejected prompt's entry with its Session or once expired", async () => {
+  it("removes a rejected prompt's entry with its Session, or once nobody opened it for a week", async () => {
     cacheSet("pr-gone", rejected);
     expect(storedAcpSessionIds()).toEqual(["pr-gone"]);
     clearAcpCache("pr-gone");
     expect(localStorage).toHaveLength(0);
 
     cacheSet("pr-gone", rejected);
-    vi.setSystemTime(T + 8 * DAY_MS);
+    vi.setSystemTime(T + 6 * DAY_MS);
+    expect(rejectedIds("pr-gone")).toEqual(["rejected-7"]);
+    vi.setSystemTime(T + 12 * DAY_MS);
+    expect(rejectedIds("pr-gone")).toEqual(["rejected-7"]);
+    vi.setSystemTime(T + 20 * DAY_MS);
     expect(rejectedIds("pr-gone")).toEqual([]);
     vi.resetModules();
     (await import("./stateCache")).sweepExpiredStorage();
