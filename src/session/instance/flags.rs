@@ -515,7 +515,9 @@ impl Instance {
     }
 
     pub fn unarchive(&mut self) {
-        self.archived_at = None;
+        if self.archived_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.idle_dormant_since = None;
     }
 
@@ -585,7 +587,9 @@ impl Instance {
     /// Restore a trashed session back to its prior bucket (active or
     /// archived, depending on the preserved sibling flags). Idempotent.
     pub fn untrash(&mut self) {
-        self.trashed_at = None;
+        if self.trashed_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.failed_purge = None;
         self.trash_lifecycle_id = None;
     }
@@ -675,7 +679,9 @@ impl Instance {
     }
 
     pub fn unsnooze(&mut self) {
-        self.snoozed_until = None;
+        if self.snoozed_until.take().is_some() {
+            self.restart_unused_count();
+        }
     }
 
     /// Mark a managed session ignored: it stays live and present, but drops
@@ -800,6 +806,7 @@ impl Instance {
         self.ignored_at = None;
         self.snoozed_until = None;
         self.hidden_at = None;
+        self.restart_unused_count();
     }
 
     pub fn unpin(&mut self) {

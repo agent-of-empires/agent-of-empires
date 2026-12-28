@@ -1269,6 +1269,8 @@ async fn handle_live_ws(
     transport: LiveTransport,
     enter_delay_ms: u64,
 ) {
+    let session = input.wake.as_ref();
+    let _view = session.map(|(state, id)| super::unused::open_view(state, id));
     handle_live_ws_inner(
         socket,
         tmux_name,

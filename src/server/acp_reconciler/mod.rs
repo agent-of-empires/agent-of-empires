@@ -22,6 +22,7 @@ use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
+pub(crate) use idle::holds_worker;
 pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
 pub(crate) use rate_limit::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,

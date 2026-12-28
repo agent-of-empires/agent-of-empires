@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
+use crate::server::unused::{still_unused, ArchivedBy};
 use crate::session::{LaunchSettingsRefused, RefusedLaunch};
 
 pub async fn update_session_pin(
@@ -601,10 +602,19 @@ pub async fn update_session_archive(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
-    let Json(body) = match body {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
-    };
+    match body {
+        Ok(Json(body)) => set_archived(state, id, body, None).await,
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+/// With `if_unused`, a Session in use after all counts as not found.
+pub(super) async fn set_archived(
+    state: Arc<AppState>,
+    id: String,
+    body: UpdateArchiveBody,
+    if_unused: Option<ArchivedBy>,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -638,7 +648,11 @@ pub async fn update_session_archive(
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
         let mut candidate = None;
-        let reserved = store.update(|rows, _| {
+        let reserved = store.update(|rows, groups| {
+            if let Some(by) = if_unused {
+                let unused = still_unused(&worker_state, &worker_id, by, rows, groups)?;
+                anyhow::ensure!(unused, LifecycleTargetError::Missing);
+            }
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
             if worker_state.cityhall_mode && !row.is_structured() {

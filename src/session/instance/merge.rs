@@ -580,6 +580,9 @@ impl Instance {
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
         }
+        if pre.unused_reset_at != post.unused_reset_at {
+            self.unused_reset_at = post.unused_reset_at;
+        }
         if pre.pinned_at != post.pinned_at {
             self.pinned_at = post.pinned_at;
         }

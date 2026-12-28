@@ -980,15 +980,15 @@ impl HomeView {
                 .is_some()
     }
 
-    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
-    pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
+    /// Click on one of the question line's answers, the same as its key.
+    pub fn handle_home_ask_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
         }
-        let Some(opt_in) = crate::tui::dialogs::hit(&self.telemetry_ask_targets, col, row) else {
+        let Some(yes) = crate::tui::dialogs::hit(&self.home_ask_targets, col, row) else {
             return false;
         };
-        self.answer_telemetry_ask(opt_in);
+        self.answer_home_ask(yes);
         true
     }
 
@@ -1484,6 +1484,20 @@ impl HomeView {
                     self.info_dialog =
                         Some(InfoDialog::new("Could Not Archive Group", &e.to_string()));
                 }
+                None
+            }
+            "archive_unused" => {
+                if let Err(e) = self.archive_unused() {
+                    tracing::warn!(target: "tui.input", "unused sessions not archived: {e:#}");
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Could Not Archive Sessions",
+                        "Nothing was archived, because AoE is reconnecting or still working on another change. Wait a moment, then try again.",
+                    ));
+                }
+                None
+            }
+            "stop_marking_unused" => {
+                self.save_unused_setting(crate::session::config::UnusedSessions::Off);
                 None
             }
             "approve_suggestion_hooks" => {
@@ -3630,14 +3644,13 @@ impl HomeView {
             // After the registry, so a user binding on `+` or `-` still wins. Only a
             // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
-                if self.telemetry_ask
-                    && !self.telemetry_ask_targets.is_empty()
+                if !self.home_ask_targets.is_empty()
                     && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.answer_telemetry_ask(c == '+');
+                self.answer_home_ask(c == '+');
             }
             // After the registry, so a user binding on `.` still wins. Only a line on
             // screen takes the key.

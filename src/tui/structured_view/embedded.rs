@@ -604,6 +604,7 @@ impl EmbeddedView {
     /// shows. A pending approval re-grabs focus on the next reconcile.
     pub fn activate(&mut self) {
         self.active = true;
+        self.state.set_opened(true);
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }
@@ -616,6 +617,7 @@ impl EmbeddedView {
     /// leaving it up would paint an unclosable panel over the home preview.
     pub fn deactivate(&mut self) {
         self.active = false;
+        self.state.set_opened(false);
         self.state.close_plugin_pane();
     }
 

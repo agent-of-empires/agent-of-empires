@@ -24,6 +24,7 @@ use super::login::SocketStop;
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
 use super::session_service::SessionService;
 use super::{AcpBroadcastFrame, AppState};
+use crate::acp::client::PreviewOpened;
 use crate::acp::event_store::last_replay_gap_end;
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
@@ -65,6 +66,10 @@ pub struct AcpWsQuery {
     /// Set `handoffs=1` to get raw `PromptHandoffFailed` frames, also with `frames=0`.
     #[serde(default)]
     pub handoffs: Option<u8>,
+    /// Set `preview=1` when the user only sees the session in passing, like the row under the
+    /// TUI's cursor. That is no use of it until the client sends [`PreviewOpened`].
+    #[serde(default)]
+    pub preview: Option<u8>,
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
@@ -142,6 +147,8 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     let forward_frames = q.frames.unwrap_or(1) != 0;
     let bounded = q.bounded.unwrap_or(1) != 0;
     let handoffs = q.handoffs == Some(1);
+    let preview = q.preview == Some(1);
+    let mut _view = (!preview).then(|| crate::server::unused::open_view(&state, &session_id));
 
     if socket
         .send(Message::Text(protocol_frame().into()))
@@ -222,7 +229,12 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         last_pong_at = Instant::now();
                         continue;
                     }
-                    // Inbound messages from the client are not used today.
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(PreviewOpened { opened }) = serde_json::from_str(&text) {
+                            _view = opened
+                                .then(|| crate::server::unused::open_view(&state, &session_id));
+                        }
+                    }
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {
                         warn!(target: "acp.ws", "client recv error: {e}");
