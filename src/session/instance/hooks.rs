@@ -516,8 +516,12 @@ impl Instance {
     }
 
     /// A workspace directory holds no repo config, so a workspace reads it from the
-    /// launch repo's checkout, which stays first as projects are added.
+    /// launch repo's checkout, which stays first as projects are added. Every check before
+    /// a launch reads it here too, so none refuses for settings the launch does not read.
     pub fn repo_config_path(&self) -> &Path {
+        if let Some(path) = &self.moves_to {
+            return path;
+        }
         let launch_repo = self.workspace_info.as_ref().and_then(|w| w.repos.first());
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }

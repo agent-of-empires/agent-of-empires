@@ -578,8 +578,20 @@ pub struct AttachPlan {
 
 impl AttachPlan {
     /// The directory the session ends up working in.
-    pub fn workspace_dir(&self) -> &Path {
+    #[cfg(test)]
+    fn workspace_dir(&self) -> &Path {
         &self.workspace_dir
+    }
+
+    /// Where the relaunch reads the project settings: a worktree takes them from its main
+    /// checkout, which exists before the attachment does.
+    pub fn settings_checkout<'a>(&'a self, instance: &'a super::Instance) -> &'a Path {
+        match &self.conversion {
+            Conversion::Append { .. } => instance.repo_config_path(),
+            Conversion::MoveIn { primary, .. } | Conversion::WorktreePrimary { primary, .. } => {
+                Path::new(&primary.main_repo_path)
+            }
+        }
     }
 
     /// The session's own worktree, when attaching moves it.

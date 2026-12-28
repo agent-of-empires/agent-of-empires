@@ -1139,7 +1139,7 @@ impl Instance {
     pub(crate) fn test_launch_config(&self) -> crate::session::LaunchConfig {
         crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
-            Path::new(&self.project_path),
+            self.repo_config_path(),
         )
     }
 
@@ -1202,19 +1202,12 @@ impl Instance {
         }
     }
 
-    /// Where the login check of the next launch reads the project's settings.
-    fn admission_project(&self) -> &Path {
-        self.moves_to
-            .as_deref()
-            .unwrap_or(Path::new(&self.project_path))
-    }
-
     fn admission_config(
         &self,
         store: &dyn SessionStore,
     ) -> anyhow::Result<crate::session::LaunchConfig> {
         store
-            .launch_configuration(self.admission_project())
+            .launch_configuration(self.repo_config_path())
             .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
     }
 
@@ -1751,7 +1744,7 @@ impl Instance {
                     resolved =
                         crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                             profile,
-                            self.admission_project(),
+                            self.repo_config_path(),
                         )
                         .session;
                     &resolved

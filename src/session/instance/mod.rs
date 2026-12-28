@@ -1385,8 +1385,8 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
-    /// Where this session works once a project attachment has removed its container and moved
-    /// it. The login check of its relaunch reads the project settings there.
+    /// The main checkout whose project settings the relaunch reads, on the copy of a row a
+    /// project attachment checks before it removes the container.
     #[serde(skip)]
     pub moves_to: Option<PathBuf>,
     /// The next come-up replaces the container it finds, running or not, once its
