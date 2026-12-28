@@ -9,6 +9,7 @@ import {
   ThemeNameWidget,
   WebThemeWidget,
 } from "./customWidgets";
+import { ServersWidget } from "./ServersWidget";
 import { PluginNotificationsWidget } from "./PluginNotificationsWidget";
 
 /** Custom settings controls by `widget.id`, mirroring src/tui/settings/fields.rs. */
@@ -22,4 +23,5 @@ export const CUSTOM_SETTINGS_WIDGETS: Record<string, CustomSettingsWidget> = {
   "logging-targets": LoggingTargetsWidget,
   "acp-defaults": AcpDefaultsWidget,
   "plugin-notifications": PluginNotificationsWidget,
+  servers: ServersWidget,
 };

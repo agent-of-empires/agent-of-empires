@@ -1,0 +1,145 @@
+import { useRef, useState } from "react";
+import { ChevronsUpDown, Plus, Settings2 } from "lucide-react";
+
+import { useMediaQuery } from "../hooks/useMediaQuery";
+import { addressLabel, addServer, hostOf, type ServerList } from "../lib/servers";
+import { AddServerDialog } from "./AddServerDialog";
+import { ContextMenu, DropdownMenu, MenuHeading, MenuItem, MenuSeparator } from "./ContextMenu";
+import { moveMenuFocus } from "./menuFocus";
+import { useContextMenu } from "./useContextMenu";
+
+const TITLE = "Switch server";
+
+function Initial({ name, className }: { name: string; className: string }) {
+  return (
+    <span
+      aria-hidden
+      className={`inline-flex shrink-0 items-center justify-center rounded-md bg-surface-700 font-semibold text-text-primary ${className}`}
+    >
+      {[...name][0]?.toUpperCase()}
+    </span>
+  );
+}
+
+/** The sidebar's account-style switcher: names the server this page is from, and opens another one's own dashboard. */
+export function ServerSwitcher({
+  servers,
+  onManage,
+}: {
+  servers: ServerList;
+  /** Opens the list in Settings; omitted where it can't be changed. */
+  onManage?: () => void;
+}) {
+  const wide = useMediaQuery("(min-width: 768px)");
+  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
+  const [adding, setAdding] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const here = window.location.origin;
+  const own = { name: servers.ownName || hostOf(here), address: here };
+  const shown = [own, ...servers.others.filter((s) => s.address !== here)];
+  // Nothing to switch to, and nothing to add.
+  if (shown.length === 1 && !onManage) return null;
+
+  const items = (
+    <>
+      {shown.map((s) => (
+        <MenuItem
+          key={s.address}
+          role="menuitemradio"
+          checked={s === own}
+          icon={<Initial name={s.name} className="!size-7 text-[13px]" />}
+          detail={s === own && !servers.ownName ? "This server" : addressLabel(s.address)}
+          href={s === own ? undefined : s.address}
+          onClick={() => {
+            closeMenu();
+            // A link opened in another tab leaves this page here.
+            triggerRef.current?.focus();
+          }}
+        >
+          {s.name}
+        </MenuItem>
+      ))}
+      {onManage && (
+        <>
+          <MenuSeparator />
+          <MenuItem
+            role="menuitem"
+            icon={<Plus strokeWidth={1.6} />}
+            onClick={() => {
+              closeMenu();
+              setAdding(true);
+            }}
+          >
+            Add server
+          </MenuItem>
+          {(servers.ownName || servers.others.length > 0) && (
+            <MenuItem
+              role="menuitem"
+              icon={<Settings2 strokeWidth={1.6} />}
+              onClick={() => {
+                closeMenu();
+                onManage();
+              }}
+            >
+              Manage servers
+            </MenuItem>
+          )}
+        </>
+      )}
+    </>
+  );
+
+  return (
+    <div className="min-w-0 flex-1 max-md:-order-1 max-md:basis-full">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        aria-label={`${own.name}, ${TITLE.toLowerCase()}`}
+        title={own.name}
+        onClick={() => (menu ? closeMenu() : openMenu({ x: 0, y: 0 }))}
+        className={`flex w-full items-center gap-2 h-8 max-md:h-11 px-1.5 max-md:px-2 rounded-md max-md:rounded-xl text-[15px] md:text-body font-medium text-text-primary hover:bg-surface-800 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+          menu ? "bg-surface-800" : ""
+        }`}
+      >
+        <Initial name={own.name} className="size-5 text-[11px] max-md:size-7 max-md:text-[13px]" />
+        <span className="truncate">{own.name}</span>
+        <ChevronsUpDown className="ml-auto size-3.5 shrink-0 text-text-dim" strokeWidth={1.75} aria-hidden />
+      </button>
+      {menu && wide && (
+        // Against the sidebar's footer, so it is as wide as the sidebar and never under the page.
+        <DropdownMenu
+          menuRef={menuRef}
+          label={TITLE}
+          initialFocus="checked"
+          className="absolute inset-x-2 bottom-full z-50 max-w-80 max-h-[70vh]"
+          onKeyDown={(e) => {
+            if (e.key !== "Escape") return moveMenuFocus(e);
+            e.preventDefault();
+            closeMenu();
+            triggerRef.current?.focus();
+          }}
+        >
+          <MenuHeading decorative>{TITLE}</MenuHeading>
+          {items}
+        </DropdownMenu>
+      )}
+      {menu && !wide && (
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="server-sheet"
+          sheetOnMobile
+          label={TITLE}
+          heading={<span className="text-[17px] font-semibold text-text-primary">{TITLE}</span>}
+          onClose={closeMenu}
+          returnFocusTo={triggerRef}
+        >
+          {items}
+        </ContextMenu>
+      )}
+      {adding && <AddServerDialog onSave={addServer} onClose={() => setAdding(false)} returnFocusTo={triggerRef} />}
+    </div>
+  );
+}

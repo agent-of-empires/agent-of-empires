@@ -569,6 +569,15 @@ default_branch = "main"   # auto-detected when unset
 context_lines = 3
 ```
 
+## Speech
+
+```toml
+[speech]
+suggest_words = true   # suggest a word you fixed in two dictated messages for My words
+```
+
+Only with your own Speech server, see [Dictation](../structured-view/interface.md#dictation). It is the switch **Suggest words I fix twice** under **Settings > Speech**. Global only. The connection to the server is not in this file.
+
 ## Updates
 
 ```toml

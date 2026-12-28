@@ -99,6 +99,15 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.ConversationCompactionSummary) {
+    return {
+      id: `compaction-summary-${String(ev.ConversationCompactionSummary.compaction_id)}`,
+      group_id: nextGroup(),
+      kind: "compaction_summary",
+      at: now,
+      text: String(ev.ConversationCompactionSummary.text ?? ""),
+    };
+  }
   if (ev.AgentThoughtChunk) {
     return {
       id: `think-${seq}`,

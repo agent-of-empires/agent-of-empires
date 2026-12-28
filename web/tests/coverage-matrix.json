@@ -1611,8 +1611,21 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/MyWords.test.tsx", "tests/my-words.spec.ts"],
-      "components": ["web/src/components/MyWords.tsx"],
+      "components": ["web/src/components/MyWords.tsx", "web/src/components/MyWordForm.tsx"],
       "notes": "One field searches the words and what they replace, and adds what is not there. A row opens in place to edit or delete, with Undo, and a refusal keeps the form and its focus."
+    },
+    {
+      "id": "settings.speech.suggested-words",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/__tests__/speechFixes.test.ts",
+        "src/components/__tests__/MyWords.test.tsx",
+        "src/components/__tests__/TerminalComposeSheet.test.tsx",
+        "src/components/acp/Composer.test.tsx"
+      ],
+      "components": ["web/src/components/SuggestedWords.tsx", "web/src/lib/speechFixes.ts"],
+      "notes": "A word fixed after dictating is sent to the Daemon as two texts once the message goes, from the composer and from Compose, and never with a cloud provider. Suggested adds it to My words or dismisses it, both with Undo."
     },
     {
       "id": "settings.suggestions",
@@ -7786,6 +7799,23 @@
       "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
       "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
       "notes": "A push with `toast: false` shows a system notification even in a focused window. The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+    },
+    {
+      "id": "servers.switcher",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/settings/__tests__/ServersWidget.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx",
+        "src/components/__tests__/SettingsView.servers.test.tsx",
+        "tests/server-switcher.spec.ts"
+      ],
+      "components": [
+        "web/src/components/ServerSwitcher.tsx",
+        "web/src/components/AddServerDialog.tsx",
+        "web/src/components/settings/ServersWidget.tsx"
+      ],
+      "notes": "A pasted access link is saved without its token, and a second port of a known host name is refused. The switcher opens the chosen server's own dashboard."
     }
   ]
 }
