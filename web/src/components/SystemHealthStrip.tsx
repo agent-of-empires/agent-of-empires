@@ -74,17 +74,18 @@ export function SystemHealthStrip({
         onClick={() => onToggle()}
         aria-expanded={expanded}
         title="System health"
-        className="@container w-full min-h-8 flex items-center gap-1.5 px-2 rounded-md hover:bg-surface-800/50 cursor-pointer transition-colors min-w-0"
+        className="w-full min-h-8 flex items-center gap-1.5 px-2 rounded-md hover:bg-surface-800/50 cursor-pointer transition-colors min-w-0"
       >
         {/* Large text at the narrowest width puts Mem on a second line rather than past the edge. */}
-        <span className="flex min-w-0 flex-wrap gap-x-2.5 text-left whitespace-nowrap font-medium tabular-nums">
+        <span className="flex min-w-0 flex-wrap gap-x-2 text-left whitespace-nowrap font-medium tabular-nums">
           {/* As wide as three digits, so Mem stays in place as the figure changes. */}
-          <span className="min-w-[4.75em]">CPU {formatPercent(health.cpu_fraction)}</span>
+          <span className="min-w-[5.1em]">CPU {formatPercent(health.cpu_fraction)}</span>
           <span className={bandColor}>Mem {memory}</span>
         </span>
-        {/* Left out whole where it doesn't fit, like the TUI's. */}
-        <span className="flex-1 min-w-0 truncate text-right text-text-secondary tabular-nums">
-          <span className="hidden @min-[17rem]:inline">
+        {/* Left out whole where it doesn't fit, like the TUI's: it then wraps past the empty item to a clipped line. */}
+        <span className="flex h-[1lh] min-w-0 flex-1 flex-wrap justify-end overflow-hidden text-text-secondary tabular-nums">
+          <span className="h-full" />
+          <span className="whitespace-nowrap">
             {health.agent_count} agents · {health.proc_count} procs
           </span>
         </span>

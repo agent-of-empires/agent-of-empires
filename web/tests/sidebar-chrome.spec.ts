@@ -134,6 +134,9 @@ test("the footer shows the server's whole name and CPU and memory inside the sid
   expect(memory.x + memory.width).toBeLessThanOrEqual(sidebar.x + sidebar.width);
   const name = page.getByText("office-workstation", { exact: true });
   expect(await name.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+  // Nearly enough room for the counts, which show whole or not at all.
+  await dragSidebarHandle(page, 320);
+  await expect(page.getByText("12 agents · 140 procs")).not.toBeInViewport();
 });
 
 test("empty sidebar shows a hint that opens the wizard, and hides it once a session exists", async ({ page }) => {

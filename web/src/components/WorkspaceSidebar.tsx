@@ -701,6 +701,7 @@ export function WorkspaceSidebar(props: Props) {
             compact ? "flex-col gap-2" : "flex-wrap gap-1"
           }`}
         >
+          <SidebarSystemHealth />
           {!compact && props.serverSwitcher}
           {(trashedWorkspaces.length > 0 || (props.trashedCount ?? 0) > 0) && (
             <TrashMenu
@@ -729,7 +730,6 @@ export function WorkspaceSidebar(props: Props) {
               <circle cx="12" cy="12" r="3" />
             </StrokeIcon>
           </button>
-          <SidebarSystemHealth />
           {props.drawer && (
             <div className="order-first basis-full md:hidden">
               <PluginPageDrawerRows />
