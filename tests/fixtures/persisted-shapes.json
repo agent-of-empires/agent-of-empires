@@ -1,5 +1,5 @@
 {
-  "current_version": 88,
+  "current_version": 89,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -232,11 +232,28 @@
         "volume_ignores_strategy": "string"
       },
       "serve": {
+        "bootstrap": {
+          "allowed_host": [
+            "string"
+          ],
+          "allowed_origin": [
+            "string"
+          ],
+          "auth": "string",
+          "behind_proxy": "boolean",
+          "cityhall": "boolean",
+          "host": "string",
+          "read_only": "boolean",
+          "require_passphrase": "boolean",
+          "tailnet": "boolean"
+        },
+        "enabled": "boolean",
         "funnel_port": "string",
         "no_tailscale": "boolean",
         "port": "number",
         "remote": "boolean",
         "tunnel_name": "string",
+        "tunnel_opt_in": "boolean",
         "tunnel_url": "string"
       },
       "session": {
@@ -298,6 +315,7 @@
         "show_diagnostics_pane": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
+        "show_terminal_row": "boolean",
         "show_tips": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",
@@ -529,6 +547,7 @@
       },
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
+      "fork_source_store": "string",
       "group_path": "string",
       "hidden_at": "string",
       "host_terminal_takeover_owner": "string",

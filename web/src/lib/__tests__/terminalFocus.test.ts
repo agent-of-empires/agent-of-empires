@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
+  cancelPendingSessionInputFocus,
+  focusSidebarFallback,
   requestSessionInputFocus,
+  setPendingTerminalFocus,
   type FocusTerminalDetail,
 } from "../terminalFocus";
 
@@ -38,16 +41,44 @@ describe("requestSessionInputFocus", () => {
     expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
   });
 
-  it("does not revive a Session's focus request after another control takes and loses focus", () => {
-    const editor = document.createElement("textarea");
-    document.body.append(editor);
-    try {
-      requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
-      editor.focus();
-      editor.blur();
-      expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
-    } finally {
-      editor.remove();
-    }
-  });
+  it.each(["agent", "paired"] as const)(
+    "does not revive the focus of a %s terminal once another control had it",
+    (target) => {
+      const editor = document.createElement("textarea");
+      document.body.append(editor);
+      try {
+        setPendingTerminalFocus(target, undefined, "picked");
+        editor.focus();
+        editor.blur();
+        expect(consumePendingTerminalFocus(target, undefined, "picked")).toBe(false);
+      } finally {
+        editor.remove();
+      }
+    },
+  );
+});
+
+it("a synchronous redirect from the fallback still cancels the selected terminal's intent", () => {
+  const fallback = document.createElement("button");
+  const other = document.createElement("button");
+  document.body.append(fallback, other);
+  try {
+    fallback.addEventListener("focus", () => other.focus(), { once: true });
+    requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+    focusSidebarFallback(fallback);
+    expect(document.activeElement).toBe(other);
+    expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
+  } finally {
+    fallback.remove();
+    other.remove();
+  }
+});
+
+it("settles only the failed selected Session's own pending terminal intent", () => {
+  requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+  cancelPendingSessionInputFocus("outgoing");
+  expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
+  requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+  cancelPendingSessionInputFocus("picked");
+  expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
 });

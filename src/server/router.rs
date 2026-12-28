@@ -10,7 +10,7 @@ use super::access::{access_policy, cityhall_gate, security_headers};
 use super::assets::{serve_asset, serve_index, serve_public_file};
 use super::state::AppState;
 use crate::server::{
-    acp_ws, api, auth, live_ws, login, passkeys, push, runtime_ws, session_status_ws,
+    acp_ws, api, auth, device_code, live_ws, login, passkeys, push, runtime_ws, session_status_ws,
 };
 
 pub(super) fn build_router(state: Arc<AppState>) -> Router {
@@ -135,6 +135,27 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/orphan-cleanup/plan",
             post(super::orphan_session_cleanup::plan_orphan_sessions),
+        )
+        .route("/api/sessions/import/plan", post(api::plan_session_import))
+        .route(
+            "/api/sessions/import/apply",
+            post(api::apply_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/import/launch",
+            post(api::launch_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/plan",
+            post(api::plan_worktree_cleanup),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/apply",
+            post(api::apply_worktree_cleanup).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/resume-target",
+            patch(api::set_resume_target).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/orphan-cleanup/apply",
@@ -419,6 +440,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .patch(api::update_settings)
                 .layer(read_only.clone()),
         )
+        .route(
+            "/api/settings/serve",
+            patch(api::update_serve_settings).layer(read_only.clone()),
+        )
         .route("/api/settings/schema", get(api::get_settings_schema))
         .route("/api/settings/resolved", get(api::get_settings_resolved))
         // The CityHall config bundle an admin hands to CityHall.
@@ -701,6 +726,25 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/passkeys/{id}", delete(passkeys::delete_handler))
         // Devices.
         .route("/api/devices", get(login::devices_handler))
+        // One-time codes for a new device; making and allowing one are elevation-gated.
+        .route(
+            "/api/login/device-codes",
+            post(device_code::create_handler).layer(read_only.clone()),
+        )
+        .route(
+            "/api/login/device-codes/{id}",
+            get(device_code::status_handler).delete(device_code::close_handler),
+        )
+        .route(
+            "/api/login/device-codes/{id}/allow",
+            post(device_code::allow_handler).layer(read_only.clone()),
+        )
+        // Without sign-in, see `access::CREDENTIAL_FREE_ROUTES`.
+        .route("/api/login/device/claim", post(device_code::claim_handler))
+        .route(
+            "/api/login/device/collect",
+            post(device_code::collect_handler),
+        )
         // About (version, auth status, read-only state)
         .route("/api/about", get(api::get_about))
         // Update status (latest release, available flag)

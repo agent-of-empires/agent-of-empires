@@ -1488,7 +1488,7 @@ fn open_dir_or_path(
     }
 }
 
-fn missing_or_hostile(error: &anyhow::Error) -> bool {
+pub(crate) fn missing_or_hostile(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<Errno>()
         .is_some_and(|errno| matches!(*errno, Errno::ENOENT | Errno::ELOOP | Errno::ENOTDIR))

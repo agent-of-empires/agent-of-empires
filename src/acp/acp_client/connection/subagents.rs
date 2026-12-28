@@ -195,9 +195,10 @@ impl Shared {
         update: SubagentUpdate,
         local_prompt_signals: bool,
         epoch: u64,
+        received_ms: i64,
     ) {
         let child = update.session_id.clone();
-        self.note_child_activity(&child, local_prompt_signals, epoch)
+        self.note_child_activity(&child, local_prompt_signals, epoch, received_ms)
             .await;
         self.publish_subagent(&parent, &child, |record| {
             merge_update(record, &parent, update);
@@ -364,6 +365,7 @@ impl Shared {
         delegation: Option<Delegation>,
         local_prompt_signals: bool,
         epoch: u64,
+        received_ms: i64,
     ) {
         let Some(delegation) = delegation else {
             return;
@@ -380,7 +382,7 @@ impl Shared {
         };
         match delegation {
             Delegation::ToChild(child) => {
-                self.note_child_activity(&child, local_prompt_signals, epoch)
+                self.note_child_activity(&child, local_prompt_signals, epoch, received_ms)
                     .await;
                 self.start_delegation_card(
                     &session,
@@ -391,7 +393,7 @@ impl Shared {
                 .await;
             }
             Delegation::FromChild(child) => {
-                self.note_child_activity(&child, local_prompt_signals, epoch)
+                self.note_child_activity(&child, local_prompt_signals, epoch, received_ms)
                     .await;
                 self.complete_delegation_card(&child, &message.message_id.0, text)
                     .await;
@@ -507,8 +509,9 @@ impl Shared {
         update: SessionUpdate,
         local_prompt_signals: bool,
         epoch: u64,
+        received_ms: i64,
     ) {
-        self.note_child_activity(&child, local_prompt_signals, epoch)
+        self.note_child_activity(&child, local_prompt_signals, epoch, received_ms)
             .await;
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {

@@ -442,11 +442,13 @@ jobs:
 
   macos-gate:
     # Decides on Linux whether macOS runs, so a skip holds no macOS runner.
-    # It runs for macOS-sensitive changes or the ci-macos label, except in the
-    # first queue entry when its PR already passed it. After adding the label,
+    # It runs for macOS-sensitive changes or the ci-macos label. A queue entry
+    # whose PR already passed it skips if it is the first, or if a fork or
+    # Dependabot PR is in its group and it has no label. After adding the label,
     # re-run this job; GitHub re-runs its dependents with it.
     name: macOS gate
-    if: github.event_name != 'push'
+    needs: macos-runner
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-macos-gate-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
     timeout-minutes: 10
     permissions:
@@ -463,10 +465,11 @@ jobs:
         uses: actions/github-script@v9.0.0
         env:
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          UNTRUSTED: ${{ needs.macos-runner.outputs.untrusted }}
         with:
           script: |
             const gate = require('./.github/scripts/macos-gate.cjs');
-            await gate({ github, context, core, queueRef: process.env.QUEUE_REF });
+            await gate({ github, context, core, queueRef: process.env.QUEUE_REF, untrusted: process.env.UNTRUSTED });
 
   macos-runner:
     # Picks the macOS runner for a queue run; see macos-runner.cjs.
@@ -479,6 +482,7 @@ jobs:
       pull-requests: read
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
+      untrusted: ${{ steps.pick.outputs.untrusted }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -529,6 +533,13 @@ jobs:
     # boundary is code-owner review of .github/.
     # Killswitch: repo variable AOE_MINI_DISABLED=true sends every run to macos-latest.
     runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || (github.event_name == 'merge_group' && needs.macos-runner.outputs.runner != 'aoe-mini') || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
+    # The mini takes one job at a time and GitHub has no priorities. PR jobs for
+    # the mini (same condition as above) wait here instead, so at most one of them
+    # competes there with queue and main runs. Every other job gets its own group.
+    # Skipped jobs stay out of the group; self-merge-guard-rerun.yml relies on that too.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && vars.AOE_MINI_DISABLED != 'true' && 'aoe-mini-pull-requests' || format('cargo-macos-{0}', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
@@ -612,6 +623,36 @@ jobs:
         run: cargo nextest run --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
         run: cargo nextest run --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
+      # A login shell that a test leaves behind keeps one of the Mac's 511 terminals
+      # until a restart.
+      - name: End shells the tests left (self-hosted Mac)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          LC_ALL: C
+          TZ: UTC
+        run: |
+          start=$(stat -f %m "$RUNNER_TEMP/job-start") || exit 0
+          # This account's login shells that lead a session, have no parent and started
+          # after this job. A background job of an open shell leads no session.
+          left() {
+            ps -U "$(id -u)" -o pid=,ppid=,stat=,lstart=,comm= |
+              while read -r pid ppid stat _ month day time year name; do
+                case "$ppid $stat $name" in '1 '*s*' -zsh' | '1 '*s*' -bash' | '1 '*s*' -sh') ;; *) continue ;; esac
+                began=$(date -j -f '%b %d %T %Y' "$month $day $time $year" +%s)
+                if [ "$began" -gt "$start" ]; then echo "$pid"; fi
+              done
+          }
+          # As below: a match is another runner's job, and a shell may be its own.
+          if pgrep -x -u "$(id -u)" Runner.Worker > /dev/null; then
+            echo "Another job is running, no shell ended."
+            exit 0
+          fi
+          found=$(left)
+          for pid in $found; do kill -HUP "$pid" || true; done
+          sleep 2
+          echo "Leftover shells: $(($(wc -w <<< "$found"))), still there: $(($(left | wc -l)))"
       # Covers what emptying RUNNER_TEMP does not: mounted disk images, and the
       # tests that always use /tmp.
       - name: Remove what the tests left (self-hosted Mac)
