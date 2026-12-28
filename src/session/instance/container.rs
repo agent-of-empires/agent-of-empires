@@ -650,10 +650,13 @@ impl Instance {
                     .transpose()?;
                 self.ensure_planned_agent(&plan)?;
                 checkpoint()?;
+                self.take_config_dirs(&plan.declaration, &profile_config.session)?;
                 // Only stopped: the move removes it once nothing defers the move.
                 if container.is_running()? && self.must_replace(&container)? {
                     container.stop()?;
                 }
+            } else if moves {
+                self.take_config_dirs(&plan.declaration, &profile_config.session)?;
             }
             if moves && self.move_sandbox_store_in(store, &container, &plan.declaration)? {
                 self.reconcile_from_store(store)?;
@@ -2144,6 +2147,19 @@ impl Instance {
         session_config: &crate::session::config::SessionConfig,
     ) -> Result<()> {
         container_config::check_config_dirs(
+            container_config::ContainerAgentSelection::for_launch(declaration),
+            session_config,
+            &self.id,
+        )
+    }
+
+    /// [`Self::check_config_dirs`], and keep the directories for this agent.
+    fn take_config_dirs(
+        &self,
+        declaration: &container_config::LaunchDeclaration,
+        session_config: &crate::session::config::SessionConfig,
+    ) -> Result<()> {
+        container_config::take_launch_config_dirs(
             container_config::ContainerAgentSelection::for_launch(declaration),
             session_config,
             &self.id,
@@ -3794,7 +3810,6 @@ sandbox = "always"
                     }
                 }
                 if case.ends_with("shared root") {
-                    // Antigravity comes first by name, so Claude is refused.
                     for tool in ["claude", "antigravity"] {
                         let dir = path("shared").to_str().unwrap().to_owned();
                         config.session.agent_config_dir.insert(tool.into(), dir);
@@ -3802,6 +3817,9 @@ sandbox = "always"
                 }
             })
             .unwrap();
+            if case.ends_with("shared root") {
+                crate::session::test_support::use_config_dir_first("antigravity");
+            }
             let mut instance = Instance::new(case, path("project").to_str().unwrap());
             instance.sandbox_info = Some(super::test_helpers::test_sandbox("replaced", None));
             instance.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;

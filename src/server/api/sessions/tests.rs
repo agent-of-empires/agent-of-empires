@@ -14079,7 +14079,7 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
         config.display()
     );
     let root = format!(
-        "Claude Code cannot use the folder `{shared}`, because Antigravity CLI is set to use it. \
+        "Claude Code cannot use the folder `{shared}`, because Antigravity CLI used it first. \
          Give Claude Code its own folder in `session.agent_config_dir`, then"
     );
     let login = "is too large for AoE to read, and there is no usable shared login. \
@@ -14120,6 +14120,9 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
                 dirs.insert(tool.to_string(), shared.clone());
             }
         })?;
+        if cause == "root" {
+            crate::session::test_support::use_config_dir_first("antigravity");
+        }
         if cause.ends_with("login") {
             let store = home.path().join(".claude/sandbox-v2").join(&row.id);
             std::fs::create_dir_all(&store)?;

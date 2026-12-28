@@ -710,6 +710,39 @@ fn owned_root(app: &Path, instance: &str, path: &Path) -> Result<Option<RootCert
     Ok(Some(certificate))
 }
 
+/// The agent that used a config directory first. Kept beside the certificates,
+/// outside every store a container mounts. A directory without one is free.
+#[derive(Serialize, Deserialize)]
+struct FirstUse {
+    host: PathBuf,
+    agent: String,
+}
+
+fn first_use_path(app: &Path, host: &Path) -> Result<PathBuf> {
+    let key = receipt_key(&host)?;
+    Ok(app.join(RECEIPTS).join(format!("first-use-{key}.json")))
+}
+
+pub(crate) fn first_user(app: &Path, host: &Path) -> Result<Option<String>> {
+    let path = first_use_path(app, host)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let first: FirstUse =
+        serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(first.agent))
+}
+
+pub(crate) fn record_first_user(app: &Path, host: &Path, agent: &str) -> Result<()> {
+    let first = FirstUse {
+        host: host.to_owned(),
+        agent: agent.to_owned(),
+    };
+    write_receipt(&first_use_path(app, host)?, &first)
+}
+
 /// Prove ownership of the pinned directory, independently of role readiness.
 pub(crate) fn owns_content_root(app: &Path, instance: &str, root: &AnchoredDir) -> Result<bool> {
     let path = canonical_expected_path(root.path())?;
@@ -2540,7 +2573,8 @@ fn migrate_target_with(
     {
         return Ok(false);
     }
-    if let Err(refused) = container_config::refuse_shared_config_dirs(&roots, home, &config.session)
+    if let Err(refused) =
+        container_config::refuse_shared_config_dirs(app, &roots, home, &config.session)
     {
         // A journal kept here would refuse the separate directory too. One that
         // began publishing is finished instead.
@@ -2915,7 +2949,7 @@ fn unlaunched_refusal(id: &str, starts: bool) -> Result<Option<String>> {
         let roots = row_roots(&row, tool, &home, &config)?;
         if starts {
             if let Err(error) =
-                container_config::refuse_shared_config_dirs(&roots, &home, &config.session)
+                container_config::refuse_shared_config_dirs(&app, &roots, &home, &config.session)
             {
                 let shared = error.downcast::<container_config::SharedConfigDir>()?;
                 return Ok(Some(shared.not_moved()));
@@ -3022,7 +3056,7 @@ fn ensure_fresh_content_with(
     let tool = selection.tool;
     crate::session::validate_instance_id(instance)?;
     if !roots_ready(app, instance, tool, roots)? {
-        container_config::refuse_shared_config_dirs(roots, home, &config.session)?;
+        container_config::refuse_shared_config_dirs(app, roots, home, &config.session)?;
         // Never wait for a cohort held by a migrator while already holding the
         // transition lock. Callers initialize fresh stores before launch admission.
         let mut planned = roots.to_vec();
@@ -3044,6 +3078,7 @@ fn ensure_fresh_content_with(
                 }
             }
             ensure_private_recovery(app, instance, &migration_targets(app, &planned)?, exposure)?;
+            container_config::take_config_dirs(app, roots, home, &config.session)?;
             // The receipt carries this launch's command, so staging, a replay
             // included, seeds its rows.
             let row = serde_json::json!({"id":instance,"tool":tool,"command":selection.command});
@@ -3091,6 +3126,8 @@ fn ensure_fresh_content_with(
     if !roots_ready(app, instance, tool, roots)? {
         bail!("native content roots changed during launch admission");
     }
+    // A store that was ready may be in a directory with no record yet.
+    container_config::take_config_dirs(app, roots, home, &config.session)?;
     Ok(transition)
 }
 
@@ -5704,6 +5741,7 @@ mod tests {
             serde_json::to_vec(&rows).unwrap(),
         )
         .unwrap();
+        crate::session::test_support::use_config_dir_first("antigravity");
         // What an interrupted move planned for Claude before.
         let (second, root) = &sessions[1];
         checked_receipt(&app, &rows[1], "claude", std::slice::from_ref(root)).unwrap();

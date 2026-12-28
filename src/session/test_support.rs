@@ -890,6 +890,14 @@ pub fn admit_sandbox_store(inst: &crate::session::Instance) {
     drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(inst).unwrap());
 }
 
+/// Record `tool` as the first agent on its config directory, as its launch does.
+pub fn use_config_dir_first(tool: &str) {
+    use crate::session::config::container_config;
+    let selection = container_config::ContainerAgentSelection::new(tool, None);
+    let session = crate::session::Config::load().unwrap().session;
+    container_config::take_launch_config_dirs(selection, &session, "first").unwrap();
+}
+
 #[cfg(unix)]
 pub struct BlockedFolder(pub PathBuf);
 

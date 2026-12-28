@@ -4344,6 +4344,9 @@ mod tests {
                     dirs.insert(tool.to_string(), shared.clone());
                 }
             })?;
+            if cause == "folder" {
+                crate::session::test_support::use_config_dir_first("antigravity");
+            }
             if login {
                 crate::session::test_support::admit_sandbox_store(&row);
                 let store = home.path().join(".claude/sandbox-v2").join(&row.id);

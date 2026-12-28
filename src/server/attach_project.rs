@@ -599,6 +599,7 @@ mod tests {
             }
         })
         .unwrap();
+        crate::session::test_support::use_config_dir_first("antigravity");
 
         let result =
             attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;

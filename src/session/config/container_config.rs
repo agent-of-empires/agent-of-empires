@@ -1772,7 +1772,7 @@ fn configured_tools(session: &super::SessionConfig) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Two agents use one config directory, which only the first may.
+/// Two agents are set to use one config directory, which only the first to use it may.
 #[derive(Debug, thiserror::Error)]
 #[error("{} {}.", self.problem(), self.fix())]
 pub(crate) struct SharedConfigDir {
@@ -1784,7 +1784,7 @@ pub(crate) struct SharedConfigDir {
 impl SharedConfigDir {
     fn problem(&self) -> String {
         format!(
-            "{} cannot use the folder `{}`, because {} is set to use it.",
+            "{} cannot use the folder `{}`, because {} used it first.",
             agent_display_name(self.second),
             self.folder.display(),
             agent_display_name(self.first),
@@ -1813,50 +1813,94 @@ fn agent_display_name(name: &'static str) -> &'static str {
     crate::agents::get_agent(name).map_or(name, |agent| agent.display_name)
 }
 
-/// Refuse `roots`, those of one agent, when another agent comes first on one of
-/// their directories: the agent whose default directory it is, else the first
-/// by name. Every name of one agent counts as that agent. Reads only the
-/// configuration, so each launch and move of a session gets the same answer.
+/// Refuse `roots`, those of one agent, on a directory that another agent used
+/// first and is still set to use. Every name of one agent counts as that agent.
+/// Writes nothing: only [`take_config_dirs`] records a first use.
 pub(crate) fn refuse_shared_config_dirs(
+    app: &Path,
     roots: &[crate::migrations::v033_isolate_sandbox_content::ContentRoot],
     home: &Path,
     session: &super::SessionConfig,
 ) -> Result<()> {
-    use crate::migrations::v033_isolate_sandbox_content::canonical_expected_path;
-    let mut users = Vec::new();
-    for tool in configured_tools(session) {
-        let Some(agent) = resolve_active_agent(tool, None, session) else {
-            continue;
-        };
-        let declared = session.agent_config_dir_for(tool, home);
-        for mount in agent_config_mounts()
-            .iter()
-            .filter(|mount| mount.tool_name == agent.name)
-        {
-            let default = canonical_expected_path(&home.join(&mount.host_rel))?;
-            let used = match &declared {
-                Some(declared) => canonical_expected_path(declared)?,
-                None => default.clone(),
-            };
-            users.push((used, default, mount.tool_name));
-        }
-    }
+    use crate::migrations::v033_isolate_sandbox_content::first_user;
     for root in roots {
-        let Some(second) = root_agent(root) else {
+        let (Some(second), Some(recorded)) = (root_agent(root), first_user(app, &root.host)?)
+        else {
             continue;
         };
-        let first = users
-            .iter()
-            .filter(|(used, ..)| *used == root.host)
-            .map(|(used, default, agent)| (used != default, *agent))
-            .min();
-        if let Some((_, first)) = first.filter(|(_, first)| *first != second) {
+        let first = agent_config_mount_tools()
+            .into_iter()
+            .find(|agent| *agent == recorded && *agent != second);
+        let Some(first) = first else { continue };
+        if set_to_use(first, &root.host, home, session)? {
             return Err(SharedConfigDir {
                 folder: root.host.clone(),
                 first,
                 second,
             }
             .into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether `agent` is set to use the directory `host` in `session` or in any
+/// profile, since a first use counts for all of them.
+fn set_to_use(
+    agent: &str,
+    host: &Path,
+    home: &Path,
+    session: &super::SessionConfig,
+) -> Result<bool> {
+    use crate::migrations::v033_isolate_sandbox_content::canonical_expected_path;
+    let uses = |session: &super::SessionConfig| -> Result<bool> {
+        for tool in configured_tools(session) {
+            if resolve_active_agent(tool, None, session).is_none_or(|used| used.name != agent) {
+                continue;
+            }
+            let declared = session.agent_config_dir_for(tool, home);
+            for mount in agent_config_mounts()
+                .iter()
+                .filter(|mount| mount.tool_name == agent)
+            {
+                let default = || home.join(&mount.host_rel);
+                if canonical_expected_path(&declared.clone().unwrap_or_else(default))? == host {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    if uses(session)? {
+        return Ok(true);
+    }
+    for profile in crate::session::list_profiles()? {
+        if uses(&super::profile_config::resolve_config(&profile)?.session)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Record the agent of `roots`, which a launch is about to use, as the first on
+/// each of their directories, or refuse as [`refuse_shared_config_dirs`] does.
+/// The lock lets one of two racing launches win. It is not the transition lock,
+/// which a launch may already hold.
+pub(crate) fn take_config_dirs(
+    app: &Path,
+    roots: &[crate::migrations::v033_isolate_sandbox_content::ContentRoot],
+    home: &Path,
+    session: &super::SessionConfig,
+) -> Result<()> {
+    use crate::migrations::v033_isolate_sandbox_content::{first_user, record_first_user};
+    let _lock = crate::session::acquire_storage_flock(app, ".config-dir-first-use.lock")?;
+    refuse_shared_config_dirs(app, roots, home, session)?;
+    for root in roots {
+        let Some(agent) = root_agent(root) else {
+            continue;
+        };
+        if first_user(app, &root.host)?.as_deref() != Some(agent) {
+            record_first_user(app, &root.host, agent)?;
         }
     }
     Ok(())
@@ -2116,8 +2160,8 @@ fn seed_content_roles(
     Ok(carried)
 }
 
-/// Refuse a launch whose agent shares a config directory with one that comes
-/// first there, before anything is written.
+/// Refuse a launch whose agent shares a config directory with one that used it
+/// first, before anything is written.
 pub(crate) fn check_config_dirs(
     selection: ContainerAgentSelection<'_>,
     session: &super::SessionConfig,
@@ -2128,7 +2172,21 @@ pub(crate) fn check_config_dirs(
     };
     let (tool, command) = (selection.tool, selection.command);
     let roots = sandbox_content_roots(tool, command, session, &home, instance_id)?;
-    refuse_shared_config_dirs(&roots, &home, session)
+    refuse_shared_config_dirs(&crate::session::get_app_dir()?, &roots, &home, session)
+}
+
+/// [`take_config_dirs`] for the directories `selection` launches with.
+pub(crate) fn take_launch_config_dirs(
+    selection: ContainerAgentSelection<'_>,
+    session: &super::SessionConfig,
+    instance_id: &str,
+) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let (tool, command) = (selection.tool, selection.command);
+    let roots = sandbox_content_roots(tool, command, session, &home, instance_id)?;
+    take_config_dirs(&crate::session::get_app_dir()?, &roots, &home, session)
 }
 
 /// The host config mount root and the paths it seeds for `tool`, when the tool
@@ -5126,49 +5184,53 @@ mod tests {
         }
     }
 
-    /// Only a second agent on a directory is refused, whichever one launches.
+    /// The first agent to launch on a directory keeps it while a profile points
+    /// it there. In `launches`, `!` marks a refusal and `-` drops the tool's entry.
     #[test]
-    fn a_config_directory_serves_one_agent() {
-        let temporary = tempfile::tempdir().unwrap();
-        let home = temporary.path().canonicalize().unwrap();
-        // (agent_config_dir, launched tool, the agent it is refused for)
-        let shared = [("codex", "~/shared"), ("claude", "~/shared")];
-        for (dirs, tool, refused_for) in [
-            (&shared[..], "claude", None),
-            (&shared, "codex", Some("Claude Code")),
-            (&[("claude", "~/.codex")], "claude", Some("Codex")),
-            (&[("claude", "~/.codex")], "codex", None),
-            (&[("codex", "~/.claude")], "codex", Some("Claude Code")),
-            (&[("codex", "~/.claude")], "claude", None),
-            // Two names of one agent, and one agent's two directories.
-            (&[("work", "~/.claude")], "work", None),
-            (&[("work", "~/.claude")], "claude", None),
-            (&[("opencode", "~/shared")], "opencode", None),
+    #[serial_test::serial]
+    fn a_config_directory_serves_the_agent_that_used_it_first() {
+        for (case, folder, launches) in [
+            ("not the first name", "shared", "codex claude! codex"),
+            ("not the default's owner", ".claude", "codex claude!"),
+            ("one agent, two names", ".claude", "work claude codex!"),
+            ("two agents, no record", "shared", "codex claude!"),
+            ("freed", "shared", "codex -codex claude codex!"),
+            ("kept by a profile", "shared", "codex -codex claude!"),
         ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+            let app = crate::session::get_app_dir().unwrap();
+            let home = dirs::home_dir().unwrap().canonicalize().unwrap();
+            let folder = home.join(folder);
+            let entry = folder.to_str().unwrap().to_owned();
+            if case == "two agents, no record" {
+                use crate::migrations::v033_isolate_sandbox_content::certify_test_content;
+                let store = folder.join("sandbox-v2/abc123");
+                fs::create_dir_all(&store).unwrap();
+                certify_test_content(&app, "abc123", &store, &[".claude", ".codex"]).unwrap();
+            } else if case == "kept by a profile" {
+                let dirs = format!("[session.agent_config_dir]\ncodex = {entry:?}\n");
+                fs::create_dir_all(app.join("profiles/other")).unwrap();
+                fs::write(app.join("profiles/other/config.toml"), dirs).unwrap();
+            }
             let mut session = crate::session::config::SessionConfig::default();
-            session
-                .agent_detect_as
-                .insert("work".into(), "claude".into());
-            for (tool, dir) in dirs {
-                let (tool, dir) = (tool.to_string(), dir.to_string());
-                session.agent_config_dir.insert(tool, dir);
+            let work = ("work".to_owned(), "claude".to_owned());
+            session.agent_detect_as.extend([work]);
+            let dirs = ["claude", "codex", "work"].map(|tool| (tool.to_owned(), entry.clone()));
+            session.agent_config_dir.extend(dirs);
+            for launch in launches.split(' ') {
+                if let Some(tool) = launch.strip_prefix('-') {
+                    session.agent_config_dir.remove(tool);
+                    continue;
+                }
+                let tool = launch.trim_end_matches('!');
+                session.agent_config_dir.insert(tool.into(), entry.clone());
+                let roots = sandbox_content_roots(tool, None, &session, &home, "abc123").unwrap();
+                let checked = refuse_shared_config_dirs(&app, &roots, &home, &session);
+                let taken = take_config_dirs(&app, &roots, &home, &session);
+                assert_eq!(checked.is_err(), launch.ends_with('!'), "{case}: {launch}");
+                assert_eq!(taken.is_err(), launch.ends_with('!'), "{case}: {launch}");
             }
-            let roots = sandbox_content_roots(tool, None, &session, &home, "abc123").unwrap();
-            assert!(!roots.is_empty(), "{dirs:?} {tool}");
-            let refused = refuse_shared_config_dirs(&roots, &home, &session).err();
-            assert_eq!(refused.is_some(), refused_for.is_some(), "{dirs:?} {tool}");
-            if let (Some(error), Some(first)) = (refused, refused_for) {
-                let error = error.to_string();
-                assert!(
-                    error.contains(&format!("because {first} is set")),
-                    "{error}"
-                );
-            }
-        }
-        let session = crate::session::config::SessionConfig::default();
-        for tool in agent_config_mount_tools() {
-            let roots = sandbox_content_roots(tool, None, &session, &home, "abc123").unwrap();
-            refuse_shared_config_dirs(&roots, &home, &session).unwrap();
         }
     }
 
