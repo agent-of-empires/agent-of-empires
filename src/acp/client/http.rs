@@ -1473,6 +1473,20 @@ impl HttpClient {
         Ok(crate::daemon::decode_json(response).await?)
     }
 
+    /// Has the Daemon check every installed plugin now.
+    pub async fn check_plugin_updates(
+        &self,
+    ) -> Result<Vec<crate::plugin::update_check::UpdateStatus>, HttpError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            updates: Vec<crate::plugin::update_check::UpdateStatus>,
+        }
+        let url = format!("{}/api/plugins/updates", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(PLUGIN_PREVIEW_TIMEOUT);
+        let res = check_global_status(self.execute(request).await?)?;
+        Ok(crate::daemon::decode_json::<Body>(res).await?.updates)
+    }
+
     /// The plugin updates the Daemon's last check says to announce. No network on its side.
     pub async fn pending_plugin_updates(
         &self,

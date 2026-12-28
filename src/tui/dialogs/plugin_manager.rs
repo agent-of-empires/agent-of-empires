@@ -88,7 +88,7 @@ enum Mode {
 /// A network task polled by [`PluginManagerDialog::tick`], spawned so a dead
 /// remote cannot freeze the UI.
 enum Pending {
-    Updates(oneshot::Receiver<Vec<UpdateStatus>>),
+    Updates(oneshot::Receiver<Result<Vec<UpdateStatus>, String>>),
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
@@ -1006,7 +1006,18 @@ impl PluginManagerDialog {
         }
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = tx.send(crate::plugin::update_check::outdated().await);
+            let result = async {
+                let endpoint = crate::cli::daemon_start::require_local_read_daemon()
+                    .await
+                    .map_err(|e| format!("Update check failed: {e}"))?;
+                crate::acp::client::HttpClient::new(endpoint)
+                    .map_err(|e| format!("Update check failed: {e}"))?
+                    .check_plugin_updates()
+                    .await
+                    .map_err(|e| format!("Update check failed: {e}"))
+            }
+            .await;
+            let _ = tx.send(result);
         });
         self.pending = Some(Pending::Updates(rx));
         self.loading = Some("Checking for updates…");
@@ -1216,7 +1227,13 @@ impl PluginManagerDialog {
         };
         match pending {
             Pending::Updates(rx) => match rx.try_recv() {
-                Ok(statuses) => {
+                Ok(Err(message)) => {
+                    self.error = Some(message);
+                    self.pending = None;
+                    self.loading = None;
+                    true
+                }
+                Ok(Ok(statuses)) => {
                     let outdated = statuses.iter().filter(|s| s.needs_update).count();
                     let errors = statuses.iter().filter(|s| s.error.is_some()).count();
                     // outdated() skips builtins, so an empty result means no

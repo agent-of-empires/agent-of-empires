@@ -548,7 +548,7 @@ async fn run_discover(query: Option<&str>) -> Result<()> {
 }
 
 async fn run_outdated() -> Result<()> {
-    let statuses = crate::plugin::update_check::outdated().await;
+    let statuses = crate::plugin::update_check::outdated_unsaved().await;
     if statuses.is_empty() {
         println!("No external plugins installed.");
         return Ok(());
@@ -583,6 +583,17 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn outdated_leaves_the_daemons_update_cache_alone() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        run_outdated().await.unwrap();
+        let cache = crate::session::get_app_dir()
+            .unwrap()
+            .join("plugin_update_cache.json");
+        assert!(!cache.exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

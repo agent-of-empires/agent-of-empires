@@ -52,12 +52,14 @@ struct Target {
     source: String,
 }
 
-/// Checks every installed external plugin now.
+/// Checks every installed external plugin now and saves the result. Daemon only:
+/// a Client asks the Daemon, or uses [`outdated_unsaved`].
 pub async fn outdated() -> Vec<UpdateStatus> {
     check_all(true, true).await
 }
 
-/// [`outdated`] for a read-only Daemon, which leaves the shared cache alone.
+/// [`outdated`] that leaves the shared cache alone, for a read-only Daemon and
+/// a standalone CLI check.
 pub async fn outdated_unsaved() -> Vec<UpdateStatus> {
     check_all(true, false).await
 }
@@ -263,8 +265,10 @@ pub(super) fn notice_version(source: &str, version: &str, commit: Option<&str>) 
 
 /// Stops announcing these versions; a newer one is announced again.
 pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
-    let installed = targets();
     crate::session::update_app_state(|state| {
+        // Read under the lock: a late write for a replaced source must not
+        // land over its successor's dismissal.
+        let installed = targets();
         let current = updates.iter().filter(|u| {
             installed
                 .iter()
