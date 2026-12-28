@@ -496,22 +496,6 @@ describe("pending queued rows", () => {
     expect(rejectedIds("pr-race")).toEqual(["rejected-7"]);
   });
 
-  it("removes a waiting prompt for good when storage has no room for its mark", () => {
-    cacheSet("pr-full", withRows(row("a", { text: "x".repeat(200) })));
-    leaveRoom(20);
-    cacheSet("pr-full", withRows());
-    expect(loadPersistedState("pr-full")).toBeUndefined();
-    expect(isQueuedReplayBlocked("pr-full", "a")).toBe(true);
-  });
-
-  it("keeps a waiting prompt whose text makes too little room for its mark", () => {
-    const id = "pr-short".padEnd(64, "0");
-    cacheSet(id, withRows(row("a", { text: "go" })));
-    leaveRoom(0);
-    cacheSet(id, withRows());
-    expect(loadedIds(id)).toEqual(["a"]);
-  });
-
   it.each(["before", "after"])("keeps a retried prompt away when a slower tab stores it %s the save", async (when) => {
     vi.resetModules();
     const slowTab = await import("./stateCache");
@@ -521,6 +505,7 @@ describe("pending queued rows", () => {
     // Not in the room of the transcript that knows better either.
     leaveRoom(0);
     if (when === "after") slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
+    else evictOldestPersistedAcpState("");
     expect(rejectedIds("pr-late")).toEqual([]);
   });
 
