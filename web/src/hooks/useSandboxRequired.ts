@@ -8,16 +8,18 @@ export function useSandboxRequired(needed: boolean): boolean {
   const [required, setRequired] = useState(false);
   useEffect(() => {
     if (!needed) return;
-    let current = true;
+    let latest = 0;
     const read = async () => {
+      const mine = ++latest;
       const settings = await fetchSettings();
-      if (current && settings) setRequired(settings.sandbox?.required === true);
+      // A slow earlier answer must not replace a newer one.
+      if (mine === latest && settings) setRequired(settings.sandbox?.required === true);
     };
     void read();
     const onFocus = () => void read();
     window.addEventListener("focus", onFocus);
     return () => {
-      current = false;
+      latest = -1;
       window.removeEventListener("focus", onFocus);
     };
   }, [needed]);

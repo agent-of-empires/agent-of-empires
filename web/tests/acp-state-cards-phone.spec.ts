@@ -67,9 +67,16 @@ test("a stopped host Session's card says sandbox.required keeps it stopped, unti
   await expect(card.getByRole("button", { name: "Start" })).toHaveCount(0);
   await expect(page.getByTestId("composer-reason")).toContainText("sandbox.required is on");
 
+  const refocus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
   required = false;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(card.getByRole("button", { name: "Start" })).toBeVisible();
+  await refocus();
+  await card.getByRole("button", { name: "Start" }).focus();
+
+  // Start goes away with the focus, which stays in the conversation.
+  required = true;
+  await refocus();
+  await expect(card.getByRole("button", { name: "Start" })).toHaveCount(0);
+  await expect(page.getByTestId("acp-viewport")).toBeFocused();
 });
 
 test("a Start refused after the card left still says so when the card comes back", async ({ page }) => {

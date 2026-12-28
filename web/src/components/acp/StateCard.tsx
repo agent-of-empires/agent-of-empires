@@ -61,6 +61,7 @@ export function StoppedCard({
   canRestart: restartAllowed,
   canSend,
   hostRefused = false,
+  startRef,
 }: {
   /** The Start request, owned by the view so its failure outlives the card (see StartFailedLine). */
   start: { state: RespawnState; respawn: () => Promise<boolean> };
@@ -69,6 +70,8 @@ export function StoppedCard({
   canRestart: boolean;
   canSend: boolean;
   hostRefused?: boolean;
+  /** Moves the focus on when Start goes away with it. */
+  startRef?: React.RefCallback<HTMLButtonElement>;
 }) {
   const { state: startState, respawn } = start;
   // A message sent while the Daemon is unreachable may never arrive, so the start line promises no delivery then.
@@ -90,6 +93,7 @@ export function StoppedCard({
       actions={
         canRestart && (
           <button
+            ref={startRef}
             type="button"
             onClick={() => void respawn()}
             disabled={startState === "retrying"}

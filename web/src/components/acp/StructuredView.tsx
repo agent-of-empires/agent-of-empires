@@ -313,7 +313,8 @@ function AcpChrome({
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
   const [offlineCardInView, setOfflineCardInView] = useState(true);
-  const hostRefused = useSandboxRequired(workerDown && view.isSandboxed === false);
+  // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
+  const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -365,7 +366,7 @@ function AcpChrome({
     () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
     [sessionId, viewportRef, isCoarse],
   );
-  // Jump to latest goes away at the end, and its focus with it.
+  // Jump to latest goes away at the end, and Start once refused, each with its focus.
   const keepFocus = useCallback(
     (button: HTMLButtonElement) => () => {
       if (document.activeElement === button) focusAfterLeaving();
@@ -619,6 +620,7 @@ function AcpChrome({
                   canRestart={!!view.canRestartAgent}
                   canSend={!view.serverReadOnly && !serverDown}
                   hostRefused={hostRefused}
+                  startRef={keepFocus}
                 />
               )}
             </div>
