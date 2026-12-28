@@ -2598,6 +2598,7 @@ fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
 #[test]
 #[parallel]
 fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
+    use std::io::{Read, Write};
     for unblocked in ["never", "at once", "during the forced exit"] {
         let mut h = TuiTestHarness::new_in_tmp("serve_plugin_blocked_start");
         h.append_config("[logging]\nfile_path = \"start.log\"\nrotation = \"never\"");
@@ -2634,6 +2635,10 @@ fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
         let log = app.join("start.log");
         wait_for_file(&log, "could not clear published suggestions");
 
+        let mut probe =
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect probe");
+        write!(probe, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+
         let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
         if unblocked == "during the forced exit" {
@@ -2648,6 +2653,9 @@ fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
         });
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(!log.contains("daemon ready"), "{unblocked}: {log}");
+        let mut answer = Vec::new();
+        let _ = probe.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{unblocked}: the probe got an answer");
         if unblocked != "during the forced exit" {
             assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
         }

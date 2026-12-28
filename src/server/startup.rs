@@ -1763,9 +1763,9 @@ pub(crate) async fn start_server(
     // A forced exit that has already begun finishes its cleanup and ends the process here, so
     // nothing below can announce a Daemon that never serves.
     let _ = forced_exit.await;
-    // After a signal, the lock stays held until this process is gone: a Client that gets the lock
-    // while the socket still accepts would select this Daemon and not wait for the next one.
-    let _never_ready = if state.shutdown.is_cancelled() {
+    // After a signal this Daemon answers no Client and keeps the lock through its shutdown, so a
+    // waiting Client selects the next one.
+    let never_ready = if state.shutdown.is_cancelled() {
         Some((transaction, progress))
     } else {
         tracing::info!(
@@ -1808,29 +1808,38 @@ pub(crate) async fn start_server(
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
     let tcp_app = app.clone();
-    let serve_result = tokio::try_join!(
-        async {
-            axum::serve(
-                unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
-            )
-            .with_graceful_shutdown(unix_shutdown.cancelled_owned())
-            .await
-        },
-        async {
-            if let Some(listener) = listener {
+    let serve = async {
+        tokio::try_join!(
+            async {
                 axum::serve(
-                    listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    unix_listener,
+                    app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
                 )
-                .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
+                .with_graceful_shutdown(unix_shutdown.cancelled_owned())
                 .await
-            } else {
-                tcp_shutdown.cancelled().await;
-                Ok(())
+            },
+            async {
+                if let Some(listener) = listener {
+                    axum::serve(
+                        listener,
+                        tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
+                    .await
+                } else {
+                    tcp_shutdown.cancelled().await;
+                    Ok(())
+                }
             }
-        }
-    );
+        )
+    };
+    let serve_result = if never_ready.is_some() {
+        // Closes the listeners, and with them a readiness probe that already waits there.
+        drop(serve);
+        Ok(((), ()))
+    } else {
+        serve.await
+    };
     let shutdown_started = std::time::Instant::now();
     state.shutdown.cancel();
     if let Err(error) = signal_task.await {
