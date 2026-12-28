@@ -270,6 +270,14 @@ mod platform {
         None
     }
 
+    #[cfg(unix)]
+    pub(super) fn connect_systemd_socket(
+        socket: &std::os::unix::net::UnixDatagram,
+        destination: &std::ffi::OsStr,
+    ) -> std::io::Result<()> {
+        socket.connect(destination)
+    }
+
     pub(super) fn has_service_manager(_: super::ServiceManager) -> bool {
         false
     }

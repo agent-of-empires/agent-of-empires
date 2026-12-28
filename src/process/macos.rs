@@ -1699,6 +1699,13 @@ fn try_children_map(
     Some((children_map, true))
 }
 
+pub(super) fn connect_systemd_socket(
+    socket: &std::os::unix::net::UnixDatagram,
+    destination: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    socket.connect(destination)
+}
+
 /// Capture holds audit tokens, not descriptors.
 pub(super) fn descriptor_budget() -> usize {
     usize::MAX
