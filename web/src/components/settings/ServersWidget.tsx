@@ -1,5 +1,6 @@
 import { useContext, useRef, useState } from "react";
 
+import { phoneApp } from "../../lib/phoneApp";
 import {
   addressLabel,
   addServer,
@@ -62,6 +63,9 @@ export function ServersWidget({ value, values, row }: CustomWidgetProps) {
   );
   return (
     <div {...rowGroupProps(row)} className="space-y-3">
+      {phoneApp() && (
+        <p className="text-meta text-text-secondary">These are for browsers. This app keeps its own list of servers.</p>
+      )}
       {(ownName || others.length > 0) && (
         <ul className={ROWS}>
           {ownName && removable({ name: ownName, address: window.location.origin }, () => remove(() => nameServer("")))}

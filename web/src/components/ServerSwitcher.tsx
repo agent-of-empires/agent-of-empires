@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { ChevronsUpDown, Plus, Settings2 } from "lucide-react";
 
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { addressLabel, addServer, hostOf, type ServerList } from "../lib/servers";
+import { phoneApp, usePhoneAppServerName } from "../lib/phoneApp";
 import { AddServerDialog } from "./AddServerDialog";
 import { ContextMenu, DropdownMenu, MenuHeading, MenuItem, MenuSeparator } from "./ContextMenu";
 import { moveMenuFocus } from "./menuFocus";
@@ -21,15 +22,49 @@ function Initial({ name, className }: { name: string; className: string }) {
   );
 }
 
-/** The sidebar's account-style switcher: names the server this page is from, and opens another one's own dashboard. */
-export function ServerSwitcher({
-  servers,
-  onManage,
-}: {
+const SLOT = "min-w-0 flex-1 max-md:-order-1 max-md:basis-full";
+
+function SwitcherButton({ name, ...button }: { name: string } & ComponentProps<"button">) {
+  return (
+    <button
+      type="button"
+      aria-label={`${name}, ${TITLE.toLowerCase()}`}
+      title={name}
+      className={`flex w-full items-center gap-2 h-8 max-md:h-11 px-1.5 max-md:px-2 rounded-md max-md:rounded-xl text-[15px] md:text-body font-medium text-text-primary hover:bg-surface-800 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+        button["aria-expanded"] ? "bg-surface-800" : ""
+      }`}
+      {...button}
+    >
+      <Initial name={name} className="size-5 text-[11px] max-md:size-7 max-md:text-[13px]" />
+      <span className="truncate">{name}</span>
+      <ChevronsUpDown className="ml-auto size-3.5 shrink-0 text-text-dim" strokeWidth={1.75} aria-hidden />
+    </button>
+  );
+}
+
+interface Props {
   servers: ServerList;
   /** Opens the list in Settings; omitted where it can't be changed. */
   onManage?: () => void;
-}) {
+}
+
+/** The sidebar's account-style switcher: names the server this page is from, and opens another one's own dashboard. */
+export function ServerSwitcher(props: Props) {
+  const appName = usePhoneAppServerName();
+  return appName === undefined ? <BrowserSwitcher {...props} /> : <AppSwitcher name={appName} />;
+}
+
+/** The phone app draws the list itself. */
+function AppSwitcher({ name }: { name: string }) {
+  useEffect(() => phoneApp()?.hasSwitcher(), []);
+  return (
+    <div className={SLOT}>
+      <SwitcherButton name={name} aria-haspopup="dialog" onClick={() => phoneApp()?.openServers()} />
+    </div>
+  );
+}
+
+function BrowserSwitcher({ servers, onManage }: Props) {
   const wide = useMediaQuery("(min-width: 768px)");
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
   const [adding, setAdding] = useState(false);
@@ -90,23 +125,14 @@ export function ServerSwitcher({
   );
 
   return (
-    <div className="min-w-0 flex-1 max-md:-order-1 max-md:basis-full">
-      <button
+    <div className={SLOT}>
+      <SwitcherButton
         ref={triggerRef}
-        type="button"
+        name={own.name}
         aria-haspopup="menu"
         aria-expanded={!!menu}
-        aria-label={`${own.name}, ${TITLE.toLowerCase()}`}
-        title={own.name}
         onClick={() => (menu ? closeMenu() : openMenu({ x: 0, y: 0 }))}
-        className={`flex w-full items-center gap-2 h-8 max-md:h-11 px-1.5 max-md:px-2 rounded-md max-md:rounded-xl text-[15px] md:text-body font-medium text-text-primary hover:bg-surface-800 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
-          menu ? "bg-surface-800" : ""
-        }`}
-      >
-        <Initial name={own.name} className="size-5 text-[11px] max-md:size-7 max-md:text-[13px]" />
-        <span className="truncate">{own.name}</span>
-        <ChevronsUpDown className="ml-auto size-3.5 shrink-0 text-text-dim" strokeWidth={1.75} aria-hidden />
-      </button>
+      />
       {menu && wide && (
         // Against the sidebar's footer, so it is as wide as the sidebar and never under the page.
         <DropdownMenu
