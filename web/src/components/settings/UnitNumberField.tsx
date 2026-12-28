@@ -124,7 +124,8 @@ export function UnitNumberField({
   };
 
   // With `off` the switch is the setting itself; the other meanings name what their 0 does, so their switch is
-  // named by the setting and those words.
+  // named by the setting and those words. It never takes the row's control id: a click on the row's text must not
+  // leave 0, since the fill would then save.
   const words = zero ? ZERO_LABEL[zero] : null;
   const wordsId = useId();
   const toggle = zero && (
@@ -145,13 +146,9 @@ export function UnitNumberField({
         onChange={(on) => ((words ? on : !on) ? toZero() : leaveZero())}
         name={
           words
-            ? {
-                ...(atZero ? { id: row.controlId } : {}),
-                "aria-labelledby": `${row.labelId} ${wordsId}`,
-                "aria-describedby": row.describedBy,
-              }
+            ? { "aria-labelledby": `${row.labelId} ${wordsId}`, "aria-describedby": row.describedBy }
             : atZero
-              ? rowInputProps(row)
+              ? { "aria-labelledby": row.labelId, "aria-describedby": row.describedBy }
               : { "aria-labelledby": row.labelId }
         }
       />
@@ -182,8 +179,10 @@ export function UnitNumberField({
                 onChange={(e) => setDraft({ amount: e.target.value, factor: edit.factor, base: null })}
                 onKeyDown={onEnter}
                 aria-invalid={!valid || undefined}
-                min={min === undefined ? undefined : Math.ceil(min / edit.factor)}
-                max={max === undefined ? undefined : Math.floor(max / edit.factor)}
+                // Unrounded, with any step, so the browser takes every amount that stores whole (0.5 days).
+                min={min === undefined ? undefined : min / edit.factor}
+                max={max === undefined ? undefined : max / edit.factor}
+                step="any"
                 // No spin buttons: on hover they cover the value in a 64px box; arrow keys and unit pickers step it.
                 className={`${unit ? INPUT.replace("px-3", "px-2") : INPUT} aria-invalid:border-status-error aria-invalid:focus:border-status-error text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
               />

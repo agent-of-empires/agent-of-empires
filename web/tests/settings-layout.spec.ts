@@ -357,6 +357,26 @@ for (const target of ["words", "knob"] as const) {
   });
 }
 
+test("0.5 days is valid to the browser and saves 720 minutes", async ({ page }) => {
+  await open(page, "idle-and-sleep", "Purge after");
+  const saves: unknown[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/settings"),
+    (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      saves.push(route.request().postDataJSON());
+      return route.fulfill({ json: route.request().postDataJSON() });
+    },
+  );
+  const r = row(page, "session.trash_retention_minutes");
+  await expect(r.getByLabel("Purge after unit")).toHaveValue("1440");
+  const amount = r.getByRole("spinbutton");
+  await amount.fill("0.5");
+  expect(await amount.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(true);
+  await amount.press("Enter");
+  await expect.poll(() => saves).toEqual([{ session: { trash_retention_minutes: 720 } }]);
+});
+
 for (const width of [375, 1280]) {
   test(`at ${width}px a unit picker, a zero switch and a plain number end at one edge, the box whole`, async ({
     page,

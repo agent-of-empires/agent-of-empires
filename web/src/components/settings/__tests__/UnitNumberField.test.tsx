@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { shownIn, unitScale } from "../../../lib/numberUnits";
 import type { NumberUnit, ZeroMeaning } from "../../../lib/types";
+import { PlainRow } from "../SettingRow";
 import { UnitNumberField } from "../UnitNumberField";
 
 afterEach(cleanup);
@@ -260,7 +261,7 @@ describe("what a 0 means", () => {
     expect(onChange.mock.calls).toEqual([[saved]]);
   });
 
-  it("names a named switch by its setting, and at 0 the row's label points at it", () => {
+  it("names a named switch by its setting, and never gives it the row's control id", () => {
     const { rerender } = render(
       <UnitNumberField label="Purge" value={30} onChange={vi.fn()} row={ROW} unit="minutes" zero="forever" />,
     );
@@ -272,7 +273,31 @@ describe("what a 0 means", () => {
       "d",
     ]);
     rerender(<UnitNumberField label="Purge" value={0} onChange={vi.fn()} row={ROW} unit="minutes" zero="forever" />);
-    expect(screen.getByRole("switch").id).toBe("c");
+    expect(screen.getByRole("switch").id).not.toBe("c");
+  });
+
+  it.each(["Purge after", "Trashed Sessions are purged"])("leaves Keep forever on after a click on %s", (text) => {
+    const onChange = vi.fn();
+    render(
+      <PlainRow label="Purge after" summary="Trashed Sessions are purged after this long." placement="unit">
+        {(row) => (
+          <UnitNumberField
+            label="Purge after"
+            value={0}
+            onChange={onChange}
+            row={row}
+            unit="minutes"
+            zero="forever"
+            fill={43200}
+          />
+        )}
+      </PlainRow>,
+    );
+    fireEvent.click(screen.getByText(text, { exact: false }));
+    fireEvent.focusOut(document.activeElement ?? document.body, { relatedTarget: null });
+    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("moves focus to the switch when Enter saves 0", () => {
