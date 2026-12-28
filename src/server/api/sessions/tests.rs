@@ -12643,6 +12643,7 @@ done
     )
     .unwrap();
 
+    crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
     let state = crate::server::test_support::build_test_app_state(Vec::new());
     let other = other.to_string_lossy().into_owned();
     for (extra, message) in [
