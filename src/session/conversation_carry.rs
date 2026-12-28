@@ -1762,6 +1762,7 @@ esac
         let source = File::options().write(true).open(&path).unwrap();
         source.set_len(3).unwrap();
 
+        assert_eq!(lines.read(&mut [0]).unwrap(), 1);
         let error = lines.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
