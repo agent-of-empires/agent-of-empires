@@ -3520,7 +3520,7 @@ mod tests {
                 // This is an ordinary retained Applied restart, not a Fresh or
                 // unresolved-attempt recovery request.
                 if let Err(response) =
-                    retire_restart_worker(&state, &row, &restart, None, None, false).await
+                    retire_restart_worker(&state, &row, &restart, None, None, None).await
                 {
                     let status = response.status();
                     let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();

@@ -7626,7 +7626,7 @@ mod tests {
                         .unwrap(),
                     PromptDispatch::Queued { reason: QueueReason::WorkerDown },
                 );
-                service
+                let queued = service
                     .enqueue_prompt(
                         id,
                         "during-load".into(),
@@ -7636,8 +7636,8 @@ mod tests {
                         QueueSender::default(),
                     )
                     .await
-                    .unwrap()
                     .expect("matching in-flight Load accepts a durable queue entry");
+                assert_eq!(queued.text, "after load");
                 assert_eq!(native.requests(), ["initialize", "session/load"]);
                 native.send(serde_json::json!({
                     "jsonrpc": "2.0", "id": request["id"], "result": {}
