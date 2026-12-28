@@ -2434,6 +2434,8 @@ pub(crate) async fn recover_pending_terminal_handoffs(
         .read()
         .await
         .iter()
+        // A clear nobody can read may end the conversation the switch would carry over.
+        .filter(|row| !state.unstored_session_changes.holds_back(row))
         .filter_map(|row| {
             row.terminal_handoff
                 .as_ref()
@@ -6049,6 +6051,60 @@ mod tests {
                 assert!(worker.0.try_wait()?.is_none(), "claimed={claimed}");
             }
         }
+        Ok(())
+    }
+
+    /// A pending switch whose Session may have an unread clear keeps its runner and its place
+    /// until the unreadable journal is removed, then completes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreadable_journal_holds_a_pending_switch_until_removed() -> anyhow::Result<()> {
+        use crate::acp::supervisor::test_support::save_child_record;
+        use crate::process::worker_registry;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = structured_claude_row("held", "/tmp", Some("sid-held"));
+        // Archived, so the switch completes without a launch.
+        row.archive();
+        let mut child = save_child_record(&row.id);
+        let mut record = worker_registry::load(&row.id)?.unwrap().with_generation(1);
+        record.runner_identity = crate::process::process_birth_identity(record.pid)?;
+        record.scope = worker_registry::ScopeOwnership::Unscoped;
+        worker_registry::save(&record)?;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", Vec::new());
+        let storage = crate::session::Storage::open_unwatched("default")?;
+        let mut intent = crate::session::test_support::launch_owed_handoff(&row);
+        intent.stage = HandoffStage::RetirementPending;
+        intent.launch_required = false;
+        intent.source_acp_session_id = row.acp_session_id.clone();
+        intent.profile_identity = storage.bound_profile_identity()?;
+        intent.runner = crate::session::purge_owners::capture_runner(&row.id);
+        row.terminal_handoff = Some(Box::new(intent));
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let journal = crate::session::get_app_dir()?.join("unsaved-session-changes.json");
+        std::fs::write(&journal, b"{")?;
+        let state =
+            crate::server::test_support::build_test_app_state_configured(vec![row.clone()], |s| {
+                s.unstored_session_changes =
+                    crate::server::acp_events::UnstoredSessionChanges::load();
+            });
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for mode in [HandoffRecovery::Startup, HandoffRecovery::Maintenance] {
+            recover_pending_terminal_handoffs(&state, mode).await;
+            let held = storage.load()?.remove(0);
+            let intent = held.terminal_handoff.expect("the switch stays pending");
+            assert_eq!(intent.stage, HandoffStage::RetirementPending);
+            assert_eq!(intent.generation, row.lifecycle_generation);
+            assert!(child.0.try_wait()?.is_none());
+        }
+        std::fs::remove_file(journal.with_extension("json.corrupt"))?;
+        crate::server::acp_events::retry_unstored_session_changes(&state).await;
+        let reaped = tokio::task::spawn_blocking(move || child.0.wait());
+        recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+        let done = storage.load()?.remove(0);
+        assert!(done.terminal_handoff.is_none());
+        assert_eq!(done.view, View::Terminal);
+        reaped.await??;
         Ok(())
     }
 

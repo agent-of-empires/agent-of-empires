@@ -1649,6 +1649,8 @@ mod tests {
             assert!(!state.unstored_session_changes.owes_log_match(&row));
             assert!(!state.acp_supervisor.is_running(id).await, "{attempt}");
             assert_eq!(state.acp_event_store.highest_seq(id), 0, "{attempt}");
+            assert!(control.signals().is_empty(), "{attempt}");
+            assert!(worker_registry::is_record_live(&runner.record), "{attempt}");
         }
         std::fs::remove_file(journal.with_extension("json.corrupt")).unwrap();
         tick.run(&state).await;

@@ -1184,10 +1184,10 @@ pub(crate) struct UnstoredSessionChanges {
     /// What the journal holds, locked while it is written so the last write is the newest.
     journal: std::sync::Mutex<Vec<JournalEntry>>,
     /// The journal was unreadable at start, so any session may have a clear nobody can see.
-    /// It holds until no quarantined journal is left.
+    /// It holds until that file is removed.
     unreadable: std::sync::atomic::AtomicBool,
-    /// The unreadable journal could not be moved aside, so it is never overwritten.
-    unreadable_in_place: bool,
+    /// The unreadable journal could not be moved aside, so nothing is written until it is gone.
+    unreadable_in_place: std::sync::atomic::AtomicBool,
     feed: std::sync::Mutex<ListenerFeed>,
 }
 
@@ -1291,6 +1291,13 @@ fn quarantine_journal(path: &std::path::Path) -> anyhow::Result<std::path::PathB
     Ok(target)
 }
 
+/// Whether a journal is, or may be, at its own path.
+fn journal_in_place() -> bool {
+    journal_path()
+        .and_then(|path| Ok(path.try_exists()?))
+        .unwrap_or(true)
+}
+
 fn journal_quarantined() -> bool {
     let Ok(dir) = crate::session::get_app_dir() else {
         return true;
@@ -1331,7 +1338,7 @@ impl UnstoredSessionChanges {
                     "kept identity changes unreadable and kept in place; resumes held back"),
             })
         });
-        let in_place = read.is_err() && journal_path().is_ok_and(|path| path.exists());
+        let in_place = read.is_err() && journal_in_place();
         let unreadable = read.is_err() || journal_quarantined();
         let journal: Vec<JournalEntry> = read.unwrap_or_default();
         let entries = journal
@@ -1359,7 +1366,7 @@ impl UnstoredSessionChanges {
             entries: std::sync::Mutex::new(entries),
             journal: std::sync::Mutex::new(journal),
             unreadable: unreadable.into(),
-            unreadable_in_place: in_place,
+            unreadable_in_place: in_place.into(),
             feed: Default::default(),
         }
     }
@@ -1367,7 +1374,10 @@ impl UnstoredSessionChanges {
     /// Write the kept changes to the journal when they differ from it, so a failed write is
     /// tried again on the next call. The caller does not hold [`Self::lock`].
     pub(crate) fn store(&self) {
-        if self.unreadable_in_place {
+        if self
+            .unreadable_in_place
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
         let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
@@ -2129,15 +2139,22 @@ pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
     // A journal write that failed after the last change, a landed clear's removal included.
     store_unstored_session_changes(state).await;
     let changes = &state.unstored_session_changes;
+    let in_place = changes
+        .unreadable_in_place
+        .load(std::sync::atomic::Ordering::Acquire);
     if changes
         .unreadable
         .load(std::sync::atomic::Ordering::Acquire)
-        && !changes.unreadable_in_place
-        && !tokio::task::spawn_blocking(journal_quarantined)
-            .await
-            .unwrap_or(true)
+        && !tokio::task::spawn_blocking(move || {
+            (in_place && journal_in_place()) || journal_quarantined()
+        })
+        .await
+        .unwrap_or(true)
     {
-        tracing::info!(target: "acp.event_listener", "quarantined kept identity changes removed; resumes allowed");
+        tracing::info!(target: "acp.event_listener", "unreadable kept identity changes removed; resumes allowed");
+        changes
+            .unreadable_in_place
+            .store(false, std::sync::atomic::Ordering::Release);
         changes
             .unreadable
             .store(false, std::sync::atomic::Ordering::Release);
@@ -5544,6 +5561,38 @@ mod tests {
                 Ok(_) => assert!(removed),
                 Err(error) => assert!(!removed && error.is::<SessionChangesUnsaved>(), "{error:#}"),
             }
+        }
+    }
+
+    /// An unreadable journal that could not be moved aside holds resumes back until it is removed,
+    /// without a Daemon restart.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreadable_journal_left_in_place_holds_until_removed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("resumable", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let id = row.id.clone();
+        let path = journal_path().unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        let state = test_support::build_test_app_state_configured(vec![row], |state| {
+            state.unstored_session_changes = UnstoredSessionChanges {
+                unreadable: true.into(),
+                unreadable_in_place: true.into(),
+                ..Default::default()
+            };
+        });
+        test_support::seed_native_rows_for_test(&state).await;
+        for removed in [false, true] {
+            if removed {
+                std::fs::remove_file(&path).unwrap();
+            }
+            retry_unstored_session_changes(&state).await;
+            let launch =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+            assert_eq!(launch.await.is_ok(), removed);
+            assert_eq!(path.exists(), !removed);
         }
     }
 
