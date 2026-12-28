@@ -399,13 +399,15 @@ pub async fn reconcile_acp_workers(
 
     let login = &state.session_service.sandbox_login;
     for id in release_logged_in(state, login.held_ids()).await {
-        if login.release(&id) {
-            let (state, id) = (Arc::clone(state), id.clone());
-            let work = state.runtime.work.clone();
-            work.spawn("server.push_clear_login", async move {
-                crate::server::push::clear_sandbox_login_push(&state, &id).await;
+        login.release(&id);
+        let seq = crate::time::Timestamp::now().as_millis();
+        let (push_state, held_id) = (Arc::clone(state), id.clone());
+        state
+            .runtime
+            .work
+            .spawn("server.push_clear_login", async move {
+                crate::server::push::clear_sandbox_login_push(&push_state, &held_id, seq).await;
             });
-        }
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
         // A turn kept for the login waits on this resume; a rate-limit park must not strand it.
         if with_queued_prompts.contains(&id) {

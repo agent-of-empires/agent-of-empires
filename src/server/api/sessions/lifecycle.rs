@@ -1039,6 +1039,11 @@ pub async fn trash_session(
     }).await.map_err(anyhow::Error::from).and_then(|result| result);
     if result.is_ok() {
         tracing::info!(target: "session.trash", session = %id, "session trashed");
+        let (push_state, id) = (state.clone(), id.clone());
+        let work = state.runtime.work.clone();
+        work.spawn("server.push_clear_session", async move {
+            crate::server::push::clear_session_pushes(&push_state, &id).await;
+        });
     }
     let relocation = match result {
         Ok((_, Some(reason))) => {

@@ -91,8 +91,6 @@ pub(crate) async fn forward_notices<F, Fut>(
 struct Hold {
     origin: LaunchOrigin,
     credential: PathBuf,
-    /// This session's push asked for the login.
-    pushed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -517,7 +515,6 @@ impl SandboxLoginService {
                     Hold {
                         origin,
                         credential: blocked.credential.clone(),
-                        pushed: false,
                     },
                 );
                 true
@@ -530,9 +527,6 @@ impl SandboxLoginService {
         // Under the lock, so a concurrent `release` cannot reset the episode in between.
         let push =
             origin == LaunchOrigin::Unattended && state.pushed.insert(blocked.credential.clone());
-        if let Some(hold) = state.held.get_mut(session_id) {
-            hold.pushed |= push;
-        }
         drop(state);
         if push {
             let _ = self.notices.send(LoginRequiredNotice {
@@ -566,14 +560,13 @@ impl SandboxLoginService {
     }
 
     /// Ends the episode of the session's credential file when no other held session waits
-    /// on it. Returns whether a push asked for the login in this session's name.
-    pub(crate) fn release(&self, session_id: &str) -> bool {
+    /// on it.
+    pub(crate) fn release(&self, session_id: &str) {
         let mut state = self.state();
         let Some(released) = state.held.remove(session_id) else {
-            return false;
+            return;
         };
         state.end_episode_if_unused(&released.credential);
-        released.pushed
     }
 
     /// The notice stream, holding every notice since the service was made. There is one
@@ -1103,11 +1096,11 @@ mod tests {
         assert_eq!(fresh_notices.try_recv(), Ok(notice("d", "claude")));
 
         // The episode of a file lasts while any session waits on it.
-        assert!(service.release("a"), "a's push is there to withdraw");
+        service.release("a");
         assert!(service.hold("e", LaunchOrigin::Unattended, &blocked("claude", main)));
         assert_eq!(notices.try_recv(), Err(TryRecvError::Empty));
         service.release("e");
-        assert!(!service.release("b"), "b shared a's push");
+        service.release("b");
         assert!(service.hold("f", LaunchOrigin::Unattended, &blocked("claude", main)));
         assert_eq!(
             notices.try_recv(),

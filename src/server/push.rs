@@ -826,7 +826,20 @@ pub struct PushState {
     pub send_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     /// Sessions the idle stop is stopping, whose notification stays.
     auto_stops: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The devices each notification tag was sent to since the daemon started.
+    shown: std::sync::Mutex<HashMap<String, Shown>>,
 }
+
+#[derive(Default)]
+struct Shown {
+    /// Each device's endpoint, with the `seq` of its latest notification.
+    devices: HashMap<String, i64>,
+    /// The highest `seq` a clear withdrew.
+    cleared: Option<i64>,
+}
+
+/// How long a tag remembers its clear, for a sender that chose its `seq` before it.
+const CLEAR_REMEMBERED_MS: i64 = 60_000;
 
 /// VAPID `sub` claim (RFC 8292). Spec requires a `mailto:` or `https://`
 /// URL but does not require deliverability; major push services do not
@@ -1016,6 +1029,7 @@ impl PushState {
             subject: VAPID_SUBJECT.to_string(),
             send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
             auto_stops: Default::default(),
+            shown: Default::default(),
         })
     }
 
@@ -1029,6 +1043,33 @@ impl PushState {
     pub(super) fn take_auto_stop(&self, session_id: &str) -> bool {
         let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
         marks.remove(session_id)
+    }
+
+    /// Notes that `subs` are about to get a notification. False when a clear that covers its
+    /// `seq` came first, so it must not be sent.
+    fn note_shown(&self, tag: &str, seq: i64, subs: &[Subscription]) -> bool {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = shown.entry(tag.to_string()).or_default();
+        if tag.cleared.is_some_and(|cleared| seq <= cleared) {
+            return false;
+        }
+        // One without an origin gets no notification (`build_push_url`).
+        let sent = subs.iter().filter(|sub| !sub.origin.is_empty());
+        tag.devices
+            .extend(sent.map(|sub| (sub.endpoint.clone(), seq)));
+        true
+    }
+
+    /// The devices whose notification of `tag` a clear with this `seq` withdraws, now forgotten.
+    fn take_shown(&self, tag: &str, seq: i64) -> std::collections::HashSet<String> {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        shown.retain(|_, tag| {
+            !tag.devices.is_empty() || tag.cleared > Some(seq - CLEAR_REMEMBERED_MS)
+        });
+        let tag = shown.entry(tag.to_string()).or_default();
+        tag.cleared = tag.cleared.max(Some(seq));
+        let withdrawn = tag.devices.extract_if(|_, sent| *sent <= seq);
+        withdrawn.map(|(endpoint, _)| endpoint).collect()
     }
 }
 
@@ -1528,7 +1569,7 @@ async fn fire_due_pushes(
     // An archive or delete of a stopped session brings no status change that would drop its entry.
     let listed: std::collections::HashSet<&str> = instances
         .iter()
-        .filter(|i| !i.is_archived())
+        .filter(|i| !i.is_archived() && !i.is_trashed())
         .map(|i| i.id.as_str())
         .collect();
     dwell.retain(|id, _| listed.contains(id.as_str()));
@@ -1594,7 +1635,7 @@ async fn fire_due_pushes(
         let semaphore = semaphore.clone();
         work.spawn("server.push_due", async move {
             let subs = subscriptions_for_session(&app_state, &push).await;
-            if subs.is_empty() {
+            if subs.is_empty() || !push.note_shown(&tag, seq, &subs) {
                 return;
             }
             tracing::info!(
@@ -1693,6 +1734,10 @@ pub async fn fire_wake_fired_push(
         }
     };
 
+    let seq = wake_seq();
+    if !push.note_shown(&session_tag(session_id), seq, &subs) {
+        return;
+    }
     let path = format!("/session/{}", session_id);
 
     for sub in subs {
@@ -1702,7 +1747,7 @@ pub async fn fire_wake_fired_push(
         let client = client.clone();
         let push = push.clone();
         let permit_sem = push.send_semaphore.clone();
-        let payload = wake_fired_payload(session_id, session_title, reason, &url);
+        let payload = wake_fired_payload(session_id, session_title, reason, &url, seq);
         let login = state.login_manager.clone();
         state.runtime.work.spawn("server.wake_push", async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
@@ -1713,13 +1758,18 @@ pub async fn fire_wake_fired_push(
     }
 }
 
-/// Its `seq` keeps it when the status notification it replaces is withdrawn as the session wakes:
-/// above that clear, which is one above a notification sent up to this very millisecond.
+/// Keeps a wakeup notification when the status notification it replaces is withdrawn as the session
+/// wakes: above that clear, which is one above a notification sent up to this very millisecond.
+fn wake_seq() -> i64 {
+    Timestamp::now().as_millis() + 2
+}
+
 fn wake_fired_payload(
     session_id: &str,
     session_title: &str,
     reason: Option<&str>,
     url: &str,
+    seq: i64,
 ) -> serde_json::Value {
     let body_suffix = if session_title.is_empty() {
         String::new()
@@ -1736,7 +1786,7 @@ fn wake_fired_payload(
         "url": url,
         "tag": session_tag(session_id),
         "session_id": session_id,
-        "seq": Timestamp::now().as_millis() + 2,
+        "seq": seq,
     })
 }
 
@@ -1807,6 +1857,10 @@ pub async fn fire_sandbox_login_push(
     let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
+    // The login may exist by the time the notice is handled.
+    if !state.session_service.sandbox_login.is_held(session_id) {
+        return;
+    }
     if !state.web_config.notifications_enabled || state.session_hidden(session_id).await {
         return;
     }
@@ -1840,6 +1894,9 @@ pub async fn fire_sandbox_login_push(
         .find(|i| i.id == session_id)
         .map(|i| i.title.clone());
     let content = SandboxLoginPush::new(session_id, tool, title.as_deref());
+    if !push.note_shown(&content.tag, seq, &subs) {
+        return;
+    }
 
     for sub in subs {
         let Some(url) = build_push_url(&sub, &content.path) else {
@@ -1947,23 +2004,26 @@ pub fn build_push_url(sub: &Subscription, path: &str) -> Option<String> {
 
 /// Withdraw every notification of a session that stopped, or was archived or deleted.
 pub async fn clear_session_pushes(state: &std::sync::Arc<super::AppState>, session_id: &str) {
-    let seq = Timestamp::now().as_millis();
-    for tag in [session_tag(session_id), sandbox_login_tag(session_id)] {
-        fire_clear_push(state, &tag, session_id, seq).await;
-    }
+    // Above a wakeup made up to this very millisecond.
+    let seq = wake_seq() + 1;
+    let (status, login) = (session_tag(session_id), sandbox_login_tag(session_id));
+    tokio::join!(
+        fire_clear_push(state, &status, session_id, seq),
+        fire_clear_push(state, &login, session_id, seq),
+    );
 }
 
-/// Withdraw the login request of a session that no longer waits for the login.
-pub async fn clear_sandbox_login_push(state: &std::sync::Arc<super::AppState>, session_id: &str) {
-    let seq = Timestamp::now().as_millis();
+/// Withdraw the login request, sent up to `seq`, of a session that no longer waits for the login.
+pub async fn clear_sandbox_login_push(
+    state: &std::sync::Arc<super::AppState>,
+    session_id: &str,
+    seq: i64,
+) {
     fire_clear_push(state, &sandbox_login_tag(session_id), session_id, seq).await;
 }
 
-/// Send a clear (retract) push for `tag` to every non-Apple subscriber. It closes only
-/// notifications up to `seq`, and those without one. `session_id`
-/// names the session the tag is about; an empty string targets every subscriber.
-/// Retractions reach every subscriber, not just the foreground device, so an alert
-/// shown on a phone while no dashboard was open is still withdrawn.
+/// Send a clear (retract) push for `tag` to the devices that got a notification of it up to `seq`,
+/// Apple's left out. Browsers limit pushes that show nothing, so no other device gets one.
 async fn fire_clear_push(
     state: &std::sync::Arc<super::AppState>,
     tag: &str,
@@ -1976,8 +2036,13 @@ async fn fire_clear_push(
     if !state.push_enabled {
         return;
     }
-    // Retractions reach every subscriber, regardless of which device is foregrounded.
-    let subs = live_subscriptions(&push, &state.login_manager, push.store.snapshot().await).await;
+    let shown = push.take_shown(tag, seq);
+    if shown.is_empty() {
+        return;
+    }
+    let mut subs = push.store.snapshot().await;
+    subs.retain(|sub| shown.contains(&sub.endpoint) && accepts_silent_push(sub));
+    let subs = live_subscriptions(&push, &state.login_manager, subs).await;
     if subs.is_empty() {
         return;
     }
@@ -1986,9 +2051,6 @@ async fn fire_clear_push(
         Err(_) => return,
     };
     for sub in subs {
-        if !accepts_silent_push(&sub) {
-            continue;
-        }
         let permit = push.send_semaphore.clone().acquire_owned().await;
         let Ok(permit) = permit else {
             return;
@@ -4076,46 +4138,144 @@ mod tests {
         }
     }
 
+    /// A state whose push service is a local server that tells which device each push was for:
+    /// `phone`, whose dashboard is in front, or `laptop`.
+    async fn state_with_two_devices(
+        rows: Vec<crate::session::Instance>,
+    ) -> (Arc<AppState>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let (tx, sent) = tokio::sync::mpsc::unbounded_channel();
+        let service = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            tx.send(uri.path().trim_start_matches('/').to_string())
+                .unwrap();
+            StatusCode::CREATED
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+
+        let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
+        for (device, client) in [("phone", [1; 32]), ("laptop", [2; 32])] {
+            let mut sub = subscription(&format!("http://{addr}/{device}"), None);
+            sub.p256dh = base64_url_encode(key.to_sec1_point(false).as_bytes());
+            sub.auth = base64_url_encode(&[9; 16]);
+            sub.client = Some(client);
+            push.store.upsert(sub).await.unwrap();
+        }
+        let state = crate::server::test_support::build_test_app_state_configured(rows, |s| {
+            s.push = Some(Arc::new(push));
+            s.push_enabled = true;
+        });
+        let window = crate::server::state::WebPresenceKey {
+            client: [1; 32],
+            window: "w".into(),
+        };
+        state.set_web_presence(window, true, Some("another session".into()));
+        (state, sent)
+    }
+
+    /// The devices that got a push since the last call, once every send has ended.
+    async fn devices_sent(
+        state: &Arc<AppState>,
+        sent: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Vec<String> {
+        crate::server::test_support::drain_runtime_work_for_test(state).await;
+        std::iter::from_fn(|| sent.try_recv().ok()).collect()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_sent_status_notification_is_remembered_with_its_state() {
+    async fn a_status_notification_is_remembered_and_withdrawn_only_where_it_was_sent() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
-        let semaphore = push.send_semaphore.clone();
         let mut row = crate::session::Instance::new("s", "/tmp");
         row.status = Status::Waiting;
         let id = row.id.clone();
         let mut archived = crate::session::Instance::new("a", "/tmp");
         archived.archived_at = Some(Timestamp::now());
-        let archived_id = archived.id.clone();
-        let rows = vec![row, archived];
-        let state = crate::server::test_support::build_test_app_state_configured(rows, |s| {
-            s.push = Some(Arc::new(push));
-        });
+        let mut trashed = crate::session::Instance::new("t", "/tmp");
+        trashed.trash();
+        let gone = [archived.id.clone(), trashed.id.clone()];
+        let (state, mut sent) = state_with_two_devices(vec![row, archived, trashed]).await;
+        let semaphore = state.push.as_ref().unwrap().send_semaphore.clone();
         let entered = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
         let waiting = DwellState {
             waiting_since: entered,
             ..DwellState::default()
         };
-        let stopped = DwellState {
-            shown: Some((NotificationEvent::Idle, 7)),
-            ..DwellState::default()
-        };
-        let mut dwell = HashMap::from([(id.clone(), waiting), (archived_id.clone(), stopped)]);
+        let mut dwell = HashMap::from([(id.clone(), waiting)]);
+        for id in gone {
+            let shown = Some((NotificationEvent::Idle, 7));
+            let stopped = DwellState {
+                shown,
+                ..DwellState::default()
+            };
+            dwell.insert(id, stopped);
+        }
         let client = super::super::push_send::build_client().unwrap();
-        fire_due_pushes(state, &client, &semaphore, &mut dwell, &mut None).await;
+        fire_due_pushes(state.clone(), &client, &semaphore, &mut dwell, &mut None).await;
         let shown = dwell[&id].shown.map(|(event, _)| event);
         assert_eq!(shown, Some(NotificationEvent::Waiting));
-        assert!(!dwell.contains_key(&archived_id), "archived and forgotten");
+        assert_eq!(dwell.len(), 1, "archived and trashed ones are forgotten");
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone"]);
+
+        clear_session_pushes(&state, &id).await;
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone"]);
+        clear_session_pushes(&state, &id).await;
+        assert!(devices_sent(&state, &mut sent).await.is_empty(), "once");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_trashed_session_takes_its_notifications_along() {
+        use axum::response::IntoResponse;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("s", "/tmp");
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        let id = row.id.clone();
+        let (state, mut sent) = state_with_two_devices(vec![row]).await;
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+
+        // The login came before its notice was handled.
+        fire_sandbox_login_push(state.clone(), &id, "claude").await;
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+        let blocked = crate::session::SandboxLoginRequired {
+            tool: "claude".into(),
+            credential: "/tmp/login".into(),
+            profile: None,
+            command: None,
+        };
+        let origin = crate::server::sandbox_login::LaunchOrigin::Unattended;
+        let login = &state.session_service.sandbox_login;
+        login.hold(&id, origin, &blocked);
+        fire_sandbox_login_push(state.clone(), &id, "claude").await;
+        fire_wake_fired_push(state.clone(), &id, "s", None).await;
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone", "phone"]);
+
+        let response =
+            crate::server::api::trash_session(State(state.clone()), axum::extract::Path(id), None);
+        assert_eq!(response.await.into_response().status(), StatusCode::OK);
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone", "phone"]);
     }
 
     /// The worker closes a notification without a `seq` on every clear of its tag.
     #[test]
     fn a_wakeup_outlives_the_clear_of_the_status_notification_it_replaces() {
-        let clear = Timestamp::now().as_millis() + 1;
-        let wake = wake_fired_payload("s", "", None, "https://aoe.example.test/session/s");
-        assert_eq!(wake["tag"], session_tag("s"));
-        assert!(wake["seq"].as_i64().is_some_and(|seq| seq > clear));
+        let (_dir, push) = push_state();
+        let (tag, phone) = (session_tag("s"), [subscription("https://p/a", None)]);
+        let status = Timestamp::now().as_millis();
+        assert!(push.note_shown(&tag, status, &phone));
+        let wake = wake_seq();
+        assert!(push.note_shown(&tag, wake, &phone));
+        assert!(push.take_shown(&tag, status + 1).is_empty());
+        let payload = wake_fired_payload("s", "", None, "https://aoe.example.test/", wake);
+        assert_eq!(payload["tag"], tag);
+        assert_eq!(payload["seq"], wake);
+
+        // A stop withdraws it, also when the sender notes it after the clear.
+        assert_eq!(push.take_shown(&tag, wake + 1).len(), 1);
+        assert!(!push.note_shown(&tag, wake, &phone));
     }
 
     #[test]
