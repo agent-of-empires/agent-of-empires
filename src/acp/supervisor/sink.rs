@@ -283,8 +283,8 @@ struct TestSubmissionProbe {
     submitted: tokio::sync::oneshot::Sender<()>,
 }
 
-/// Publications queued for the writer thread. A worker's drain blocks only
-/// when this many are waiting, so a slow save does not stall its socket.
+/// Bound the shared writer queue. Each drain separately bounds socket read-ahead
+/// while awaiting its ordered completion.
 const WRITE_QUEUE_CAPACITY: usize = 4096;
 
 /// The production sink: persist to the event store, fold the control cache,

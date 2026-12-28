@@ -173,6 +173,7 @@ struct Turn {
     correlation: Option<NativeOperationCorrelation>,
     sender: EventSender,
     result_current: bool,
+    native_output_uncertain: bool,
     identity: TurnIdentity,
     flags: TurnFlags,
     preceding: Vec<Event>,
@@ -475,6 +476,7 @@ impl Session {
             correlation,
             sender,
             result_current: true,
+            native_output_uncertain: false,
             flags: TurnFlags::default(),
             preceding: Vec::new(),
             retry_text,
@@ -776,8 +778,9 @@ impl Session {
         if native {
             turn.result_current = native_correlated && evidence_matches;
             if turn.result_current {
-                turn.sender
-                    .set_native_completion(evidence.as_ref().expect("matching Native evidence"));
+                let evidence = evidence.as_ref().expect("matching Native evidence");
+                turn.native_output_uncertain = evidence.uncertain_output;
+                turn.sender.set_native_completion(evidence);
             }
             if !turn.result_current {
                 turn.sender = turn.sender.historical();
@@ -1453,10 +1456,24 @@ impl Session {
         let finished =
             turn.watchdog.cost_seen() && turn.watchdog.off_protocol_work_seen().is_none();
 
+        // A correlated Native end-turn is stronger than best-effort usage
+        // accounting. Do not recover from SQLite if its window carried output,
+        // including output that did not reach the local watchdog.
+        let empty_reply_candidate = if native {
+            !turn.native_output_uncertain
+                && matches!(
+                    turn.flags.agent_stop_reason.as_ref(),
+                    Some(StopReason::EndTurn)
+                )
+                && turn.watchdog.off_protocol_work_seen().is_none()
+        } else {
+            finished
+        };
+
         if !turn.flags.prompt_failed
             && !turn.flags.rejected
             && shared.profile.key == "opencode"
-            && finished
+            && empty_reply_candidate
             && !turn.watchdog.saw_progress()
             && turn.result_current
             && current_effect_wait(turn.scope.as_ref(), native, &shared.connection_state, || ())

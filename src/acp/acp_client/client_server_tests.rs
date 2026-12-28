@@ -1853,10 +1853,19 @@ done
                 scope.save_environment(&["OPENCODE_DB"]);
                 std::env::set_var("OPENCODE_DB", &db);
                 let (path, _) = FakeAgent::default().write(temp.path());
-                let script = std::fs::read_to_string(&path).unwrap().replace(
-                    r#""sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}"#,
-                    r#""sessionUpdate":"usage_update","used":10,"size":1000,"cost":{"amount":0,"currency":"USD"}"#,
-                );
+                let script = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("\ncount=0\n", "\ncount=0\nprompts=0\n")
+                    .replace(
+                        r#"    *'"method":"session/prompt"'*)"#,
+                        r#"    *'"method":"session/prompt"'*)
+      prompts=$((prompts+1))
+      if [ "$prompts" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-%d","update":{"sessionUpdate":"usage_update","used":10,"size":1000}}}\n' "$count"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi"#,
+                    );
                 std::fs::write(&path, script).unwrap();
                 let mut config = reset_fake_spawn_config(&path, temp.path());
                 config.agent_key = "opencode".into();
@@ -1869,10 +1878,16 @@ done
                     Event::PromptRuntimeError { message, evidence: Some(evidence), .. }
                         if message == "provider refused this prompt"
                             && evidence.source == crate::session::ErrorEvidenceSource::TranscriptRecovery
-                )));
+                )), "{events:#?}");
                 assert!(events.iter().any(|event| matches!(event,
                     Event::Stopped { reason, .. } if reason == "prompt_failed"
                 )));
+
+                client.send_prompt("try again", &[]).await.unwrap();
+                let events = identity_events_until_stop(&mut client).await;
+                assert_eq!(identity_texts(&events), ["working"]);
+                assert!(!events.iter().any(|event| matches!(event, Event::PromptRuntimeError { .. })));
+                assert!(matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"));
                 client.shutdown().await.unwrap();
             })
         })

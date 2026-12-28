@@ -2882,8 +2882,8 @@ mod tests {
         assert_eq!(read.unwrap(), 0);
     }
 
-    /// An untrusted Hello, an absent socket, or a hard dial error yields no
-    /// client, no terminal claim, and no event.
+    /// Neither a transient attach failure nor an admission refusal claims the
+    /// terminal or produces a client.
     #[tokio::test]
     #[serial_test::serial]
     async fn failed_attach_leaves_guard_unclaimed() {
@@ -2897,27 +2897,40 @@ mod tests {
             .unwrap();
         let (mismatch, listener) = bind(&tmp);
         let fake = tokio::spawn(async move { accept_hello(&listener, "s", 999).await });
+        let interrupted = tmp.path().join("interrupted.sock");
+        let listener = tokio::net::UnixListener::bind(&interrupted).unwrap();
+        let disconnect = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+        });
         let absent =
             crate::process::worker::control_socket_sibling(&tmp.path().join("absent.sock"));
         let overlong = tmp.path().join("x".repeat(200));
         use crate::process::worker_registry::ControlRefusalReason;
         for (path, expected) in [
-            (&mismatch, ControlRefusalReason::ProtocolIncompatible),
-            (&absent, ControlRefusalReason::OwnershipUnconfirmed),
-            (&overlong, ControlRefusalReason::OwnershipUnconfirmed),
+            (&mismatch, Some(ControlRefusalReason::ProtocolIncompatible)),
+            (&interrupted, None),
+            (&absent, None),
+            (&overlong, Some(ControlRefusalReason::OwnershipUnconfirmed)),
         ] {
             let guard = Arc::new(TerminalClaim::new());
             let Err(error) = connect(path, "s", guard.clone(), false).await else {
                 panic!("attach to {} must fail", path.display());
             };
-            let AcpError::RetainedRuntimeUnavailable(refusal) = error else {
-                panic!("attach failures must preserve typed non-destructive refusal");
-            };
-            assert_eq!(refusal.reason, expected);
-            assert_eq!(refusal.owner, Some(fixture_owner()));
+            match (path, expected, error) {
+                (_, Some(expected), AcpError::RetainedRuntimeUnavailable(refusal)) => {
+                    assert_eq!(refusal.reason, expected);
+                    assert_eq!(refusal.owner, Some(fixture_owner()));
+                }
+                (path, None, AcpError::AttachInterrupted) if path == &interrupted => {}
+                (path, None, AcpError::AttachTimedOut) if path == &absent => {}
+                (path, _, error) => {
+                    panic!("unexpected attach failure at {}: {error:?}", path.display());
+                }
+            }
             assert!(!guard.claimed());
         }
-        let _ = fake.await;
+        fake.await.unwrap();
+        disconnect.await.unwrap();
     }
 
     #[tokio::test]

@@ -73,6 +73,7 @@ async fn fixture_for(
     };
     let selected_task = "t-1";
     let mut native = resource_test_support::NativeBootstrap::new(scope, "claude").await;
+    let prompt = native.start_prompt().await;
     let home = native.home.clone();
     let session_id = native.session_id.clone();
     let transcript = native.transcript.clone();
@@ -222,6 +223,9 @@ async fn fixture_for(
             }
         }
     }
+    // Detach does not end a foreground turn. Complete the Native launch
+    // prompt first so the persisted tasks are the only remaining work.
+    native.finish_prompt(&prompt).await;
     native.quiesce(scope).await;
     let managed = native.managed;
     let peer = native.peer;
@@ -548,6 +552,7 @@ async fn a_stop_before_resume_ends_the_persisted_task() {
                     .unwrap();
             }
             let seq = page.highest_seq + 1;
+            assert_eq!(state.sidebar_phase, crate::acp::state::SidebarPhase::Idle);
             assert_eq!(
                 state.sidebar_status(),
                 Status::Running,
@@ -596,6 +601,7 @@ async fn a_stop_leaves_the_other_tracked_task_running() {
                 .highest_seq(&f._managed.id)
                 .unwrap()
                 + 1;
+            assert_eq!(state.sidebar_phase, crate::acp::state::SidebarPhase::Idle);
             assert_eq!(state.sidebar_status(), Status::Running);
             let watch = FileWatchService::new().unwrap();
             f.spawn_with(watch.clone(), TailerStart::Live).await;
@@ -1129,6 +1135,7 @@ pub(crate) mod resource_test_support {
         pub(crate) transcript: PathBuf,
         queue: Option<oneshot::Receiver<WeakEventSender>>,
         tracking: Option<oneshot::Receiver<crate::acp::acp_client::TrackingObservation>>,
+        prompts: mpsc::UnboundedReceiver<serde_json::Value>,
     }
 
     impl NativeBootstrap {
@@ -1136,6 +1143,7 @@ pub(crate) mod resource_test_support {
             let workdir = scope.tempdir();
             let (queue_tx, queue_rx) = oneshot::channel();
             let (tracking_tx, tracking_rx) = oneshot::channel();
+            let (prompt_tx, prompts) = mpsc::unbounded_channel();
             scope.configure_sdk(crate::acp::acp_client::SdkTestOptions {
                 queue: Some(queue_tx),
                 tracking: Some(tracking_tx),
@@ -1153,6 +1161,10 @@ pub(crate) mod resource_test_support {
                             serde_json::json!({"protocolVersion":1,"agentCapabilities":{}})
                         }
                         "session/new" => serde_json::json!({"sessionId":native_id.as_str()}),
+                        "session/prompt" => {
+                            prompt_tx.send(request.clone()).unwrap();
+                            return None;
+                        }
                         _ => return None,
                     };
                     Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
@@ -1211,7 +1223,40 @@ pub(crate) mod resource_test_support {
                 transcript,
                 queue: Some(queue_rx),
                 tracking: Some(tracking_rx),
+                prompts,
             }
+        }
+
+        pub(super) async fn start_prompt(&mut self) -> serde_json::Value {
+            self.managed
+                .send_prompt("Launch a background task", &[])
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), self.prompts.recv())
+                .await
+                .expect("actual Native launch prompt arrives")
+                .expect("Native peer remains open")
+        }
+
+        pub(super) async fn finish_prompt(&mut self, prompt: &serde_json::Value) {
+            self.peer
+                .send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": {"stopReason": "end_turn"}
+                }))
+                .await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = self.managed.recv().await.expect("observer remains open");
+                    if matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete")
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the launch prompt's terminal event is published");
         }
 
         pub(crate) async fn take_tracking(

@@ -1,7 +1,7 @@
 //! The drain task: pumps a worker's events into the sink and respawns the
 //! worker when its connection ends, within the restart budget.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,11 +32,15 @@ use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
 };
 
+use crate::acp::state::{AcpSessionId, Event, IntegrationLostReason, StartupCause};
+use crate::process::worker_registry;
+
 /// Bounds recovery of a live runner whose control channel closed.
 const CONTROL_REATTACH_ATTEMPTS: u32 = 3;
 const CONTROL_REATTACH_DEADLINE: Duration = Duration::from_secs(3);
-use crate::acp::state::{AcpSessionId, Event, IntegrationLostReason, StartupCause};
-use crate::process::worker_registry;
+
+/// Keep reading through a slow append without unbounded per-session buffering.
+const READ_AHEAD_CAPACITY: usize = 256;
 
 #[cfg(any(test, debug_assertions))]
 pub static DEFERRED_REGISTRY_OBSERVED: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
@@ -237,6 +241,45 @@ impl Drop for PendingPublication<'_> {
     }
 }
 
+async fn receive_incoming<'a>(
+    mut inbound: mpsc::Receiver<SdkEvent>,
+    lease: &'a Lease,
+    #[cfg(any(test, debug_assertions))] owner: Option<&'a super::teardown::TestDrainReceiveOwner>,
+) -> (
+    mpsc::Receiver<SdkEvent>,
+    Option<(SdkEvent, PendingPublication<'a>)>,
+) {
+    let item = {
+        let receive = async {
+            #[cfg(any(test, debug_assertions))]
+            if let Some(owner) = owner {
+                return owner.recv(&mut inbound).await;
+            }
+            inbound.recv().await
+        };
+        tokio::pin!(receive);
+        tokio::select! {
+            biased;
+            _ = lease.retirement().detach.cancelled() => None,
+            item = std::future::poll_fn(|cx| {
+                // A probe must see activity before an item leaves the receiver.
+                let retirement = lease.retirement();
+                retirement.pending_publications.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                match std::future::Future::poll(receive.as_mut(), cx) {
+                    std::task::Poll::Ready(Some(item)) => {
+                        std::task::Poll::Ready(Some((item, PendingPublication(lease))))
+                    }
+                    other => {
+                        retirement.cancel_publication_poll();
+                        other.map(|_| None)
+                    }
+                }
+            }) => item,
+        }
+    };
+    (inbound, item)
+}
+
 enum ClosedHandle {
     Done,
     DetachWork,
@@ -357,7 +400,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<SdkEvent>) {
         loop {
-            let (returned, end) = self.pump(&mut inbound, &lease).await;
+            let (returned, end) = self.pump(inbound, &lease).await;
             self = returned;
             if self.identity_only
                 || lease
@@ -1276,46 +1319,69 @@ impl<S: BroadcastSink> Drain<S> {
         )
     }
 
-    async fn pump(
-        self,
-        inbound: &mut mpsc::Receiver<SdkEvent>,
-        lease: &Lease,
-    ) -> (Self, StreamEnd) {
+    async fn pump(self, inbound: mpsc::Receiver<SdkEvent>, lease: &Lease) -> (Self, StreamEnd) {
         let mut drain = self;
         let authority = drain.publication_authority();
         let mut end = StreamEnd::default();
         let mut established = false;
-        loop {
-            let incoming = {
-                let receive = async {
+        #[cfg(any(test, debug_assertions))]
+        let receive_owner = drain.receive_owner.take();
+        {
+            let mut buffered = VecDeque::new();
+            let mut eof = false;
+            let receive = |inbound| {
+                receive_incoming(
+                    inbound,
+                    lease,
                     #[cfg(any(test, debug_assertions))]
-                    if let Some(owner) = drain.receive_owner.as_ref() {
-                        return owner.recv(inbound).await;
-                    }
-                    inbound.recv().await
-                };
-                tokio::pin!(receive);
-                tokio::select! {
-                    biased;
-                    _ = lease.retirement().detach.cancelled() => break,
-                    incoming = std::future::poll_fn(|cx| {
-                        // A probe must see activity before the first item leaves the receiver.
-                        let retirement = lease.retirement();
-                        retirement.pending_publications.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        let item = std::future::Future::poll(receive.as_mut(), cx);
-                        if !matches!(item, std::task::Poll::Ready(Some(_))) {
-                            retirement.finish_publication();
-                        }
-                        item
-                    }) => match incoming {Some(item) => item, None => break},
-                }
+                    receive_owner.as_ref(),
+                )
             };
-            let _pending = PendingPublication(lease);
-            // Only this drain consumes the stream. Keep each SDK item's
-            // authority wait, replay and acknowledgments ahead of the next item.
-            drain
-                .complete_incoming(&authority, incoming, lease, &mut end, &mut established)
-                .await;
+            let read = receive(inbound);
+            tokio::pin!(read);
+            loop {
+                if lease.retirement().detach.is_cancelled() {
+                    break;
+                }
+                let (incoming, _pending) = match buffered.pop_front() {
+                    Some(item) => item,
+                    None if eof => break,
+                    None => {
+                        let (inbound, item) = read.as_mut().await;
+                        let Some(item) = item else { break };
+                        read.set(receive(inbound));
+                        item
+                    }
+                };
+                // Complete exactly one item at a time: later reads cannot run its
+                // authority checks, advance replay, or resolve acknowledgments.
+                let complete = drain.complete_incoming(
+                    &authority,
+                    incoming,
+                    lease,
+                    &mut end,
+                    &mut established,
+                );
+                tokio::pin!(complete);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut complete => break,
+                        (inbound, item) = &mut read, if !eof && buffered.len() < READ_AHEAD_CAPACITY => {
+                            if let Some(item) = item {
+                                buffered.push_back(item);
+                                read.set(receive(inbound));
+                            } else {
+                                eof = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(any(test, debug_assertions))]
+        {
+            drain.receive_owner = receive_owner;
         }
         end.established = established;
         (drain, end)

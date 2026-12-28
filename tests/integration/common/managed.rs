@@ -1375,6 +1375,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             "codex" => "codex-acp",
             "pi" => "pi-acp",
             "gemini" => "gemini",
+            "opencode" | "omp" | "kimi" => agent_key,
             _ => "managed-custom-acp",
         };
         let wrapper = self.bin.join(command);

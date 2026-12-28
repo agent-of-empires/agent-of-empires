@@ -626,6 +626,18 @@ impl RetirementResources {
         self.publication_completed.notify_waiters();
     }
 
+    pub(super) fn cancel_publication_poll(&self) {
+        // A speculative receive did not complete. Wake a probe only if there
+        // is no real pending item left for it to wait on.
+        if self
+            .pending_publications
+            .fetch_sub(1, std::sync::atomic::Ordering::Release)
+            == 1
+        {
+            self.publication_completed.notify_waiters();
+        }
+    }
+
     /// Observe the drain's current item, not the next one it might receive.
     pub(super) async fn wait_for_pending_publication(&self) {
         let completed = self.publication_completed.notified();

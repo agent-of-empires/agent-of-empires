@@ -390,7 +390,7 @@ pub(super) async fn recover_unissued_provider_switches(state: &Arc<AppState>) {
         .filter_map(|row| row.unissued_acp_provider_switch().map(|_| row.clone()))
         .collect();
     for row in candidates {
-        let Ok(_switch) = state.acp_supervisor.begin_switch_request(&row.id) else {
+        let Some(_switch) = state.acp_supervisor.try_begin_switch_recovery(&row.id) else {
             // The request may still be running after its HTTP client disconnects.
             continue;
         };

@@ -1410,7 +1410,7 @@ impl SessionService {
         refuse_if_ignored: bool,
         allow_explicit_stop: bool,
     ) -> PromptTouch {
-        use crate::acp::establishment::{EstablishmentOrigin, EstablishmentRefusal};
+        use crate::acp::establishment::EstablishmentRefusal;
         use crate::acp::state::NativeObservationWait;
         use crate::daemon::AcpWorkerState;
         use crate::session::SessionStore;
@@ -1543,14 +1543,7 @@ impl SessionService {
                 };
             }
             let initial_prompt = if let Err(refusal) = expected.require_resolved_acp_selection() {
-                if !needs_resume
-                    && self
-                        .admitted_pending_start(&expected)
-                        .is_some_and(|origin| {
-                            !matches!(origin, EstablishmentOrigin::Creation { .. })
-                                || current_native.is_none()
-                        })
-                {
+                if !needs_resume && self.admitted_queue_start(&expected, Some(native.storage())) {
                     return PromptTouch::Touched {
                         idle_dormant: false,
                         resume_reservation: None,
@@ -3568,6 +3561,20 @@ impl SessionService {
         T: Send + 'static,
         F: FnOnce(&mut crate::session::Instance, &mut PendingTurnClear) -> (T, Option<Undo>),
     {
+        self.mutate_instance_persisted_checked(id, false, mutate)
+            .await
+    }
+
+    async fn mutate_instance_persisted_checked<T, F>(
+        self: &Arc<Self>,
+        id: &str,
+        adding_to_queue: bool,
+        mutate: F,
+    ) -> Option<(T, Result<(), QueuePersistFailed>)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut crate::session::Instance, &mut PendingTurnClear) -> (T, Option<Undo>),
+    {
         let persist_lock = self.persist_lock(id).await;
         let ordered = persist_lock.lock_owned().await;
         let reload = Arc::clone(&self.reload_gate).read_owned().await;
@@ -3619,6 +3626,9 @@ impl SessionService {
                 Ok(storage) => storage
                     .update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
+                            if adding_to_queue && !service.can_queue_for_selection(inst, &storage) {
+                                return Ok(false);
+                            }
                             let clear_pending = match &mirrored.pending_turn_clear {
                                 PendingTurnClear::None => false,
                                 PendingTurnClear::Any => true,
@@ -3912,7 +3922,7 @@ impl SessionService {
         supersede_pending_turn: bool,
     ) -> Result<Option<QueuedPromptEntry>, QueuePersistFailed> {
         let outcome = self
-            .mutate_instance_persisted_with(id, move |inst, clear| {
+            .mutate_instance_persisted_checked(id, true, move |inst, clear| {
                 let previous_row = inst
                     .queued_prompts
                     .iter()
@@ -5338,22 +5348,43 @@ impl SessionService {
             .ok()
     }
 
-    /// An admitted start may take queue entries, not permission to deliver them.
-    fn admitted_pending_start(
+    /// A matching in-flight start may take queue entries, not deliver them.
+    /// Creation has no selected recipient yet; its native actor reserves the
+    /// first prompt via the host-intent path instead.
+    fn admitted_queue_start(
         &self,
         row: &Instance,
-    ) -> Option<crate::acp::establishment::EstablishmentOrigin> {
-        use crate::acp::establishment::AcpEstablishment;
+        storage: Option<&crate::session::Storage>,
+    ) -> bool {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentOrigin};
         let Some(AcpEstablishment::Pending { attempt, .. }) = &row.acp_establishment else {
-            return None;
+            return false;
         };
-        let lease = self.acp_supervisor.current_lease(&row.id)?;
-        let admitted = lease.admission()?.establishment?;
-        (!lease.cancellation().is_cancelled()
+        if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
+            return false;
+        }
+        let Some(lease) = self.acp_supervisor.current_lease(&row.id) else {
+            return false;
+        };
+        !lease.cancellation().is_cancelled()
             && attempt.producer == Some(lease.producer_id())
             && attempt.generation == row.lifecycle_generation
-            && admitted.as_ref() == attempt.as_ref())
-        .then_some(attempt.origin)
+            && lease
+                .admission()
+                .and_then(|admission| admission.establishment)
+                .is_some_and(|admitted| admitted.as_ref() == attempt.as_ref())
+            && storage.is_none_or(|storage| attempt.matches_pending(row, storage).unwrap_or(false))
+    }
+
+    fn can_queue_for_selection(&self, row: &Instance, storage: &crate::session::Storage) -> bool {
+        if row
+            .acp_establishment
+            .as_ref()
+            .is_some_and(crate::acp::establishment::AcpEstablishment::unresolved)
+        {
+            return self.admitted_queue_start(row, Some(storage));
+        }
+        row.require_resolved_acp_selection().is_ok()
     }
 
     /// Settle the prompt's disposition under a submission guard the caller
@@ -5384,29 +5415,18 @@ impl SessionService {
             worker,
             crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Running
         );
-        if running {
-            let start = self
+        if running
+            && !idle_dormant
+            && self
                 .instances
                 .read()
                 .await
                 .iter()
-                .find(|row| row.id == id)
-                .and_then(|row| self.admitted_pending_start(row));
-            let queue = match start {
-                None => false,
-                // Keep creation's host-intent path once the actor can reserve it.
-                Some(crate::acp::establishment::EstablishmentOrigin::Creation { .. }) => self
-                    .acp_supervisor
-                    .current_native_availability(id)
-                    .await
-                    .is_none(),
-                Some(_) => true,
-            };
-            if queue {
-                return Ok(crate::acp::dispatch::PromptDispatch::Queued {
-                    reason: crate::acp::dispatch::QueueReason::WorkerDown,
-                });
-            }
+                .any(|row| row.id == id && self.admitted_queue_start(row, None))
+        {
+            return Ok(crate::acp::dispatch::PromptDispatch::Queued {
+                reason: crate::acp::dispatch::QueueReason::WorkerDown,
+            });
         }
         if no_revive && !running {
             return Ok(crate::acp::dispatch::PromptDispatch::Queued {
@@ -7546,9 +7566,29 @@ mod tests {
         crate::server::managed::with_managed(|scope| {
             Box::pin(async move {
                 let project = scope.tempdir();
+                let native_id = "queue-during-load-original";
+                let (prime, _) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "codex",
+                    "codex",
+                    move |request| {
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({
+                                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}
+                            }),
+                            "session/new" => serde_json::json!({"sessionId": native_id}),
+                            method => panic!("unexpected Native method while establishing original: {method}"),
+                        };
+                        Some(serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                    },
+                );
+                let original = scope.spawn(prime, "queue-during-load").await.unwrap();
+                original.ready().await;
+                original.stop_session().await;
+
                 let (load_seen, loading) = tokio::sync::oneshot::channel();
                 let mut load_seen = Some(load_seen);
-                let (mut config, native) = scope.native_peer(
+                let (config, native) = scope.native_peer(
                     project.path().to_path_buf(),
                     "codex",
                     "codex",
@@ -7558,16 +7598,14 @@ mod tests {
                             "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
                         })),
                         "session/load" => {
+                            assert_eq!(request["params"]["sessionId"], native_id);
                             load_seen.take().unwrap().send(request.clone()).unwrap();
                             None
                         }
                         method => panic!("unexpected Native method while loading: {method}"),
                     },
                 );
-                // The managed fixture establishes a real original, then restarts
-                // it into the measured peer; this switch does not supply its ID.
-                config.stored_acp_session_id = Some("load-measured-peer".into());
-                let client = scope.spawn(config, "queue-during-load").await.unwrap();
+                let client = scope.resume_stopped(&original.id, config).await;
                 let request = tokio::time::timeout(Duration::from_secs(10), loading)
                     .await
                     .unwrap()
@@ -7588,6 +7626,18 @@ mod tests {
                         .unwrap(),
                     PromptDispatch::Queued { reason: QueueReason::WorkerDown },
                 );
+                service
+                    .enqueue_prompt(
+                        id,
+                        "during-load".into(),
+                        "after load".into(),
+                        vec![],
+                        None,
+                        QueueSender::default(),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("matching in-flight Load accepts a durable queue entry");
                 assert_eq!(native.requests(), ["initialize", "session/load"]);
                 native.send(serde_json::json!({
                     "jsonrpc": "2.0", "id": request["id"], "result": {}

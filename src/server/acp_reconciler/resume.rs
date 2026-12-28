@@ -944,6 +944,29 @@ async fn attach_retained_target(
         .await
 }
 
+async fn probe_resume_record(
+    id: &str,
+) -> Result<Option<worker_registry::WorkerRecord>, SupervisorError> {
+    // Match resume reservation's lock bound. A retained runner can still be
+    // publishing its state; lock contention says nothing about its ownership.
+    let unavailable = |refusal| {
+        SupervisorError::Acp(
+            crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(Box::new(refusal)),
+        )
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let registry = worker_registry::registry_lock_until(id, deadline)
+        .await
+        .map_err(|error| {
+            if error.is::<worker_registry::RegistryBusy>() {
+                SupervisorError::RegistryBusy
+            } else {
+                unavailable(worker_registry::ControlAdmissionRefusal::unconfirmed(None))
+            }
+        })?;
+    registry.control_admission().map_err(unavailable)
+}
+
 pub(crate) async fn ensure_rate_limit_worker(
     state: &Arc<AppState>,
     id: &str,
@@ -954,18 +977,7 @@ pub(crate) async fn ensure_rate_limit_worker(
         let target = resume_target_for_session(&state.session_service, id)
             .await
             .ok_or_else(|| SupervisorError::SpawnCancelled(id.to_owned()))?;
-        let probe_id = id.to_owned();
-        let record =
-            tokio::task::spawn_blocking(move || worker_registry::control_admission(&probe_id))
-                .await
-                .map_err(|_| SupervisorError::NativeStoreUnavailable)?
-                .map_err(|refusal| {
-                    SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(Box::new(
-                            refusal,
-                        )),
-                    )
-                })?;
+        let record = probe_resume_record(id).await?;
         if record
             .as_ref()
             .is_some_and(worker_registry::retained_process_may_be_alive)
@@ -1084,18 +1096,7 @@ pub(crate) async fn trigger_resume_observing(
             reservation
         }
         None => {
-            let probe_id = id.to_owned();
-            let record =
-                tokio::task::spawn_blocking(move || worker_registry::control_admission(&probe_id))
-                    .await
-                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?
-                    .map_err(|refusal| {
-                        SupervisorError::Acp(
-                            crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(Box::new(
-                                refusal,
-                            )),
-                        )
-                    })?;
+            let record = probe_resume_record(id).await?;
             let kind = if record
                 .as_ref()
                 .is_some_and(worker_registry::retained_process_may_be_alive)
@@ -2066,7 +2067,7 @@ while True:
     }
 
     async fn retained_attach_timeouts_preserve_original_turn(exhaust: bool) {
-        use super::super::{test_fixtures::Tick, RETAINED_ATTACH_ATTEMPTS};
+        use super::super::{test_fixtures::Tick, DeferredResume, RETAINED_ATTACH_ATTEMPTS};
         use crate::acp::event_store::ControlKnowledge::Known;
         use crate::acp::Event;
         use crate::server::managed::with_managed;
@@ -2103,15 +2104,29 @@ while True:
                             owner.birth_fingerprint,
                         )
                         .unwrap();
+                        // Do not suspend the runner while it holds the registry lock:
+                        // these ticks must reach the socket, not defer on registry contention.
+                        let registry = worker_registry::registry_lock_until(
+                            &id,
+                            tokio::time::Instant::now() + Duration::from_secs(10),
+                        )
+                        .await
+                        .expect("acquire the fixture's registry lock before suspension");
                         guard
                             .suspend()
                             .expect("suspend only the original captured runner");
                         let paused = SuspendedOwnedRunner(guard);
+                        drop(registry);
                         let mut tick = Tick::default();
                         tokio::time::timeout(Duration::from_secs(10), tick.run(&state))
                             .await
                             .expect("actual attach handshake returns its bounded timeout");
                         assert!(!tick.attempted.contains(&id));
+                        assert!(matches!(
+                            tick.resume_deferred.get(&id).map(|entry| &entry.entry),
+                            Some(DeferredResume::InterruptedAttach { attempts: 1, refusal, .. })
+                                if refusal.owner == Some(owner)
+                        ));
                         assert_eq!(
                             state.acp_event_store.has_in_flight_turn(&id).unwrap(),
                             Known(true)
@@ -2138,6 +2153,7 @@ while True:
                                     .expect("each attachment is independently bounded");
                             }
                         }
+                        assert!(!tick.respawn_history.contains_key(&id));
                         drop(paused);
                         if exhaust {
                             // Even a responsive original is not redialed once parked.

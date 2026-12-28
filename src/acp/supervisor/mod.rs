@@ -157,10 +157,15 @@ struct SpawnRequestState {
     pending: HashMap<String, HashMap<u64, CancellationToken>>,
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
-    switches: HashMap<String, usize>,
+    switches: HashMap<String, SwitchOwner>,
     /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
     /// before the stop cancels or waits on anything.
     launch_cancelling_stops: HashMap<String, u64>,
+}
+
+enum SwitchOwner {
+    Requests(usize),
+    Recovery,
 }
 
 struct SpawnFence {
@@ -579,12 +584,13 @@ pub struct SwitchRequestGuard {
 impl Drop for SwitchRequestGuard {
     fn drop(&mut self) {
         let mut requests = lock_recover(&self.requests);
-        if let Some(count) = requests.switches.get_mut(&self.session_id) {
+        if let Some(SwitchOwner::Requests(count)) = requests.switches.get_mut(&self.session_id) {
             *count -= 1;
-            if *count == 0 {
-                requests.switches.remove(&self.session_id);
+            if *count > 0 {
+                return;
             }
         }
+        requests.switches.remove(&self.session_id);
     }
 }
 
@@ -602,7 +608,7 @@ pub struct StopRequestGuard {
     requests: SpawnRequests,
     is_stop: bool,
     cancelled_pending: usize,
-    cancelled_launch: bool,
+    cancelled_producer: Option<uuid::Uuid>,
     terminal: StopTerminal,
 }
 
@@ -643,11 +649,15 @@ impl Drop for StopRequestGuard {
 
 impl StopRequestGuard {
     pub fn cancelled_target(&self) -> bool {
-        self.cancelled_pending > 0 || self.cancelled_launch
+        self.cancelled_pending > 0 || self.cancelled_launch()
     }
 
     pub fn cancelled_launch(&self) -> bool {
-        self.cancelled_launch
+        self.cancelled_producer.is_some()
+    }
+
+    pub(crate) fn cancelled_producer(&self) -> Option<uuid::Uuid> {
+        self.cancelled_producer
     }
 
     /// The terminal this stop recorded; a follow-up stop on the same lease must reuse it.
@@ -1370,9 +1380,32 @@ impl<S: BroadcastSink> Supervisor<S> {
         if lock_recover(&self.restart_requests).contains_key(session_id) {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
-        *requests.switches.entry(session_id.to_string()).or_default() += 1;
+        match requests
+            .switches
+            .entry(session_id.to_owned())
+            .or_insert(SwitchOwner::Requests(0))
+        {
+            SwitchOwner::Requests(count) => *count += 1,
+            SwitchOwner::Recovery => return Err(SupervisorError::RegistryBusy),
+        }
         Ok(SwitchRequestGuard {
             session_id: session_id.to_string(),
+            requests: Arc::clone(&self.spawn_requests),
+        })
+    }
+
+    pub(crate) fn try_begin_switch_recovery(&self, session_id: &str) -> Option<SwitchRequestGuard> {
+        let mut requests = lock_recover(&self.spawn_requests);
+        if requests.switches.contains_key(session_id)
+            || lock_recover(&self.restart_requests).contains_key(session_id)
+        {
+            return None;
+        }
+        requests
+            .switches
+            .insert(session_id.to_owned(), SwitchOwner::Recovery);
+        Some(SwitchRequestGuard {
+            session_id: session_id.to_owned(),
             requests: Arc::clone(&self.spawn_requests),
         })
     }
@@ -1507,7 +1540,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             requests: Arc::clone(&self.spawn_requests),
             is_stop,
             cancelled_pending: 0,
-            cancelled_launch: false,
+            cancelled_producer: None,
             terminal: StopTerminal::Publish,
         }
     }
@@ -1541,19 +1574,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         let workers = self.workers.lock().await;
         stop_request.terminal = terminal;
-        let cancelled_launch = {
+        let cancelled_producer = {
             let mut lifecycle = lock_recover(&self.lifecycle);
-            let matches_target = expected_lease.is_some_and(|expected| {
-                lifecycle.current_lease(session_id).as_ref() == Some(expected)
-            });
+            let current = lifecycle.current_lease(session_id);
+            let matches_target =
+                expected_lease.is_some_and(|expected| current.as_ref() == Some(expected));
             if !captured || matches_target {
-                let was_cancelled = lifecycle
-                    .current_lease(session_id)
-                    .is_some_and(|lease| lifecycle.cancel_requested(&lease).is_some());
+                let was_cancelled = current
+                    .as_ref()
+                    .is_some_and(|lease| lifecycle.cancel_requested(lease).is_some());
                 // Moved prompts end on the replacement, so this stop owes no Stopped.
                 let carried = carry_to.and_then(|_| {
-                    lifecycle
-                        .current_lease(session_id)
+                    current
+                        .as_ref()
                         .and_then(|lease| lease.carried_prompts())
                         .filter(|carried| !carried.is_empty())
                 });
@@ -1580,16 +1613,18 @@ impl<S: BroadcastSink> Supervisor<S> {
                     // through its Publish upgrade of the Handoff debt; dropping is right.
                     let _ = carry_to.try_extend(moved);
                 }
-                cancelled && !was_cancelled
+                current
+                    .filter(|_| cancelled && !was_cancelled)
+                    .map(|lease| lease.producer_id())
             } else {
-                false
+                None
             }
         };
         drop(workers);
-        if cancelled_launch {
+        if cancelled_producer.is_some() {
             self.worker_notify.notify_waiters();
         }
-        stop_request.cancelled_launch = cancelled_launch;
+        stop_request.cancelled_producer = cancelled_producer;
         stop_request
     }
 

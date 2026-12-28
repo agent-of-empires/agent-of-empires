@@ -251,7 +251,15 @@ fn structured_switch_needs_new(
     if seed.stored_acp_session_id.is_some() || row.selected_acp_target().is_ok() {
         return Ok(false);
     }
+    // Neither a native park nor an unavailable terminal transcript authorizes
+    // silently replacing the conversation.
     if seed.seed_history_replay
+        || (row.status == Status::Stopped && row.is_idle_dormant())
+        || (!matches!(row.resume_intent, ResumeIntent::Cleared)
+            && row
+                .agent_session_id
+                .as_ref()
+                .is_some_and(|id| !id.trim().is_empty()))
         || row.fork_pending.is_some()
         || matches!(
             row.resume_intent,

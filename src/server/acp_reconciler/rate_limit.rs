@@ -1497,6 +1497,44 @@ mod tests {
                             enable_auto_resume(false);
                         }
                         "restart" => {
+                            let cwd = state
+                                .instances
+                                .read()
+                                .await
+                                .iter()
+                                .find(|row| row.id == id)
+                                .unwrap()
+                                .project_path
+                                .clone();
+                            let sid = live.sid.clone();
+                            // The original Native bridge accepts one subprocess connection.
+                            let (config, replacement) =
+                                scope.native_peer(cwd.into(), "claude", "claude", move |request| {
+                                    match request["method"].as_str().unwrap() {
+                                        "initialize" => Some(serde_json::json!({
+                                            "jsonrpc": "2.0", "id": request["id"],
+                                            "result": {
+                                                "protocolVersion": 1,
+                                                "agentCapabilities": {"loadSession": true},
+                                            },
+                                        })),
+                                        "session/load" => {
+                                            assert_eq!(request["params"]["sessionId"], sid);
+                                            Some(serde_json::json!({
+                                                "jsonrpc": "2.0", "id": request["id"], "result": {},
+                                            }))
+                                        }
+                                        "session/prompt" => Some(serde_json::json!({
+                                            "jsonrpc": "2.0", "id": request["id"],
+                                            "result": {"stopReason": "end_turn"},
+                                        })),
+                                        "session/cancel" => None,
+                                        method => {
+                                            panic!("unexpected replacement Native method: {method}")
+                                        }
+                                    }
+                                });
+                            let _ = scope.bind_external_launch(&id, config);
                             let response = crate::server::api::restart_acp(
                                 State(state.clone()),
                                 Path(id.clone()),
@@ -1504,12 +1542,19 @@ mod tests {
                             )
                             .await
                             .into_response();
-                            assert_eq!(response.status(), StatusCode::OK);
-                            assert!(live
-                                .native
-                                .requests()
-                                .iter()
-                                .any(|method| method == "session/load"));
+                            let status = response.status();
+                            if status != StatusCode::OK {
+                                let body = axum::body::to_bytes(response.into_body(), 4096)
+                                    .await
+                                    .unwrap();
+                                panic!(
+                                    "restart returned {status}: {}",
+                                    String::from_utf8_lossy(&body)
+                                );
+                            }
+                            let requests = replacement.requests();
+                            assert!(requests.iter().any(|method| method == "session/load"));
+                            assert!(!requests.iter().any(|method| method == "session/prompt"));
                         }
                         _ => unreachable!(),
                     }

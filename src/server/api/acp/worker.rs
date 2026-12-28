@@ -283,23 +283,27 @@ async fn spawn_acp_inner(
         })
         .into_response();
     }
-    if req.agent.is_none()
-        && req.model.is_none()
+    if req.model.is_none()
         && req.additional_dirs.is_empty()
         && req.provider_env.is_empty()
         && state.acp_supervisor.is_running(&id).await
     {
-        match current_is_noop(&state, &instance, None).await {
-            Ok((true, _)) => {
-                return Json(SpawnAcpResponse {
-                    session_id: id,
-                    agent: pick_agent(&state, &instance, instance.agent_name.as_deref()).await,
-                    status: "running",
-                })
-                .into_response();
+        let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
+        if req.agent.as_ref().is_none_or(|requested| {
+            requested == &agent && instance.agent_name.as_ref() == Some(requested)
+        }) {
+            match current_is_noop(&state, &instance, None).await {
+                Ok((true, _)) => {
+                    return Json(SpawnAcpResponse {
+                        session_id: id,
+                        agent,
+                        status: "running",
+                    })
+                    .into_response();
+                }
+                Ok((false, _)) => {}
+                Err(response) => return response,
             }
-            Ok((false, _)) => {}
-            Err(response) => return response,
         }
     }
 
@@ -706,7 +710,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &restart,
             checked_recovery.take(),
             Some(stop_request.terminal()),
-            stop_request.cancelled_launch(),
+            stop_request.cancelled_producer(),
         )
         .await
         {
@@ -773,7 +777,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &restart,
             checked_recovery.take(),
             None,
-            false,
+            None,
         )
         .await
         {
@@ -1319,10 +1323,13 @@ async fn retire_restart_worker(
     state: &Arc<AppState>,
     expected: &crate::session::Instance,
     restart: &crate::acp::supervisor::RestartRequestGuard,
-    recovery: Option<crate::acp::establishment::EstablishmentRecovery>,
+    mut recovery: Option<crate::acp::establishment::EstablishmentRecovery>,
     resuming_terminal: Option<crate::acp::runner_lifecycle::StopTerminal>,
-    launch_cancelled: bool,
+    cancelled_producer: Option<uuid::Uuid>,
 ) -> Result<Arc<crate::acp::establishment::EstablishmentAttempt>, Response> {
+    use crate::acp::establishment::{
+        AcpEstablishment, EstablishmentDispatch, EstablishmentExpected, EstablishmentRecoveryAction,
+    };
     if restart.is_cancelled() {
         return Err(supervisor_error_response(
             "restart cancelled",
@@ -1358,8 +1365,7 @@ async fn retire_restart_worker(
     let tool = expected.tool.clone();
     let agent_name = expected.agent_name.clone();
     let agent_provider = expected.agent_provider.clone();
-    let expected_choice = crate::acp::state::NativeBindingState::capture(expected);
-    let expected_authority = expected.acp_establishment.clone();
+    let expected = expected.clone();
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore as _;
         let native = crate::server::session_store::NativeSessionStore::open(
@@ -1385,11 +1391,52 @@ async fn retire_restart_worker(
                 && row.project_path == project_path
                 && row.tool == tool
                 && row.agent_name == agent_name
-                && row.agent_provider == agent_provider
-                && expected_choice.matches(&row)
-                && row.acp_establishment == expected_authority,
+                && row.agent_provider == agent_provider,
             crate::session::LifecycleReservationError::Superseded
         );
+        let storage = native.storage();
+        let original = EstablishmentExpected::capture(&expected, storage)?;
+        let checked = if original.matches(&row, storage)? {
+            original
+        } else {
+            // The cancelled constructor can release its Unissued selection before
+            // we acquire the native lock. Admit only that exact postimage.
+            let Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::Unissued),
+            }) = &expected.acp_establishment
+            else {
+                anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+            };
+            anyhow::ensure!(
+                cancelled_producer.is_some() && attempt.producer == cancelled_producer,
+                crate::session::LifecycleReservationError::Superseded
+            );
+            let mut released = row.clone();
+            released
+                .acp_establishment
+                .clone_from(&expected.acp_establishment);
+            anyhow::ensure!(
+                original.matches(&released, storage)?,
+                crate::session::LifecycleReservationError::Superseded
+            );
+            released.release_unissued_acp_selection(storage, attempt)?;
+            let postimage = EstablishmentExpected::capture(&released, storage)?;
+            anyhow::ensure!(
+                postimage.matches(&row, storage)?,
+                crate::session::LifecycleReservationError::Superseded
+            );
+            if let Some(recovery) = &mut recovery {
+                anyhow::ensure!(
+                    recovery.expected == original
+                        && (recovery.action != EstablishmentRecoveryAction::Same
+                            || row.selected_acp_target().ok().as_ref() == Some(&attempt.target)),
+                    crate::session::LifecycleReservationError::Superseded
+                );
+                recovery.expected = postimage.clone();
+            }
+            postimage
+        };
         let target = owner.acp_supervisor.capture_retirement(&row.id)?;
         if let Some(lease) = &target.lease {
             if let Some(scope) = lease
@@ -1424,6 +1471,10 @@ async fn retire_restart_worker(
                         .iter_mut()
                         .find(|row| row.id == prepare_id)
                         .ok_or(crate::session::SessionGone)?;
+                    anyhow::ensure!(
+                        checked.matches(row, storage)?,
+                        crate::session::LifecycleReservationError::Superseded
+                    );
                     attempt = Some(match (&recovery, row.prepared_acp_retry()) {
                         (None, Some(prepared)) => prepared.clone(),
                         _ => row.arm_acp_establishment(native.storage(), recovery.as_ref())?,
@@ -1442,7 +1493,7 @@ async fn retire_restart_worker(
             }
             // Cancellation already started retirement. Settle its exact original and ACK
             // without replacing the selected conversation or starting a new worker.
-            Err(error) if launch_cancelled => Err(error),
+            Err(error) if cancelled_producer.is_some() => Err(error),
             Err(error) => return Err(error),
         };
         binding.promote(&row, native.storage())?;
@@ -4169,9 +4220,11 @@ mod tests {
             );
             let births = Arc::new(AtomicUsize::new(0));
             let calls = births.clone();
+            let (routes, mut routed) = tokio::sync::mpsc::unbounded_channel();
             let state = crate::server::test_support::build_test_app_state_with_launcher(
                 vec![row.clone()],
-                Arc::new(move |_, _| {
+                Arc::new(move |config, _| {
+                    routes.send(config.provider_routing).unwrap();
                     let calls = calls.clone();
                     Box::pin(async move {
                         let status = tokio::process::Command::new("true").status().await.unwrap();
@@ -4207,11 +4260,7 @@ mod tests {
                 .into_response()
             } else {
                 let provider = if !case.starts_with("invalid") {
-                    crate::session::environment::AGENT_PROVIDERS
-                        .iter()
-                        .find(|provider| **provider != "anthropic")
-                        .unwrap()
-                        .to_string()
+                    "vertex".into()
                 } else {
                     "not-a-provider".into()
                 };
@@ -4242,24 +4291,30 @@ mod tests {
             } else if case == "provider_preparation" {
                 assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(births.load(Ordering::SeqCst), 0);
-                assert_ne!(stored.agent_provider, row.agent_provider);
-                assert_eq!(stored.acp_session_id, row.acp_session_id);
+                assert!(crate::acp::state::NativeBindingState::capture(&row).matches(&stored));
+                assert_eq!(stored.agent_model, row.agent_model);
+                assert_eq!(stored.acp_establishment, row.acp_establishment);
                 assert!(stored.require_resolved_acp_selection().is_ok());
-                let retry = spawn_acp(
+                assert!(stored.lifecycle_generation > observed);
+                let retry = switch_acp_provider(
                     State(state),
                     Path(row.id.clone()),
-                    Ok(Json(SpawnAcpRequest {
-                        recovery: None,
-                        agent: Some("claude".into()),
-                        model: None,
-                        additional_dirs: Vec::new(),
-                        provider_env: Vec::new(),
+                    Ok(Json(SwitchProviderRequest {
+                        provider: "vertex".into(),
                     })),
                 )
                 .await
                 .into_response();
                 assert_eq!(retry.status(), StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(births.load(Ordering::SeqCst), 1);
+                assert!(
+                    routed
+                        .try_recv()
+                        .unwrap()
+                        .iter()
+                        .any(|(key, value)| { key == "CLAUDE_CODE_USE_VERTEX" && value == "1" }),
+                    "explicit retry must launch the requested provider"
+                );
             } else {
                 assert_eq!(
                     births.load(Ordering::SeqCst),

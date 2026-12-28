@@ -322,11 +322,11 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                         "the diagnostic releases worker custody before its physical wait");
                     assert!(supervisor.test_drain_lifecycle_available(),
                         "the diagnostic releases lifecycle custody before its physical wait");
-                    let streaming_id = "independent-worker-publication";
-                    supervisor.test_install_attached_without_runner(streaming_id).await;
-                    let streaming = supervisor.running_lease(streaming_id).unwrap();
+                    let streaming_id = format!("independent-worker-publication-{supersede}-{profile_writer}");
+                    supervisor.test_install_attached_without_runner(&streaming_id).await;
+                    let streaming = supervisor.running_lease(&streaming_id).unwrap();
                     let (events, inbound) = mpsc::channel(1);
-                    let drain = supervisor.test_empty_drain(streaming_id.into(), streaming, inbound);
+                    let drain = supervisor.test_empty_drain(streaming_id.clone(), streaming, inbound);
                     let events = crate::acp::event_sender::EventSender::from(events);
                     events
                         .send(Event::ThinkingStarted).await.unwrap();
@@ -340,14 +340,14 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                     }).await.expect("another session's SDK event must reach live delivery while the original flock is held");
                     assert!(matches!(independent.event.as_ref(), Event::ThinkingStarted));
                     assert!(matches!(
-                        store.replay_from(streaming_id, 0).unwrap().as_slice(),
+                        store.replay_from(&streaming_id, 0).unwrap().as_slice(),
                         [entry] if entry.seq == independent.seq
                             && matches!(entry.event.as_ref(), Event::ThinkingStarted)
                     ));
                     drain.abort();
                     let _ = drain.await;
                     drop(events);
-                    supervisor.test_remove_worker(streaming_id).await;
+                    supervisor.test_remove_worker(&streaming_id).await;
                     let flushes = supervisor.test_flushes();
                     let mut probe = tokio::spawn({
                         let supervisor = supervisor.clone();

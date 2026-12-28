@@ -209,6 +209,11 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
         }
     });
     assert!(blocked.contains("choose Start fresh"));
+    let rows: Vec<agent_of_empires::session::Instance> =
+        serde_json::from_slice(&std::fs::read(h.sessions_path()).unwrap()).unwrap();
+    let row = rows.iter().find(|row| row.id == session_id).unwrap();
+    assert!(row.queued_prompts.is_empty());
+    assert!(row.acp_session_id.is_none());
     match std::fs::read_to_string(&log) {
         Ok(contents) => {
             assert!(!contents.contains("session/prompt prompt="), "{contents}");
