@@ -51,16 +51,16 @@ describe("useSessions / pushed status", () => {
     act(() => result.current.refresh());
     act(() => result.current.applyPushedStatus("a", "Idle", cursor(2n), idleAt));
     const a = () => result.current.sessions.find((s) => s.id === "a");
-    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt, statusOnly: true });
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt, launchUnconfirmed: true });
     await act(async () => resolvers[1]!(envelope([row("a", "Running")], 1n)));
-    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt, statusOnly: true });
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt, launchUnconfirmed: true });
     // A read that covers the push takes over with the same stamp.
     act(() => result.current.refresh());
     await act(async () => resolvers[2]!(envelope([{ ...row("a", "Idle"), last_idle_at: idleAt }], 2n)));
     expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
-    expect(a()?.statusOnly).toBeFalsy();
+    expect(a()?.launchUnconfirmed).toBeFalsy();
     act(() => result.current.setSessionStatus("a", "Stopped"));
-    expect(a()).toMatchObject({ status: "Stopped", statusOnly: true });
+    expect(a()).toMatchObject({ status: "Stopped", launchUnconfirmed: true });
   });
 
   it("keeps a later Idle stamp a mutation installed over a delayed frame's earlier one", async () => {

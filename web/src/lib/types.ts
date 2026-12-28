@@ -64,7 +64,7 @@ export interface SessionResponse {
   /** The agent's mode as its mode line shows it, such as "auto mode on"; absent when no mode line is read. */
   agent_mode?: string;
   status: SessionStatus;
-  statusOnly?: boolean;
+  launchUnconfirmed?: boolean;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;
   lifecycle_generation: number;

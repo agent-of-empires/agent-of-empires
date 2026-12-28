@@ -49,7 +49,7 @@ describe("useSessions.applySession (#2489)", () => {
       const newer = { ...original, status: "Deleting" as const, ...changed };
       act(() => result.current.applySession(newer));
       act(() => result.current.clearDeletingStatus([original]));
-      expect(result.current.sessions).toEqual([newer]);
+      expect(result.current.sessions).toEqual([{ ...newer, launchUnconfirmed: true }]);
     }
   });
 });

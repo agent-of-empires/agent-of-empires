@@ -219,7 +219,7 @@ export function LiveTerminalView(props: Props) {
       ? {
           errorHeld,
           starting: agent.status === "Starting",
-          statusOnly: agent.statusOnly,
+          launchUnconfirmed: agent.launchUnconfirmed,
           launchAt: agent.agent_launch_at,
         }
       : undefined,

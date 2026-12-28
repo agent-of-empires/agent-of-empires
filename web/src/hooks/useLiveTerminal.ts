@@ -95,7 +95,7 @@ export function useLiveTerminal(
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
-  agent?: { errorHeld: boolean; starting: boolean; statusOnly?: boolean; launchAt?: string },
+  agent?: { errorHeld: boolean; starting: boolean; launchUnconfirmed?: boolean; launchAt?: string },
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
@@ -141,7 +141,7 @@ export function useLiveTerminal(
     agentRef.current = agent;
     const ws = wsRef.current;
     if (connected && agent && ws?.readyState === WebSocket.OPEN) {
-      const launchMatches = !agent.statusOnly && transport && agentLaunchAt === agent.launchAt;
+      const launchMatches = !agent.launchUnconfirmed && transport && agentLaunchAt === agent.launchAt;
       if (errorHeld && !releasedRef.current) {
         releasedRef.current = true;
         ownerKnownRef.current = true;

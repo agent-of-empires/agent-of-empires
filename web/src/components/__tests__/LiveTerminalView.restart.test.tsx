@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { TerminalView } from "../TerminalView";
@@ -8,6 +8,7 @@ import { PairedShellPane } from "../PairedTerminal";
 import { installResizeObserver } from "./liveTerminalHarness";
 import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 import { makeSession } from "./fixtures";
+import { useSessions } from "../../hooks/useSessions";
 import type { SessionResponse } from "../../lib/types";
 import * as toastBus from "../../lib/toastBus";
 
@@ -31,6 +32,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/api")>();
   return {
     fetchSpeech: async () => null,
+    fetchSessions: async () => null,
     ensureSession,
     ensureTerminal,
     pasteImage: pasteImage.mockImplementation(actual.pasteImage),
@@ -130,7 +132,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     ]);
   });
 
-  const pendingUpdates = [{ status: "Starting" }, { status: "Running", statusOnly: true }] as const;
+  const pendingUpdates = [{ status: "Starting" }, { status: "Running", launchUnconfirmed: true }] as const;
   it.each(pendingUpdates)("keeps the draft despite an outgoing grant during $status", async (update) => {
     const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
     const replacement = {
@@ -167,6 +169,43 @@ describe("LiveTerminalView Restart with the real hook", () => {
     expect(fresh.controls().filter(({ type }) => type === "paste")).toEqual([
       { type: "paste", text: "unsent draft", submit: true },
     ]);
+  });
+
+  it("keeps the draft when a pre-restart pin reply arrives after pane replacement", async () => {
+    const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const pinReply = { ...session, pinned_at: "2026-01-01T00:00:10Z" };
+    const { result } = renderHook(() => useSessions());
+    await act(async () => result.current.injectSession(session));
+    const terminal = () => <TerminalView session={result.current.sessions[0]!} readOnly={false} />;
+    const view = render(terminal());
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    old.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "unsent draft" } });
+    act(() => result.current.setSessionStatus(session.id, "Error"));
+    view.rerender(terminal());
+    old.deliver({ type: "released" });
+    const sent = mutationControls(old);
+    act(() =>
+      result.current.applySessionMutation({
+        session: {
+          ...session,
+          lifecycle_generation: session.lifecycle_generation + 1,
+          agent_launch_at: "2026-01-01T00:01:00Z",
+        },
+        cursor: { epoch: "boot", revision: 2n },
+      }),
+    );
+    view.rerender(terminal());
+    act(() => result.current.applySession(pinReply));
+    view.rerender(terminal());
+    old.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(mutationControls(old)).toEqual(sent);
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("unsent draft");
   });
 
   it("regains control on the same pane after a refused restart", async () => {
@@ -212,7 +251,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "starting", agent_launch_at: session.agent_launch_at });
-    view.rerender(<TerminalView session={{ ...session, statusOnly: true }} readOnly={false} />);
+    view.rerender(<TerminalView session={{ ...session, launchUnconfirmed: true }} readOnly={false} />);
     old.deliver({ type: "clipboard", text: "late", agent_launch_at: session.agent_launch_at });
     expect(writeText.mock.calls).toEqual([["visible"], ["restored"]]);
     expect(FakeWS.sockets).toHaveLength(1);

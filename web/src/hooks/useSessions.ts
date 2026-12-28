@@ -97,7 +97,7 @@ const laterIdle = (row: string | null | undefined, pushed: string) =>
   row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
 
 function withStatusOnly(row: SessionResponse, status: SessionResponse["status"], lastIdleAt?: string): SessionResponse {
-  const next = { ...row, status, statusOnly: true };
+  const next = { ...row, status, launchUnconfirmed: true };
   if (lastIdleAt) next.last_idle_at = laterIdle(row.last_idle_at, lastIdleAt);
   return next;
 }
@@ -645,7 +645,7 @@ export function useSessions() {
           row.trash_lifecycle_id === original.trash_lifecycle_id
         ) {
           sessions ??= previous.sessions.slice();
-          sessions[index] = { ...row, status: original.status, statusOnly: original.statusOnly };
+          sessions[index] = { ...row, status: original.status, launchUnconfirmed: original.launchUnconfirmed };
         }
       }
       return sessions ? { ...previous, sessions } : previous;
@@ -653,12 +653,13 @@ export function useSessions() {
   }, []);
 
   const applySession = useCallback((session: SessionResponse) => {
+    const unversioned = { ...session, launchUnconfirmed: true };
     setState((prev) => {
       const observedById = { ...prev.observedById };
       delete observedById[session.id];
       return {
         ...prev,
-        sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(session, s) : s)),
+        sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(unversioned, s) : s)),
         observedById,
       };
     });
