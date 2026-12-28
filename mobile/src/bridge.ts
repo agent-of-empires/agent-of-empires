@@ -30,8 +30,8 @@ export function bridgeScript(key: string, serverName: string): string {
     openServers: function () { post({ kind: "open-servers" }); },
     hasSwitcher: function () { post({ kind: "switcher", shown: true }); }
   };
-  // For leaveScript. The path only: the rest of an address may carry a token.
-  window.aoeAppLeave = function (unsaved) { post({ kind: "leave", unsaved: unsaved, path: location.pathname }); };
+  // For unsavedScript.
+  window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
   // A page that loads again has none until it says so.
   post({ kind: "switcher", shown: false });
   // The document, since its root element may not be there yet.
@@ -236,11 +236,11 @@ export function writingScript(keyboard: KeyboardState): string {
 true;`;
 }
 
-/** What the dashboard does when its page closes: it stores drafts, and objects while a change is not saved. */
-export const leaveScript = `(function () {
+/** As when the page closes: the dashboard stores drafts, and objects while a change is not saved. */
+export const unsavedScript = `(function () {
   var leaving = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leaving);
-  window.aoeAppLeave(leaving.defaultPrevented);
+  window.aoeAppUnsaved(leaving.defaultPrevented);
 })();
 true;`;
 
@@ -254,8 +254,8 @@ export type BridgeMessage =
   /** Whether the page has its own button for the list of servers. */
   | { kind: "switcher"; shown: boolean }
   | { kind: "look"; look: Look }
-  /** The answer to `leaveScript`. */
-  | { kind: "leave"; unsaved: boolean; path: string };
+  /** The answer to `unsavedScript`. */
+  | { kind: "unsaved"; unsaved: boolean };
 
 export function readMessage(data: string, key: string): BridgeMessage | null {
   let message: {
@@ -277,10 +277,8 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "unreachable":
     case "open-servers":
       return { kind: message.kind };
-    case "leave":
-      return typeof message.path === "string" && message.path.startsWith("/")
-        ? { kind: "leave", unsaved: message.unsaved === true, path: message.path }
-        : null;
+    case "unsaved":
+      return { kind: "unsaved", unsaved: message.unsaved === true };
     case "switcher":
       return { kind: "switcher", shown: message.shown === true };
     case "look": {

@@ -4,10 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Appearance,
-  BackHandler,
   Keyboard,
   KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,16 +19,13 @@ import { ScanScreen, type Found } from "./src/ScanScreen";
 import { ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
-import { parseServer, readPlaces, readStoredServers, type Server } from "./src/servers.ts";
+import { parseServer, readStoredServers, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
-import { UpdateWindow, VersionText } from "./src/UpdateWindow";
 
 const SERVERS_KEY = "servers";
 const LAST_KEY = "last-server";
 const LOOKS_KEY = "looks";
-/** Where each page was when the app restarted for an update. */
-const PLACES_KEY = "places";
 
 export default function App() {
   return (
@@ -71,27 +66,14 @@ function Home() {
   const [links, setLinks] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    void Promise.all(
-      [SERVERS_KEY, LAST_KEY, LOOKS_KEY, PLACES_KEY].map((key) => AsyncStorage.getItem(key).catch(() => null)),
-    ).then(([stored, used, looked, places]) => {
-      if (places) {
-        void AsyncStorage.removeItem(PLACES_KEY).catch(() => {});
-        setLinks(readPlaces(places));
-      }
-      setLooks(readStoredLooks(looked ?? null));
-      setLast(used ?? null);
-      setServers(readStoredServers(stored ?? null));
-    });
+    void Promise.all([SERVERS_KEY, LAST_KEY, LOOKS_KEY].map((key) => AsyncStorage.getItem(key).catch(() => null))).then(
+      ([stored, used, looked]) => {
+        setLooks(readStoredLooks(looked ?? null));
+        setLast(used ?? null);
+        setServers(readStoredServers(stored ?? null));
+      },
+    );
   }, []);
-
-  useEffect(() => {
-    if (!scanning) return;
-    const back = BackHandler.addEventListener("hardwareBackPress", () => {
-      setScanning(false);
-      return true;
-    });
-    return () => back.remove();
-  }, [scanning]);
 
   const save = (next: Server[]) => {
     setServers(next);
@@ -180,18 +162,6 @@ function Home() {
     );
   };
 
-  /** The name of a server with something unsaved, or null when the app can restart. */
-  const leavePages = async (): Promise<string | null> => {
-    const places: Record<string, string> = {};
-    const left = await Promise.all((servers ?? []).map(({ origin }) => pages.current[origin]?.leave()));
-    for (const [i, server] of (servers ?? []).entries()) {
-      if (left[i]?.unsaved) return server.name;
-      if (left[i]) places[server.origin] = server.origin + left[i].path;
-    }
-    await AsyncStorage.setItem(PLACES_KEY, JSON.stringify(places)).catch(() => {});
-    return null;
-  };
-
   const scan = () => {
     setPanel(null);
     setScanning(true);
@@ -278,17 +248,13 @@ function Home() {
           </View>
         ))}
         {!current && !scanning && (
-          <KeyboardAvoidingView
-            behavior={Platform.OS === "ios" ? "padding" : undefined}
-            style={[StyleSheet.absoluteFill, styles.cover]}
-          >
+          <KeyboardAvoidingView behavior="padding" style={[StyleSheet.absoluteFill, styles.cover]}>
             <ScrollView contentContainerStyle={styles.welcome} keyboardShouldPersistTaps="handled">
               <Text accessibilityRole="header" style={styles.welcomeTitle}>
                 aoe
               </Text>
               <Text style={styles.welcomeText}>Add the computer your agents run on.</Text>
               <AddServer onAdd={add} onScan={scan} />
-              <VersionText />
             </ScrollView>
           </KeyboardAvoidingView>
         )}
@@ -318,12 +284,6 @@ function Home() {
         onScan={scan}
         onRename={(origin, name) => save(servers.map((s) => (s.origin === origin ? { ...s, name } : s)))}
         onRemove={remove}
-      />
-      <UpdateWindow
-        firstUse={servers.length === 0}
-        // iOS shows one window at a time, and nobody is interrupted while writing.
-        canShow={panel === null && !scanning && keyboard === "closed"}
-        onLeave={leavePages}
       />
     </SafeAreaView>
   );

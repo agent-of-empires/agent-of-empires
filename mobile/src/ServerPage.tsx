@@ -6,11 +6,11 @@ import {
   bridgeScript,
   closeKeyboardScript,
   hideInstallCardScript,
-  leaveScript,
   readMessage,
   renameScript,
   saveScript,
   signInScript,
+  unsavedScript,
   writingScript,
 } from "./bridge.ts";
 import type { KeyboardState } from "./keyboard.ts";
@@ -23,19 +23,11 @@ export interface ServerPageHandle {
   /** Loads the page again when it never loaded, because the server was asleep for example. */
   retry: () => void;
   closeKeyboard: () => void;
-  /** Has the page store its drafts. Null when it does not answer, because it never loaded for example. */
-  leave: () => Promise<Leaving | null>;
   /** Whether loading the page again could lose something. A page that loaded but does not answer counts as yes. */
   unsaved: () => Promise<boolean>;
 }
 
-export interface Leaving {
-  /** Something is written that the dashboard keeps only while the page is open. */
-  unsaved: boolean;
-  path: string;
-}
-
-const LEAVE_LIMIT_MS = 1000;
+const ANSWER_LIMIT_MS = 1000;
 
 /** One server's own dashboard. It signs in by itself; its sign-in never leaves this page. */
 export function ServerPage(props: {
@@ -97,19 +89,17 @@ export function ServerPage(props: {
     web.current?.injectJavaScript(renameScript(name));
   }, [name]);
 
-  const left = useRef<((leaving: Leaving | null) => void) | null>(null);
-  const leave = () =>
-    new Promise<Leaving | null>((resolve) => {
-      left.current = resolve;
-      setTimeout(() => resolve(null), LEAVE_LIMIT_MS);
-      web.current?.injectJavaScript(leaveScript);
+  const answer = useRef<((unsaved: boolean) => void) | null>(null);
+  const unsaved = async () =>
+    loaded.current &&
+    new Promise<boolean>((resolve) => {
+      answer.current = resolve;
+      setTimeout(() => resolve(true), ANSWER_LIMIT_MS);
+      web.current?.injectJavaScript(unsavedScript);
     });
-
-  const unsaved = async () => loaded.current && (await leave())?.unsaved !== false;
 
   useImperativeHandle(props.ref, () => ({
     retry,
-    leave,
     unsaved,
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
   }));
@@ -161,7 +151,7 @@ export function ServerPage(props: {
           else if (message.kind === "open-servers") {
             if (inFront) props.onOpenServers();
           } else if (message.kind === "switcher") props.onSwitcher(origin, message.shown);
-          else if (message.kind === "leave") left.current?.(message);
+          else if (message.kind === "unsaved") answer.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
           else onState(origin, message);
         }}
@@ -185,7 +175,6 @@ export function ServerPage(props: {
         // The dashboard opens a file only once it has it, which iOS does not count as part of the tap.
         javaScriptCanOpenWindowsAutomatically
         onContentProcessDidTerminate={reload}
-        onRenderProcessGone={reload}
         // The dashboard looks for it (web/src/lib/phoneApp.ts).
         applicationNameForUserAgent="AoEApp/1"
         // Only the page in front may record. modules/page-top reads it too, for the dialogs of a page.
@@ -194,7 +183,6 @@ export function ServerPage(props: {
         hideKeyboardAccessoryView
         allowsInlineMediaPlayback
         bounces={false}
-        overScrollMode="never"
         contentInsetAdjustmentBehavior="never"
         webviewDebuggingEnabled={__DEV__}
       />

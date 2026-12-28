@@ -54,13 +54,3 @@ export function readStoredServers(json: string | null): Server[] {
     return [];
   }
 }
-
-/** Where each page was, or nothing when that is broken: the pages then start at the front. */
-export function readPlaces(json: string): Record<string, string> {
-  try {
-    const places = Object.entries(JSON.parse(json) as object);
-    return Object.fromEntries(places.filter(([origin, url]) => new URL(url).origin === origin));
-  } catch {
-    return {};
-  }
-}

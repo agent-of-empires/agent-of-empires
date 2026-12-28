@@ -15,7 +15,6 @@
     "expo": "~58.1.5",
     "expo-camera": "~58.0.15",
     "expo-status-bar": "~58.0.6",
-    "expo-updates": "~58.0.25",
     "react": "19.3.0",
     "react-native": "0.88.2",
     "react-native-safe-area-context": "~5.11.1",

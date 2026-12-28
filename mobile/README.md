@@ -6,21 +6,29 @@ in `app.json`.
 
 ## Build it
 
-You need a Mac with Xcode, an iPhone on a cable, and an Apple Account in Xcode. A free one is enough.
+You need a Mac with Xcode 26 or newer, [CocoaPods](https://cocoapods.org), Node 22.18 or newer, and an Apple Account in
+Xcode. A free one is enough.
 
 ```sh
 npm ci
 npx expo prebuild --platform ios   # makes the Xcode project in ios/, which git ignores
-open ios/aoe.xcworkspace
 ```
 
-In Xcode, under Signing & Capabilities, pick your team and replace `com.example.aoe` with an id of your own. Then:
+**In the simulator:** `npx expo run:ios`.
+
+**On an iPhone:** switch on Developer Mode (Settings, Privacy & Security) and connect it with a cable. Run
+`open ios/aoe.xcworkspace`. Under Signing & Capabilities, pick your team and replace `com.example.aoe` with an id of
+your own. Then:
 
 ```sh
 npm run iphone   # builds, installs and starts it on the connected iPhone
 ```
 
-With a free Apple Account the app stops opening after 7 days. Run the last line again; your servers stay.
+If iOS doesn't open it, trust your account under Settings, General, VPN & Device Management. With a free Apple Account
+the app stops opening after 7 days. Run the last line again; your servers stay.
+
+**After an update:** `npm ci`. When `package.json` or `app.json` changed, run the prebuild line again and set the same
+team and id again. With another id, iOS installs a second, empty app.
 
 ## Work on it
 
@@ -42,27 +50,5 @@ npm test
 - A file that a page saves or opens goes to iOS's share sheet, which has Save to Files (`modules/page-top`).
 - The app opens the server used last. Its one list of servers opens from the dashboard's own switcher
   (`web/src/lib/phoneApp.ts`), or from a row at the top while the page has none: signing in, an older server, no answer.
-- The app takes its colors from the dashboard in front (`src/theme.ts`), and iOS its light or dark keyboard.
-- How many sessions need you comes from the reads the dashboard makes anyway (`GET /api/sessions`, `src/bridge.ts`).
 - While the keyboard is open, `src/bridge.ts` makes room around the message box. It finds the box by names in the
   dashboard's code, and `src/app.test.ts` fails when one of them is gone from `web/src`.
-
-## Versions
-
-`src/version.ts` holds the version and what is new.
-
-The app can take small updates over the air with [expo-updates](https://docs.expo.dev/versions/latest/sdk/updates/). It
-is off until `app.json` has an `updates.url`. With one, the app looks for an update when it starts and when it comes
-back from the background, says what is new, and offers a restart.
-
-Whoever controls that address or its Expo account can replace the app's code, which runs in every page that is signed
-in. expo-updates can check a signature on each update; this app does not set that up.
-
-- **Over the air** (second number): only `App.tsx`, files under `src/` or pictures changed.
-- **New build** (first number): `package.json`, `app.json` or the Expo version changed. Raise `version` and
-  `runtimeVersion` in `app.json` too, so older builds do not get its updates.
-- **New build for the same updates** (second number): only a native part changed that no JavaScript calls, such as
-  `modules/page-top`. Raise `version` in `app.json`, and leave `runtimeVersion`.
-
-A fault right at the start makes the app go back to the last good version. A later one does not, so try every update in
-the simulator first.

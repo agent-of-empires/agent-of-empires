@@ -5,16 +5,16 @@ import vm from "node:vm";
 import {
   bridgeScript,
   hideInstallCardScript,
-  leaveScript,
   readMessage,
   renameScript,
   saveScript,
   signInScript,
+  unsavedScript,
   writingScript,
 } from "./bridge.ts";
 import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { linkTarget, windowTarget } from "./links.ts";
-import { parseServer, readPlaces, readStoredServers } from "./servers.ts";
+import { parseServer, readStoredServers } from "./servers.ts";
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
@@ -51,12 +51,6 @@ test("a stored server without a valid address is left out, and an address of num
     const parsed = parseServer(address, "", []);
     assert.equal(parsed.ok && parsed.server.name, new URL(address).host);
   }
-});
-
-test("a broken place is none", () => {
-  const at = `${HOME.origin}/session/1`;
-  assert.deepEqual(readPlaces(JSON.stringify({ [HOME.origin]: at })), { [HOME.origin]: at });
-  assert.deepEqual([readPlaces("not json"), readPlaces('{"https://a.example":":abc"}')], [{}, {}]);
 });
 
 test("only the links aoe makes are read from a QR code", () => {
@@ -258,22 +252,17 @@ test("only a keyboard that covers the page counts, not every one iOS reports as 
   assert.equal(keyboardState({ screenY: 538, height: 336 }, { width: 402, height: 874 }), "open");
 });
 
-test("before a restart the page stores its drafts and says when something is not saved", () => {
+test("a page is asked whether something is not saved, and stores its drafts then", () => {
   const { sent, context } = page(async () => new Response());
   let dirty = false;
   context.window.dispatchEvent = (event: Event) => {
     assert.equal(event.type, "beforeunload");
     if (dirty) event.preventDefault();
   };
-  const leave = () => {
-    vm.runInContext(leaveScript, context);
-    return readMessage(sent.pop()!, "k");
-  };
-  vm.runInContext('location.href = "https://studio.example.com/session/s-1?token=made-up"', context);
-  assert.deepEqual(leave(), { kind: "leave", unsaved: false, path: "/session/s-1" });
-  dirty = true;
-  assert.deepEqual(leave(), { kind: "leave", unsaved: true, path: "/session/s-1" });
-  assert.equal(readMessage('{"key":"k","kind":"leave","path":":abc"}', "k"), null, "not a path");
+  for (dirty of [false, true]) {
+    vm.runInContext(unsavedScript, context);
+    assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", unsaved: dirty });
+  }
 });
 
 test("a look is kept for the next start, and half a look is none", () => {

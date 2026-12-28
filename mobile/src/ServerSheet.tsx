@@ -1,20 +1,9 @@
 import { useState, type ReactNode } from "react";
-import {
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from "react-native";
+import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
 import { useStyles, type Colors } from "./theme.ts";
-import { VersionText } from "./UpdateWindow";
 
 export type Panel = "list" | "add" | "manage";
 
@@ -45,7 +34,7 @@ export function ServerSheet(props: {
       supportedOrientations={["portrait", "landscape"]}
       onRequestClose={close}
     >
-      <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.screen}>
+      <KeyboardAvoidingView behavior="padding" style={styles.screen}>
         <Pressable accessible={false} style={styles.backdrop} onPress={close} />
         <SafeAreaView style={styles.sheet} edges={["bottom", "left", "right"]}>
           <View style={styles.head}>
@@ -77,7 +66,6 @@ export function ServerSheet(props: {
                   <Text style={styles.icon}>⋯</Text>
                   <Text style={styles.name}>Manage servers</Text>
                 </Pressable>
-                <VersionText />
               </>
             )}
             {panel === "add" && <AddServer onAdd={props.onAdd} onScan={props.onScan} />}
