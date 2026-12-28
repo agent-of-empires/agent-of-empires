@@ -574,6 +574,7 @@ pub struct HomeView {
     pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,
     pub(super) show_shortcut_bar: bool,
+    pub(super) show_terminal_row: bool,
     pub(super) preview_link_prefixes: Vec<String>,
     pub(super) metrics_poller: super::metrics_poller::MetricsPoller,
     pub(super) pending_metrics_refresh: bool,
@@ -626,6 +627,8 @@ pub struct HomeView {
     pub(super) tool_preview_cache: PreviewCache,
     pub(super) plugin_page_cache: PreviewCache,
     pending_plugin_page: Option<plugin_pages::PendingPluginPage>,
+    /// Lists the home terminal's row while it is selected, also when the setting hides it.
+    home_terminal_kept: bool,
     /// The page whose restart is being confirmed.
     pub(super) pending_page_restart: Option<crate::plugin::ui_state::TerminalPage>,
 
