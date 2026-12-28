@@ -647,7 +647,10 @@ impl EmbeddedView {
                 );
             }
             EmbeddedEvent::Socket(SocketEvent::Reconnected(result)) => {
-                apply_reconnect(&mut self.state, &mut self.toast_deadline, result).await;
+                apply_reconnect(&mut self.state, &mut self.toast_deadline, result);
+            }
+            EmbeddedEvent::Socket(SocketEvent::Queue(entries)) => {
+                self.state.set_queue_snapshot(entries);
             }
             EmbeddedEvent::Plugin(poll) => {
                 if let Some(commands) = poll.commands {

@@ -14,7 +14,7 @@ use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
 use super::{slash, PromptDraft};
-use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
+use crate::acp::client::{HttpClient, HttpError, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
 use crate::daemon::QueuedPromptView;
@@ -55,6 +55,9 @@ pub struct StructuredViewState {
     pub ws: Option<WsHandle>,
     /// The reconnect running off the UI loop, if any.
     pub reconnect: JoinSet<Result<WsHandle, WsError>>,
+    /// The queue refresh after a reconnect. A newer queue change replaces it, so
+    /// its older answer is never applied.
+    pub queue_refresh: JoinSet<Result<Vec<QueuedPromptView>, HttpError>>,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
     pub snapshot_fresh: bool,
@@ -500,6 +503,7 @@ impl StructuredViewState {
             selected_approval: None,
             ws,
             reconnect: JoinSet::new(),
+            queue_refresh: JoinSet::new(),
             snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),

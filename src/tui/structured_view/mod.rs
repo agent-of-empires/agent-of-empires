@@ -25,6 +25,7 @@ use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use self::dashboard_href::resolve_href;
@@ -435,8 +436,9 @@ pub async fn run_for_endpoint(
                     }
                     SocketEvent::Message(None) => state.drop_socket(),
                     SocketEvent::Reconnected(result) => {
-                        apply_reconnect(&mut state, &mut toast_deadline, result).await;
+                        apply_reconnect(&mut state, &mut toast_deadline, result);
                     }
+                    SocketEvent::Queue(entries) => state.set_queue_snapshot(entries),
                 }
                 redraw(terminal, theme, &mut state)?;
             }
@@ -625,7 +627,7 @@ async fn apply_ws_message(
     turn_ended
 }
 
-async fn apply_reconnect(
+fn apply_reconnect(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     result: Result<WsHandle, WsError>,
@@ -647,7 +649,7 @@ async fn apply_reconnect(
                 ToastKind::Info,
             );
             // The daemon may have drained entries while the socket was down.
-            refresh_queue(state).await;
+            spawn_queue_refresh(state);
         }
         Err(e) => {
             let reason = match e {
@@ -1324,21 +1326,34 @@ pub enum SocketEvent {
     /// A WebSocket message, or `None` when the ws channel closed.
     Message(Option<Result<WsMessage, WsError>>),
     Reconnected(Result<WsHandle, WsError>),
+    Queue(Vec<QueuedPromptView>),
 }
 
-/// Await the socket, or the reconnect replacing it. Pends forever with neither.
-/// Cancel-safe.
+/// Await the socket, or the reconnect replacing it, and the queue refresh that
+/// follows one. Pends forever with none of them. Cancel-safe.
 async fn next_socket_event(state: &mut StructuredViewState) -> SocketEvent {
-    if let Some(ws) = state.ws.as_mut() {
-        return SocketEvent::Message(ws.recv().await);
-    }
-    let Some(result) = state.reconnect.join_next().await else {
-        return std::future::pending().await;
+    let StructuredViewState {
+        ws,
+        reconnect,
+        queue_refresh,
+        ..
+    } = state;
+    let socket = async {
+        if let Some(ws) = ws.as_mut() {
+            return SocketEvent::Message(ws.recv().await);
+        }
+        let Some(result) = reconnect.join_next().await else {
+            return std::future::pending().await;
+        };
+        SocketEvent::Reconnected(result.unwrap_or_else(|e| {
+            tracing::warn!(target: "acp.tui.ws", "ws reconnect task failed: {e}");
+            Err(WsError::Transport)
+        }))
     };
-    SocketEvent::Reconnected(result.unwrap_or_else(|e| {
-        tracing::warn!(target: "acp.tui.ws", "ws reconnect task failed: {e}");
-        Err(WsError::Transport)
-    }))
+    tokio::select! {
+        event = socket => event,
+        Some(Ok(Ok(entries))) = queue_refresh.join_next() => SocketEvent::Queue(entries),
+    }
 }
 
 /// Three attempts, 500ms and 1000ms apart: enough for a local daemon restart,
@@ -2257,7 +2272,8 @@ async fn send_prompt_now(
     let prompt_id = state
         .take_retry_id(text)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    state.in_flight = true;
+    // Without a socket an earlier prompt may still hold the lock, which keeps Esc able to cancel it.
+    let held = std::mem::replace(&mut state.in_flight, true);
     match state
         .http
         .prompt(
@@ -2277,7 +2293,7 @@ async fn send_prompt_now(
                 PromptDispositionWire::Queued => {
                     // A queued prompt starts no turn, so nothing will clear the
                     // submit lock for us.
-                    state.in_flight = false;
+                    state.in_flight = held;
                     refresh_queue(state).await;
                     set_toast(
                         state,
@@ -2295,7 +2311,7 @@ async fn send_prompt_now(
                     );
                 }
                 PromptDispositionWire::Replayed => {
-                    state.in_flight = false;
+                    state.in_flight = held;
                     refresh_queue(state).await;
                     let (message, kind) = match dispatch.outcome {
                         Some(PromptReplayOutcome::Cleared) => {
@@ -2311,7 +2327,7 @@ async fn send_prompt_now(
             }
         }
         Err(e) => {
-            state.in_flight = false;
+            state.in_flight = held;
             state.submit_rejected = true;
             state.restored_prompt = Some(PromptDraft {
                 text: text.to_owned(),
@@ -2343,6 +2359,9 @@ async fn edit_queued_prompt(
     match http.queue_edit(&session_id, id, text).await {
         Ok(()) => {
             state.queue.set_text(id, text);
+            if !state.queue_refresh.is_empty() {
+                spawn_queue_refresh(state);
+            }
             set_toast(
                 state,
                 toast_deadline,
@@ -2528,10 +2547,24 @@ async fn load_older_page(state: &mut StructuredViewState) -> Result<(), HttpErro
     Ok(())
 }
 
+fn spawn_queue_refresh(state: &mut StructuredViewState) {
+    let http = state.http.clone();
+    let session_id = state.session_id.clone();
+    state.queue_refresh = JoinSet::new();
+    state
+        .queue_refresh
+        .spawn(async move {
+            http.queue_list(&session_id).await.inspect_err(|e| {
+                tracing::warn!(target: "acp.tui", "queue refresh failed; keeping last snapshot: {e}")
+            })
+        });
+}
+
 /// Pull a fresh daemon queue snapshot into the mirror, preserving an active
 /// recall browse. Best-effort: a transient failure keeps the last snapshot
 /// rather than blanking the strip.
 async fn refresh_queue(state: &mut StructuredViewState) {
+    state.queue_refresh = JoinSet::new();
     let http = state.http.clone();
     let session_id = state.session_id.clone();
     match http.queue_list(&session_id).await {
@@ -2707,6 +2740,7 @@ mod tests {
         use axum::{body::Body, http::StatusCode, routing, Json, Router};
         use crossterm::event::{KeyCode, KeyEvent};
 
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let post = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
@@ -2802,11 +2836,17 @@ mod tests {
         use axum::{routing, Json, Router};
         use crossterm::event::{KeyCode, KeyEvent};
 
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let cancels = requests.clone();
         let prompt = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+            let disposition = if req.text == "first" {
+                "sent"
+            } else {
+                "queued"
+            };
             requests.send(req.text).unwrap();
-            async { Json(serde_json::json!({ "disposition": "sent" })) }
+            async move { Json(serde_json::json!({ "disposition": disposition })) }
         };
         let cancel = move || {
             cancels.send("<cancel>".into()).unwrap();
@@ -2828,12 +2868,14 @@ mod tests {
         assert_eq!(observed.try_recv().unwrap(), "first");
         assert_eq!(observed.try_recv().unwrap(), "<cancel>");
 
-        for input in "second".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+        let second = "second".chars().map(KeyCode::Char);
+        for input in second.chain([KeyCode::Enter, KeyCode::Esc]) {
             handle_terminal_event(&mut state, key(input), &mut deadline)
                 .await
                 .unwrap();
         }
         assert_eq!(observed.try_recv().ok().as_deref(), Some("second"));
+        assert_eq!(observed.try_recv().ok().as_deref(), Some("<cancel>"));
 
         let (_socket, rx) = tokio::sync::mpsc::channel(1);
         state.ws = Some(WsHandle::for_test_with(rx));
@@ -3768,6 +3810,7 @@ mod tests {
             ws::{Message, WebSocketUpgrade},
             RawQuery,
         };
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let mut prompt = test_support::prompt("lost");
         if let Event::UserPromptSent { prompt_id, .. } = &mut prompt {
             *prompt_id = Some("p1".into());
@@ -3815,6 +3858,13 @@ mod tests {
                 }
             }),
         );
+        let mut remote = queue::QueueMirror::default();
+        remote.push("queued while away".into());
+        let queued = axum::Json(remote.entries().to_vec());
+        let app = app.route(
+            "/api/sessions/s-1/queue",
+            axum::routing::get(|| async { queued }),
+        );
         let (mut state, server) = served_state(app).await;
         state.transcript.oldest_seq = 1;
 
@@ -3840,7 +3890,7 @@ mod tests {
         let mut view = EmbeddedView::over(state);
         assert!(view.next_event().now_or_never().is_none());
         turn_until(&mut view, |state| {
-            state.transcript.rows()[0].prompt_seq == Some(3)
+            state.transcript.rows()[0].prompt_seq == Some(3) && !state.queue.is_empty()
         })
         .await;
 
@@ -3851,6 +3901,28 @@ mod tests {
         assert_eq!(row_ids(state), ["p1"]);
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_newer_queue_read_discards_the_refresh_a_reconnect_started() {
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        let mut remote = queue::QueueMirror::default();
+        remote.push("older".into());
+        let older = remote.entries().to_vec();
+        remote.push("newer".into());
+        let rows = axum::Json(remote.entries().to_vec());
+        let app = axum::Router::new().route(
+            "/api/sessions/s-1/queue",
+            axum::routing::get(|| async { rows }),
+        );
+        let (mut state, server) = served_state(app).await;
+        state.queue_refresh.spawn(async { Ok(older) });
+
+        refresh_queue(&mut state).await;
+
+        assert!(next_socket_event(&mut state).now_or_never().is_none());
+        assert_eq!(state.queue.len(), 2);
         server.abort();
     }
 
@@ -3867,6 +3939,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_reconnect_the_daemon_never_answers_gives_up_after_three_five_second_attempts() {
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut state = test_state();
         state.endpoint = DaemonEndpoint::new(
