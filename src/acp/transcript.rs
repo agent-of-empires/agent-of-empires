@@ -3451,7 +3451,7 @@ native_subject:None,
             m.apply_scoped_event(8, &stopped("prompt_failed"), &first_terminal);
             assert_eq!(
                 m.active_operation,
-                second
+                second_terminal
                     .operation
                     .map(|operation| operation.correlation.operation_id)
             );

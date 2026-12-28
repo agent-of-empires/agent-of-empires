@@ -438,8 +438,8 @@ impl ChannelSink {
             Err(TrySendError::Closed(job)) => job,
             Err(TrySendError::Full(job)) => {
                 tracing::warn!(target: "acp.event_store", "event write queue full; waiting for the writer");
-                let send = || jobs.blocking_send(job);
-                let result = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor())
+                let send = || jobs.blocking_send(job).err().map(|error| error.0);
+                let unsent = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor())
                 {
                     Ok(tokio::runtime::RuntimeFlavor::CurrentThread) => {
                         // This synchronous host API also runs in current-thread tests.
@@ -447,9 +447,9 @@ impl ChannelSink {
                     }
                     _ => blocking_io(send),
                 };
-                match result {
-                    Ok(()) => return,
-                    Err(error) => error.0,
+                match unsent {
+                    Some(job) => job,
+                    None => return,
                 }
             }
         };
@@ -479,7 +479,7 @@ impl ChannelSink {
 
 impl super::Supervisor<ChannelSink> {
     /// Probe after both the writer barrier and this session's earlier SDK work.
-    pub(crate) async fn has_in_flight_turn(
+    pub async fn has_in_flight_turn(
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
@@ -491,10 +491,7 @@ impl super::Supervisor<ChannelSink> {
 
     /// A gated SDK item may be between writer attempts. Wait only for this
     /// session's captured completion, not for authority waits on other drains.
-    pub(crate) async fn flush_session_events(
-        &self,
-        id: &str,
-    ) -> Result<(), tokio::task::JoinError> {
+    pub async fn flush_session_events(&self, id: &str) -> Result<(), tokio::task::JoinError> {
         let lease = super::lock_recover(&self.lifecycle).current_lease(id);
         let pending = async {
             if let Some(lease) = lease {

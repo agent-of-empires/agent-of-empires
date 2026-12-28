@@ -1474,7 +1474,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::acp::approvals::ApprovalDecision;
-    use crate::acp::state::{BackgroundAgentStatus, WorkflowLaunch, WorkflowProgress, WorkflowRef};
+    use crate::acp::state::{BackgroundAgentStatus, WorkflowLaunch, WorkflowRef};
 
     fn task_started(id: &str, workflow: bool) -> Event {
         Event::BackgroundTaskStarted {

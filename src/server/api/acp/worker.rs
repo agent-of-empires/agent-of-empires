@@ -5672,7 +5672,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn provider_switch_recovery_requires_an_exact_durable_unissued_attempt() {
-        use crate::acp::establishment::AcpEstablishment;
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
         use crate::server::test_support as support;
 
         for (bound, dispatched) in [(false, false), (true, false), (true, true)] {
@@ -5709,17 +5709,27 @@ mod tests {
                     let storage = store.storage();
                     let _lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
                     let producer = uuid::Uuid::new_v4();
-                    let mut bound_attempt = None;
                     store
                         .commit_unissued_selection(&mut |rows, _| {
                             let row = rows.iter_mut().find(|row| row.id == id).unwrap();
-                            bound_attempt =
-                                Some(row.bind_acp_producer(storage, &attempt, producer)?);
+                            row.bind_acp_producer(storage, &attempt, producer)?;
                             Ok(())
                         })
                         .unwrap();
                     if dispatched {
-                        bound_attempt.unwrap().persist_dispatch(storage).unwrap();
+                        // Model the runner's durable dispatch write without refreshing memory.
+                        storage
+                            .update_complete(|rows, _| {
+                                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                                let Some(AcpEstablishment::Pending { dispatch, .. }) =
+                                    row.acp_establishment.as_mut()
+                                else {
+                                    panic!("provider switch must still be pending");
+                                };
+                                *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+                                Ok(())
+                            })
+                            .unwrap();
                     }
                 })
                 .await

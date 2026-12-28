@@ -322,8 +322,9 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                         "the diagnostic releases worker custody before its physical wait");
                     assert!(supervisor.test_drain_lifecycle_available(),
                         "the diagnostic releases lifecycle custody before its physical wait");
-                    let streaming_id = "independent-stdio-publication";
-                    let streaming = supervisor.test_install_stdio(streaming_id).await;
+                    let streaming_id = "independent-worker-publication";
+                    supervisor.test_install_attached_without_runner(streaming_id).await;
+                    let streaming = supervisor.running_lease(streaming_id).unwrap();
                     let (events, inbound) = mpsc::channel(1);
                     let drain = supervisor.test_empty_drain(streaming_id.into(), streaming, inbound);
                     let events = crate::acp::event_sender::EventSender::from(events);

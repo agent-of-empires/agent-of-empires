@@ -333,7 +333,6 @@ pub(super) fn capture_tool_context_input(update: &SessionUpdate) -> Option<ToolC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::ToolCallUpdate;
     use serde_json::json;
 
     #[test]

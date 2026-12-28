@@ -2774,7 +2774,7 @@ impl Instance {
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
-    pub(crate) fn arm_acp_provider_switch(
+    pub fn arm_acp_provider_switch(
         &mut self,
         storage: &Storage,
         provider: &str,
@@ -2799,9 +2799,9 @@ impl Instance {
         Ok(attempt)
     }
 
-    pub(crate) const ACP_PROVIDER_DEFAULT_MODEL: &str = "default";
+    pub const ACP_PROVIDER_DEFAULT_MODEL: &str = "default";
 
-    pub(crate) fn unissued_acp_provider_switch(&self) -> Option<&EstablishmentAttempt> {
+    pub fn unissued_acp_provider_switch(&self) -> Option<&EstablishmentAttempt> {
         match &self.acp_establishment {
             Some(AcpEstablishment::Pending {
                 attempt,
@@ -2811,7 +2811,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn restore_unissued_acp_provider_switch(
+    pub fn restore_unissued_acp_provider_switch(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
