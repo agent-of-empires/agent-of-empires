@@ -1866,3 +1866,34 @@ fn a_refresh_that_drops_the_agent_creates_nothing_and_keeps_it_selected() {
     assert!(matches!(result, DialogResult::Continue));
     assert_eq!(dialog.selected_tool(), "codex");
 }
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_moves_an_untouched_command_and_keeps_an_edited_one() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["codex"], missing);
+    let default_command = |command: &str| {
+        crate::session::config::update_config(|config| {
+            let overrides = &mut config.session.agent_command_override;
+            overrides.insert("codex".into(), command.into());
+        })
+        .unwrap();
+    };
+    for (typed, expected, confirming) in [(None, "codex-2", false), (Some("mine"), "mine", true)] {
+        if let Some(typed) = typed {
+            dialog.command_override = Input::new(typed.into());
+        }
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.confirm_create_dir.is_some());
+        default_command(if confirming { "codex-3" } else { "codex-2" });
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["codex"]));
+        assert_eq!(dialog.command_override.value(), expected);
+        assert_eq!(
+            dialog.confirm_create_dir.is_some(),
+            confirming,
+            "{expected}"
+        );
+    }
+}

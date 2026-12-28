@@ -213,7 +213,24 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
     }
 }
 
+/// The config values last prefilled. A field still holding its one follows a refresh.
+#[derive(Default)]
+struct Prefill {
+    command: String,
+    extra_args: String,
+    image: String,
+    workspace: bool,
+}
+
+fn follow(input: &mut Input, prefill: &mut String, next: String) {
+    if input.value() == prefill.as_str() && *prefill != next {
+        *input = Input::new(next.clone());
+        *prefill = next;
+    }
+}
+
 pub struct NewSessionDialog {
+    prefill: Prefill,
     pub(super) profile: String,
     pub(super) available_profiles: Vec<String>,
     /// Short descriptions in lockstep with `available_profiles`, shown as
@@ -768,6 +785,12 @@ impl NewSessionDialog {
             .collect();
 
         let mut dialog = Self {
+            prefill: Prefill {
+                command: command_override_value.clone(),
+                extra_args: extra_args_value.clone(),
+                image: config.sandbox.effective_image(),
+                workspace: config.worktree.workspace_by_default,
+            },
             profile: profile.to_string(),
             available_profiles,
             profile_descriptions,
@@ -928,6 +951,7 @@ impl NewSessionDialog {
         }
         if !self.selected_tool_host_only() {
             self.worktree_enabled = worktree;
+            self.worktree_dirty = true;
             if sandbox && self.docker_available {
                 self.set_sandbox_enabled(true);
                 self.sandbox_dirty = true;
@@ -1016,6 +1040,32 @@ impl NewSessionDialog {
             self.tool_held_path = hold.then_some(path);
             self.reload_tool_view(&config, &selected);
             self.drop_host_only_toggles();
+            if self.unavailable_agent.is_none() {
+                let session = &config.session;
+                let args = session.agent_extra_args.get(&selected).cloned();
+                follow(
+                    &mut self.extra_args,
+                    &mut self.prefill.extra_args,
+                    args.unwrap_or_default(),
+                );
+                follow(
+                    &mut self.command_override,
+                    &mut self.prefill.command,
+                    session.resolve_tool_command(&selected),
+                );
+                // Untouched toggles follow too, once the path's defaults are the ones shown.
+                if self.scratch || self.overrides_resolved_for == Some(path_key(self.path.value()))
+                {
+                    // Entries typed for the sandbox are a choice to keep it.
+                    self.sandbox_dirty |=
+                        self.extra_env_overridden || !self.hook_env.entries.is_empty();
+                    if self.scratch {
+                        self.seed_sandbox(&config, None);
+                    } else {
+                        self.seed_defaults_for_path();
+                    }
+                }
+            }
         } else {
             // Nothing was picked yet.
             self.tool_index = 0;
@@ -1023,6 +1073,16 @@ impl NewSessionDialog {
             self.seed_defaults_for_path();
             self.drop_host_only_toggles();
         }
+        follow(
+            &mut self.sandbox_image,
+            &mut self.prefill.image,
+            config.sandbox.effective_image(),
+        );
+        if self.workspace == self.prefill.workspace {
+            self.workspace = config.worktree.workspace_by_default;
+            self.prefill.workspace = self.workspace;
+        }
+        self.yolo_mode_default = config.session.yolo_mode_default;
         self.reset_yolo();
         self.follow_focus(&before);
         let changed = self.unavailable_agent.is_some() || self.submit_shape() != shown;
@@ -1034,13 +1094,23 @@ impl NewSessionDialog {
         changed
     }
 
-    /// The submitted choices a refresh can change.
-    fn submit_shape(&self) -> (bool, bool, bool, bool) {
+    /// What a refresh can change in the launch.
+    fn submit_shape(&self) -> ([bool; 6], [String; 3]) {
         (
-            self.yolo_mode,
-            self.sandbox_enabled,
-            self.worktree_enabled,
-            self.structured_enabled && self.structured_capable,
+            [
+                self.yolo_mode,
+                self.sandbox_enabled,
+                self.fork_leaves_sandbox,
+                self.worktree_enabled,
+                self.worktree_enabled && self.workspace_effective(),
+                self.structured_enabled && self.structured_capable,
+            ],
+            [
+                &self.command_override,
+                &self.extra_args,
+                &self.sandbox_image,
+            ]
+            .map(|input| input.value().trim().to_string()),
         )
     }
 
@@ -1708,6 +1778,8 @@ impl NewSessionDialog {
         self.sandbox_dirty = false;
 
         self.sandbox_image = Input::new(config.sandbox.effective_image());
+        self.prefill.image = config.sandbox.effective_image();
+        self.prefill.workspace = config.worktree.workspace_by_default;
 
         if self.sandbox_enabled {
             self.extra_env = config.sandbox.environment.clone();
@@ -1719,15 +1791,7 @@ impl NewSessionDialog {
         self.extra_env_overridden = false;
 
         let selected_tool = self.selected_tool().to_string();
-        self.extra_args = Input::new(
-            config
-                .session
-                .agent_extra_args
-                .get(&selected_tool)
-                .cloned()
-                .unwrap_or_default(),
-        );
-        self.command_override = Input::new(config.session.resolve_tool_command(&selected_tool));
+        self.prefill_tool_config(&config, &selected_tool);
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(&selected_tool, &config);
         // Each Agent can carry its own default view, so switch tools switches it.
@@ -1843,6 +1907,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
+            prefill: Prefill::default(),
             confirm_host_fork: None,
             unavailable_agent: None,
             tool_held_path: None,
@@ -1951,6 +2016,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
+            prefill: Prefill::default(),
             confirm_host_fork: None,
             unavailable_agent: None,
             tool_held_path: None,
@@ -3046,16 +3112,16 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
         let tool = self.selected_tool().to_string();
-        self.extra_args = Input::new(
-            config
-                .session
-                .agent_extra_args
-                .get(&tool)
-                .cloned()
-                .unwrap_or_default(),
-        );
-        self.command_override = Input::new(config.session.resolve_tool_command(&tool));
+        self.prefill_tool_config(&config, &tool);
         self.reload_tool_view(&config, &tool);
+    }
+
+    fn prefill_tool_config(&mut self, config: &crate::session::Config, tool: &str) {
+        let args = config.session.agent_extra_args.get(tool).cloned();
+        self.prefill.extra_args = args.unwrap_or_default();
+        self.prefill.command = config.session.resolve_tool_command(tool);
+        self.extra_args = Input::new(self.prefill.extra_args.clone());
+        self.command_override = Input::new(self.prefill.command.clone());
     }
 
     /// What follows from the agent alone, leaving the typed Ctrl+P fields.
