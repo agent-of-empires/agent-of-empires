@@ -173,8 +173,27 @@ async fn config_option_category(
         .map(|opt| opt.category.clone())
 }
 
+/// Whether the session has no worker and its next one starts with the stored
+/// picks. A runner that a previous Daemon left is attached as it is.
+async fn next_worker_takes_picks(state: &AppState, id: &str) -> bool {
+    let instances = state.instances.read().await;
+    instances.iter().any(|i| i.id == id && i.is_structured())
+        && !state.acp_supervisor.has_unstopped_worker(id)
+}
+
+/// Show a pick that no worker is there to confirm.
+async fn show_pick(state: &AppState, id: &str, config_id: &str, value: &str) {
+    let fold = state.session_service.fold_control_state(id).await;
+    let mut options = fold.config_options;
+    if let Some(option) = options.iter_mut().find(|opt| opt.id == config_id) {
+        option.current_value = value.to_string();
+        state.acp_supervisor.publish_config_options(id, options);
+    }
+}
+
 /// Set a selector via ACP `session/set_config_option` (#1403). Rejection
-/// surfaces as a `ConfigOptionSwitchFailed` event, not an HTTP error.
+/// surfaces as a `ConfigOptionSwitchFailed` event, not an HTTP error. With no
+/// worker, a model or effort is stored for the next one.
 pub async fn acp_set_config_option(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -230,12 +249,22 @@ pub async fn acp_set_config_option(
             );
         }
     }
-    if let Err(e) = state
-        .acp_supervisor
-        .set_config_option(&id, &req.config_id, &req.value, is_model_config)
-        .await
-    {
-        return supervisor_error_response("set_config_option failed", &e);
+    let send = || {
+        state
+            .acp_supervisor
+            .set_config_option(&id, &req.config_id, &req.value, is_model_config)
+    };
+    let mut waits_for_worker = false;
+    if let Err(e) = send().await {
+        waits_for_worker = matches!(e, SupervisorError::UnknownSession(_))
+            && matches!(
+                selector,
+                Some(PersistedSelector::Model | PersistedSelector::ThoughtLevel)
+            )
+            && next_worker_takes_picks(&state, &id).await;
+        if !waits_for_worker {
+            return supervisor_error_response("set_config_option failed", &e);
+        }
     }
     if let Some(selector) = selector {
         if let Err(e) = persist_selector(&state, &id, selector, &req.value).await {
@@ -252,6 +281,16 @@ pub async fn acp_set_config_option(
                 .acp_supervisor
                 .refresh_cached_model(&id, &req.value)
                 .await;
+        }
+    }
+    if waits_for_worker {
+        // A worker that began to start before the save may have read the old pick.
+        match send().await {
+            Ok(()) => {}
+            Err(SupervisorError::UnknownSession(_)) => {
+                show_pick(&state, &id, &req.config_id, &req.value).await;
+            }
+            Err(e) => return supervisor_error_response("set_config_option failed", &e),
         }
     }
     if is_model_config {
@@ -481,8 +520,8 @@ mod tests {
     }
 
     /// An unknown effort is refused before the worker or storage see it. A
-    /// known one, or any value with no cached choices, reaches the worker
-    /// (absent here, hence 404).
+    /// known one, or any value with no cached choices, is stored and shown
+    /// while the session has no worker. A mode still needs one.
     #[tokio::test]
     #[serial_test::serial]
     async fn unknown_effort_is_rejected_before_it_is_sent_or_stored() {
@@ -515,18 +554,24 @@ mod tests {
         )
         .unwrap();
 
-        for (agent, value, expected) in [
-            ("codex", "hgih", StatusCode::BAD_REQUEST),
-            ("codex", "high", StatusCode::NOT_FOUND),
-            ("claude", "anything", StatusCode::NOT_FOUND),
+        let thought_level = ConfigOptionCategory::ThoughtLevel;
+        for (agent, category, value, expected) in [
+            ("codex", &thought_level, "hgih", StatusCode::BAD_REQUEST),
+            ("codex", &thought_level, "high", StatusCode::ACCEPTED),
+            ("claude", &thought_level, "anything", StatusCode::ACCEPTED),
+            ("claude", &ConfigOptionCategory::Mode, "plan", StatusCode::NOT_FOUND),
         ] {
             let mut inst = crate::session::Instance::new(agent, "/tmp");
             inst.agent_name = Some(agent.to_string());
+            inst.view = crate::session::View::Structured;
             let id = inst.id.clone();
             let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            state
+                .acp_supervisor
+                .publish_config_options(&id, vec![option(category.clone(), &["low", "high"])]);
             let resp = acp_set_config_option(
                 State(state.clone()),
-                Path(id),
+                Path(id.clone()),
                 Ok(Json(SetConfigOptionRequest {
                     config_id: "effort".to_string(),
                     value: value.to_string(),
@@ -535,7 +580,14 @@ mod tests {
             .await
             .into_response();
             assert_eq!(resp.status(), expected, "{agent} {value}");
-            assert_eq!(state.instances.read().await[0].acp_effort, None);
+            let kept = (expected == StatusCode::ACCEPTED).then_some(value);
+            let stored = state.instances.read().await[0].acp_effort.clone();
+            assert_eq!(stored.as_deref(), kept, "{agent} {value}");
+            let shown = state.session_service.fold_control_state(&id).await;
+            assert_eq!(
+                shown.config_options[0].current_value,
+                kept.unwrap_or_default()
+            );
         }
     }
 

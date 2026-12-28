@@ -554,9 +554,10 @@ async fn listen_to_acp_events(
                 });
         }
 
-        // Retain advertised options for settings without a live session.
+        // Retain advertised options for settings without a live session. A frame
+        // without a worker repeats an old list.
         if let crate::acp::state::Event::ConfigOptionsUpdated { options } = frame.event.as_ref() {
-            if !options.is_empty() {
+            if !options.is_empty() && frame.worker_generation.is_some() {
                 let agent = state
                     .instances
                     .read()

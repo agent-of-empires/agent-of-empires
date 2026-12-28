@@ -297,7 +297,7 @@ Every structured-view operation has a matching `aoe acp <verb>` against the same
 | `aoe acp prompt <id> <text>` | Send a prompt (`-` reads stdin) |
 | `aoe acp approve <id> <nonce> [--always\|--deny\|--option <id>]` | Resolve a pending approval |
 | `aoe acp cancel <id>` | Cancel the in-flight prompt |
-| `aoe acp set-option <id> <config_id> <value>` | Set a model, mode or effort option on a running session |
+| `aoe acp set-option <id> <config_id> <value>` | Set a model, mode or effort option. A stopped session takes a model or effort for its next start |
 | `aoe acp tail <id>` | Stream broadcast frames as JSON lines |
 | `aoe acp attach <id>` | Open the TUI structured view for this session |
 | `aoe acp stop` / `kill` / `restart` / `logs` / `switch-agent` | Worker management |

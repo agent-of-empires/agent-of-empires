@@ -10,7 +10,8 @@ use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
 use crate::acp::state::{
-    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
+    BackgroundAgentStatus, ConfigOptionDescriptor, Event, PromptHandoffFailure, StartupCause,
+    SubagentState,
 };
 
 /// A prompt to record and route through [`Supervisor::publish_user_prompt_with_attachments`].
@@ -222,6 +223,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.sink.delete_attachments_for_seq(session_id, seq);
         }
         stored
+    }
+
+    pub fn publish_config_options(&self, session_id: &str, options: Vec<ConfigOptionDescriptor>) {
+        self.publish_next(session_id, &Event::ConfigOptionsUpdated { options });
     }
 
     pub fn publish_conversation_summary(
