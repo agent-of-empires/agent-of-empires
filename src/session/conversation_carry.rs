@@ -474,7 +474,8 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
         .execution;
     instance.view = crate::session::View::Structured;
     instance.acp_session_id = Some(sid.into());
-    assert!(instance.record_observed_acp_store(sid, observed.as_ref()));
+    let agents = crate::acp::AgentRegistry::with_defaults();
+    assert!(instance.record_observed_acp_store(&agents, sid, observed.as_ref()));
     let state = instance.terminal_keep_context_state(None).unwrap();
     assert_eq!(
         state.binding.unwrap().execution.unwrap().stores,

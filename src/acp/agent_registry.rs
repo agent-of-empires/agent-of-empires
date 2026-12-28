@@ -969,7 +969,32 @@ mod tests {
                 want && tool == "claude",
                 "{plugin} {declared:?}"
             );
+            // An unshared adapter's id must not replace the Terminal binding.
+            let mut row = crate::session::Instance::new("row", "/w");
+            row.tool = tool.into();
+            let observed = crate::session::ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec!["/s".into()],
+                configuration: vec![],
+                cwd: "/w".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            };
+            assert_eq!(
+                row.record_observed_acp_store(&registry, "adapter", Some(&observed)),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
         }
+        // The worker records no store under an alias, so there is nothing to resume from.
+        let entry = acp_plugin("aoe.claude", "claude", "claude", &["claude-next"], &dir);
+        let registry = registry_of(vec![entry]);
+        assert!(!crate::agents::acp_transcript_cli_resumable(
+            &registry,
+            "claude",
+            "claude-next"
+        ));
     }
 
     #[test]

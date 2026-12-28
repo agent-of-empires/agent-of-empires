@@ -1453,6 +1453,7 @@ impl Instance {
     /// so a dormant session can still prove it at the next terminal switch.
     pub fn record_observed_acp_store(
         &mut self,
+        registry: &crate::acp::AgentRegistry,
         sid: &str,
         observed: Option<&ExecutionBinding>,
     ) -> bool {
@@ -1463,6 +1464,8 @@ impl Instance {
             return false;
         };
         if self.is_sandboxed()
+            // An unshared adapter's id is not the CLI's: keep the Terminal binding.
+            || !self.acp_transcript_cli_resumable(registry, &self.effective_acp_agent())
             || self.agent_session_binding.as_ref().is_some_and(|binding| {
                 binding.session_id == sid
                     && (binding.provenance != ConversationProvenance::Observed
@@ -1903,14 +1906,15 @@ mod tests {
         inst.view = View::Structured;
         inst.acp_session_id = Some("sid-abc".to_string());
         let worker = inst.resolve_native_execution(None).unwrap().binding;
-        assert!(inst.record_observed_acp_store("sid-abc", Some(&worker)));
-        assert!(!inst.record_observed_acp_store("sid-abc", Some(&worker)));
+        let agents = crate::acp::AgentRegistry::with_defaults();
+        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
+        assert!(!inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
         let moved = ExecutionBinding {
             stores: vec![temp.path().join("other-store")],
             ..worker.clone()
         };
-        assert!(inst.record_observed_acp_store("sid-abc", Some(&moved)));
-        assert!(inst.record_observed_acp_store("sid-abc", Some(&worker)));
+        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&moved)));
+        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
 
         assert!(inst.terminal_keep_context_state(None).is_err());
 
