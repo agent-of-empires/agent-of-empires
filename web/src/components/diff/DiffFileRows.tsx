@@ -4,12 +4,12 @@ import type { DiffTreeNode } from "../../lib/diffTree";
 
 const STATUS: Record<string, [letter: string, color: string]> = {
   added: ["A", "text-status-running"],
-  modified: ["M", "text-status-waiting"],
+  modified: ["M", "text-status-warning"],
   deleted: ["D", "text-status-error"],
   renamed: ["R", "text-accent-600"],
   copied: ["C", "text-accent-600"],
   untracked: ["?", "text-text-muted"],
-  conflicted: ["U", "text-status-waiting"],
+  conflicted: ["U", "text-status-warning"],
 };
 
 const FOCUS_RING = "outline outline-1 outline-brand-600/60 -outline-offset-1";

@@ -1,15 +1,16 @@
 import { useMemo } from "react";
 import type { SessionResponse } from "../lib/types";
 import { usePluginAttention } from "../lib/pluginUiContext";
-import { sessionNeedsAttention } from "../lib/sidebarSort";
+import { sessionNeedsAttention, sessionNeedsYou } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 
-/** The Sessions the sidebar headers count as needing you, for the sidebar toggle's badge. */
-export function useNeedsYouCount(sessions: readonly SessionResponse[]): number {
+/** The Sessions needing you, for the sidebar toggle's badge. Hidden ones count only with `countHidden`, which a
+ *  focus-mode window sets for its own session. */
+export function useNeedsYouCount(sessions: readonly SessionResponse[], countHidden = false): number {
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
-  return useMemo(
-    () => sessions.filter((s) => sessionNeedsAttention(s, pluginAttention, unreadCounts)).length,
-    [sessions, pluginAttention, unreadCounts],
-  );
+  return useMemo(() => {
+    const needs = countHidden ? sessionNeedsAttention : sessionNeedsYou;
+    return sessions.filter((s) => needs(s, pluginAttention, unreadCounts)).length;
+  }, [sessions, countHidden, pluginAttention, unreadCounts]);
 }

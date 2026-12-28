@@ -27,6 +27,10 @@ fn stacked_drag_uses_shared_border_clamps_and_survives_reopening() {
         let row = env.view.divider_row.unwrap();
         let col = env.view.list_area.x + 20;
         assert!(env.view.hit_divider(col, row));
+        let id = env.view.selected_session.clone().unwrap();
+        env.view.live_send = Some(live_send_state(&id, "live", "aoe_test_stacked"));
+        assert!(!env.view.leave_live_on_click_away(col, row));
+        assert!(env.view.leave_live_on_click_away(col, row - 1));
         for (x, y) in [(col, row - 1), (col, row + 1), (3, row), (64, row)] {
             assert!(!env.view.hit_divider(x, y), "({x}, {y})");
         }

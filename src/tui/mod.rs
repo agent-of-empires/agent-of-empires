@@ -15,6 +15,7 @@ pub mod hyperlink;
 mod image_pull;
 pub(crate) mod links;
 pub(crate) mod markdown;
+pub(crate) mod message_time;
 mod metrics_poller;
 pub(crate) mod plugin_ui;
 pub(crate) mod plugin_ui_poller;
@@ -32,66 +33,6 @@ mod worker;
 
 pub(crate) use crate::theme as styles;
 pub use app::*;
-
-/// Re-enter one libtest case in a private, killable process. Output stays off
-/// the terminal, including OSC52 sequences emitted by clipboard tests.
-#[cfg(test)]
-pub(crate) fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
-    use std::process::{Command, Stdio};
-    let _env = crate::session::test_support::EnvGuard::read_lock();
-    const CHILD: &str = "AOE_TUI_TEST_CHILD";
-    const ENTERED: &str = "AOE_TUI_TEST_ENTERED";
-    if std::env::var(CHILD).as_deref() == Ok(test) {
-        std::fs::write(std::env::var_os(ENTERED).expect("child entry path"), test)
-            .expect("acknowledge selected test");
-        return true;
-    }
-    let home = tempfile::tempdir().expect("private child home");
-    let socket = home.path().join("tmux.sock");
-    let entered = home.path().join("entered");
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, test)
-        .env(ENTERED, &entered)
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .env("XDG_DATA_HOME", home.path())
-        .env("XDG_CACHE_HOME", home.path())
-        .env("TMPDIR", home.path())
-        .env("AOE_TMUX_SOCKET", &socket)
-        .env_remove("TMUX")
-        .stdin(Stdio::null());
-    let result = crate::process::run_with_timeout_process_group(&mut command, timeout);
-    // tmux daemonizes out of the child's process group; reap its private
-    // server after both normal exit and watchdog termination.
-    if socket.exists() {
-        let mut cleanup = Command::new("tmux");
-        cleanup
-            .arg("-S")
-            .arg(&socket)
-            .arg("kill-server")
-            .stdin(Stdio::null());
-        let cleanup = crate::process::run_with_timeout(&mut cleanup, timeout)
-            .expect("kill private tmux server")
-            .expect("private tmux cleanup timed out");
-        assert!(cleanup.status.success(), "private tmux cleanup failed");
-    }
-    let output = result
-        .expect("spawn isolated test")
-        .expect("isolated test watchdog expired");
-    assert!(
-        output.status.success(),
-        "isolated test failed: {:?}\n{:?}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(entered).expect("selected test did not run"),
-        test
-    );
-    false
-}
 
 /// Hidden `aoe __vt-pipe <socket>` helper: copies the pane's piped output to the socket.
 #[cfg(unix)]
@@ -298,9 +239,11 @@ pub(crate) async fn migrate_for_startup(
     .await
 }
 
-/// The TUI is a Daemon client and refuses to open without one. A Daemon that answers in
-/// another protocol still opens it, so Connections can offer its in-place restart.
-fn opens_despite_startup_error(error: &anyhow::Error) -> bool {
+type StartupRuntime =
+    std::result::Result<Option<session_feed::Prepared>, crate::cli::serve::LocalAutostartDisabled>;
+
+/// Let the feed surface protocol skew with its pinned restart remedy.
+fn retries_failed_startup(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::daemon::PinnedProtocolSkew>()
         .is_some()
@@ -342,10 +285,12 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         anyhow::bail!("stdin is not a terminal; aoe requires an interactive TTY");
     }
 
-    // A connection that fails after the Daemon is reached is retried, and shown, by the feed.
-    let prepared = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
-        Ok(endpoint) => session_feed::prepare(endpoint, profile).await.ok(),
-        Err(error) if opens_despite_startup_error(&error) => None,
+    let startup_runtime = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
+        Ok(endpoint) => Ok(session_feed::prepare(endpoint, profile).await.ok()),
+        Err(error) if error.is::<crate::cli::serve::LocalAutostartDisabled>() => {
+            Err(crate::cli::serve::LocalAutostartDisabled)
+        }
+        Err(error) if retries_failed_startup(&error) => Ok(None),
         Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
     };
 
@@ -396,7 +341,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     // Shares the hyperlink map the renderer fills.
     let backend = crate::tui::hyperlink::HyperlinkBackend::new(io::stdout(), app.hyperlink_cells());
     let mut terminal = Terminal::new(backend)?;
-    let result = app.run(&mut terminal, prepared).await;
+    let result = app.run(&mut terminal, startup_runtime).await;
     let browser_handoff = app.take_browser_handoff();
 
     crate::session::clear_tui_heartbeat();
@@ -418,18 +363,18 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::opens_despite_startup_error;
+    use super::retries_failed_startup;
 
     #[test]
-    fn only_a_protocol_skew_opens_without_a_usable_daemon() {
+    fn startup_retries_protocol_skew_but_not_disabled_autostart() {
         let skew = anyhow::Error::from(crate::daemon::PinnedProtocolSkew {
             message: "Daemon predates this aoe".into(),
             summary: "Daemon outdated".into(),
             remedy: None,
         })
         .context("ensuring the daemon");
-        assert!(opens_despite_startup_error(&skew));
-        let absent = anyhow::anyhow!("Local daemon autostart is disabled");
-        assert!(!opens_despite_startup_error(&absent));
+        assert!(retries_failed_startup(&skew));
+        let absent = anyhow::Error::from(crate::cli::serve::LocalAutostartDisabled);
+        assert!(!retries_failed_startup(&absent));
     }
 }

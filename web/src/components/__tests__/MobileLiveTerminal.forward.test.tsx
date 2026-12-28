@@ -50,7 +50,16 @@ describe("MobileLiveTerminal wheel forwarding", () => {
     // A line-mode delta still forwards a notch.
     wheel.mockClear();
     fireEvent.wheel(scroller, { deltaY: 3, deltaMode: 1 });
-    expect(wheel).toHaveBeenCalled();
+    expect(wheel).toHaveBeenCalledTimes(1);
+    expect(wheel.mock.calls[0]![4]).toBeGreaterThan(1);
+    // Non-finite deltaY is ignored (bypass WebIDL constructor validation in jsdom).
+    wheel.mockClear();
+    for (const deltaY of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const ev = new Event("wheel", { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "deltaY", { value: deltaY });
+      scroller.dispatchEvent(ev);
+    }
+    expect(wheel).not.toHaveBeenCalled();
   });
 
   it.each([

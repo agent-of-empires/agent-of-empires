@@ -65,6 +65,20 @@ export function clearStoredComments(sessionId: string): void {
   safeRemoveItem(storageKey(sessionId));
 }
 
+/** The Sessions with diff comments stored in this browser. */
+export function storedCommentSessionIds(): string[] {
+  const ids: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const sid = sessionIdFromKey(window.localStorage.key(i) ?? "");
+      if (sid !== null) ids.push(sid);
+    }
+  } catch {
+    // Storage unavailable.
+  }
+  return ids;
+}
+
 // Drops keys for sessions deleted elsewhere (another tab or device).
 export function sweepOrphanComments(activeSessionIds: ReadonlySet<string>): void {
   if (typeof window === "undefined") return;

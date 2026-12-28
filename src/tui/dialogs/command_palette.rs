@@ -71,8 +71,20 @@ pub enum PaletteAction {
     ToolSession(String),
     /// Open this http(s) link in the browser.
     OpenLink(String),
+    /// Open this http(s) link from a plugin row status when its publisher is
+    /// still eligible.
+    OpenPluginLink {
+        plugin_id: String,
+        url: String,
+    },
     /// Open the running web dashboard in the browser.
     OpenWebDashboard,
+    /// Open the shell in the home folder, which belongs to no session.
+    OpenHomeTerminal,
+    /// Run an action-less plugin command in the selected session.
+    PluginCommand {
+        fqid: String,
+    },
     /// The query matched an Age of Empires cheat code; toast its message.
     Cheat(String),
 }

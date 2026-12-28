@@ -223,7 +223,7 @@ base("structured view surfaces", async ({ page }, testInfo) => {
     fakeAcpScript: scriptPath,
     workerIndex: testInfo.workerIndex,
     parallelIndex: testInfo.parallelIndex,
-    seedFn: seedSessionViaAoeAdd({ title: "wire-auth" }),
+    seedFn: seedSessionViaAoeAdd({ title: "wire-auth", tool: "claude" }),
   });
 
   try {
@@ -309,7 +309,7 @@ base("structured view approval card", async ({ page }, testInfo) => {
     fakeAcpScript: scriptPath,
     workerIndex: testInfo.workerIndex,
     parallelIndex: testInfo.parallelIndex,
-    seedFn: seedSessionViaAoeAdd({ title: "approve-push" }),
+    seedFn: seedSessionViaAoeAdd({ title: "approve-push", tool: "claude" }),
   });
 
   try {

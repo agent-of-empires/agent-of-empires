@@ -34,7 +34,7 @@ const SUCCESS_WITHOUT_NEW_CREDENTIAL: &str =
     "the client reported success but the shared credential did not change";
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HelperTimeouts {
+pub struct HelperTimeouts {
     pub url: Duration,
     pub after_code: Duration,
     pub total: Duration,
@@ -62,7 +62,7 @@ impl Default for HelperTimeouts {
 
 /// How far a helper got in going away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Retired {
+pub enum Retired {
     /// The client ended and its container was removed.
     Removed,
     /// The client ended and released the login lock, but the container may remain; the next
@@ -82,7 +82,7 @@ pub(crate) struct HelperMounts {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum LoginError {
+pub enum LoginError {
     #[error("a sandbox login is already running")]
     Busy,
     #[error("sandbox login needs sandbox.shared_credential = \"separate_login\"")]
@@ -117,7 +117,7 @@ fn helper_label(shared: &Path) -> String {
 /// Whether the helper container can run on `kind`. A runtime without it cannot log the
 /// sandboxes in, so `separate_login` is refused there instead of holding launches for a
 /// login nothing could perform.
-pub(crate) fn supports_runtime(kind: RuntimeKind) -> bool {
+pub fn supports_runtime(kind: RuntimeKind) -> bool {
     kind != RuntimeKind::AppleContainer
 }
 
@@ -302,7 +302,7 @@ impl HelperExit {
     }
 }
 
-pub(crate) struct LoginHelper {
+pub struct LoginHelper {
     /// 16 hex, random, not derived from any secret.
     id: String,
     login: &'static AgentLogin,
@@ -381,7 +381,7 @@ impl LoginHelper {
     /// [`sandbox_login_status`](crate::session::config::container_config::sandbox_login_status) reads it.
     /// `command` is the one a session's launch runs for `tool` when it overrides the
     /// profile's; `None` is the profile's.
-    pub(crate) async fn start(
+    pub async fn start(
         profile: &str,
         tool: &str,
         command: Option<&str>,
@@ -395,7 +395,7 @@ impl LoginHelper {
     /// around the spawn happens before the wait for the sign-in URL, so a caller can own the
     /// helper from its first moment. `cancel` ends the preparation, the image pull included,
     /// and releases the login lock.
-    pub(crate) async fn start_admitted(
+    pub async fn start_admitted(
         profile: &str,
         tool: &str,
         command: Option<&str>,
@@ -505,8 +505,8 @@ impl LoginHelper {
         Self::start_inner(parts, admit).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn start_with(
+    #[cfg(any(test, debug_assertions))]
+    pub async fn start_with(
         login: &'static AgentLogin,
         argv: Vec<String>,
         shared: PathBuf,
@@ -516,8 +516,8 @@ impl LoginHelper {
         Self::start_with_admission(login, argv, shared, cleanup, timeouts, &|spawn| spawn()).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn start_with_admission(
+    #[cfg(any(test, debug_assertions))]
+    pub async fn start_with_admission(
         login: &'static AgentLogin,
         argv: Vec<String>,
         shared: PathBuf,
@@ -666,22 +666,22 @@ impl LoginHelper {
     }
 
     /// Names this login to a client (16 hex, not derived from any secret).
-    pub(crate) fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         &self.id
     }
 
     /// The shared credential file this helper logs into.
-    pub(crate) fn shared(&self) -> &Path {
+    pub fn shared(&self) -> &Path {
         &self.shared
     }
 
-    pub(crate) fn url(&self) -> &str {
+    pub fn url(&self) -> &str {
         self.url.get().map_or("", String::as_str)
     }
 
     /// One code per helper: `Ok(())` means logged in; any `Err` ends this helper
     /// (a wrong code is `Failed { message }`; trying again needs a new `start`).
-    pub(crate) async fn submit_code(&self, code: LoginCode) -> Result<(), LoginError> {
+    pub async fn submit_code(&self, code: LoginCode) -> Result<(), LoginError> {
         let _one = self.begin_exchange().await;
         let result = self.exchange(code).await;
         // Set under the lock, so a retry that finds the login gone also finds its outcome.
@@ -795,14 +795,14 @@ impl LoginHelper {
         }
     }
 
-    pub(crate) async fn cancel(&self) -> Retired {
+    pub async fn cancel(&self) -> Retired {
         self.kill_and_cleanup().await
     }
 
     /// Joins this login: the lease to release when the dialog goes, the `chosen` one when the
     /// dialog names it, so a start it repeats is the same lease. `None` once a code was
     /// submitted or a cancel took it down.
-    pub(crate) fn join(&self, chosen: Option<&str>) -> Option<String> {
+    pub fn join(&self, chosen: Option<&str>) -> Option<String> {
         let mut leases = self.leases();
         if leases.sealed {
             return None;
@@ -813,7 +813,7 @@ impl LoginHelper {
     }
 
     /// Whether `lease` is one this login still holds.
-    pub(crate) fn holds(&self, lease: &str) -> bool {
+    pub fn holds(&self, lease: &str) -> bool {
         self.leases().held.contains(lease)
     }
 
@@ -821,7 +821,7 @@ impl LoginHelper {
     /// a code exchange is in progress, which may be about to write the credential. `None`
     /// when it did not cancel. A code arriving meanwhile waits for the cancel and finds the
     /// login gone.
-    pub(crate) async fn release(&self, lease: Option<&str>) -> Option<Retired> {
+    pub async fn release(&self, lease: Option<&str>) -> Option<Retired> {
         let one = {
             let mut leases = self.leases();
             match lease {
@@ -845,12 +845,12 @@ impl LoginHelper {
     }
 
     /// Whether the code exchange succeeded, once it ended.
-    pub(crate) fn outcome(&self) -> Option<bool> {
+    pub fn outcome(&self) -> Option<bool> {
         self.outcome.get().copied()
     }
 
     /// Waits for a code exchange in progress, then gives its outcome.
-    pub(crate) async fn settled_outcome(&self) -> Option<bool> {
+    pub async fn settled_outcome(&self) -> Option<bool> {
         let mut running = self.exchanging.subscribe();
         let _ = running.wait_for(|running| !*running).await;
         self.outcome()
@@ -863,17 +863,17 @@ impl LoginHelper {
     }
 
     /// A code exchange is in progress.
-    #[cfg(test)]
-    pub(crate) fn is_submitting(&self) -> bool {
+    #[cfg(any(test, debug_assertions))]
+    pub fn is_submitting(&self) -> bool {
         self.submit.try_lock().is_err()
     }
 
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.exit.borrow().is_some()
     }
 
     /// Whether the container was removed by name. False until then, and when removal failed.
-    pub(crate) fn removed(&self) -> bool {
+    pub fn removed(&self) -> bool {
         self.removed.load(Ordering::SeqCst)
     }
 
@@ -898,7 +898,7 @@ impl LoginHelper {
 
     /// Resolves once the helper ended on its own (timeout, kill, client exit), with why.
     /// Not for a submitted code: `submit_code` gives that outcome.
-    pub(crate) async fn ended(&self) -> LoginError {
+    pub async fn ended(&self) -> LoginError {
         let mut exit = self.exit.clone();
         let exited = exit.wait_for(Option::is_some).await.ok().and_then(|e| *e);
         let Some(exited) = exited else {
@@ -1043,7 +1043,7 @@ fn rm_argv(kind: RuntimeKind, binary: &str, ids: &[String]) -> Vec<String> {
 /// CLI) kills only the client, and the container keeps waiting on its closed stdin.
 /// The daemon calls this at startup. `Busy` while a live helper of this file holds
 /// the login lock, in this or another process.
-pub(crate) async fn sweep_stale_helpers(
+pub async fn sweep_stale_helpers(
     runtime: &crate::containers::ContainerRuntime,
     shared: &Path,
 ) -> Result<(), LoginError> {

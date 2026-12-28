@@ -225,7 +225,7 @@ export function MobileTerminalToolbar({
             {hasDraft && (
               <span
                 aria-hidden="true"
-                className="absolute top-1.5 right-[calc(50%-14px)] size-[7px] rounded-full bg-status-waiting"
+                className="absolute top-1.5 right-[calc(50%-14px)] size-[7px] rounded-full bg-text-secondary"
               />
             )}
           </button>

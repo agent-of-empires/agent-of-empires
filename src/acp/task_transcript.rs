@@ -24,7 +24,7 @@ use crate::time::Timestamp;
 
 use crate::acp::aoe_meta::TaskOutcome;
 use crate::acp::background_agent::TailerStart;
-use crate::acp::state::{BackgroundTaskLaunch, Event};
+use crate::acp::state::{BackgroundTaskLaunch, Event, MonitorTask};
 use crate::acp::workflow_journal::WorkflowJournal;
 use crate::file_watch::{FileMatcher, FileWatchService, WatchSpec};
 
@@ -178,6 +178,7 @@ pub(crate) struct ActiveTasks {
 
 struct TaskOwner {
     tool_call_id: Option<String>,
+    monitor: bool,
     /// Another launch took over the task: stop without reporting an end.
     cancellation: CancellationToken,
     /// `TaskStop` killed the task: settle its agents, then report the end.
@@ -189,21 +190,25 @@ impl ActiveTasks {
         self.owners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+    pub(crate) fn has_non_monitor(&self) -> bool {
+        self.lock().values().any(|owner| !owner.monitor)
     }
 
-    /// Ends `task_id` because `TaskStop` killed it. A following tailer
-    /// publishes the end itself; with none, the stop is kept for the resumed
-    /// tailer that registers next.
-    pub(crate) fn stop(&self, task_id: &str) {
+    /// Ends `task_id` because `TaskStop` killed it. Returns whether a tailer
+    /// follows it and publishes the end; with none, the stop is kept for the
+    /// resumed tailer that registers next.
+    pub(crate) fn stop(&self, task_id: &str) -> bool {
         match self.lock().get(task_id) {
-            Some(owner) => owner.stop.cancel(),
+            Some(owner) => {
+                owner.stop.cancel();
+                true
+            }
             None => {
                 self.stopped_early
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(task_id.to_string());
+                false
             }
         }
     }
@@ -214,12 +219,21 @@ impl ActiveTasks {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(task_id)
     }
+}
 
-    fn owns(&self, task_id: &str, owner: &Arc<TaskOwner>) -> bool {
-        self.lock()
-            .get(task_id)
-            .is_some_and(|current| Arc::ptr_eq(current, owner))
+/// Ends `owner`'s claim on the task. False when another launch holds it.
+fn release(
+    owners: &mut HashMap<String, Arc<TaskOwner>>,
+    task_id: &str,
+    owner: &Arc<TaskOwner>,
+) -> bool {
+    let owned = owners
+        .get(task_id)
+        .is_some_and(|current| Arc::ptr_eq(current, owner));
+    if owned {
+        owners.remove(task_id);
     }
+    owned
 }
 
 struct ActiveGuard {
@@ -230,13 +244,7 @@ struct ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        let mut owners = self.active.lock();
-        if owners
-            .get(&self.task_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.owner))
-        {
-            owners.remove(&self.task_id);
-        }
+        release(&mut self.active.lock(), &self.task_id, &self.owner);
     }
 }
 
@@ -246,6 +254,7 @@ pub(crate) struct TaskTailer {
     pub watch: Arc<FileWatchService>,
     pub task_id: String,
     pub tool_call_id: Option<String>,
+    pub monitor: Option<MonitorTask>,
     pub session_id: String,
     pub active: Arc<ActiveTasks>,
     pub event_tx: WeakSender<Event>,
@@ -271,6 +280,7 @@ impl TaskTailer {
             }
             let owner = Arc::new(TaskOwner {
                 tool_call_id: self.tool_call_id.clone(),
+                monitor: self.monitor.is_some(),
                 cancellation: CancellationToken::new(),
                 stop: CancellationToken::new(),
             });
@@ -302,6 +312,11 @@ impl TaskTailer {
             let journal = self.workflow.take().map(|journal| {
                 tokio::spawn(journal.run(ended.clone(), owner.cancellation.clone()))
             });
+            // Claude Code reports a timed-out monitor without a status, so nothing else ends this.
+            let limit = self
+                .monitor
+                .and_then(|monitor| monitor.timeout_ms)
+                .map_or(Duration::MAX, Duration::from_millis);
             let end = tokio::select! {
                 () = owner.cancellation.cancelled() => return,
                 () = owner.stop.cancelled() => Some(TaskEnd {
@@ -309,7 +324,7 @@ impl TaskTailer {
                     exit_code: None,
                     ended_at: Timestamp::now(),
                 }),
-                end = self.follow() => end,
+                end = tokio::time::timeout(limit, self.follow()) => end.ok().flatten(),
             };
             ended.cancel();
             if let Some(journal) = journal {
@@ -317,7 +332,16 @@ impl TaskTailer {
             }
             // Keep owner validation and enqueue ordered against replacement starts.
             let _publication = self.active.publication.lock().await;
-            if !self.active.owns(&self.task_id, &owner) {
+            let Some(tx) = self.event_tx.upgrade() else {
+                return;
+            };
+            let Ok(permit) = tx.reserve().await else {
+                return;
+            };
+            // Released and enqueued under the lock `stop` takes: a stop either still changes
+            // this end, or finds no owner and its caller reports it after this event.
+            let mut owners = self.active.lock();
+            if !release(&mut owners, &self.task_id, &owner) {
                 return;
             }
             // A stop that landed after tracking gave up still ends the task.
@@ -328,17 +352,17 @@ impl TaskTailer {
                     ended_at: Timestamp::now(),
                 })
             });
-            if let Some(tx) = self.event_tx.upgrade() {
-                let _ = tx
-                    .send(Event::BackgroundTaskFinished {
-                        task_id: self.task_id.clone(),
-                        // With no end seen, the status stays unknown.
-                        status: end.map(|e| e.status.into()),
-                        exit_code: end.and_then(|e| e.exit_code),
-                        ended_at: end.map(|e| e.ended_at),
-                    })
-                    .await;
+            // A monitor's wait already has a limit, which an unknown end would replace.
+            if self.monitor.is_some() && end.is_none() {
+                return;
             }
+            permit.send(Event::BackgroundTaskFinished {
+                task_id: self.task_id.clone(),
+                // With no end seen, the status stays unknown.
+                status: end.map(|e| e.status.into()),
+                exit_code: end.and_then(|e| e.exit_code),
+                ended_at: end.map(|e| e.ended_at),
+            });
         }))
     }
 }
@@ -371,6 +395,7 @@ pub(crate) async fn spawn_task_tailer(
         watch: shared_watch(),
         task_id: launch.task_id,
         tool_call_id: launch.tool_call_id,
+        monitor: launch.monitor,
         session_id,
         active,
         event_tx,
@@ -790,6 +815,7 @@ mod tests {
         ) {
             let _ = TaskTailer {
                 tool_call_id: Some("toolu_1".into()),
+                monitor: None,
                 claude_home: Some(self.home.clone()),
                 watch,
                 task_id: task_id.into(),
@@ -844,7 +870,7 @@ mod tests {
 
         async fn released(&self) {
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !self.active.is_empty() {
+                while !self.active.lock().is_empty() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -907,6 +933,7 @@ mod tests {
         let tx = f.tx.as_ref().expect("sender kept").downgrade();
         let _ = TaskTailer {
             tool_call_id: Some("toolu_1".into()),
+            monitor: None,
             claude_home: Some(f.home.clone()),
             watch: FileWatchService::noop(),
             task_id: "t-1".into(),
@@ -979,6 +1006,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_task_that_cannot_be_followed_ends_without_a_status_or_a_monitor() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        f.spawn(TailerStart::Live).await;
+        assert!(matches!(
+            f.next().await,
+            Event::BackgroundTaskFinished { status: None, .. }
+        ));
+        f.drop_sender();
+        assert!(f.rx.recv().await.is_none(), "nothing else is published");
+    }
+
     /// Tracking gives up (no transcript) while the run's journal is still
     /// settling; a stop landing then must still end the task as stopped.
     #[tokio::test]
@@ -987,6 +1027,7 @@ mod tests {
         let tx = f.tx.as_ref().expect("sender kept").downgrade();
         let tailer = TaskTailer {
             tool_call_id: Some("toolu_1".into()),
+            monitor: None,
             claude_home: Some(f.home.clone()),
             watch: FileWatchService::noop(),
             task_id: "t-1".into(),
@@ -1042,11 +1083,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_while_the_end_waits_for_the_channel_is_not_lost() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        let tx = f.tx.clone().expect("sender kept");
+        while tx.try_send(Event::ThinkingStarted).is_ok() {}
+        f.spawn(TailerStart::Live).await;
+        // On this runtime the tailer runs on from the lock until the full channel stops it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.active.publication.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the tailer is about to report");
+        assert!(f.active.stop("t-1"), "the tailer still owns the task");
+        let end = loop {
+            match f.next().await {
+                Event::ThinkingStarted => {}
+                event => break event,
+            }
+        };
+        assert!(
+            matches!(
+                end,
+                Event::BackgroundTaskFinished {
+                    status: Some(BackgroundTaskStatus::Stopped),
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
+        assert!(
+            !f.active.stop("t-1"),
+            "a later stop is its caller's to report"
+        );
+    }
+
+    #[tokio::test]
     async fn a_transcript_that_cannot_be_found_ends_tracking() {
         let home = tempfile::tempdir().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let _ = TaskTailer {
             tool_call_id: Some("toolu_1".into()),
+            monitor: None,
             claude_home: Some(home.path().to_path_buf()),
             watch: FileWatchService::noop(),
             task_id: "t-1".into(),
@@ -1146,6 +1226,7 @@ mod tests {
             watch: FileWatchService::new().unwrap(),
             task_id: "t-1".into(),
             tool_call_id: Some(tool_call_id.into()),
+            monitor: None,
             session_id: "sess".into(),
             active: fixture.active.clone(),
             event_tx: fixture.tx.as_ref().unwrap().downgrade(),

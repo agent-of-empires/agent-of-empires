@@ -4,12 +4,14 @@ import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
+import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
+import { nextRevision } from "../../../lib/attachmentStore";
 import { toastBus } from "../../../lib/toastBus";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
 const session = vi.hoisted(() => ({
   activity: [] as ActivityRow[],
+  optimistic: [] as ActivityRow[],
   releaseSend: null as (() => void) | null,
 }));
 const sendPrompt = vi.hoisted(() =>
@@ -21,15 +23,21 @@ const sendPrompt = vi.hoisted(() =>
   ),
 );
 const unsentRows = vi.hoisted(() => ({
-  forgetUnsentPrompt: vi.fn(),
+  restoreUnsentPrompt: vi.fn(),
   markPromptNotSent: vi.fn(),
   keepNotSent: vi.fn(),
   showSendFailure: vi.fn(),
+  dismissLabelledPrompt: vi.fn(),
+  removeLabelledPrompt: vi.fn(),
 }));
 
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
 const store = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
+  saveGate: null as Promise<void> | null,
+  clearGate: null as Promise<void> | null,
+  // Another tab's save, which no gate holds.
+  saveElsewhere: null as unknown as typeof import("../../../lib/attachmentStore").saveAttachments,
   fail: false,
   reads: 0,
   saves: 0,
@@ -37,6 +45,7 @@ const store = vi.hoisted(() => ({
 }));
 vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../../lib/attachmentStore")>();
+  store.saveElsewhere = real.saveAttachments;
   return {
     ...real,
     loadAttachments: (id: string) => {
@@ -49,16 +58,21 @@ vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
       store.lastRead = read.catch(() => {});
       return read;
     },
-    saveAttachments: (...args: Parameters<typeof real.saveAttachments>) => {
+    saveAttachments: async (...args: Parameters<typeof real.saveAttachments>) => {
       store.saves += 1;
+      await store.saveGate;
       return real.saveAttachments(...args);
+    },
+    clearOwnAttachments: async (...args: Parameters<typeof real.clearOwnAttachments>) => {
+      await store.clearGate;
+      return real.clearOwnAttachments(...args);
     },
   };
 });
 
 vi.mock("../../../hooks/useAcpSession", () => ({
   useAcpSession: () => ({
-    state: { ...emptyAcpState(), activity: session.activity },
+    state: { ...emptyAcpState(), activity: session.activity, optimisticRows: session.optimistic },
     sendPrompt,
     ...unsentRows,
     cancelPrompt: async () => {},
@@ -67,7 +81,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
 }));
 
 import { AcpRuntime } from "../AcpRuntime";
-import { withOptimisticRows } from "../optimisticRows";
+import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "../optimisticRows";
 import type { ComposerField } from "../composerField";
 
 const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow => ({
@@ -79,13 +93,15 @@ const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow =
 
 afterEach(async () => {
   store.gate = null;
+  store.saveGate = null;
+  store.clearGate = null;
   store.fail = false;
   store.reads = 0;
   store.saves = 0;
   toastBus.handler = null;
   window.localStorage.clear();
-  const { listAttachmentSessionIds, deleteAttachments } = await import("../../../lib/attachmentStore");
-  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachments(id)));
+  const { listAttachmentSessionIds, deleteAttachmentsUpTo } = await import("../../../lib/attachmentStore");
+  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachmentsUpTo(id, [Infinity, ""])));
 });
 
 describe("AcpRuntime", () => {
@@ -119,6 +135,12 @@ describe("AcpRuntime", () => {
     pendingAttachments: PromptAttachmentInput[];
     setPendingAttachments: (u: (p: PromptAttachmentInput[]) => PromptAttachmentInput[]) => void;
     composerFieldRef: { current: ComposerField | null };
+    putBackLabelledPrompt: (
+      id: string,
+      attempt: number | undefined,
+      browserLabel?: number | null,
+      onFree?: () => void,
+    ) => "put" | "busy";
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -139,6 +161,20 @@ describe("AcpRuntime", () => {
         <button type="button" onClick={() => ctx.setPendingAttachments((p) => [...p, staged])}>
           stage
         </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            const button = e.currentTarget;
+            button.dataset.result = ctx.putBackLabelledPrompt(
+              "row-1",
+              3,
+              undefined,
+              () => (button.dataset.free = "yes"),
+            );
+          }}
+        >
+          put back
+        </button>
       </>
     );
   }
@@ -151,14 +187,21 @@ describe("AcpRuntime", () => {
     act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-  const holdReads = () => {
+  // The box is in use until the stored files have loaded.
+  const loaded = async () => {
+    await vi.waitFor(() => expect(store.reads).toBeGreaterThan(0));
+    await store.lastRead;
+    await flush();
+  };
+  const hold = (gate: "gate" | "saveGate" | "clearGate") => {
     let release: () => void = () => {};
-    store.gate = new Promise<void>((resolve) => (release = resolve));
+    store[gate] = new Promise<void>((resolve) => (release = resolve));
     return () => {
-      store.gate = null;
+      store[gate] = null;
       release();
     };
   };
+  const holdReads = () => hold("gate");
 
   // The idle Enter path submits through onNew, not the composer, and an unmount
   // mid-send must not rehydrate the sent text or image.
@@ -174,7 +217,9 @@ describe("AcpRuntime", () => {
     expect(sendPrompt).toHaveBeenCalledOnce();
     expect(session.releaseSend).not.toBeNull();
     expect(window.localStorage.getItem("acp:draft:sess-onnew")).toBeNull();
-    expect(window.localStorage.getItem("acp:draft-attachments-v2:sess-onnew")).not.toMatch(/^S:/);
+    await vi.waitFor(() =>
+      expect(window.localStorage.getItem("acp:draft-attachments-v2:sess-onnew")).not.toMatch(/^S:/),
+    );
     expect(sendPrompt.mock.calls[0]?.[1]).toEqual([stored]);
     await vi.waitFor(async () => expect(await getDraftAttachments("sess-onnew")).toEqual([]));
     await act(async () => session.releaseSend?.());
@@ -266,25 +311,147 @@ describe("AcpRuntime", () => {
     };
     const typed = (text: string) => ({ occupied: () => text.trim() !== "", load: vi.fn() });
     afterEach(() => {
-      unsentRows.forgetUnsentPrompt.mockClear();
+      unsentRows.restoreUnsentPrompt.mockClear();
       unsentRows.markPromptNotSent.mockClear();
       unsentRows.keepNotSent.mockClear();
       unsentRows.showSendFailure.mockClear();
     });
 
-    it("goes back in an empty field with its attachments, its row is dropped, and the strip says why", async () => {
-      session.activity = [];
-      const field = typed("");
-      const release = answer(unsent("row-1", [staged]));
-      const view = mount("sess-unsent", field);
+    // Text typed after sending, then emptied just before the refusal settles: its save is still pending.
+    it.each([
+      ["", undefined],
+      [" though the box was emptied before its draft saved", "typed after sending"],
+    ])(
+      "goes back in an empty field with its attachments%s, and its row carries the message the strip says why",
+      async (_label, savedHere) => {
+        session.activity = [];
+        const field = typed("");
+        const release = answer(unsent("row-1", [staged]));
+        const id = savedHere ? "sess-unsent-saved" : "sess-unsent";
+        const view = mount(id, field);
+        await loaded();
+        await click(view, "append");
+        if (savedHere) setDraft(id, savedHere);
+        await release();
+        expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
+        expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+        expect(field.load).toHaveBeenCalledWith("go");
+        expect(names(view)).toBe("staged.png");
+        expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
+      },
+    );
+
+    // Put back asks what the automatic restore asks, never loads over what the message box holds, and keeps the
+    // message until the box's draft and files are stored.
+    it.each([
+      ["an empty message box takes the text and the files still in memory", "", "memory", "put", "staged.png", 0],
+      ["a message box in use is left as it was", "newer", "memory", "busy", "", 0],
+      ["a box just emptied takes it before its draft is saved", "", "memory", "put", "staged.png", 0, "newer"],
+      ["files read back after a reload stay behind, and a toast says so", "", "reloaded", "put", "", 2],
+      ["a landed server row takes the files this browser still holds", "", "landed", "put", "staged.png", 0],
+      ["a draft storage refuses leaves the message to retry from", "", "refused", "put", "staged.png", 0],
+      ["files another tab stored after this box loaded keep it in use", "", "elsewhere", "busy", "", 0],
+      [
+        "a Send that takes the files before they're stored still retires the message",
+        "",
+        "sent",
+        "put",
+        "staged.png",
+        0,
+      ],
+      ["files another tab stored first leave the message to retry from", "", "superseded", "put", "staged.png", 0],
+    ] as const)("Put back: %s", async (_label, text, shape, result, files, notKept, savedHere?: string) => {
+      const file = (url: string) => [
+        { id: "a", kind: "image" as const, mimeType: "image/png", name: "staged.png", size: 6, url },
+      ];
+      const inMemory = file(`data:image/png;base64,${staged.dataB64}`);
+      const attempt = { ...row("row-1", "user_prompt", "go"), promptSeq: 3 };
+      session.activity = [
+        shape === "landed"
+          ? { ...attempt, attachments: file("/api/sessions/s/acp/attachments/a") }
+          : {
+              ...attempt,
+              notSent: true,
+              ...(shape === "reloaded" ? { attachmentsNotKept: 2 } : { attachments: inMemory }),
+            },
+      ];
+      session.optimistic = shape === "landed" ? [{ ...attempt, notSent: true, attachments: inMemory }] : [];
+      unsentRows.removeLabelledPrompt.mockClear();
+      const notes: string[] = [];
+      toastBus.handler = { push: () => {}, error: () => {}, info: (m) => void notes.push(m), openLink: () => {} };
+      const refuse = vi.spyOn(Storage.prototype, "setItem");
+      if (shape === "refused")
+        refuse.mockImplementation(() => {
+          throw new DOMException("full", "QuotaExceededError");
+        });
+      const field = typed(text);
+      const id = `sess-put-back-${shape}-${text}-${savedHere ?? ""}`;
+      if (savedHere) setDraft(id, savedHere);
+      const view = mount(id, field);
+      await loaded();
+      if (shape === "elsewhere") await setDraftAttachments(id, [stored]);
+      const releaseSave = hold("saveGate");
+      await click(view, "put back");
+      // Send's clear queues behind Put back's held write, so a read of storage afterwards finds nothing.
+      if (shape === "sent") void setDraftAttachments(id, []);
+      if (shape === "superseded") await store.saveElsewhere(id, [stored], [Date.now() + 10_000, "tab"]);
+      if (shape === "sent" || shape === "superseded") {
+        await flush();
+        expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
+      }
+      releaseSave();
+      expect(view.getByText("put back").dataset.result).toBe(result);
+      expect(names(view)).toBe(files);
       await flush();
-      await click(view, "append");
-      await release();
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
-      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
-      expect(field.load).toHaveBeenCalledWith("go");
-      expect(names(view)).toBe("staged.png");
-      expect(unsentRows.showSendFailure).toHaveBeenCalledWith("Could not send prompt (400). too long");
+      // Settle Put back's write and any read of storage after it before checking the message stayed.
+      if (shape === "superseded") {
+        await getDraftAttachments(id);
+        await store.lastRead;
+        await flush();
+      }
+      refuse.mockRestore();
+      if (result === "put") expect(field.load).toHaveBeenCalledWith("go");
+      else expect(field.load).not.toHaveBeenCalled();
+      if (result === "busy" || shape === "refused" || shape === "superseded")
+        expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
+      else await vi.waitFor(() => expect(unsentRows.removeLabelledPrompt).toHaveBeenCalledWith("row-1", 3, undefined));
+      expect(unsentRows.dismissLabelledPrompt).not.toHaveBeenCalled();
+      expect(notes).toEqual(notKept ? [expect.stringContaining(`its ${notKept} attachments`)] : []);
+      expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
+    });
+
+    it("tells a press that found the box in use when the box is emptied", async () => {
+      session.activity = [{ ...row("row-1", "user_prompt", "go"), promptSeq: 3, notSent: true }];
+      session.optimistic = [];
+      let text = "newer";
+      const field = { occupied: () => text !== "", load: vi.fn() };
+      const view = mount("sess-put-back-free", field);
+      await loaded();
+      await click(view, "put back");
+      const button = view.getByText("put back");
+      expect(button.dataset.result).toBe("busy");
+      setDraft("sess-put-back-free", "newer");
+      expect(button.dataset.free).toBeUndefined();
+      text = "";
+      // The box saves its draft 250 ms after typing stops.
+      setDraft("sess-put-back-free", "");
+      expect(button.dataset.free).toBe("yes");
+    });
+
+    it("tells a press that found the stored files loading when they load and none are left", async () => {
+      session.activity = [{ ...row("row-1", "user_prompt", "go"), promptSeq: 3, notSent: true }];
+      session.optimistic = [];
+      await setDraftAttachments("sess-put-back-loading", [stored]);
+      const releaseReads = holdReads();
+      const view = mount("sess-put-back-loading", typed(""));
+      await click(view, "put back");
+      const button = view.getByText("put back");
+      expect(button.dataset.result).toBe("busy");
+      // Another tab sends them meanwhile.
+      await setDraftAttachments("sess-put-back-loading", []);
+      expect(button.dataset.free).toBeUndefined();
+      releaseReads();
+      await vi.waitFor(() => expect(button.dataset.free).toBe("yes"));
     });
 
     it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {
@@ -297,7 +464,7 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       releaseReads();
       await vi.waitFor(() => expect(names(view)).toBe("stored.png"));
@@ -313,14 +480,14 @@ describe("AcpRuntime", () => {
       const field = typed(text);
       const release = answer(unsent("row-1"));
       const view = mount("sess-unsent-typed", field);
-      await flush();
+      await loaded();
       await click(view, "append");
       if (stage) await click(view, "stage");
       if (saved) window.localStorage.setItem("acp:draft:sess-unsent-typed", saved);
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", undefined, "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-unsent-typed")).toBe(saved);
     });
@@ -342,28 +509,99 @@ describe("AcpRuntime", () => {
       await release();
       await flush();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x", "go", [staged], "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(other.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-x")).toBeNull();
       expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
       expect(store.saves).toBe(saves);
     });
 
-    it("goes back to the composer of the Session reopened while it was out, with its attachments", async () => {
+    it.each([
+      ["goes back to the composer of the Session reopened while it was out, with its attachments", false],
+      ["stays Not sent in a reopened Session while another tab's save is pending, which still lands", true],
+    ])("%s", async (_label, savePending) => {
       session.activity = [];
+      const id = `sess-reopened-${savePending}`;
+      const markerKey = `acp:draft-attachments-v2:${id}`;
+      await setDraftAttachments(id, [staged]);
       const release = answer(unsent("row-r", [staged]));
-      const first = mount("sess-reopened");
-      await flush();
+      const first = mount(id);
+      await vi.waitFor(() => expect(names(first)).toBe("staged.png"));
       await click(first, "append");
+      await vi.waitFor(() => expect(window.localStorage.getItem(markerKey)).toMatch(/^C:/));
       first.unmount();
+      const theirs = nextRevision();
+      if (savePending) window.localStorage.setItem(markerKey, `S:${theirs[0]}:${theirs[1]}`);
       const field = typed("");
-      const reopened = mount("sess-reopened", field);
-      await flush();
+      store.reads = 0;
+      const reopened = mount(id, field);
+      await loaded();
       await release();
+      if (savePending) {
+        expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-r", "go", [staged], "Refused (400): too long");
+        expect(field.load).not.toHaveBeenCalled();
+        expect(await store.saveElsewhere(id, [stored], theirs)).toBe(true);
+        expect(await getDraftAttachments(id)).toEqual([stored]);
+        return;
+      }
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-r");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-r", "Could not send prompt (400). too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+    });
+
+    const reload = async (id: string) => {
+      vi.resetModules();
+      return (await import("../../../lib/acpDrafts")).getDraftAttachments(id);
+    };
+
+    it("goes back in the box when refused before its files are cleared, and a reload keeps them", async () => {
+      session.activity = [];
+      const id = "sess-refused-early";
+      await setDraftAttachments(id, [staged]);
+      const refuse = answer(unsent("row-1", [staged]));
+      const field = typed("");
+      const view = mount(id, field);
+      await vi.waitFor(() => expect(names(view)).toBe("staged.png"));
+      const releaseClear = hold("clearGate");
+      await click(view, "append");
+      await refuse();
+      releaseClear();
+      await vi.waitFor(() => expect(field.load).toHaveBeenCalledWith("go"));
+      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+      await getDraftAttachments(id);
+      view.unmount();
+      expect(await reload(id)).toEqual([staged]);
+    });
+
+    it("leaves another tab's pending save to land when the send's marker overwrote that tab's", async () => {
+      session.activity = [];
+      const id = "sess-marker-gap";
+      const markerKey = `acp:draft-attachments-v2:${id}`;
+      await setDraftAttachments(id, [staged]);
+      const refuse = answer(unsent("row-1", [staged]));
+      const view = mount(id, typed(""));
+      await vi.waitFor(() => expect(names(view)).toBe("staged.png"));
+      const setItem = Storage.prototype.setItem;
+      let theirs: ReturnType<typeof nextRevision> | undefined;
+      const writes = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+        // The other tab's marker lands after this one's read, just before its write.
+        if (!theirs && key === markerKey && value.startsWith("C:")) {
+          theirs = nextRevision();
+          setItem.call(this, key, `S:${theirs[0]}:other-tab`);
+        }
+        setItem.call(this, key, value);
+      });
+      await click(view, "append");
+      await vi.waitFor(() => expect(window.localStorage.getItem(markerKey)).toMatch(/^C:/));
+      writes.mockRestore();
+      const saves = store.saves;
+      await refuse();
+      await vi.waitFor(() => expect(store.saves).toBe(saves + 1));
+      await getDraftAttachments(id);
+      view.unmount();
+      expect(await store.saveElsewhere(id, [stored], [theirs![0], "other-tab"])).toBe(true);
+      expect(await reload(id)).toEqual([stored]);
     });
 
     it("with no row (archived, or a failed wake) gets a Not sent row over newer text, with its attachments", async () => {
@@ -371,14 +609,14 @@ describe("AcpRuntime", () => {
       const field = typed("newer");
       const release = answer(unsent(null, [staged]));
       const view = mount("sess-unsent-norow", field);
-      await flush();
+      await loaded();
       await click(view, "append");
       await release();
       expect(field.load).not.toHaveBeenCalled();
       expect(unsentRows.keepNotSent).toHaveBeenCalledWith("go", [staged], "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -390,11 +628,11 @@ describe("AcpRuntime", () => {
       const field = typed("");
       const release = answer(outcome);
       const view = mount("sess-kept", field);
-      await flush();
+      await loaded();
       await click(view, "append");
       await release();
       expect(field.load).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
   });
@@ -409,6 +647,13 @@ describe("withOptimisticRows", () => {
   const ids = (rows: ActivityRow[]) => rows.map((r) => r.id);
   const history = [row("hi", "user_prompt", "hi"), row("hi-reply", "message", "hello")];
 
+  it("shows a refused message's landed server row once, labelled Not sent", () => {
+    const refused = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
+    const out = withOptimisticRows(history, history, [refused]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
+  });
+
   it("keeps a refused message where it was sent, above a later message and its reply", () => {
     const activity = [...history, row("second", "user_prompt", "second"), row("second-reply", "message", "ok")];
     expect(ids(withOptimisticRows(activity, activity, [sent("first", "hi-reply", "notSent")]))).toEqual([
@@ -418,6 +663,23 @@ describe("withOptimisticRows", () => {
       "second",
       "second-reply",
     ]);
+  });
+
+  it("hides only the label of the dismissed attempt", () => {
+    const rows = [
+      { ...row("a", "user_prompt", "a"), promptSeq: 1, notSent: true as const },
+      { ...row("b", "user_prompt", "b"), promptSeq: 2, outcomeUnknown: true as const },
+      { ...row("c", "user_prompt", "c"), promptSeq: 3, notSent: true as const },
+    ];
+    const labels = (dismissed: string[]) =>
+      withoutDismissedLabels(rows, dismissed).map((r) => !!(r.notSent || r.outcomeUnknown));
+    expect(labels([])).toEqual([true, true, true]);
+    expect(labels(["a@1", "b@2"])).toEqual([false, false, true]);
+    // The agent still never got `a`.
+    expect(withoutDismissedLabels(rows, ["a@1", "b@2"]).map((r) => !!r.neverSent)).toEqual([true, false, false]);
+    // `c` failed again after its dismissed attempt.
+    expect(labels(["c@1"])).toEqual([true, true, true]);
+    expect(withoutPutBack(rows, ["a@1", "a@1:put-back"]).map((r) => r.id)).toEqual(["b", "c"]);
   });
 
   it.each([

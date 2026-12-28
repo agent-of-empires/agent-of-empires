@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { SHORTCUTS, matchShortcut, type ShortcutDef } from "../shortcuts";
 
 const script = readFileSync(
@@ -115,6 +115,35 @@ describe("plugin-page-bridge.js", () => {
     expect(win.MessageChannel).not.toBe(window.MessageChannel);
     await connect(win);
     expect(win.MessageChannel).toBe(window.MessageChannel);
+  });
+
+  it("sends the speech calls through the window, in order, to a dashboard that asks for it", async () => {
+    const { win, realParent } = openPage();
+    const { port, posts } = await connect(win);
+    const toWindow = vi.spyOn(realParent, "postMessage").mockImplementation(() => {});
+    onTestFinished(() => toWindow.mockRestore());
+    const call = (id: number, method: string) => win.__port1!.postMessage({ aoeBridge: 1, id, method, params: { id } });
+
+    // An older dashboard's reply to ready.
+    port.postMessage({ aoeBridge: 1, id: 1, result: null });
+    await flush();
+    call(2, "speech.start");
+    await flush();
+    expect(posts.map((m) => m.method)).toEqual(["speech.start"]);
+    expect(toWindow).not.toHaveBeenCalled();
+
+    port.postMessage({ aoeBridge: 1, id: 1, result: null, tapNonce: "secret" });
+    await flush();
+    call(3, "speech.cancel");
+    call(4, "speech.start");
+    call(5, "sessions.list");
+    const through = (id: number, method: string) => [
+      { aoeBridge: 1, id, method, params: { id }, tapNonce: "secret" },
+      "*",
+    ];
+    expect(toWindow.mock.calls).toEqual([through(3, "speech.cancel"), through(4, "speech.start")]);
+    await flush();
+    expect(posts.map((m) => m.method)).toEqual(["speech.start", "sessions.list"]);
   });
 
   it("attach uses a port the page opened first", async () => {

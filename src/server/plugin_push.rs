@@ -27,6 +27,88 @@ struct Message {
     payload: PushPayload,
     /// Sends finish in any order; the service worker drops one older than what the tag shows.
     seq: i64,
+    /// False keeps the service worker from showing it as a toast in a focused window.
+    toast: bool,
+}
+
+/// WebKit 18.4+ may show a payload with this marker itself and open its `navigate` URL, without running the
+/// service worker. It is the only path the WebKit bug tracker reports as stable while a Home Screen app is
+/// backgrounded (bugs 268797 and 263687 lose `notificationclick`, `openWindow` and `showNotification`'s
+/// `navigate`). A registered worker can still receive the payload, which `readable()` converts back.
+const DECLARATIVE_WEB_PUSH: u16 = 8030;
+
+/// Carries the declarative fields and the legacy top-level ones, so an older worker still shows and opens it.
+#[derive(Serialize)]
+struct Declarative {
+    web_push: u16,
+    notification: DeclarativeNotification,
+    title: String,
+    body: String,
+    url: String,
+    tag: String,
+    seq: i64,
+    session_id: String,
+    toast: bool,
+}
+
+#[derive(Serialize)]
+struct DeclarativeNotification {
+    title: String,
+    body: String,
+    navigate: String,
+    tag: String,
+    renotify: bool,
+    data: DeclarativeData,
+}
+
+/// What the service worker would otherwise read from the top level, for the engines that still deliver a
+/// declarative payload to JavaScript.
+#[derive(Serialize)]
+struct DeclarativeData {
+    seq: i64,
+    session_id: String,
+    toast: bool,
+}
+
+/// The link with the push's seq, so a second tap loads it again. Mirrors `tapUrl` in `web/public/sw.js`.
+fn tap_url(url: &str, seq: i64) -> String {
+    format!("{url}&push={seq}")
+}
+
+/// The push body for one device. Apple opens a plugin link itself; every other case keeps the worker's path.
+fn body(sub: &Subscription, message: &Message) -> serde_json::Value {
+    let payload = &message.payload;
+    if payload.kind.as_deref() == Some("clear") {
+        return serde_json::to_value(message).expect("a message serializes");
+    }
+    let declarative =
+        crate::server::push::is_apple_endpoint(&sub.endpoint) && payload.url.contains("?link=");
+    if !declarative {
+        return serde_json::to_value(message).expect("a message serializes");
+    }
+    serde_json::to_value(Declarative {
+        web_push: DECLARATIVE_WEB_PUSH,
+        notification: DeclarativeNotification {
+            title: payload.title.clone(),
+            body: payload.body.clone(),
+            navigate: tap_url(&payload.url, message.seq),
+            tag: payload.tag.clone(),
+            renotify: true,
+            data: DeclarativeData {
+                seq: message.seq,
+                session_id: payload.session_id.clone(),
+                toast: message.toast,
+            },
+        },
+        title: payload.title.clone(),
+        body: payload.body.clone(),
+        url: payload.url.clone(),
+        tag: payload.tag.clone(),
+        seq: message.seq,
+        session_id: payload.session_id.clone(),
+        toast: message.toast,
+    })
+    .expect("a declarative message serializes")
 }
 
 /// Larger than `last` even if the clock went back, and than any number before a restart.
@@ -92,11 +174,55 @@ async fn send(
         tracing::debug!(target: "push.plugin", plugin = %request.plugin_id, "not sent: {reason}");
         return;
     }
-    deliver(push, client, sub, message, PUSH_TTL_SECS).await;
+    deliver(push, client, sub, &body(sub, message), PUSH_TTL_SECS).await;
 }
 
 /// One message per subscribed device.
 async fn messages(
+    state: &AppState,
+    push: &PushState,
+    request: &PhonePush,
+    seq: i64,
+) -> Vec<(Subscription, Message)> {
+    if request.clear {
+        return clear_messages(push, request, seq).await;
+    }
+    notify_messages(state, push, request, seq).await
+}
+
+/// Build the retraction messages for a clear request: all subscribers, Apple excluded.
+async fn clear_messages(
+    push: &PushState,
+    request: &PhonePush,
+    seq: i64,
+) -> Vec<(Subscription, Message)> {
+    let session_id = request.session_id.clone().unwrap_or_default();
+    let subs = push.store.snapshot().await;
+    subs.into_iter()
+        .filter(crate::server::push::accepts_silent_push)
+        .map(|sub| {
+            let payload = PushPayload {
+                kind: Some("clear".to_string()),
+                title: String::new(),
+                body: String::new(),
+                url: String::new(),
+                tag: request.tag.clone(),
+                session_id: session_id.clone(),
+            };
+            (
+                sub,
+                Message {
+                    payload,
+                    seq,
+                    toast: request.toast,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Build the notification messages for an ordinary push request.
+async fn notify_messages(
     state: &AppState,
     push: &PushState,
     request: &PhonePush,
@@ -128,14 +254,24 @@ async fn messages(
     };
     subs.into_iter()
         .filter_map(|sub| {
+            let url = build_push_url(&sub, &path)?;
             let payload = PushPayload {
+                kind: None,
                 title: title.clone(),
                 body: request.body.clone(),
-                url: build_push_url(&sub, &path)?,
+                url,
                 tag: request.tag.clone(),
                 session_id: session_id.clone(),
             };
-            Some((sub, Message { payload, seq }))
+            let toast = request.toast;
+            Some((
+                sub,
+                Message {
+                    payload,
+                    seq,
+                    toast,
+                },
+            ))
         })
         .collect()
 }
@@ -146,6 +282,12 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
     if state.cityhall_mode {
         return Some("CityHall mode shows no plugins");
     }
+    // Retractions of a previously shown alert must still go through, even when
+    // notifications are off, the session is hidden, or the plugin is muted, so
+    // the alert does not stay on the device.
+    if request.clear {
+        return None;
+    }
     if !state.web_config.notifications_enabled {
         return Some("notifications are off");
     }
@@ -153,13 +295,19 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
         PushTarget::Session(id) => Some(id.as_str()),
         PushTarget::Page(_) | PushTarget::Dashboard => None,
     };
+    let toast = request.toast;
     let watch = state.web_watch_within(IN_USE_WINDOW);
-    if watch == WebWatch::Everything || session.is_some_and(|id| watch.covers(id)) {
+    if toast && (watch == WebWatch::Everything || session.is_some_and(|id| watch.covers(id))) {
         return Some("the web dashboard is active");
+    }
+    if let Some(id) = request.session_id.as_deref() {
+        if state.session_hidden(id).await {
+            return Some("the session is hidden");
+        }
     }
     let plugin_id = request.plugin_id.clone();
     tokio::task::spawn_blocking(move || {
-        if crate::session::is_tui_active(IN_USE_WINDOW) {
+        if toast && crate::session::is_tui_active(IN_USE_WINDOW) {
             return Some("the TUI is active");
         }
         let may_notify = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
@@ -220,6 +368,22 @@ mod tests {
         );
     }
 
+    fn sub(endpoint: &str) -> Subscription {
+        Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1; 32],
+            user_agent: "UA".into(),
+            created_at: crate::time::Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            login_session: None,
+            registration: "reg-1".into(),
+            client: None,
+        }
+    }
+
     /// A Daemon with one subscribed device and one Session.
     async fn daemon() -> (AppDirGuard, Arc<AppState>, PushState, String) {
         let guard = isolate_app_dir();
@@ -235,6 +399,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example".into(),
+                login_session: None,
+                registration: "reg-1".into(),
                 client: None,
             })
             .await
@@ -277,6 +443,74 @@ mod tests {
             assert_eq!(sent["seq"], 7);
             assert_eq!(sent["url"], payload.url);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_apple_device_gets_a_plugin_link_as_declarative_web_push() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        install("[]");
+        let (_, message) = messages(&state, &push, &page(), 7).await.remove(0);
+
+        let value = body(&sub("https://web.push.apple.com/Q"), &message);
+        assert_eq!(value["web_push"], DECLARATIVE_WEB_PUSH);
+        assert_eq!(
+            value["notification"]["navigate"],
+            "https://aoe.example/plugins/acme.desks/desk?link=c-1&push=7"
+        );
+        assert_eq!(value["notification"]["tag"], "plugin:acme.desks:c-1");
+        // What the service worker needs if an engine still hands it the payload.
+        assert_eq!(value["notification"]["data"]["seq"], 7);
+        // Legacy top-level fields let an older worker show the message and open the link.
+        assert_eq!(value["title"], "Desks: Ship it?");
+        assert_eq!(value["body"], "Two checks.");
+        assert_eq!(
+            value["url"],
+            "https://aoe.example/plugins/acme.desks/desk?link=c-1"
+        );
+        assert_eq!(value["tag"], "plugin:acme.desks:c-1");
+        assert_eq!(value["seq"], 7);
+        assert_eq!(value["session_id"], "");
+        assert_eq!(value["toast"], true);
+
+        // Anything else keeps the payload the service worker already handles.
+        let legacy = body(&sub("https://fcm.googleapis.com/fcm/send/x"), &message);
+        assert_eq!(
+            legacy["url"],
+            "https://aoe.example/plugins/acme.desks/desk?link=c-1"
+        );
+        assert_eq!(legacy["seq"], 7);
+        assert!(legacy.get("web_push").is_none());
+        let dashboard = messages(&state, &push, &request(PushTarget::Dashboard), 8)
+            .await
+            .remove(0)
+            .1;
+        assert!(body(&sub("https://web.push.apple.com/Q"), &dashboard)
+            .get("web_push")
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_reaches_every_non_apple_subscriber() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        push.store
+            .upsert(sub("https://web.push.apple.com/Q"))
+            .await
+            .unwrap();
+        install(r#"["notifications"]"#);
+        let clear = PhonePush {
+            clear: true,
+            toast: false,
+            ..page()
+        };
+        let sent = messages(&state, &push, &clear, 7).await;
+        // The Apple endpoint is excluded from silent retracts.
+        assert_eq!(sent.len(), 1);
+        assert_ne!(sent[0].0.endpoint, "https://web.push.apple.com/Q");
+        assert_eq!(sent[0].1.payload.kind.as_deref(), Some("clear"));
     }
 
     #[test]
@@ -373,9 +607,45 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_switches_and_cityhall_hold_a_notification_back() {
+    async fn a_message_without_a_toast_is_sent_while_aoe_is_in_use() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let (_guard, state, _, _) = daemon().await;
+        let (_guard, state, push, id) = daemon().await;
+        install(r#"["notifications"]"#);
+        window(&state, None);
+        crate::session::write_tui_activity();
+        for target in [
+            page().target,
+            PushTarget::Session(id),
+            PushTarget::Dashboard,
+        ] {
+            let toast = request(target);
+            let silent = PhonePush {
+                toast: false,
+                ..toast.clone()
+            };
+            assert!(held_back(&state, &toast).await.is_some(), "{toast:?}");
+            assert_eq!(held_back(&state, &silent).await, None, "{silent:?}");
+            for request in [toast, silent] {
+                let (_, message) = messages(&state, &push, &request, 1).await.remove(0);
+                let sent = serde_json::to_value(&message).unwrap();
+                assert_eq!(sent["toast"], request.toast);
+            }
+        }
+
+        crate::session::update_config(|c| c.web.notify_muted_plugins = vec!["acme.desks".into()])
+            .unwrap();
+        let silent = PhonePush {
+            toast: false,
+            ..page()
+        };
+        assert!(held_back(&state, &silent).await.is_some(), "silenced");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_switches_cityhall_and_a_hidden_session_hold_a_notification_back() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, _, id) = daemon().await;
         install(r#"["notifications"]"#);
         let mute = |id: &'static str| {
             crate::session::update_config(|c| c.web.notify_muted_plugins = vec![id.into()]).unwrap()
@@ -385,6 +655,16 @@ mod tests {
         mute("acme.desks");
         assert!(held_back(&state, &page()).await.is_some());
         mute("acme.other");
+
+        // A message about a hidden Session stays back, whatever a tap opens and with no toast.
+        let about = PhonePush {
+            toast: false,
+            session_id: Some(id),
+            ..page()
+        };
+        assert_eq!(held_back(&state, &about).await, None);
+        state.instances.write().await[0].hide();
+        assert!(held_back(&state, &about).await.is_some());
 
         let modes: [(&str, fn(&mut AppState)); 2] = [
             ("off for all", |s| {

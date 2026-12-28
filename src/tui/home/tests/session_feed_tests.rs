@@ -22,6 +22,8 @@ fn pending_daemon_approvals() -> Vec<crate::daemon::PendingApproval> {
         target: "echo hi".to_string(),
         destructive: false,
         choice: false,
+        accepted_decision: None,
+        retry: false,
     }]
 }
 
@@ -302,6 +304,7 @@ fn native_attachment_never_survives_a_cancelled_context() {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },
@@ -407,6 +410,7 @@ fn deferred_tool_preview_keeps_its_live_upgrade_and_cancellation_context() {
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
+            input_pane: None,
             lifecycle_generation: 0,
             profile: "test".into(),
         };
@@ -504,6 +508,7 @@ fn auxiliary_receipt_never_outlives_its_row_generation_or_profile() {
                 agent_process_confirmed: false,
                 agent_pane_id: None,
                 agent_pane_identity: None,
+                input_pane: None,
                 lifecycle_generation: 0,
                 profile: receipt_profile.into(),
             },
@@ -613,6 +618,88 @@ fn disconnected_runtime_hides_session_content_until_a_fresh_snapshot() {
         .publish_for_test(daemon_snapshot(&env.view, &id, "Stopped"));
     env.view.apply_session_feed();
     assert!(render_home_to_string(&mut env.view, 120, 40).contains("offline-sensitive-session"));
+}
+
+#[test]
+#[serial]
+fn active_profile_disappearance_requires_reselection() {
+    use crate::tui::dialogs::test_render::{draw, find};
+    for rename in [true, false] {
+        let (_temp, _guard) = test_home();
+        seed_profile("keep", &[]);
+        seed_profile("work", &[]);
+        crate::session::set_default_profile("keep").unwrap();
+        let mut view = test_view(Some("work"));
+        let new_session = key(KeyCode::Char('n'));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            None,
+        );
+
+        let path = crate::session::get_profile_dir_path("work").unwrap();
+        if rename {
+            std::fs::rename(
+                path,
+                crate::session::get_profile_dir_path("renamed").unwrap(),
+            )
+            .unwrap();
+        } else {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let snapshot = fixture_snapshot(Vec::new(), "keep", "test", 1);
+        let cursor = snapshot.cursor.clone();
+        view.session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
+        view.apply_session_feed();
+        assert!(view.session_feed.receipt_applied(&cursor));
+
+        view.handle_key(key(KeyCode::Enter), None);
+        let screen = draw(120, 42, |frame, theme| {
+            view.render(frame, frame.area(), theme, None)
+        });
+        find(&screen, "Profile Unavailable");
+        let (col, row) = find(&screen, "[OK]");
+        assert!(view.handle_dialog_click(col, row));
+        assert!(view.info_dialog.is_none());
+        assert!(view.new_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.open_fork_from_selection();
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.suggestions_focused = true;
+        view.start_suggestion(crate::tui::suggestions::Start {
+            provider: "Issues".into(),
+            source_ref: "#1".into(),
+            reason: "Review requested".into(),
+            source_text: None,
+            path: None,
+            extra_paths: Vec::new(),
+            title: "Prepared suggestion".into(),
+            initial_prompt: "Review this".into(),
+            tool: None,
+            preset: Default::default(),
+            suggestion: None,
+        });
+        assert!(!view.suggestions_focused);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+
+        view.handle_key(key(KeyCode::Down), None);
+        view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(view.active_profile_display(), Some("keep"));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+    }
 }
 
 #[test]
@@ -1050,6 +1137,8 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
+                prior_session_id: None,
+                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {
@@ -1058,6 +1147,7 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 5,
                     profile: receipt_profile.into(),
                 }),
@@ -1169,6 +1259,7 @@ fn check_recovery_handoff(replacement: Option<&str>) {
                 agent_process_confirmed: true,
                 agent_pane_id: Some(pane.clone()),
                 agent_pane_identity: Some(identity),
+                input_pane: None,
                 lifecycle_generation: 4,
                 profile: "test".into(),
             }),
@@ -1714,6 +1805,7 @@ fn cancelled_attach_live_send_and_send_settle_without_a_continuation_in_either_r
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },
@@ -2265,6 +2357,90 @@ fn diff_save_uses_its_own_receipt_and_surfaces_rejection_or_unknown_in_takeover(
     }
 }
 
+/// A Daemon of `app` whose tmux server is at `tmux_socket`.
+async fn native_state_on(
+    app: &std::path::Path,
+    tmux_socket: Option<&std::path::Path>,
+) -> Arc<AppState> {
+    let mut state = Arc::try_unwrap(native_state(&["test"]).await)
+        .ok()
+        .expect("fixture has one strong state owner");
+    state.runtime = crate::server::runtime::NativeRuntime::new(
+        app.to_string_lossy().into_owned(),
+        tmux_socket
+            .and_then(std::path::Path::to_str)
+            .map(str::to_owned),
+        state.runtime.work.clone(),
+    );
+    Arc::new(state)
+}
+
+/// The Daemon and the TUI can have one app dir and different tmux servers, each with a shell of
+/// the same name.
+#[tokio::test]
+#[serial]
+async fn the_terminal_row_shows_a_shell_only_from_the_daemons_tmux_server() {
+    use axum::{extract::Extension, routing::get};
+    crate::tmux::test_helpers::require_tmux!();
+    for same_tmux in [true, false] {
+        let mut env = create_test_env_with_sessions(1);
+        let app = crate::session::get_app_dir().unwrap();
+        let app = app.canonicalize().unwrap();
+        let shell = crate::tmux::home_terminal::open(0, None, false).unwrap();
+        let shell = crate::tmux::test_helpers::TmuxTestSession::from_name(shell.tmux_session);
+        let ours = crate::tmux::native_socket_locator().unwrap();
+        let theirs = if same_tmux {
+            ours
+        } else {
+            app.join("other.sock")
+        };
+        let state = native_state_on(&app, Some(&theirs)).await;
+        let router = axum::Router::new()
+            .route("/api/runtime/ws", get(crate::server::runtime::runtime_ws))
+            .route(
+                "/api/home-terminal",
+                get(crate::server::api::list_home_terminals),
+            )
+            .layer(Extension(crate::server::principal::Principal::LocalPeer {
+                uid: nix::unistd::geteuid().as_raw(),
+            }))
+            .with_state(state);
+        let socket = app.join("daemon/api.sock");
+        let server = crate::server::test_support::serve_owner_router_for_test(&socket, router);
+        let server = server.await;
+        let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
+        let client = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
+        let row = client.home_terminal_page().await.unwrap().unwrap();
+        assert_eq!(row.tmux_session.as_deref(), Some(shell.name()));
+        let connection = crate::daemon::RuntimeConnection::connect(&endpoint, Some("test"));
+        let client = crate::daemon::local_unix_client(socket).unwrap();
+        let prepared = Some((connection.await.unwrap(), client));
+        env.view
+            .session_feed
+            .connect_prepared("test".into(), prepared);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !env.view.session_feed.current_snapshot_applied() {
+                env.view.apply_session_feed();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        env.view.plugin_ui.snapshot.terminal_pages = vec![row];
+        env.view.refresh_projection_presentation();
+        env.view.cursor = 0;
+        env.view.update_selected();
+        // The preview and the passive resize both take their target from here.
+        let shown = env.view.displayed_pane_tmux_name();
+        assert_eq!(shown.as_deref(), same_tmux.then_some(shell.name()));
+        let screen = render_home_to_string(&mut env.view, 120, 24);
+        let refused = screen.contains("Native interaction is unavailable");
+        assert_eq!(refused, !same_tmux, "{screen}");
+        server.abort();
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_held() {
@@ -2292,20 +2468,7 @@ async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_h
         false,
     )
     .unwrap();
-    let original = native_state(&["test"]).await;
-    let mut owned = Arc::try_unwrap(original)
-        .ok()
-        .expect("fixture has one strong state owner");
-    let work = owned.runtime.work.clone();
-    owned.runtime = crate::server::runtime::NativeRuntime::new(
-        app.to_string_lossy().into_owned(),
-        tmux_socket
-            .as_deref()
-            .and_then(std::path::Path::to_str)
-            .map(str::to_owned),
-        work,
-    );
-    let state = Arc::new(owned);
+    let state = native_state_on(&app, tmux_socket.as_deref()).await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2668,7 +2831,7 @@ fn retained_serve_takeover_owns_keyboard_and_mouse_without_consuming_other_draft
     }
 }
 
-fn observed_legacy_tool(
+pub(super) fn observed_legacy_tool(
     identity: crate::session::LegacyToolIdentity,
 ) -> crate::session::LegacyToolObservation {
     crate::session::LegacyToolObservation {
@@ -2821,6 +2984,7 @@ fn retained_trash_context_menu_keeps_opening_epoch() {
                 op: LifecycleOperation::Trash,
                 generation: 4,
                 at: crate::time::Timestamp::now() - crate::time::Duration::hours(1),
+                owner: None,
             });
         });
         env.view.trashed_section_collapsed = false;

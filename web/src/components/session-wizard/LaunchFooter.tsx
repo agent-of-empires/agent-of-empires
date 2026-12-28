@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useLayoutEffect, type ReactNode } from "react";
 import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
 import { hasFinePointer } from "../../lib/platform";
 import { launchEligible } from "./createRequest";
@@ -51,11 +51,12 @@ export function LaunchFooter({
     !isSubmitting && !held && (!!onChooseProject || launchEligible(data, { ready: defaultsReady, offline, nameOnly }));
   const submit = onChooseProject ?? onSubmit;
 
-  useEffect(() => {
+  // The keyboard gate must match the button before the browser can deliver input.
+  useLayoutEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && canSubmit) {
         e.preventDefault();
-        submit();
+        if (!e.repeat) submit();
       }
     };
     window.addEventListener("keydown", handler);

@@ -1,5 +1,5 @@
-//! DTOs for the `sessions.create`, `sessions.turn.send`, `sessions.message.send` and
-//! `sessions.last_turn.get` RPCs.
+//! DTOs for the `sessions.create`, `sessions.turn.send`, `sessions.message.send`,
+//! `sessions.last_turn.get` and `sessions.reach.check` RPCs.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +16,9 @@ pub struct SessionsCreateRequest {
     pub sandbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
-    /// Approval mode id. Omitted means the adapter default (interactive).
+    /// Approval mode id. Omitted means the session is created in the agent's declared
+    /// `initial_mode`; with none, the adapter's own default, classified as the riskiest declared
+    /// mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +51,18 @@ pub struct SessionsCreateResponse {
 pub struct TurnSendRequest {
     pub session_id: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReachCheckRequest {
+    pub session_id: String,
+    pub target_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachCheckResponse {
+    pub reachable: Vec<String>,
 }
 
 /// Request of `sessions.message.send`.

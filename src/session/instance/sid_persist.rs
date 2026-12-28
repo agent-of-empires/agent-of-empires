@@ -53,7 +53,7 @@ pub(super) mod test_support {
 /// Outcome of a CAS-guarded `agent_session_id` or `resume_intent` write.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidWrite {
+pub enum SidWrite {
     /// Disk matched `expected_prior`; new value committed.
     Applied,
     /// Disk diverged (peer wrote between caller's read and this write);
@@ -76,7 +76,7 @@ pub(crate) enum SidWrite {
 /// Result of a capture transaction, including its committed loop breaker.
 #[must_use]
 #[derive(Debug)]
-pub(crate) struct CaptureCommit {
+pub struct CaptureCommit {
     pub(crate) outcome: SidWrite,
     /// Meaningful only when `outcome` is `Applied`; otherwise do not adopt it.
     pub(crate) failed_sid: Option<String>,
@@ -100,13 +100,13 @@ impl CaptureCommit {
 /// Caller must not touch env.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidPersistOutcome {
+pub enum SidPersistOutcome {
     Published,
     Skip,
 }
 
 /// Compare a captured conversation with the complete snapshot read before capture.
-pub(crate) fn persist_session_to_storage(
+pub fn persist_session_to_storage(
     profile: &str,
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,
@@ -138,13 +138,9 @@ impl Instance {
         {
             return SidPersistOutcome::Skip;
         }
-        // Cleared is a one-shot launch directive; so is Fork, unless its agent
-        // mints the child and none is captured yet. Use stays durable only when
-        // no pane-scoped capture backend can observe a later `/new`;
-        // capture-backed agents hand ownership back to their poller.
-        let promote_one_shot = self
-            .conversation_state()
-            .promotes_on_launch(self.launch_has_session_publisher());
+        // Use stays durable only when no pane-scoped capture backend can observe a later `/new`.
+        let mut committed = self.conversation_state();
+        let promote_one_shot = committed.promote_on_launch(self.launch_has_session_publisher());
 
         let instance_id = self.id.clone();
         let new_sid_for_closure = new_sid.clone();
@@ -265,13 +261,12 @@ impl Instance {
                 .retroactive_capture_excludes
                 .clone_from(&self.retroactive_capture_excludes);
             instance.resume_probe_failed_sid = None;
-            if promote_one_shot {
-                instance.resume_intent = ResumeIntent::Default;
-                instance.resume_binding = None;
-            } else {
-                instance.resume_intent = self.resume_intent.clone();
-                instance.resume_binding = self.resume_binding.clone();
-            }
+            instance.minted_launch.clone_from(&self.minted_launch);
+            instance.unwritten_pin = None;
+            instance.resume_intent.clone_from(&committed.intent);
+            instance
+                .resume_binding
+                .clone_from(&committed.resume_binding);
             Ok(SidWrite::Applied)
         });
 
@@ -440,7 +435,7 @@ pub(crate) fn fork_capture_gate(
     }
 }
 
-pub(crate) fn persist_session_with_storage(
+pub fn persist_session_with_storage(
     storage: &dyn crate::session::SessionStore,
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,
@@ -558,6 +553,7 @@ mod tests {
             resume_binding: None,
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         }
     }
 
@@ -661,6 +657,7 @@ mod tests {
             assert!(expected.matches(&storage.load().unwrap()[0]));
             assert!(matches!(inst.resume_intent, ResumeIntent::Fork { .. }));
             inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: "new-launch".into(),
                 binding,
                 capture: None,
@@ -848,6 +845,7 @@ mod tests {
                 exported_default_store: None,
             };
             claimant.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: "qualified".into(),
                 binding: source.clone(),
                 capture: None,

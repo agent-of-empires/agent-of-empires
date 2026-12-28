@@ -61,8 +61,11 @@ export const SHEET =
 /** The grab handle at the top of a sheet. */
 export const SHEET_HANDLE = "mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-surface-600";
 
-/** The dim behind a dialog or sheet. */
-export const BACKDROP = "bg-black/60";
+/** The dim behind a sheet that opens below the header, which stays undimmed. */
+export const PANE_BACKDROP = "bg-black/60";
+/** The dim behind a dialog or sheet over the whole page. `page-dim` darkens the strip behind an iPhone's clock with it
+ *  (index.css) and lifts the error line over it (ErrorBar). */
+export const BACKDROP = `page-dim ${PANE_BACKDROP}`;
 
 /** A dialog's panel. */
 export const DIALOG = "rounded-2xl border border-surface-700/60 bg-surface-850 shadow-2xl";
@@ -139,15 +142,15 @@ export const FIELD_HINT = "text-meta leading-normal text-text-secondary";
 export const NOTE_TEXT = "font-sans text-meta text-text-secondary";
 
 /** A dialog's body: scrolls once the panel reaches its height cap. */
-export const DIALOG_BODY = "min-h-0 flex-1 overflow-y-auto px-5 max-md:px-4 py-4";
+export const DIALOG_BODY = "min-h-0 flex-1 overflow-y-auto px-5 max-md:px-4 py-4 phone-landscape:py-2";
 
 /** A dialog's action row. A wrapped row scrolls within its bound so its last action stays reachable on short
  *  screens; on phones the actions share the row's width. */
 export const DIALOG_FOOTER =
-  "flex flex-wrap items-center justify-end gap-2 px-5 max-md:px-4 py-3 border-t border-surface-700/50 max-h-[40vh] overflow-y-auto max-md:[&_button]:flex-1";
+  "flex shrink-0 flex-wrap items-center justify-end gap-2 px-5 max-md:px-4 py-3 phone-landscape:py-1.5 border-t border-surface-700/50 max-h-[40vh] overflow-y-auto max-md:[&_button]:flex-1";
 
 /** The dim behind a full-size image, darker than a dialog's. */
-export const LIGHTBOX = "fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
+export const LIGHTBOX = "page-dim-image fixed inset-0 flex items-center justify-center bg-black/85 p-4 animate-fade-in";
 
 /** A CARD of rows set into a dialog, darker than the panel it sits on. */
 export const INSET_CARD = `${CARD} !px-0 !bg-surface-900`;

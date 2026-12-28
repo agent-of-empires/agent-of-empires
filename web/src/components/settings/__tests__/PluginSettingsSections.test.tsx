@@ -11,7 +11,8 @@ vi.mock("../../../lib/api", () => ({
 import { fetchSettings, updateSettings } from "../../../lib/api";
 import type { SaveOutcome } from "../../../lib/api";
 import { loadSettings, resetSettingsStore, saveField, useProfileSettings } from "../../../lib/settingsStore";
-import { PluginSettingsSections } from "../PluginSettingsSections";
+import { PluginSettingsSection } from "../PluginSettingsSections";
+import { SettingsFolds } from "../SettingsFolds";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
 beforeEach(() => {
@@ -82,16 +83,22 @@ const LIST_SCHEMA: SettingsFieldDescriptor[] = [
   },
 ];
 
-describe("PluginSettingsSections", () => {
-  it("renders only plugin sections, seeding the manifest default until a value is stored", () => {
+describe("PluginSettingsSection", () => {
+  it("renders only the plugin's section, seeding the manifest default until a value is stored", () => {
     const { rerender } = render(
-      <PluginSettingsSections schema={SCHEMA} settings={{ plugins: {} }} onSaveField={async () => true} />,
+      <PluginSettingsSection
+        pluginId="acme.kit"
+        schema={SCHEMA}
+        settings={{ plugins: {} }}
+        onSaveField={async () => true}
+      />,
+      { wrapper: SettingsFolds },
     );
-    expect(screen.getByText("acme.kit")).toBeTruthy();
     expect(screen.queryByText("Idle Decay")).toBeNull();
     expect(screen.getByDisplayValue("3")).toBeTruthy();
     rerender(
-      <PluginSettingsSections
+      <PluginSettingsSection
+        pluginId="acme.kit"
         schema={SCHEMA}
         settings={{ plugins: { "acme.kit": { settings: { retries: 4 } } } }}
         onSaveField={async () => true}
@@ -114,7 +121,8 @@ describe("plugin list editing through the settings store", () => {
     const { settings, error } = useProfileSettings("main");
     return (
       <>
-        <PluginSettingsSections
+        <PluginSettingsSection
+          pluginId="acme.kit"
           schema={LIST_SCHEMA}
           settings={settings}
           onSaveField={(section, field, value) =>
@@ -131,7 +139,7 @@ describe("plugin list editing through the settings store", () => {
     await act(async () => {
       await loadSettings("main");
     });
-    const view = render(<Harness />);
+    const view = render(<Harness />, { wrapper: SettingsFolds });
     await waitFor(() => expect(screen.getByText(tags[0]!)).toBeTruthy());
     return view;
   }

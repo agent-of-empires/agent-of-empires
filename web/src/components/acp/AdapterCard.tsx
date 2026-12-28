@@ -371,10 +371,10 @@ export function AdapterCard({
             {updateFailed
               ? "Update failed"
               : detail.kind === "unsupported_protocol_version"
-                ? "Adapter not supported"
+                ? "Connector not supported"
                 : detail.kind === "invalid_proxy_hello"
                   ? "Agent proxy rejected"
-                  : "Adapter out of date"}
+                  : "Connector out of date"}
           </div>
         }
         title={
@@ -394,21 +394,21 @@ export function AdapterCard({
             {!updateFailed && failsAgain && (
               <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
                 {adapterNewer
-                  ? "The update finished, but the new adapter is newer than this AoE, so AoE needs updating instead. Details has the steps."
-                  : "The update finished, but the adapter still fails the check, so the install didn't change the version it reports. Run the update command by hand, then Check again."}
+                  ? "The update finished, but the new connector is newer than this AoE, so AoE needs updating instead. Details has the steps."
+                  : "The update finished, but the connector still fails the check, so the install didn't change the version it reports. Run the update command by hand, then Check again."}
               </p>
             )}
             {!updateFailed && containerDown && (
               <p data-testid="startup-error-container-down" className="mt-3 text-sm text-status-error-text">
                 This Session's container isn't running, so the update has nowhere to run. Start the container, then
-                update the adapter.
+                update the connector.
               </p>
             )}
             {policyUnknown && (
               <p data-testid="startup-error-policy" className="mt-3 text-sm text-text-secondary">
                 {infoFailed
-                  ? `AoE couldn't check how ${agent}'s adapter is installed here, so it can't say how to fix it yet.`
-                  : `Checking how ${agent}'s adapter is installed here…`}
+                  ? `AoE couldn't check how ${agent}'s connector is installed here, so it can't say how to fix it yet.`
+                  : `Checking how ${agent}'s connector is installed here…`}
               </p>
             )}
             {needsAllow && (
@@ -435,9 +435,9 @@ export function AdapterCard({
 
             {respawnState === "ok" && (
               <div className="mt-2 text-meta text-text-secondary">
-                Checking again. The adapter's version is checked when it starts.
+                Checking again. The connector's version is checked when it starts.
                 {install.recovered > 0 &&
-                  ` Also restarting ${install.recovered} other Session${install.recovered === 1 ? "" : "s"} blocked on the same adapter.`}
+                  ` Also restarting ${install.recovered} other Session${install.recovered === 1 ? "" : "s"} blocked on the same connector.`}
               </div>
             )}
             {respawnState === "failed" && respawnError && (
@@ -479,7 +479,7 @@ export function AdapterCard({
                       ) : adapterNewer && detail.kind === "unsupported_protocol_version" ? (
                         <>
                           <Step n={1} title={`${adapterFix(detail)} on the Daemon's machine`}>
-                            This AoE speaks ACP protocol {protocolLabel(detail.expected)}, and the adapter speaks{" "}
+                            This AoE speaks protocol {protocolLabel(detail.expected)}, and the connector speaks{" "}
                             {protocolLabel(detail.received)}.
                             {aoeUpdate?.checksOff ? (
                               <div className="mt-2 space-y-2" data-testid="startup-error-aoe-update-manual">
@@ -506,8 +506,8 @@ export function AdapterCard({
                             )}
                           </Step>
                           <Step n={2} title="Then restart the Daemon">
-                            Run this, or restart it through your service manager. The adapter is checked again when the
-                            Daemon starts it.
+                            Run this, or restart it through your service manager. The connector is checked again when
+                            the Daemon starts it.
                             <div className="mt-2">
                               <CommandBlock command={DAEMON_RESTART_COMMAND} testId="startup-error-restart-command" />
                             </div>
@@ -521,7 +521,7 @@ export function AdapterCard({
                             title={`${adapterFix(detail)} ${sandboxed ? "inside this Session's container" : "on the Daemon's machine"}`}
                           >
                             {protocolWaitsOnContainer && !protocolCommand ? "Once it's running, install" : "Install"} a
-                            version that speaks ACP protocol {protocolLabel(detail.expected)}; this one speaks{" "}
+                            version that speaks protocol {protocolLabel(detail.expected)}; this one speaks{" "}
                             {protocolLabel(detail.received)}.{protocolCommandBlock}
                           </Step>
                           {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
@@ -531,10 +531,10 @@ export function AdapterCard({
                           {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                           <Step
                             n={protocolWaitsOnContainer ? 2 : 1}
-                            title={`Install an adapter that speaks ACP protocol ${protocolLabel(detail.expected)}`}
+                            title={`Install a connector that speaks protocol ${protocolLabel(detail.expected)}`}
                           >
-                            This AoE speaks protocol {protocolLabel(detail.expected)}; the adapter speaks{" "}
-                            {protocolLabel(detail.received)}. Install an adapter version for protocol{" "}
+                            This AoE speaks protocol {protocolLabel(detail.expected)}; the connector speaks{" "}
+                            {protocolLabel(detail.received)}. Install a connector version for protocol{" "}
                             {protocolLabel(detail.expected)}, or update AoE.
                             {protocolCommandBlock}
                           </Step>
@@ -543,7 +543,7 @@ export function AdapterCard({
                       ) : containerDown ? (
                         <>
                           <Step n={1} title="Click Start the container" />
-                          <Step n={2} title="Then update the adapter">
+                          <Step n={2} title="Then update the connector">
                             The update comes back here once the container is running.
                           </Step>
                         </>
@@ -571,12 +571,12 @@ export function AdapterCard({
                           <div data-testid="startup-error-managed">
                             {managedBy === "prebuilt" ? (
                               <>
-                                AoE runs {agent}'s adapter from <Code>AOE_ACP_ADAPTERS_DIR</Code>. Replace it there, or
-                                unset the variable, first.
+                                AoE runs {agent}'s connector from <Code>AOE_ACP_ADAPTERS_DIR</Code>. Replace it there,
+                                or unset the variable, first.
                               </>
                             ) : managedBy === "auto_install_off" ? (
                               <>
-                                AoE runs its own copy of {agent}'s adapter, and <Code>acp.auto_install_adapters</Code>{" "}
+                                AoE runs its own copy of {agent}'s connector, and <Code>acp.auto_install_adapters</Code>{" "}
                                 is off. Run this first:
                                 {info?.doctor_command && (
                                   <CommandBlock command={info.doctor_command} testId="startup-error-doctor-command" />
@@ -584,7 +584,7 @@ export function AdapterCard({
                               </>
                             ) : (
                               <>
-                                AoE installs its own copy of {agent}'s adapter when the Session starts, so there's
+                                AoE installs its own copy of {agent}'s connector when the Session starts, so there's
                                 nothing to install by hand.
                               </>
                             )}
@@ -594,7 +594,7 @@ export function AdapterCard({
                         <>
                           <Step n={1} title="Click Check again to start the container" />
                           <Step n={2} title={manualTitle}>
-                            {notInstallable && "AoE can't update this adapter for you. "}
+                            {notInstallable && "AoE can't update this connector for you. "}
                             Once it's running, run this, then Check again:
                             <div className="mt-2">{manualStep}</div>
                           </Step>
@@ -604,7 +604,7 @@ export function AdapterCard({
                           <Step n={1} title={manualTitle}>
                             {notInstallable && (
                               <p data-testid="startup-error-manual-why">
-                                AoE can't update this adapter for you. Run this{" "}
+                                AoE can't update this connector for you. Run this{" "}
                                 {containerHint ? "inside this Session's container" : "on the Daemon's machine"}, then
                                 Check again.
                               </p>
@@ -658,13 +658,12 @@ export function AdapterCard({
                   )}
                   {adapterNewer ? (
                     <p data-testid="startup-error-recheck">
-                      The check runs again at the next ACP <Code>initialize</Code> handshake, once the updated AoE's
-                      Daemon restarts and starts the adapter.
+                      The check runs again once the updated AoE's Daemon restarts and starts the connector.
                     </p>
                   ) : (
                     <p data-testid="startup-error-recheck">
-                      Check again restarts the agent, and the check runs again at the next ACP <Code>initialize</Code>{" "}
-                      handshake. <Code>aoe serve</Code> doesn't need a restart.
+                      Check again restarts the agent, which runs the check again. <Code>aoe serve</Code> doesn't need a
+                      restart.
                     </p>
                   )}
                   <DetailRows detail={detail} sandboxed={sandboxed} />
@@ -729,13 +728,13 @@ function headlineFor(detail: IncompatibleAgentDetail, agent: string, sandboxed: 
       return `${agent} didn't report its version`;
     case "mismatched_agent_name":
       // The adapter itself is the wrong package, so it keeps the word.
-      return `${agent}'s adapter isn't the package AoE expects`;
+      return `${agent}'s connector isn't the package AoE expects`;
     case "unparseable_agent_version":
       return `${agent} reported a version AoE can't read`;
     case "unsupported_protocol_version": {
       const side = protocolSide(detail);
-      if (side === "adapter_newer") return `${agent}'s adapter is newer than this version of AoE`;
-      if (side === "adapter_older") return `${agent}'s adapter is too old for this version of AoE`;
+      if (side === "adapter_newer") return `${agent}'s connector is newer than this version of AoE`;
+      if (side === "adapter_older") return `${agent}'s connector is too old for this version of AoE`;
       return `${agent} uses a protocol this AoE doesn't support`;
     }
     case "invalid_proxy_hello":
@@ -773,13 +772,13 @@ function rationaleFor(detail: IncompatibleAgentDetail): string {
     case "incompatible_agent_version":
       return `aoe relies on behavior that ${detail.package_name} versions before ${detail.required} don't have, such as memory_recall tool calls and the native cancelled stop reason.`;
     case "missing_agent_info":
-      return `The adapter returned no package version in its ACP initialize response. That usually means a stale install or a wrapper that strips the metadata.`;
+      return `The connector returned no package version when it started. That usually means a stale install or a wrapper that strips the metadata.`;
     case "mismatched_agent_name":
-      return `The adapter identified itself as ${detail.received}. That usually means a wrapper script or a stale binary is found first on PATH.`;
+      return `The connector identified itself as ${detail.received}. That usually means a wrapper script or a stale binary is found first on PATH.`;
     case "unparseable_agent_version":
-      return `The adapter reported "${detail.raw_version}", which isn't a semver version. Reinstalling the official build fixes it.`;
+      return `The connector reported "${detail.raw_version}", which isn't a semver version. Reinstalling the official build fixes it.`;
     case "unsupported_protocol_version":
-      return `The adapter is from an older or newer generation than this aoe build supports.`;
+      return `The connector is from an older or newer generation than this aoe build supports.`;
     case "invalid_proxy_hello":
       return `The plugin's proxy hello was rejected; the reason above says why.`;
   }

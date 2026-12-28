@@ -104,6 +104,16 @@ describe("applyEvent control state", () => {
   const transitions: [string, AcpEvent[], Partial<AcpState>][] = [
     ["AcpSessionAssigned touches no conversation state", [assigned], { lastSeq: 1, activity: [], sessionUsage: null }],
     ["user_stopped closes the turn", [prompt(), stopped("user_stopped")], { workerStopped: true, turnActive: false }],
+    [
+      "force-end closes the unassigned turn without ending the start",
+      [prompt(), stopped("user_forced")],
+      { turnActive: false, serverTurnActive: false, restartEpoch: 0 },
+    ],
+    [
+      "force-end of an assigned turn retains its restart boundary",
+      [assigned, prompt(), stopped("user_forced")],
+      { turnActive: false, serverTurnActive: false, restartEpoch: 2 },
+    ],
     ["prompt_complete is not a worker stop", [prompt(), stopped("prompt_complete")], { workerStopped: false }],
     [
       "a spurious Stopped does not poison the next prompt",

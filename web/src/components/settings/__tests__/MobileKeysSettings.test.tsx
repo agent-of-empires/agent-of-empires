@@ -73,7 +73,7 @@ describe("MobileKeysSettings", () => {
     seed({ mobileToolbarKeys: row.keys, mobileToolbarKeysRevision: row.revision, showArrowJoystick: true });
     render(<MobileKeysSettings />);
     expect(rowLabels()).toHaveLength(shown.length);
-    fireEvent.click(screen.getByRole("checkbox", { name: /joystick/i }));
+    fireEvent.click(screen.getByRole("switch", { name: /joystick/i }));
     expect(stored().mobileToolbarKeys).toEqual(shown);
     expect(stored().mobileToolbarKeysRevision).toBe(TOOLBAR_KEYS_REVISION);
   });

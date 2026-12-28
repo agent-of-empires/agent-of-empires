@@ -9,6 +9,11 @@ const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
 const GROUP_HEADER = '[data-testid="sidebar-group-header"]';
 const SESSION_ROW = '[data-testid="sidebar-session-row"]';
 const SUNK_SECTION = '[data-testid="sidebar-sunk-section"]';
+const HIDDEN_SECTION = '[data-testid="sidebar-hidden-section"]';
+/** The sections below the list that can take a row or Group from it. */
+export type Section = "hidden" | "sunk" | "trash";
+const toggleOf = (section: Section) => `[data-testid="sidebar-${section}-toggle"]`;
+const SECTION_TOGGLES = [toggleOf("hidden"), toggleOf("sunk"), toggleOf("trash")].join(", ");
 
 /** A valid HTML id for the element wrapping `key`'s rows; group keys are paths and may hold spaces. */
 export function rowsId(key: string): string {
@@ -67,45 +72,80 @@ export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
 }
 
 /**
- * Once `header` leaves the sidebar (its Group emptied, as after Archive all), move focus to the nearest
- * Group header still there: the next ones first, then the previous ones nearest first. With no header left
- * (a lone Ungrouped is headerless), focus goes to the first live session row. Nothing moves if focus left
- * the header before then.
+ * Once `item`, a Group header button or a session row, leaves the sidebar while it holds focus (as after Archive all
+ * or Hide), move focus to the nearest one still there: the next ones first, then the previous ones nearest first. A
+ * header looks only at Group headers, a row at its own list first. With none left, focus goes to a Group header or
+ * live row that came back (Unhide), or to the toggle of `to`, the section that takes it. Focus that came from a
+ * pointer isn't moved.
  */
-export function refocusNearbyWhenRemoved(header: HTMLElement, timeoutMs = 10_000): void {
-  const sidebar = header.closest<HTMLElement>(SIDEBAR);
+export function refocusNearbyWhenRemoved(item: HTMLElement, to?: Section, timeoutMs = 10_000): void {
+  const sidebar = item.closest<HTMLElement>(SIDEBAR);
   if (!sidebar) return;
-  // Group headers only: the Snoozed & archived toggle is a header for the arrow keys, not a Group.
-  const headers = navItems(sidebar).filter((el) => el.closest(GROUP_HEADER));
-  const at = headers.indexOf(header);
-  const rows = document.getElementById(header.getAttribute("aria-controls") ?? "");
+  // The arrow keys also stop at section toggles and suggestions, which are neither a Group nor a Session.
+  const kinds = item.closest(GROUP_HEADER) ? GROUP_HEADER : `${GROUP_HEADER}, ${SESSION_ROW}`;
+  const items = navItems(sidebar).filter((el) => el === item || el.closest(kinds));
+  const rows = document.getElementById(item.getAttribute("aria-controls") ?? "");
+  const list = item.closest(`[${ROWS}]`);
   // A parent can go with its last subgroup, so every candidate is kept and checked when it's time.
-  const candidates = [...headers.slice(at + 1).filter((el) => !rows?.contains(el)), ...headers.slice(0, at).reverse()];
-  let left = false;
-  // Focus leaving while the header is still mounted (a click elsewhere, even on nothing) means the
-  // user moved on. Chrome also fires focusout as a focused node is removed, before it's detached,
-  // so the check waits a task: by then a removed header is gone and a deserted one is still there.
+  const near = nearest(items, item).filter((el) => !rows?.contains(el));
+  const candidates = rows ? near : [...near.filter((el) => list?.contains(el)), ...near];
+  refocusWhenRemoved(item, sidebar, candidates, to, timeoutMs);
+}
+
+/** The other `items`: the next ones first, then the previous ones nearest first. */
+export function nearest(items: HTMLElement[], item: HTMLElement): HTMLElement[] {
+  const at = items.indexOf(item);
+  return [...items.slice(at + 1), ...items.slice(0, at).reverse()];
+}
+
+/** `refocusNearbyWhenRemoved` with the `candidates` given, for an item that may lie outside `sidebar`. */
+export function refocusWhenRemoved(
+  item: HTMLElement,
+  sidebar: HTMLElement,
+  candidates: HTMLElement[],
+  to?: Section,
+  timeoutMs = 10_000,
+): void {
+  // The item and the buttons beside it, such as a row's ⋯.
+  const box = item.parentElement;
+  if (!box) return;
+  const firstLive = (selector: string) =>
+    navItems(sidebar).find((el) => el.closest(selector) && !el.closest(`${SUNK_SECTION}, ${HIDDEN_SECTION}`));
+  // Focus leaving while the item is still mounted (a click elsewhere, even on nothing) means the user moved on.
+  // Chrome also fires focusout as a focused node is removed, before it's detached, so the check waits a task: by
+  // then a removed item is gone and a deserted one is still there.
+  const focusShown = () => box.querySelector(":focus-visible") !== null;
+  let held = focusShown();
+  const onFocusIn = () => (held = focusShown());
   const onFocusOut = () =>
     setTimeout(() => {
-      if (header.isConnected) left = true;
+      if (item.isConnected && !box.contains(document.activeElement)) held = false;
     }, 0);
-  header.addEventListener("focusout", onFocusOut);
+  box.addEventListener("focusin", onFocusIn);
+  box.addEventListener("focusout", onFocusOut);
   const stop = () => {
     observer.disconnect();
     clearTimeout(timer);
-    header.removeEventListener("focusout", onFocusOut);
+    box.removeEventListener("focusin", onFocusIn);
+    box.removeEventListener("focusout", onFocusOut);
   };
   const observer = new MutationObserver(() => {
-    if (header.isConnected) return;
+    if (item.isConnected) return;
     stop();
     const active = document.activeElement;
-    if (left || (active && active !== document.body)) return;
+    if (!held || (active && active !== document.body)) return;
     const target =
       candidates.find((el) => el.isConnected) ??
-      navItems(sidebar).find((el) => el.matches(SESSION_ROW) && !el.closest(SUNK_SECTION));
-    target?.focus();
+      firstLive(GROUP_HEADER) ??
+      firstLive(SESSION_ROW) ??
+      (to && sidebar.querySelector<HTMLElement>(toggleOf(to))) ??
+      sidebar.querySelector<HTMLElement>(SECTION_TOGGLES);
+    if (!target) return;
+    target.focus();
+    // That one can go next: another selected row, or a toggle once a snapshot counts nothing in its section.
+    refocusWhenRemoved(target, sidebar, candidates, to);
   });
-  observer.observe(sidebar, { childList: true, subtree: true });
+  observer.observe(document.body, { childList: true, subtree: true });
   // Read only from the observer's callback and `stop`, which can't run before this line.
   const timer = setTimeout(stop, timeoutMs);
 }

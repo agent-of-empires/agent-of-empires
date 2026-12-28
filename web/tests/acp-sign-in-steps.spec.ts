@@ -7,6 +7,7 @@ test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
 test("the keyboard opens the steps, Copy takes the command, Open Terminal opens the host shell", async ({ page }) => {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-sign-in",
     initialEvents: [{ AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } }],
   });
@@ -53,12 +54,46 @@ test("the keyboard opens the steps, Copy takes the command, Open Terminal opens 
   await expect.poll(() => restarts).toEqual(["POST"]);
 });
 
+test("a message the signed-out Agent refuses opens the steps once, and typing goes on", async ({ page }) => {
+  const status = { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } };
+  const mock = await mockAcpSession(page, {
+    agent: "claude",
+    title: "story-sign-in-refused",
+    acpSessionId: "acp-1",
+    initialEvents: [{ UserPromptSent: { text: "Say hello", prompt_id: "p-1" } }, status],
+  });
+  await openStructuredSession(page, mock);
+  const steps = page.getByRole("dialog", { name: "Claude Code isn't signed in" });
+  const composer = page.locator("[data-session-composer] textarea");
+  await composer.fill("next");
+  await expect(steps).toHaveCount(0);
+
+  // The Daemon ends the turn with a startup error, then restarts the Agent, which clears that error.
+  mock.pushEvents([
+    { AgentStartupError: { message: "ACP connection failed: Authentication required" } },
+    { AuthStatusUpdated: { status: null } },
+    status,
+    { AcpSessionAssigned: { acp_session_id: "acp-1" } },
+  ]);
+  await expect(steps.getByTestId("sign-in-command")).toHaveText("claude auth login");
+  await expect(composer).toBeFocused();
+  await page.keyboard.type(" one");
+  await expect(composer).toHaveValue("next one");
+
+  await page.keyboard.press("Escape");
+  await expect(steps).toHaveCount(0);
+  mock.pushEvents([{ SessionNotice: { severity: "info", title: "Still here", description: null } }]);
+  await expect(page.getByText("Still here").first()).toBeVisible();
+  await expect(steps).toHaveCount(0);
+});
+
 for (const [server, about] of [
   ["read-only", { read_only: true }],
   ["CityHall", { cityhall_mode: true }],
 ] as const) {
   test(`a ${server} server shows only the command`, async ({ page }) => {
     const mock = await mockAcpSession(page, {
+      agent: "claude",
       title: "story-sign-in",
       about,
       initialEvents: [{ AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } }],

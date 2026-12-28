@@ -79,7 +79,7 @@ export function controlCode(key: string): string | null {
   return key.length === 1 && code >= 65 && code <= 90 ? String.fromCharCode(code - 64) : null;
 }
 
-/** Backslash-escapes whitespace and backslashes, as terminal drag-and-drop does. */
+/** Backslash-escapes whitespace, backslashes and apostrophes, as terminal drag-and-drop does. */
 export function escapePastePath(p: string): string {
-  return p.replace(/[\\ \t]/g, (c) => `\\${c}`);
+  return p.replace(/[\\ \t']/g, (c) => `\\${c}`);
 }

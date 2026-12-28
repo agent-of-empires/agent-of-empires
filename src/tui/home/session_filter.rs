@@ -12,22 +12,48 @@ use super::{HomeView, SessionFilterDialog, ViewMode};
 use crate::session::projects::{canonical_key, repo_label};
 use crate::session::{Instance, Status};
 
-/// Statuses in the filter's order, as the web sidebar lists them.
-pub(super) const MENU_STATUSES: [Status; 9] = [
-    Status::Waiting,
-    Status::Running,
-    Status::Idle,
-    Status::Error,
-    Status::Starting,
-    Status::Stopped,
-    Status::Unknown,
-    Status::Creating,
-    Status::Deleting,
+/// What the Status section lists. A row with the unread dot is `Unread` and not its Status, so
+/// each row counts once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum StatusPick {
+    Unread,
+    Is(Status),
+}
+
+impl StatusPick {
+    fn of(inst: &Instance) -> Self {
+        if inst.shows_unread() {
+            Self::Unread
+        } else {
+            Self::Is(inst.status)
+        }
+    }
+
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Unread => "Unread",
+            Self::Is(status) => status.wire_str(),
+        }
+    }
+}
+
+/// The Status section in the filter's order, as the web sidebar lists it.
+pub(super) const MENU_STATUSES: [StatusPick; 10] = [
+    StatusPick::Is(Status::Waiting),
+    StatusPick::Is(Status::Running),
+    StatusPick::Unread,
+    StatusPick::Is(Status::Idle),
+    StatusPick::Is(Status::Error),
+    StatusPick::Is(Status::Starting),
+    StatusPick::Is(Status::Stopped),
+    StatusPick::Is(Status::Unknown),
+    StatusPick::Is(Status::Creating),
+    StatusPick::Is(Status::Deleting),
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct SessionsFilter {
-    pub(in crate::tui) statuses: Vec<Status>,
+    pub(in crate::tui) statuses: Vec<StatusPick>,
     pub(in crate::tui) agents: BTreeSet<String>,
     /// Repository paths, as `Instance::repo_path` reports them.
     pub(in crate::tui) projects: BTreeSet<String>,
@@ -41,7 +67,7 @@ impl SessionsFilter {
     /// A row passes when each section it does not leave empty carries it: its Status, its Agent
     /// and its Repository are all picked, or their section is empty.
     pub(in crate::tui) fn keeps(&self, inst: &Instance) -> bool {
-        (self.statuses.is_empty() || self.statuses.contains(&inst.status))
+        (self.statuses.is_empty() || self.statuses.contains(&StatusPick::of(inst)))
             && (self.agents.is_empty() || self.agents.contains(&inst.tool))
             && (self.projects.is_empty() || self.projects.contains(inst.repo_path()))
     }
@@ -57,7 +83,7 @@ impl SessionsFilter {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct FilterCounts {
     /// In `MENU_STATUSES` order, without the statuses no row carries.
-    pub(in crate::tui) statuses: Vec<(Status, usize)>,
+    pub(in crate::tui) statuses: Vec<(StatusPick, usize)>,
     /// By displayed Agent name, keyed by the row's `tool`.
     pub(in crate::tui) agents: Vec<(String, String, usize)>,
     /// By displayed Repository name, keyed by its path.
@@ -74,7 +100,8 @@ impl FilterCounts {
         let mut agents: Vec<(String, String, usize)> = Vec::new();
         let mut projects: Vec<(String, String, usize)> = Vec::new();
         for inst in rows {
-            if let Some(at) = MENU_STATUSES.iter().position(|s| *s == inst.status) {
+            let status = StatusPick::of(inst);
+            if let Some(at) = MENU_STATUSES.iter().position(|s| *s == status) {
                 statuses[at] += 1;
             }
             bump_group(&mut agents, agent_label(&inst.tool), inst.tool.clone());
@@ -117,7 +144,8 @@ pub(super) fn sort_by_label(groups: &mut [(String, String, usize)]) {
 }
 
 /// Label each Repository path by its registered Project's name, else its folder, and add the
-/// parent folder when two paths would read alike, as the web sidebar's `projectLabeller` does.
+/// folders above it that differ when two paths would read alike, as the web sidebar's
+/// `projectLabeller` does.
 fn project_labels(
     groups: &[(String, String, usize)],
     registered: &[crate::session::Project],
@@ -134,21 +162,38 @@ fn project_labels(
         .enumerate()
         .map(|(at, (_, path, _))| {
             let label = &labels[at];
-            let collides = labels.iter().filter(|other| *other == label).count() > 1;
-            match (collides, parent_folder(path)) {
-                (true, Some(parent)) => format!("{label} ({parent})"),
-                _ => label.clone(),
+            let others: Vec<&str> = groups
+                .iter()
+                .zip(&labels)
+                .filter(|((_, other, _), named)| other != path && *named == label)
+                .map(|((_, other, _), _)| other.as_str())
+                .collect();
+            if others.is_empty() {
+                return label.clone();
             }
+            format!("{label} ({})", folders_above(path, &others))
         })
         .collect()
 }
 
-/// The folder above a path, for telling two same-named Repositories apart.
-fn parent_folder(path: &str) -> Option<String> {
-    Path::new(path.trim_end_matches('/'))
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().to_string())
+/// The fewest folders above `path` that tell it from `others`, else the whole path.
+fn folders_above(path: &str, others: &[&str]) -> String {
+    let above = |path: &str, count: usize| {
+        let folders: Vec<_> = Path::new(path)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        folders[folders.len().saturating_sub(count)..].join("/")
+    };
+    (1..Path::new(path).components().count())
+        .map(|count| (above(path, count), count))
+        .find(|(own, count)| {
+            !own.is_empty() && others.iter().all(|other| above(other, *count) != *own)
+        })
+        .map_or_else(|| path.to_string(), |(own, _)| own)
 }
 
 /// The Agent's display name, else its `tool` as written.
@@ -169,6 +214,15 @@ impl HomeView {
             self.sessions_filter.clone(),
             counts,
         ));
+    }
+
+    /// Unread is a choice only while the indicator is on.
+    pub(super) fn unread_indicator_changed(&mut self) {
+        let statuses = &mut self.sessions_filter.statuses;
+        statuses.retain(|pick| *pick != StatusPick::Unread);
+        if self.session_filter_dialog.is_some() {
+            self.open_session_filter();
+        }
     }
 
     /// Copy the dialog's picks into the list's filter and rebuild the rows when they changed.
@@ -231,6 +285,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_named_repositories_are_told_apart_by_the_folders_that_differ() {
+        for (paths, expected) in [
+            (["/work/a/api", "/work/b/api"], ["api (a)", "api (b)"]),
+            (
+                ["/home/one/work/api", "/home/two/work/api"],
+                ["api (one/work)", "api (two/work)"],
+            ),
+            (["/work/a/api", "/work/a/web"], ["api", "web"]),
+        ] {
+            let groups = paths.map(|path| (String::new(), path.to_string(), 1));
+            assert_eq!(project_labels(&groups, &[]), expected);
+        }
+    }
+
+    #[test]
     fn a_filter_section_keeps_every_row_while_empty_and_or_combines_picks() {
         use crate::session::Status;
 
@@ -246,7 +315,7 @@ mod tests {
         assert!(empty.keeps(&running) && empty.keeps(&idle));
 
         let mut filter = SessionsFilter {
-            statuses: vec![Status::Running],
+            statuses: vec![StatusPick::Is(Status::Running)],
             agents: BTreeSet::new(),
             projects: BTreeSet::new(),
         };
@@ -260,7 +329,7 @@ mod tests {
             "picks across sections combine with AND"
         );
 
-        filter.statuses.push(Status::Idle);
+        filter.statuses.push(StatusPick::Is(Status::Idle));
         assert!(
             filter.keeps(&idle),
             "picks within a section combine with OR"

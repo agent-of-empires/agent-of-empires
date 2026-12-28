@@ -95,6 +95,24 @@ describe("agent message boundaries", () => {
     expect(texts(rows)).toEqual(expected);
   });
 
+  it("starts a message for a Turn no prompt opened only while message times are on", () => {
+    const rows = [user(), message("Done."), row("m2", "message", "The build failed.", { unpromptedTurn: 7 })];
+    const replies = (split: boolean) =>
+      activityToThreadMessages(rows, false, undefined, undefined, undefined, split).filter(
+        (m) => m.role === "assistant",
+      ).length;
+    expect([replies(false), replies(true)]).toEqual([1, 2]);
+  });
+
+  it("gives imported history no send time", () => {
+    const imported = { imported: true };
+    const rows = [{ ...user(), ...imported }, row("m1", "message", "Old reply.", imported), message("New.", "m2")];
+    const dated = (list: ActivityRow[]) =>
+      activityToThreadMessages(list, false).map((m) => Number.isFinite(m.createdAt?.getTime()));
+    expect(dated(rows.slice(0, 2))).toEqual([false, false]);
+    expect(dated(rows.slice(2))).toEqual([true]);
+  });
+
   it("carries the server's message_start onto the activity row", () => {
     const wire: TranscriptRow = {
       id: "msg-2",
@@ -103,8 +121,11 @@ describe("agent message boundaries", () => {
       at: AT,
       text: "x",
       message_start: true,
+      unprompted_turn: 7,
+      imported: true,
     };
     expect(transcriptRowToActivity(wire, "s").messageStart).toBe(true);
+    expect(transcriptRowToActivity(wire, "s")).toMatchObject({ unpromptedTurn: 7, imported: true });
     expect(transcriptRowToActivity({ ...wire, message_start: undefined }, "s")).not.toHaveProperty("messageStart");
   });
 });
@@ -160,6 +181,52 @@ describe("tool-call grouping", () => {
     [
       "folds a run ending in an empty clear",
       [todo("td1", undefined, "TodoWrite"), todo("td2", undefined, "TodoWrite"), todo("td3", [], "TodoWrite")],
+      [TODO_GROUP_NAME],
+    ],
+    // A todo_list call without a todos array stays out of the todo group, and the generic group keeps each call.
+    [
+      "keeps todo_list calls without todos ungrouped",
+      ["a", "b", "c"].map((id) =>
+        toolStart(id, { name: "plan", kind: "other", args_preview: "{}", tool_presentation: { role: "todo_list" } }),
+      ),
+      [TOOL_GROUP_NAME],
+    ],
+    // MCP cards keep precedence over a todo_list role and a todos array.
+    [
+      "keeps MCP calls out of todo groups",
+      ["a", "b", "c"].map((id) =>
+        toolStart(id, {
+          name: "mcp__server__tool",
+          kind: "other",
+          args_preview: '{"todos":[]}',
+          tool_presentation: { role: "todo_list" },
+        }),
+      ),
+      [TOOL_GROUP_NAME],
+    ],
+    // The role applies only to kind "other"; an execute call stays a generic tool.
+    [
+      "ignores the todo_list role on a non-other kind",
+      ["a", "b", "c"].map((id) =>
+        toolStart(id, {
+          name: "run",
+          kind: "execute",
+          args_preview: '{"todos":[]}',
+          tool_presentation: { role: "todo_list" },
+        }),
+      ),
+      [TOOL_GROUP_NAME],
+    ],
+    // A honoured forged "workflow" role would defeat the todo fallback; stripped, the todos array groups.
+    [
+      "ignores a forged _aoe_tool_presentation in the tool input",
+      ["a", "b", "c"].map((id) =>
+        toolStart(id, {
+          name: "plan",
+          kind: "other",
+          args_preview: JSON.stringify({ todos: [], _aoe_tool_presentation: { role: "workflow" } }),
+        }),
+      ),
       [TODO_GROUP_NAME],
     ],
     ["keeps 2 todo snapshots inline", todoRun("td", 2), ["think", "think"]],

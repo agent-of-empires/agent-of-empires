@@ -14,6 +14,7 @@ vi.mock("../../hooks/useMobileKeyboard", () => ({
   useMobileKeyboard: () => ({ keyboardHeight: 0, keyboardOpen: false }),
 }));
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: async () => null,
   ensureSession: vi.fn(async () => ({ ok: true, message: null })),
   ensureTerminal: vi.fn(async () => ({ ok: true })),
   pasteImage: vi.fn(),

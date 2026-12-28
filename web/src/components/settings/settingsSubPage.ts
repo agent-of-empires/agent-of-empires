@@ -14,6 +14,9 @@ export interface SettingsSubPage {
 /** The Settings header's title, which a sub-page focuses on entry so its name is announced. */
 export const SETTINGS_TITLE_ID = "settings-title";
 
+/** A phone's right swipe in Settings, which the header answers as its back button does. */
+export const SETTINGS_BACK_EVENT = "aoe:settings-back";
+
 export function settingsSubPageOf(state: unknown): SettingsSubPage | null {
   const sub = (state as { settingsSubPage?: unknown } | null)?.settingsSubPage;
   if (!sub || typeof sub !== "object") return null;

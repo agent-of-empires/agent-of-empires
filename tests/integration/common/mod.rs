@@ -107,7 +107,10 @@ pub fn setup_temp_home() -> TestHome {
     #[cfg(not(target_os = "macos"))]
     let temp = TempDir::new().unwrap();
     let env = set_temp_home(temp.path());
-    TestHome { env, temp }
+    TestHome {
+        env,
+        temp: HomeDir(temp),
+    }
 }
 
 /// A temp home whose PATH holds no `docker`: v002 probes it, and the real
@@ -196,12 +199,50 @@ impl Drop for EnvGuard {
 #[must_use]
 pub struct TestHome {
     pub env: EnvGuard,
-    temp: TempDir,
+    temp: HomeDir,
+}
+
+struct HomeDir(TempDir);
+
+/// A Daemon left running would outlive the test and write to its deleted home.
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+impl HomeDir {
+    fn daemon_pid_file(&self) -> PathBuf {
+        self.0
+            .path()
+            .join(".config")
+            .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+            .join("serve.pid")
+    }
+
+    fn stop_daemon(&self) {
+        if self.daemon_pid_file().exists() {
+            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_aoe"))
+                .args(["serve", "--stop"])
+                .env("HOME", self.0.path())
+                .env("XDG_CONFIG_HOME", self.0.path().join(".config"))
+                .output();
+        }
+    }
 }
 
 impl TestHome {
     pub fn path(&self) -> &Path {
-        self.temp.path()
+        self.temp.0.path()
+    }
+
+    /// The pid file of a Daemon that a CLI write started here.
+    pub fn daemon_pid_file(&self) -> PathBuf {
+        self.temp.daemon_pid_file()
+    }
+
+    pub fn stop_daemon(&self) {
+        self.temp.stop_daemon();
     }
 }
 

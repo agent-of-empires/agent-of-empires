@@ -1,8 +1,5 @@
 //! Per-binary install hint catalog for ACP adapters and native CLIs.
 
-/// Friendly binary token for aoe's own multi-provider agent.
-pub const AOE_AGENT_BINARY: &str = "aoe-agent";
-
 /// Returns the install command for a known ACP binary, or `None` for
 /// unknown commands so callers can fall through to a generic message.
 pub fn install_hint_for(binary: &str) -> Option<&'static str> {
@@ -19,8 +16,6 @@ pub fn install_hint_for(binary: &str) -> Option<&'static str> {
         }
         "kimi" => "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash  (then `kimi acp`)",
         "omp" => "curl -fsSL https://omp.sh/install | sh",
-        // Bundled in the aoe binary; installed into the data dir on demand.
-        AOE_AGENT_BINARY => "aoe acp doctor --fix --adapter aoe-agent",
         "prime-agent" => {
             "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh  (then `/login` once)"
         }
@@ -47,19 +42,6 @@ pub fn env_allowlist_for(binary: &str) -> &'static [&'static str] {
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_DIR",
-        ],
-        AOE_AGENT_BINARY => &[
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "GOOGLE_GENERATIVE_AI_API_KEY",
-            // An OpenAI-compatible gateway (`AOE_AGENT_MODEL=openai-compatible:...`).
-            "OTARI_API_KEY",
-            "OTARI_BASE_URL",
-            // Per-turn model-step budget (`stepBudget.ts`); not a credential.
-            "AOE_AGENT_MAX_STEPS",
-            // Skills roots (`skills.ts`); a host path, so sandboxed launches drop it.
-            "AOE_AGENT_SKILLS_DIR",
         ],
         // Verified from codex-acp 1.3.0 (dist, `readApiKeyFromEnv`): it takes
         // CODEX_API_KEY first, then OPENAI_API_KEY.

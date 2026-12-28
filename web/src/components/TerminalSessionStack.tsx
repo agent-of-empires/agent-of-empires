@@ -10,6 +10,8 @@ interface Props {
   readOnly: boolean;
   active?: boolean;
   activeSessionId: string;
+  /** A create this tab opened before its list row arrived. */
+  missingCreating?: boolean;
   sessions: SessionResponse[];
   persistent: boolean;
   maxPersistentTerminals?: number;
@@ -22,6 +24,7 @@ export function TerminalSessionStack({
   readOnly,
   active = true,
   activeSessionId,
+  missingCreating = false,
   sessions,
   persistent,
   maxPersistentTerminals = DEFAULT_PERSISTENT_TERMINALS,
@@ -31,9 +34,9 @@ export function TerminalSessionStack({
   const limit = normalizePersistentTerminalLimit(maxPersistentTerminals);
   const sessionsById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
   const activeSession = sessionsById.get(activeSessionId);
-  const visibleIds = usePersistentSessionIds(activeSessionId, sessionsById, persistent, limit);
+  const visibleIds = usePersistentSessionIds(missingCreating ? null : activeSessionId, sessionsById, persistent, limit);
 
-  if (!activeSession) return null;
+  if (!missingCreating && !activeSession) return null;
 
   // A Session still being created sits in the stack, so opening one keeps the kept views mounted.
   const creatingView = (session: SessionResponse, selected: boolean) =>
@@ -47,6 +50,11 @@ export function TerminalSessionStack({
 
   return (
     <div className="flex-1 min-h-0 overflow-hidden relative">
+      {missingCreating && (
+        <div className="absolute inset-0 flex flex-col min-h-0">
+          <CreatingSessionView sessionId={activeSessionId} />
+        </div>
+      )}
       {/* Recency order would make React re-insert kept terminals, and re-insertion resets their scroll. */}
       {[...visibleIds].sort().map((sessionId) => {
         const session = sessionsById.get(sessionId);
@@ -66,7 +74,7 @@ export function TerminalSessionStack({
               creatingView(session, selected)
             ) : session.trashed_at ? (
               // The Daemon refuses a trashed Session, so no live terminal (and no ensure) mounts for it.
-              <div className="flex-1 min-h-0 overflow-y-auto max-md:pt-[var(--phone-overlay-top,0px)]">
+              <div className="flex-1 min-h-0 overflow-y-auto">
                 <TrashedWorkerStoppedBanner
                   sessionId={session.id}
                   terminal

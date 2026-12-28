@@ -1,6 +1,10 @@
 //! Sending a message or a permission response to the selected session.
 
 use super::*;
+use crate::server::session_service::TerminalPromptBlocker;
+
+const AGENT_BLOCKED: &str = "The agent has a dialog open. Your message was kept as a draft. \
+    Dismiss the dialog in the terminal, then resend your message.";
 
 /// Why a send is refused when native interaction ends before delivery.
 pub(super) const NATIVE_UNAVAILABLE: &str = "Native interaction is unavailable.";
@@ -21,6 +25,8 @@ pub(super) enum Dropped {
     Refused(&'static str),
 }
 
+pub(super) const UNREADABLE_REPLY_CONFIG: &str = "AoE could not read its configuration, so it does not know which keys to send. Nothing was sent. Fix the config file, then try again.";
+
 /// Map a decision to its agent-defined keystroke sequence. Pure and
 /// tmux-free so the choice-to-field mapping is unit-testable without a
 /// real pane; `execute_permission_response` is the only caller.
@@ -36,12 +42,11 @@ pub(super) fn permission_response_tokens<'a>(
     }
 }
 
-/// Types `message` into the session's live pane, resolved once so the draft check and the keys
-/// address the same pane. `Err` is the dialog text.
+/// Check the target pane once. Waiting for readiness would freeze the TUI.
 fn deliver_to_live_pane(
     inst: &crate::session::Instance,
     tmux: &crate::tmux::Session,
-    check_draft: bool,
+    is_agent: bool,
     message: &str,
     delay: u64,
     pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
@@ -57,19 +62,29 @@ fn deliver_to_live_pane(
             &resolved
         }
     };
-    // Checked once: a wait here would freeze the TUI, and the person can see the pane.
-    if check_draft
-        && inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
-            == crate::tmux::InputLine::Draft
-    {
-        return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+    let receipt = tmux.observe_input_pane(pane).map_err(failed)?;
+    if is_agent {
+        let markers = inst.blocked_markers();
+        let input = if markers.is_empty() {
+            inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
+        } else {
+            let capture = tmux.try_capture_pane_in(pane, 0).map_err(failed)?;
+            let screen = crate::tmux::utils::strip_ansi(&capture);
+            if TerminalPromptBlocker::declared(&markers, &screen).is_some() {
+                return Err(AGENT_BLOCKED.to_string());
+            }
+            inst.input_line_of(&capture)
+        };
+        if input == crate::tmux::InputLine::Draft {
+            return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+        }
     }
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(pane);
     if let Some(pinned) = pinned_pane {
-        tmux.send_keys_to_agent_pane(pinned, message, delay)
+        tmux.send_keys_to_agent_pane(pinned, &receipt, message, delay)
     } else {
-        tmux.send_keys_to_pane(pane, message, delay)
+        crate::tmux::Session::send_keys_to_observed_pane(&receipt, message, delay, || {})
     }
     .map_err(failed)
 }
@@ -297,7 +312,8 @@ impl HomeView {
             live_send::LiveSendTarget::Agent => inst.send_keys_enter_delay(),
             live_send::LiveSendTarget::Terminal
             | live_send::LiveSendTarget::ContainerTerminal
-            | live_send::LiveSendTarget::Tool(_) => 0,
+            | live_send::LiveSendTarget::Tool(_)
+            | live_send::LiveSendTarget::Page(_) => 0,
         };
         // Rechecks the stored row and keeps a CLI or TUI archive out until the keys land.
         let _input_lock = match &target {
@@ -320,11 +336,10 @@ impl HomeView {
             }
             _ => None,
         };
-        let check_draft = matches!(target, live_send::LiveSendTarget::Agent);
         if let Err(refusal) = deliver_to_live_pane(
             &inst,
             &tmux_session,
-            check_draft,
+            matches!(target, live_send::LiveSendTarget::Agent),
             message,
             delay,
             recovery.map(|r| &r.identity),
@@ -362,12 +377,14 @@ impl HomeView {
         if inst.is_structured() {
             return;
         }
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&inst.tool)
-        } else {
-            crate::agents::execution_definition(&inst.tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", UNREADABLE_REPLY_CONFIG));
+            return;
+        }
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             return;
         };
         let Some(tokens) = permission_response_tokens(&response, choice) else {
@@ -425,7 +442,7 @@ impl HomeView {
         if inst.is_structured()
             || crate::plugin::agent_integration::replies_configured(inst)
             || !inst
-                .declared_agent()
+                .reply_declaration()
                 .is_some_and(|current| current.same_identity(agent))
         {
             self.info_dialog = Some(InfoDialog::new(
@@ -579,6 +596,46 @@ mod deliver_to_live_pane_tests {
             assert!(std::time::Instant::now() < deadline, "{case}: {what}");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn blocked_agent_refuses_input_until_the_dialog_clears() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::server::test_support::install_blocked_marker_plugin();
+        let session = TmuxTestSession::new("blocked_send");
+        start_cat(&session);
+        let pane = split_pane(
+            session.name(),
+            "stty -echo; echo 'ask anything'; echo 'Reached the concurrent session limit'; \
+             exec cat",
+        );
+        crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        wait_for("blocked", "missing dialog", || {
+            pane_shows(&pane, "Reached the concurrent session limit")
+        });
+        let mut inst = crate::session::Instance::new("blocked-send", "/tmp");
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        let tmux = crate::tmux::Session::from_name(session.name());
+        let identity = crate::tmux::test_helpers::observe_test_agent(session.name(), &pane);
+        let error =
+            deliver_to_live_pane(&inst, &tmux, true, "tui-check", 0, Some(&identity)).unwrap_err();
+        assert_eq!(error, AGENT_BLOCKED);
+        let input = crate::tmux::InputPane::Resolved(&pane);
+        input.send_literal("dismiss\n").unwrap();
+        wait_for("blocked", "missing answer", || pane_shows(&pane, "dismiss"));
+        assert!(!captured(&pane).contains("tui-check"));
+        input.send_literal("\x1b[2J\x1b[Hask anything\n").unwrap();
+        wait_for("dismiss", "dialog did not clear", || {
+            captured(&pane).trim() == "ask anything"
+        });
+        deliver_to_live_pane(&inst, &tmux, true, "tui-check", 0, Some(&identity)).unwrap();
+        wait_for("retry", "message not delivered", || {
+            pane_shows(&pane, "tui-check")
+        });
+        assert_eq!(captured(&pane).matches("tui-check").count(), 1);
     }
 
     #[test]

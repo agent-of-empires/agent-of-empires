@@ -1,6 +1,6 @@
 //! Plugin-scoped idempotency keys for `sessions.message.send`: a key is delivered at most once.
 //! A repeat waits on a delivery still in flight, and a finished one is replayed from the
-//! `plugin_events.db` table for [`KEY_TTL`], so it survives a daemon restart. A key whose write
+//! `plugin_events.db` table for `KEY_TTL`, so it survives a daemon restart. A key whose write
 //! failed is held in memory and written again on a repeat of that key or the next finished
 //! key; a restart before that write succeeds loses it.
 
@@ -29,7 +29,7 @@ type Done = watch::Receiver<Option<Arc<Stored>>>;
 /// A finished delivery as the first caller saw it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Stored {
+pub enum Stored {
     Ok(MessageSendResponse),
     Err {
         code: i64,
@@ -51,7 +51,7 @@ impl Stored {
     }
 
     /// The outcome a repeat answers with, marked `replayed`.
-    pub(crate) fn replay(&self) -> Outcome {
+    pub fn replay(&self) -> Outcome {
         match self {
             Self::Ok(response) => Ok(MessageSendResponse {
                 replayed: true,
@@ -77,7 +77,7 @@ impl Stored {
     }
 }
 
-pub(crate) enum Claim {
+pub enum Claim {
     /// No delivery under this key yet: the caller delivers and hands the outcome to `finish`.
     New(Pending),
     /// The first delivery is still running.
@@ -105,7 +105,7 @@ struct Finished {
 }
 
 impl MessageKeys {
-    pub(crate) fn open(plugin_events_db: &Path) -> Result<Arc<Self>> {
+    pub fn open(plugin_events_db: &Path) -> Result<Arc<Self>> {
         let schema = crate::events::Schema::new("plugin_automation_audit")?;
         let conn = crate::events::open(plugin_events_db, &schema)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -122,7 +122,7 @@ impl MessageKeys {
 
     /// Settles what a call under `key` does. The same key with another session or message is
     /// `idempotency_conflict`.
-    pub(crate) fn claim(
+    pub fn claim(
         self: &Arc<Self>,
         plugin_id: &str,
         key: &str,
@@ -284,7 +284,7 @@ fn persist(conn: &Connection, scope: &Scope, finished: &Finished, now: i64) -> R
 
 /// A claimed key whose delivery has not finished. Dropped unfinished (a panicked delivery), it
 /// frees the key unrecorded, and a repeat delivers again.
-pub(crate) struct Pending {
+pub struct Pending {
     keys: Arc<MessageKeys>,
     scope: (String, String),
     fingerprint: String,
@@ -294,7 +294,7 @@ pub(crate) struct Pending {
 impl Pending {
     /// `taken`: the session has the message (delivered, published, typed or queued), so a
     /// repeat must not deliver it again even when `outcome` is an error.
-    pub(crate) fn finish(mut self, outcome: &Outcome, taken: bool) {
+    pub fn finish(mut self, outcome: &Outcome, taken: bool) {
         let keys = Arc::clone(&self.keys);
         keys.finish_at(&mut self, Stored::of(outcome), taken, now_ms());
     }
@@ -310,7 +310,7 @@ impl Drop for Pending {
 }
 
 /// Waits up to `deadline` for the first delivery under the key and replays its outcome.
-pub(crate) async fn wait_replay(mut done: Done, deadline: std::time::Duration) -> Outcome {
+pub async fn wait_replay(mut done: Done, deadline: std::time::Duration) -> Outcome {
     match tokio::time::timeout(deadline, done.wait_for(Option::is_some)).await {
         Ok(Ok(stored)) => stored.as_ref().expect("waited for Some").replay(),
         Ok(Err(_)) => Err(DispatchError::internal(
@@ -320,7 +320,7 @@ pub(crate) async fn wait_replay(mut done: Done, deadline: std::time::Duration) -
     }
 }
 
-pub(crate) fn delivery_timeout() -> DispatchError {
+pub fn delivery_timeout() -> DispatchError {
     DispatchError::with_kind(
         codes::SERVICE_UNAVAILABLE,
         "delivery_timeout",
@@ -328,7 +328,7 @@ pub(crate) fn delivery_timeout() -> DispatchError {
     )
 }
 
-pub(crate) fn validate_key(key: &str) -> Result<(), DispatchError> {
+pub fn validate_key(key: &str) -> Result<(), DispatchError> {
     if key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
         return Err(DispatchError::with_kind(
             codes::INVALID_PARAMS,

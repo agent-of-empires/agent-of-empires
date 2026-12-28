@@ -65,6 +65,8 @@ pub struct StructuredViewState {
     /// The daemon's notice display policy. Read from `/api/about`, so a
     /// remote-attached view honours that daemon's config.
     pub notice_policy: NoticePolicy,
+    /// Where message times are read while they are on.
+    pub message_times: Option<crate::tui::message_time::MessageClock>,
     /// When each notice was first rendered here, which the auto-dismiss timeout
     /// counts from. Interior-mutable: the render borrows the state immutably.
     notice_first_seen: RefCell<HashMap<String, Instant>>,
@@ -140,6 +142,9 @@ pub struct StructuredViewState {
     /// resolve the `u16::MAX` "stick to bottom" sentinel to a concrete position.
     /// Interior-mutable: the render borrows the state immutably. See `apply_scroll`.
     pub last_scroll_max: std::cell::Cell<u16>,
+    /// First line of the prompt that the last frame kept in a row at the top, if any.
+    /// Interior-mutable for the same reason.
+    pub prompt_above: Cell<Option<u16>>,
     /// Whether thoughts render in full instead of as one preview line
     /// (transcript `e`). Reasoning is often the part that explains a turn, so
     /// collapsing is a choice rather than the only option.
@@ -172,6 +177,7 @@ pub struct StructuredViewState {
     /// frames repaint identical rows. Interior-mutable: the render borrows the
     /// state immutably.
     pub transcript_cache: RefCell<Option<TranscriptTextCache>>,
+    pub(super) tool_diffs: RefCell<super::render::DiffMemo>,
 }
 
 /// A wrapped transcript and the inputs it was built from. Any of them changing
@@ -182,6 +188,8 @@ pub struct TranscriptTextCache {
     pub theme: Theme,
     pub roots: Option<SessionPathRoots>,
     pub full_thinking: bool,
+    /// The zone and day message times were labelled in; `None` while they are off.
+    pub message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pub text: ratatui::text::Text<'static>,
     /// Row identity per visual row, so a cached projection can still anchor.
     pub groups: Vec<Option<String>>,
@@ -195,8 +203,10 @@ impl TranscriptTextCache {
         theme: &Theme,
         roots: Option<&SessionPathRoots>,
         full_thinking: bool,
+        message_day: &Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     ) -> bool {
         self.revision == revision
+            && &self.message_day == message_day
             && self.width == width
             && &self.theme == theme
             && self.roots.as_ref() == roots
@@ -421,6 +431,18 @@ impl StructuredViewState {
         })
     }
 
+    /// Show or hide message times, keeping a reader scrolled into history on
+    /// the row they had, since the time lines move rows.
+    pub fn set_message_times(&mut self, show: bool) {
+        if show == self.message_times.is_some() {
+            return;
+        }
+        if self.scroll_offset.get() != u16::MAX {
+            self.anchor_scroll_to_top_line();
+        }
+        self.message_times = show.then(crate::tui::message_time::MessageClock::default);
+    }
+
     /// The next instant the policy will hide a notice now on screen, if any.
     /// Errors, dismissed notices and policies that never hide later give none.
     pub fn next_notice_deadline(&self) -> Option<Instant> {
@@ -478,6 +500,7 @@ impl StructuredViewState {
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
+            message_times: None,
             notice_first_seen: RefCell::new(HashMap::new()),
             queue: QueueMirror::default(),
             in_flight: false,
@@ -488,11 +511,7 @@ impl StructuredViewState {
             mention: None,
             dismissed_mention: None,
             recall: None,
-            plugin_ui: UiSnapshot {
-                entries: Vec::new(),
-                notifications: Vec::new(),
-                revisions: Default::default(),
-            },
+            plugin_ui: UiSnapshot::default(),
             plugin_commands: Vec::new(),
             plugin_notify: PluginNotifyState::default(),
             pane_scroll: 0,
@@ -505,6 +524,7 @@ impl StructuredViewState {
             choice: None,
             auto_presented_elicitation: None,
             last_scroll_max: std::cell::Cell::new(0),
+            prompt_above: Cell::new(None),
             compaction_reminder_percent: None,
             accepted_submits: 0,
             submit_rejected: false,
@@ -515,6 +535,7 @@ impl StructuredViewState {
             submitted_prompts: Vec::new(),
             show_full_thinking: false,
             transcript_cache: RefCell::new(None),
+            tool_diffs: RefCell::default(),
         }
     }
 

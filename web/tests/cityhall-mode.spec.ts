@@ -74,7 +74,14 @@ async function installCityHallMocks(page: Page) {
     (r) =>
       r.fulfill({
         json: [
-          { name: "claude", kind: "builtin", binary: "claude", host_only: false, installed: true, install_hint: "" },
+          {
+            name: "fake-agent",
+            kind: "builtin",
+            binary: "fake-agent",
+            host_only: false,
+            installed: true,
+            install_hint: "",
+          },
         ],
       }),
   );

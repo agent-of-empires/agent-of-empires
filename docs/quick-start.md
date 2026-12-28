@@ -30,7 +30,7 @@ The first `aoe` opens a welcome screen that asks one thing: whether to work here
 | `q` | Quit |
 | `Ctrl+b d` | Detach from the tmux session |
 
-These are the defaults. Setting **Open a Session with** to Tmux in Settings swaps `Enter` and `Tab`.
+These are the defaults. To swap `Enter` and `Tab`, set both under [`[keybinds]`](guides/configuration.md#keybinds).
 
 ## Your first session
 

@@ -35,8 +35,31 @@ export interface ToolCall {
   /** Parent `Task` call for sub-agent tool calls. */
   parent_tool_call_id?: string;
   memory_recall?: MemoryRecall | null;
+  /** Header the card renders from; absent for a tool no profile or agent described. */
+  tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
+}
+
+export interface ToolPresentation {
+  /** A lucide kebab-case name; an unknown one renders the default icon. */
+  icon?: string;
+  label?: string;
+  primary?: string;
+  chips?: string[];
+  role?: "todo_list" | "workflow";
+  /** Input arguments the card leaves out of its input block. */
+  omit_args?: string[];
+  /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
+  synthesized?: true;
+}
+
+/** Newer wins, except a synthesized header never replaces one the agent sent. */
+export function mergeToolPresentation(
+  incoming: ToolPresentation | null | undefined,
+  prev: ToolPresentation | null | undefined,
+): ToolPresentation | null | undefined {
+  return incoming?.synthesized && prev && !prev.synthesized ? prev : (incoming ?? prev);
 }
 
 export interface MemoryRecall {
@@ -131,6 +154,8 @@ export interface ApprovalOption {
   option_id: string;
   name: string;
   kind: ApprovalOptionKind;
+  /** Markdown shown while the option is focused. */
+  preview?: string | null;
 }
 
 export interface Approval {
@@ -290,6 +315,7 @@ export type IncompatibleAgentDetail =
   | {
       kind: "missing_agent_info";
       expected_package: string;
+      required?: string;
       install_command: string;
       auto_install: boolean;
     }
@@ -379,6 +405,9 @@ export type AcpEvent =
         started_at?: string | null;
         /** A non-empty list replaces the card's diffs; null leaves them untouched. */
         diffs?: DiffPreview[] | null;
+        /** Adopted only while the call has no parent yet. */
+        parent_tool_call_id?: string | null;
+        tool_presentation?: ToolPresentation | null;
       };
     }
   | { ApprovalRequested: { approval: Approval } }
@@ -505,6 +534,7 @@ export type AcpEvent =
   | { SessionContextReset: { reason: string } }
   | { WakeupScheduled: { at: string; reason: string | null } }
   | { MonitorArmed: { description: string | null } }
+  | { MonitorTaskStarted: { tool_call_id: string; task_id: string } }
   | {
       BackgroundTaskStarted: {
         task_id: string;
@@ -527,9 +557,23 @@ export type AcpEvent =
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
   | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
+  | { PromptHandoffFailed: FailedHandoff }
   | { AgentSwitched: { from: string; to: string; reason: string } }
   | { ConversationSummary: { text: string; summarized_until_seq: number } }
   | { TurnStarted: { generation: number; ordinal: number } };
+
+export interface FailedHandoff {
+  row_id: string;
+  failure: PromptHandoffFailure;
+}
+
+/** Why a stored prompt has no confirmed handoff to the agent: it never got it, or may have acted on it. */
+export interface PromptHandoffFailure {
+  outcome: "refused" | "unknown";
+  reason: string;
+  /** The seq the prompt was stored at; a retry under the same id has its own. */
+  attempt: number;
+}
 
 export interface PromptAttachmentRefWire {
   id: string;
@@ -607,6 +651,8 @@ export interface ReducedState {
     description?: string | null;
   }>;
   current_mode_id: string | null;
+  /** A cold field, absent while `unchanged` lists it. */
+  config_options?: ConfigOptionDescriptor[];
   auth_status?: AuthStatus | null;
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
@@ -650,19 +696,26 @@ export interface ReducedState {
 export interface InteractionError {
   message: string;
   target?: { kind: "approval" | "elicitation"; nonce: string };
+  /** The prompt it is about: a label on that prompt's server row replaces it. */
+  promptId?: string;
+  /** The operation that raised it, so that operation clears only its own error. */
+  owner?: string;
 }
 
 /**
  * A startup failure the daemon diagnosed; mirrors `StartupCause` in `src/acp/state.rs`. A login-required
- * cause carries the `command` and `profile` the banner hands to the login it starts.
+ * cause carries the `command` and `profile` the banner hands to the login it starts. An adapter cause's
+ * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
-  | { kind: "adapter_setup_failed"; adapter: string }
+  | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
+  | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
-  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason };
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string }
+  | { kind: "auth_required" };
 
 /** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
 export type AdapterUnavailableReason =
@@ -676,9 +729,11 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "sandbox_config_unreadable",
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
+  "auth_required",
 ];
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
@@ -715,7 +770,7 @@ export interface AcpState {
   sessionAssigned: boolean;
   /** This dashboard restarted a start still in progress; its own stop doesn't read as a stopped Worker. Not persisted. */
   restartInFlight: boolean;
-  /** Counts restarts ended by assignment, startup error or another stop, so a late acknowledgement is ignored. */
+  /** Advances at startup/agent boundaries so late restart acknowledgements cannot affect a new start. */
   restartEpoch: number;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
@@ -742,6 +797,8 @@ export interface AcpState {
   lastError: string | null;
   lastErrorEvidence: OperationErrorEvidence | null;
   interactionError: InteractionError | null;
+  /** Queued rows shown again while their DELETE is unanswered; they are not editable until it settles. */
+  unresolvedRemovals: string[];
   promptFailed: boolean;
   /** Derived from `serverTurnActive || inflightPromptIds.length > 0`; never written directly. */
   turnActive: boolean;
@@ -820,6 +877,10 @@ export interface AcpState {
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
+  /** Failed handoffs (`handoffKey`) whose label was dismissed in this browser. */
+  dismissedLabels: string[];
+  /** Failed handoffs received since this state was created. A page read before one was stored can arrive after it. */
+  failedHandoffs: FailedHandoff[];
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -1040,12 +1101,25 @@ export interface ActivityRow {
   originPlugin?: string;
   /** Session that sent a `user_prompt` row over MCP; unset when the user typed it. */
   originSession?: string;
-  /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
+  /** A `user_prompt` row the agent never got: on a server row the Daemon says so, else this browser's send failed. */
   notSent?: true;
+  /** A server `user_prompt` row the agent may have acted on, says the Daemon. */
+  outcomeUnknown?: true;
+  /** On a server `user_prompt` row: the seq it was stored at. On a browser's Not sent row whose server row landed: the
+   *  last seq its attempt can have. */
+  promptSeq?: number;
+  /** On a server row shown with this browser's Not sent label: that label's `promptSeq`, null when it has none. Shown
+   *  rows only, never stored. */
+  browserLabel?: number | null;
+  /** On a server row whose Not sent label was dismissed. Shown rows only, never stored. */
+  neverSent?: true;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
-  /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
+  /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
+   *  Memory only, never stored. */
+  unconfirmedMessage?: string;
+  /** On a labelled row: why, from the Daemon's record or the failed send (its status and trimmed detail). */
   sendFailure?: string;
   /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if
    *  no history had loaded. A labelled row shows right after it. */
@@ -1059,10 +1133,14 @@ export interface ActivityRow {
   asyncSubagent?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
+  /** On rows of a Turn no prompt opened: the seq that opened it. */
+  unpromptedTurn?: number;
+  /** From a conversation an import or a fork replayed: `at` is when it was loaded, not sent. */
+  imported?: boolean;
   at: string; // ISO-8601
 }
 
-export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "unknown";
+export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1078,6 +1156,8 @@ export interface TranscriptRow {
   origin_plugin?: string;
   origin_session?: string;
   merged_prompt_ids?: string[];
+  prompt_seq?: number;
+  handoff_failure?: PromptHandoffFailure;
   diff_comments?: {
     intro: string;
     outro: string;
@@ -1087,6 +1167,8 @@ export interface TranscriptRow {
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
   message_start?: boolean;
+  unprompted_turn?: number;
+  imported?: boolean;
 }
 
 export type TranscriptDelta =
@@ -1116,6 +1198,33 @@ export function storedAttachment(a: PromptAttachmentRefWire, sessionId: string):
   };
 }
 
+const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
+  [failure.outcome === "refused" ? "notSent" : "outcomeUnknown"]: true,
+  sendFailure: failure.reason,
+});
+
+/** Names a server prompt row's attempt, so a retry under the same id is another one. */
+export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+/** Kept with the dismissed labels: an attempt put back into the message box, whose row the transcript drops. */
+export const putBackKey = (row: ActivityRow) => `${handoffKey(row)}:put-back`;
+
+export const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
+
+/** A browser's Not sent row once its server row landed. A log from before `PromptHandoffFailed` doesn't say that send
+ *  failed, so the row stays to label it, until the Daemon does or stores a retry. */
+export function landedNotSent(row: ActivityRow, server: ActivityRow, lastSeq: number): ActivityRow | null {
+  if (!row.notSent || isLabelled(server)) return null;
+  // A server row cached before the upgrade has no seq; its attempt is in the log read so far.
+  if (row.promptSeq === undefined) return { ...row, promptSeq: server.promptSeq ?? lastSeq };
+  return (server.promptSeq ?? 0) > row.promptSeq ? null : row;
+}
+
+/** Labels a held prompt whose failed handoff no row update brought: its row lay outside the replayed page. */
+export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: FailedHandoff): ActivityRow[] {
+  const at = rows.findIndex((r) => r.id === row_id && r.promptSeq === failure.attempt && !isLabelled(r));
+  return at === -1 ? rows : rows.with(at, { ...rows[at]!, ...handoffLabel(failure) });
+}
+
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
     ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
@@ -1136,6 +1245,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
     ...(row.origin_session ? { originSession: row.origin_session } : {}),
     ...(row.merged_prompt_ids && row.merged_prompt_ids.length > 0 ? { mergedPromptIds: row.merged_prompt_ids } : {}),
+    ...(row.prompt_seq != null ? { promptSeq: row.prompt_seq } : {}),
+    ...(row.handoff_failure ? handoffLabel(row.handoff_failure) : {}),
     ...(row.diff_comments
       ? {
           diffComments: {
@@ -1151,8 +1262,14 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
+    ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
+    ...(row.imported ? { imported: true } : {}),
   };
 }
+
+/** A page and the live updates can cross, so a prompt sent again under its id keeps its later attempt. */
+const laterAttempt = (held: ActivityRow, row: ActivityRow) =>
+  (held.promptSeq ?? 0) > (row.promptSeq ?? 0) ? held : row;
 
 /** Update a row already present; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
 function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
@@ -1167,7 +1284,7 @@ function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
       at: merged.started_at,
     };
   }
-  return row;
+  return laterAttempt(prev, row);
 }
 
 /**
@@ -1269,7 +1386,7 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   if (prev.tool?.raw_name && row.tool && row.tool.raw_name !== prev.tool.raw_name) {
     next[idx] = { ...row, tool: { ...row.tool, raw_name: prev.tool.raw_name } };
   } else {
-    next[idx] = row;
+    next[idx] = laterAttempt(prev, row);
   }
   return next;
 }
@@ -1312,6 +1429,7 @@ export function emptyAcpState(): AcpState {
     lastError: null,
     lastErrorEvidence: null,
     interactionError: null,
+    unresolvedRemovals: [],
     promptFailed: false,
     turnActive: false,
     serverTurnActive: false,
@@ -1349,6 +1467,8 @@ export function emptyAcpState(): AcpState {
     pendingConfigOption: null,
     sessionNotices: [],
     dismissedNoticeIds: [],
+    dismissedLabels: [],
+    failedHandoffs: [],
   };
 }
 
@@ -1561,8 +1681,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.rateLimit = null;
     }
     next.promptFailed ||= event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
-    // A restart stops the old Worker as `user_stopped`; any other stop ends the restart.
-    if (event.Stopped.reason !== "user_stopped") endRestart(next);
+    // A restart stops its old Worker as `user_stopped`. Force-end before assignment drops the turn,
+    // not the ongoing start (a Retry can follow a historic assignment).
+    const awaitingAssignment = !state.sessionAssigned || (state.restartInFlight && state.retriedError !== null);
+    if (event.Stopped.reason !== "user_stopped" && !(event.Stopped.reason === "user_forced" && awaitingAssignment)) {
+      endRestart(next);
+    }
     if (event.Stopped.reason === "user_stopped") {
       next.workerStopped = !state.restartInFlight;
       next.workerRestarting = false;
@@ -1610,8 +1734,14 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     next.startupCause = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error.
-    const retried = state.restartInFlight && !next.startupCause ? state.retriedError : null;
+    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error; a missing
+    // sign-in does compare. An unreadable config is also published before the Retry's 500, which must
+    // still find the error it retried.
+    const comparable = !next.startupCause || next.startupCause.kind === "auth_required";
+    const retried =
+      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && comparable)
+        ? state.retriedError
+        : null;
     endRestart(next);
     next.retriedError = retried;
     next.restartFailedStart = state.restartInFlight && state.retriedError === null;
@@ -1756,7 +1886,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.lastErrorEvidence = null;
     next.interactionError = null;
     next.integrationLost = null;
-    next.retriedError = null;
+    endRestart(next);
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
     next.workerStopped = false;
@@ -2081,6 +2211,7 @@ export function applyReducedState(
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
+    configOptions: reduced.config_options ?? state.configOptions,
     authStatus: reduced.auth_status ?? null,
     // The daemon is authoritative: a loss whose frame is outside the replay
     // window still shows, and a snapshot without the field clears a stale one.
@@ -2186,23 +2317,28 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     diffs: incoming.diffs && incoming.diffs.length > 0 ? incoming.diffs : prev.diffs,
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
+    tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
   };
 }
 
-/** Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder. */
+/**
+ * Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder.
+ * A row the tail already has stays there, with its later attempt: a prompt sent again under its id is in both pages.
+ */
 export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: ActivityRow[]): ActivityRow[] {
   const startIndexById = new Map<string, number>();
   tailRows.forEach((row, i) => {
     if (row.kind === "tool_start" && row.toolCallId) startIndexById.set(row.toolCallId, i);
   });
-  if (startIndexById.size === 0) return olderRows.concat(tailRows);
-
+  const held = new Map(tailRows.map((row, i) => [row.id, i]));
   let tail = tailRows;
   const prepended: ActivityRow[] = [];
   for (const row of olderRows) {
     const idx = row.kind === "tool_start" && row.toolCallId ? startIndexById.get(row.toolCallId) : undefined;
     if (idx === undefined) {
-      prepended.push(row);
+      const at = held.get(row.id);
+      if (at === undefined) prepended.push(row);
+      else if ((row.promptSeq ?? 0) > (tail[at]!.promptSeq ?? 0)) tail = tail.with(at, row);
       continue;
     }
     const existing = tail[idx];
@@ -2332,6 +2468,8 @@ export function normaliseTurnState(
       : 0;
   return {
     ...state,
+    // Pages read after a reload have these failures.
+    failedHandoffs: [],
     oldestSeq,
     rejectedPrompts,
     agentUnresponsive,

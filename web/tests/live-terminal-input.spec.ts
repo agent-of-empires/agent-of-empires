@@ -222,7 +222,7 @@ async function setupLink(
     );
   const handle = await mockTerminalApis(page);
   await page.goto("/");
-  await seedSettings(page, { mobileFontSize: 14, desktopFontSize: 14 });
+  await seedSettings(page, { mobileFontSize: 14, desktopFontSize: 14, autoOpenKeyboard: false });
   await page.reload();
   if (mobile) await openMobileSidebar(page);
   await clickSidebarSession(page, "pinch-test");
@@ -370,7 +370,7 @@ test.describe("Live terminal image drop (desktop)", () => {
       return dt;
     });
     for (const type of ["dragenter", "dragover", "drop"]) await scroller(page).dispatchEvent(type, { dataTransfer });
-    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==" }]);
+    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==", surface: "agent" }]);
     return handle;
   }
 
@@ -378,7 +378,9 @@ test.describe("Live terminal image drop (desktop)", () => {
 
   test("a screenshot the Daemon refuses as too large says so and types nothing", async ({ page }) => {
     const handle = await dropScreenshot(page, null);
-    await expect(page.getByText("Screenshot.png not attached: images over 5 MiB are refused.")).toBeVisible();
+    await expect(page.getByTestId("error-line")).toContainText(
+      "Screenshot.png not attached: images over 5 MiB are refused.",
+    );
     expect(pasted(handle)).toEqual([]);
   });
 });

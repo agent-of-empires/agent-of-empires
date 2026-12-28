@@ -3,7 +3,13 @@
 import { ChevronUp } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import type { ConfigOptionChoice, ConfigOptionDescriptor, AcpState } from "../../lib/acpTypes";
+import type { ConfigOptionDescriptor, AcpState } from "../../lib/acpTypes";
+import {
+  findByCategory,
+  isModelConfigToggle,
+  providerDescriptor,
+  truncateLabel as truncate,
+} from "../../lib/acpConfigOptions";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { loadSessionModelDefault, saveAgentModelDefault, type AgentModelDefault } from "../../lib/agentModelDefault";
 import { isImeComposing } from "../../lib/ime";
@@ -37,13 +43,6 @@ interface Props {
 }
 
 const MODEL_LABEL_MAX = 24;
-/** Synthetic id; aoe owns this pick, so it is not an agent config option. */
-const PROVIDER_OPTION_ID = "aoe-provider";
-const PROVIDERS: ConfigOptionChoice[] = [
-  { value: "api", name: "Anthropic API", description: "Direct api.anthropic.com" },
-  { value: "bedrock", name: "Bedrock", description: "AWS credentials from the host" },
-  { value: "vertex", name: "Vertex AI", description: "GCP credentials from the host" },
-];
 // The floor only picks the open direction; height always clamps to the available space.
 const MENU_MAX_HEIGHT_CAP = 288;
 const MENU_MAX_HEIGHT_FLOOR = 120;
@@ -54,41 +53,6 @@ const EFFORT_SEGMENTED_MAX_TOTAL_LABEL_LEN = 40;
 const OPTION_ROW_CURRENT = `${MENU_OPTION_ROW.replace("text-text-secondary", "text-text-primary")} bg-surface-700/40`;
 /** The model default row, pinned under the list as it scrolls. */
 const FOOTER_ROW = "sticky bottom-0 border-t border-surface-700/50 bg-surface-800";
-
-function truncate(s: string, max: number): string {
-  if (s.length <= max) return s;
-  return s.slice(0, Math.max(0, max - 1)) + "…";
-}
-
-function findByCategory(
-  options: ConfigOptionDescriptor[],
-  category: "model" | "thought_level",
-): ConfigOptionDescriptor | undefined {
-  return options.find((o) => o.category === category);
-}
-
-/** Fast mode and Ultracode arrive as `model_config` selects with exactly on/off choices. */
-function isModelConfigToggle(option: ConfigOptionDescriptor): boolean {
-  const values = option.options.map((o) => o.value).sort();
-  return option.category === "model_config" && values.length === 2 && values[0] === "off" && values[1] === "on";
-}
-
-/** Reuses the config-option dropdown so the provider pick gets its placement,
- *  keyboard handling and pending state for free. While unpinned the list leads
- *  with a non-selectable entry naming that state: the dropdown already refuses
- *  to re-pick the current value, and there is no way back to unpinned once a
- *  provider is chosen. */
-function providerDescriptor(provider: string | null | undefined): ConfigOptionDescriptor {
-  return {
-    id: PROVIDER_OPTION_ID,
-    name: "Provider",
-    category: "provider",
-    current_value: provider ?? "",
-    options: provider
-      ? PROVIDERS
-      : [{ value: "", name: "Host default", description: "Set by the host environment" }, ...PROVIDERS],
-  };
-}
 
 export function SessionConfigControls({
   configOptions,
@@ -405,14 +369,16 @@ function ModelDropdown({ option, pending, onSelect, lockedReason, modelDefault }
 type DefaultState = { status: "loading" } | { status: "ready"; value: AgentModelDefault } | { status: "failed" };
 
 /** Below the models: makes the picked model the Agent's default, or says the default is pinned. */
-function ModelDefaultItem({
+export function ModelDefaultItem({
   target,
   option,
   onDone,
+  className = FOOTER_ROW,
 }: {
   target: ModelDefaultTarget;
   option: ConfigOptionDescriptor;
   onDone: (keyboard: boolean) => void;
+  className?: string;
 }) {
   const { sessionId, agent, open } = target;
   const agentName = useAgentDisplayNames();
@@ -442,7 +408,7 @@ function ModelDefaultItem({
           onDone(e.detail === 0);
           open();
         }}
-        className={`${MENU_ITEM} ${FOOTER_ROW}`}
+        className={`${MENU_ITEM} ${className}`}
       >
         Pinned in Agent defaults ›
       </button>
@@ -485,7 +451,7 @@ function ModelDefaultItem({
         onDone(e.detail === 0);
         void save();
       }}
-      className={`${inert ? MENU_ITEM.replace("text-text-secondary", "text-text-dim").replace("cursor-pointer", "cursor-default") : MENU_ITEM} ${FOOTER_ROW}`}
+      className={`${inert ? MENU_ITEM.replace("text-text-secondary", "text-text-dim").replace("cursor-pointer", "cursor-default") : MENU_ITEM} ${className}`}
     >
       <span
         aria-hidden

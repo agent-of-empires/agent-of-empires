@@ -12,7 +12,7 @@ Over the web API, `GET /api/settings` returns the settings as they apply to the 
 
 Global-only settings use the global config. On upgrade, values from the default profile move there and copies in other profiles are removed. The profile settings API rejects global-only fields; use `PATCH /api/settings` instead.
 
-A project registry entry can override `worktree.enabled`, `session.smart_rename`, `sandbox.enabled_by_default` and `session.default_tool` for that project from the web Projects view or the TUI add-project form. `session.default_tool` can also be set with `aoe project add --default-tool`, `aoe project edit --default-tool` or `--clear-default-tool`, `POST /api/projects` or `PATCH /api/projects/{name}?scope=global` (`?scope=profile&profile=<name>` for a profile project), or `projects.json`. The Daemon refuses an unknown tool when the API creates a project or changes its tool, as `aoe add` does, and stores an alias or case variant of a built-in or plugin agent under the agent's name. It doesn't check a tool written straight into `projects.json` or one a `PATCH` leaves unchanged; if that tool is unknown, `aoe add` starts the first installed agent instead. Project overrides win over all three configuration layers. They live in the user's `projects.json`, not the repository, so they do not weaken these fields' `repo = "deny"` policy. A project's `default_tool` is the agent new sessions started in it begin on, wherever they are created: `aoe add`, the New session dialog (TUI or web) and [suggested sessions](suggested-sessions.md#presets). An explicit tool choice wins, and a project that sets none inherits the profile's `session.default_tool`. Only the project's own path matches: a session started in a subdirectory or a linked worktree of it uses the profile's default.
+A project registry entry can override `worktree.enabled`, `session.smart_rename`, `sandbox.enabled_by_default` and `session.default_tool` for that project from the web Projects view or the TUI add-project form. `session.default_tool` can also be set with `aoe project add --default-tool`, `aoe project edit --default-tool` or `--clear-default-tool`, `POST /api/projects` or `PATCH /api/projects/{name}?scope=global` (`?scope=profile&profile=<name>` for a profile project), or `projects.json`. The Daemon refuses an unknown tool when the API creates a project or changes its tool, as `aoe add` does, and stores an alias or case variant of a built-in or plugin agent under the agent's name. It doesn't check a tool written straight into `projects.json` or one a `PATCH` leaves unchanged; if that tool is unknown, `aoe add` and the API refuse it by name, and the pickers start on the first launchable agent instead. Project overrides win over all three configuration layers. They live in the user's `projects.json`, not the repository, so they do not weaken these fields' `repo = "deny"` policy. A project's `default_tool` is the agent new sessions started in it begin on, wherever they are created: `aoe add`, the New session dialog (TUI or web) and [suggested sessions](suggested-sessions.md#presets). An explicit tool choice wins, and a project that sets none inherits the profile's `session.default_tool`. Only the project's own path matches: a session started in a subdirectory or a linked worktree of it uses the profile's default.
 
 ## File locations
 
@@ -53,18 +53,21 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 | `AGENT_OF_EMPIRES_DEBUG` | Legacy alias for `AOE_LOG_LEVEL=debug` |
 | `AOE_DEFER_SANDBOX_MIGRATION` | Start without moving sandboxed sessions' agent stores; retried later or by `aoe migrate`. See [Per-session agent stores](sandbox.md#per-session-agent-stores) |
 | `AOE_SERVE_PORT` | Port for a newly started `aoe serve` daemon, below `--port` and above `[serve] port`. See [Serve](#serve) |
+| `AOE_TMUX_SOCKET` | Path of the tmux socket AoE uses, over `tmux.socket_name`. Use an absolute path. See [Relative tmux paths](#relative-tmux-paths) |
 
 ## Theme
 
 ```toml
 [theme]
 name = "zinc"             # see the picker or `aoe theme list`
+web_name = ""             # the dashboard's own theme; empty follows name
 color_mode = "truecolor"  # truecolor | palette (TUI only)
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `name` | `""` | Theme for the TUI and web dashboard. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `name` | `""` | Theme for the TUI, and for the web dashboard unless `web_name` is set. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `web_name` | `""` | Theme for the web dashboard only, in every browser. Empty follows `name`. |
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
 
@@ -100,7 +103,7 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `default_tool` | (auto-detect) | Default agent for new sessions. Falls back to the first available tool if unset or unavailable. Can be set to a custom agent name. The TUI New Session dialog starts on the project's own agent, then a `default_tool` the profile sets itself, then the agent last launched from it, then this value. |
+| `default_tool` | (auto-detect) | Default agent for new sessions. Uses the first available tool if unset. `aoe add` and the API keep a configured name and refuse it only when the tool is unknown or a featured agent's plugin is not installed (`agent_unavailable`, with the install command); a tool that is not installed is refused only when it is named explicitly. The TUI and web pickers start on the first launchable agent instead. Can be set to a custom agent name. The TUI New Session dialog starts on the project's own agent, then a `default_tool` the profile sets itself, then the agent last launched from it, then this value. |
 | `default_instructions` | unset | Text added once, followed by a blank line, before the first message of every structured session. Skipped when that message starts with a slash command such as `/compact`. A path with more than one component, such as `/home/me/x.rs`, is not a command; a single-component path such as `/etc` is treated as one. Any first message uses up the setting. Later messages and `/clear` are unaffected. Applies once per session, even if the setting changes later. Sessions created before this setting existed count as already past it (migration v072). |
 | `auto_stop_idle_secs` | `0` | Seconds a plain tmux session may stay `Idle` before its tmux session and sandbox container are stopped, leaving a restartable `Stopped` row. `0` disables it. Idle age starts at the later of the last `Idle` transition and last interaction; an attached tmux client spares the session. The Daemon checks about once a minute. Structured workers use `acp.auto_stop_idle_secs`. |
 | `prevent_sleep_when_active` | `false` | Have the Daemon inhibit user-idle system sleep while sessions are active; the display can sleep. Global only. Uses `caffeinate -i` or `systemd-inhibit --what=idle:sleep`; missing tools or logind warn once and skip inhibition. |
@@ -121,7 +124,7 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 | `preview_link_prefixes` | `[]` | Link targets beyond http and https that a click in the preview may open, as case-insensitive `scheme://authority/` prefixes, for example `["vscode://file/"]` to open file links in VS Code. Entries not in that form, including a missing `/` after the authority, are ignored, and `file:`, `javascript:`, `data:` and `vbscript:` never open. Unlisted targets are neither opened nor passed to the terminal; a new entry applies to links printed after it. Global only and not editable from the web dashboard; under Settings > Global > Defaults (advanced). |
 | `tie_workdir_to_name` | `true` | Keep a managed worktree session's directory named after its title. See [Worktrees](worktrees.md#naming). |
 | `yolo_mode_default` | `false` | Enable YOLO mode by default for new sessions (skip permission prompts). Works with or without sandbox. In terminal view this passes the agent's own flag (for example `--dangerously-skip-permissions` for Claude Code, `--yolo` for Cursor) to the agent CLI; in structured view it maps to ACP `bypassPermissions` (see [Structured view: Permission modes and YOLO](../structured-view/controls.md#permission-modes-and-yolo) for the adapter caveat). |
-| `pre_trust_agent_folders` | `false` | Pre-trust host worktrees in Claude Code, Codex and Gemini config. Config-dir overrides are honored; `agent_config_dir` wins. The record outlives the session. Trust activates the repo's `.claude/settings.json`, including hooks and permission rules, so enable it only for directories you would trust by hand. MCP servers still ask separately and permission mode is unchanged. Sandboxed sessions pre-trust their staged config. Without it, a new folder opens Claude Code's trust dialog and a session's initial prompt is not typed: the session records `initial_prompt_error_code` `agent_folder_not_trusted` (see [API](../api.md)). Claude's one-time Bypass Permissions screen on the first yolo start is never pre-accepted; it records `agent_bypass_not_accepted`. |
+| `pre_trust_agent_folders` | `false` | Pre-trust host worktrees in Claude Code, Codex and Gemini config. Config-dir overrides are honored; `agent_config_dir` wins. The record outlives the session. Trust activates the repo's `.claude/settings.json`, including hooks and permission rules, so enable it only for directories you would trust by hand. MCP servers still ask separately and permission mode is unchanged. Sandboxed sessions pre-trust their staged config. Without it, a new folder opens Claude Code's trust dialog and a session's initial prompt is not typed: the session records `initial_prompt_error_code` `agent_folder_not_trusted` (see [API](../api.md)); with it on, a trust record AoE could not write records `agent_folder_trust_refused`. Claude's one-time Bypass Permissions screen on the first yolo start is never pre-accepted; it records `agent_bypass_not_accepted`. |
 | `agent_hooks` | `true` | Install agent hooks that report status into the agent's config file; see [Agent hook approval](#agent-hook-approval) for the approval that gates the write and [Adding a New Agent](../development/adding-agents.md#hook-format-reference) for the per-agent file and payload. Config-dir overrides are honored. When disabled, status detection reads the pane alone, but any authoritative identity hooks declared for native resume remain installed. A hook write is evidence rather than the last word: pane state and terminal title are weighed against it by declared priority. |
 | `opencode_preassign_session_id` | `false` | Pre-assign OpenCode's native session id before a new host launch. AoE starts a short-lived `opencode serve`, creates the session through `POST /api/session`, then launches `opencode --session <id>`. This avoids guessing from OpenCode's shared SQLite store, at the cost of about two seconds per new session. When disabled or unavailable, automatic capture stays off; an explicitly pinned exact id still resumes. Sandboxed OpenCode automatic capture is unsupported. |
 | `smart_rename` | `true` | Auto-rename a default-named session after its first completed turn. Structured sessions use their first-turn transcript; terminal sessions use the pane after a Running-to-Idle transition. A manually named session is never overwritten. Only the title changes, not the worktree directory. Sandboxed sessions run the one-shot inside their own running container; unsupported agents, command overrides, or a different sandbox rename agent prevent naming. A failed or timed-out call leaves the generated name. Daemon-owned naming jobs finish before daemon shutdown releases ownership. |
@@ -135,13 +138,13 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 | `agent_detect_as` | `{}` | Built-in status detection and ACP adapter inheritance for a custom agent. This does not prove native execution or authorize terminal resume or fork. |
 | `agent_execution_as` | `{}` | Explicit native-agent contract for an opaque terminal wrapper. Requires `agent_config_dir` naming its store. Trusted global/profile configuration only; repository overrides are refused. |
 | `agent_acp_cmd` | `{}` | ACP launch command for a custom agent, enabling it to run in structured view (for example, `{ "oc-superpowers" = "ocp run sp acp" }`). Without one, a custom agent whose `agent_detect_as` base is in the ACP registry runs that base's adapter; otherwise it stays in terminal view. Unlike `custom_agents`, the value is split into argv and run directly, with no shell. |
-| `agent_clear_alias` | `{}` | Conversation-reset slash command for a custom ACP agent, `"/clear"` or `"/new"` (for example, `{ "my-claude" = "/clear" }`). A custom agent has no built-in profile, so without an entry its reset command is sent to the model as an ordinary prompt. With one, AoE drives a fresh `session/new` for it, as it does for a built-in agent. A built-in agent keeps its own command, and an agent without its own `agent_acp_cmd` (one that inherits a built-in adapter through `agent_detect_as`) ignores its entry. Trusted global/profile configuration only; repository overrides are refused. |
+| `agent_clear_alias` | `{}` | Conversation-reset slash command for a custom ACP agent, `"/clear"` or `"/new"` (for example, `{ "my-claude" = "/clear" }`). A custom agent has no built-in profile, so without an entry its reset command is sent to the model as an ordinary prompt. With one, AoE drives a fresh `session/new` for it, as it does for a built-in agent. A change applies to running sessions from their next slash command. A built-in agent keeps its own command, and an agent without its own `agent_acp_cmd` (one that inherits a built-in adapter through `agent_detect_as`) ignores its entry. Trusted global/profile configuration only; repository overrides are refused. |
 | `agent_config_dir` | `{}` | Agent config directory, keyed by agent name. Host sessions use it directly; sandboxed sessions use a private `sandbox-v2/<instance-id>` child at the canonical container path. Hooks and [native MCP discovery](mcp-servers.md) use it, and it wins over config-dir environment variables and host hooks. A recorded Claude conversation store outranks it; changing accounts or recreating a sandbox follows the [resume store rules](session-resume.md#swapping-the-engine-on-a-restart). Global/profile only. |
 Structured view defaults live under `[acp]`, not `[session]`:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `acp.structured_view` | `auto` | `auto`, `off`, `terminal`, or `structured`. The default view for every Agent `acp.structured_view_agents` does not name. `auto` preselects structured in the web wizard and terminal in the TUI. `off` hides the new-session structured toggle and terminal-to-structured switch in both UIs. `terminal` and `structured` offer and preselect that view; per-session choice wins. Structured sessions run the ACP adapter, not Claude's Remote Control app. The bundled `aoe-agent` is the exception: a Daemon create that names it as the tool opens structured whatever this says and refuses a terminal view, because it has no terminal UI. A custom or plugin agent configured under that name keeps this setting, since the name means the bundle only when no configured agent claims it; the TUI's dialog goes by the name alone and keeps its `aoe-agent` row structured. |
+| `acp.structured_view` | `auto` | `auto`, `off`, `terminal`, or `structured`. The default view for every Agent `acp.structured_view_agents` does not name. `auto` preselects structured in the web wizard and terminal in the TUI. `off` hides the new-session structured toggle and terminal-to-structured switch in both UIs. `terminal` and `structured` offer and preselect that view; per-session choice wins. Structured sessions run the ACP adapter, not Claude's Remote Control app. |
 | `acp.structured_view_agents` | `[]` | Agent names that open a new Session in structured view in place of `auto` or `terminal`, e.g. `["omp"]` with `acp.structured_view = "terminal"` to keep OMP structured while every other Agent stays terminal. `off` still hides structured view for every Agent. The new-Session dialog, web wizard, `aoe add` and the MCP `create_session` tool all take it, and the per-session choice still wins. An Agent that cannot run structured view opens terminal. |
 | `acp.acp_defaults.<agent>` | `{}` | `model`, `effort` (thinking level), `mode`, and an `effort_by_model` map applied when a worker starts. `effort` and `mode` go through the agent's ACP config options when advertised and are skipped with a warning otherwise. A model chosen at creation wins over `model`, unless `pin_model = true` makes it a pin: creation then refuses any other model (`kind = "model_pinned"`) and the dashboard's picker collapses to it. The entry is keyed by the agent the session spawns as, so a custom agent reads its `agent_detect_as` base's entry. |
 | `acp.restrict_agents` | `false` | Restrict structured view sessions to `acp.allowed_agents`. Read from the global config only, so a profile cannot widen it; changing it from the web needs the passphrase step-up. |
@@ -285,25 +288,18 @@ Put specific states such as `waiting` and `error` before broad `running` matches
 
 #### OMP terminal status
 
-When no approved, enabled OMP status integration owns the session, the bundled
-OMP detector reads the visible pane and locates activity, pinned errors,
-and blocking dialogs relative to the current composer. Question dialogs remain
-waiting when paging hides the selected option; session pickers accept bracketed
-key legends. Extension status rows, including plugin badges, do not need
-agent-specific matching rules.
-Editable composer text is excluded from dialog controls, even without status segments.
-
-A recognized working terminal title supplements visible controls; it does not
-override a blocking dialog or pinned error. Visible retry and compaction controls
-can indicate activity even when the turn timer is stopped. Disabling OMP title
-updates or terminal program-status reports does not disable visible-control detection.
-
-Untimed interrupt hints must start in the native two-space key column; alignment
-padding alone does not supply activity evidence.
-Custom editors or widgets can hide or replace these controls. Without a recognizable
-turn timer or working title, passive text that exactly reproduces a loader row
-remains indistinguishable from that control. Use the explicit status rules above
-for such interfaces; they remain authoritative, including their no-match behavior.
+OMP status comes from an approved, enabled OMP status integration. The plugin's
+manifest declares pane rules for activity, pinned errors and blocking dialogs,
+including question dialogs that stay waiting while paging hides the selected
+option. Without that integration, AoE keeps OMP's launch contract but reads no
+pane-derived status for OMP, and the session shows the fallback definition's
+default status. A markerless OMP session can still launch without the plugin,
+but when the Daemon cannot obtain a detector result, an initial Prompt is
+recorded as `agent_waiting` and is not retried: submit the retained Prompt
+directly in the Terminal view once OMP is ready. Working state that appears only
+in the terminal title is not represented by declared pane rules, so it is not
+available while the plugin's report is missing or stale. Use the explicit status
+rules above when a custom OMP setup needs different matching.
 
 ### Running a custom agent in the structured view
 
@@ -319,7 +315,7 @@ Give the agent an ACP launch command; it must speak the [Agent Client Protocol](
 
 The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence.
 
-A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`). The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
+A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`) and the session isn't sandboxed. The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
 
 A wrapper around a supported agent needs no `agent_acp_cmd` at all: map it with `agent_detect_as` and it inherits the base agent's ACP adapter, which also lights up **Switch to structured view** on an existing terminal session. **The wrapper binary is never executed** in that case, so anything it does outside the CLI (selecting an account, gateway, or profile by setting env) does not apply. Inheritance works for bases with a built-in adapter (`claude`, `codex`, `opencode`, `gemini`, `vibe`, `pi`, `omp`, `kimi`, `prime-agent`) and for ACP agents an approved plugin provides, which keep their proxy, declared compatibility and failure policy.
 
@@ -342,7 +338,7 @@ A configured override also applies to plain `aoe add --cmd <agent>`, and the on-
 
 The web wizard previews the resolved command in its **Agent** panel, including the ACP registry args a structured view session adds (`opencode acp`). Extra args are ignored for structured view sessions, so change the command override instead.
 
-Host launches in Terminal view run overrides through your `$SHELL`, falling back to `bash` when `$SHELL` is unset or non-POSIX (`fish`, `nu`, `pwsh`). If your wrapper is a function or abbreviation in a non-POSIX shell, write it as a script or spell the command out here.
+Host launches in Terminal view run overrides through your `$SHELL` when set, otherwise the Unix account login shell, with `bash` as the final fallback when no login shell resolves. Non-POSIX shells (`fish`, `nu`, `pwsh`) still use `bash` for wrappers. If your wrapper is a function or abbreviation in a non-POSIX shell, write it as a script or spell the command out here.
 
 When an override applies to an ACP adapter, AoE splits it into a program and arguments and launches the program directly, without a shell. Shell expansions, assignments and operators are not evaluated. Use [environment settings](#host-environment), a wrapper script or an explicitly invoked shell when needed. Overrides do not replace every adapter: they apply only when the adapter command matches the agent's native binary.
 
@@ -388,15 +384,15 @@ Forwarding is a passthrough, not a store: AoE can only hand a session what the l
 
 ```ini
 [Service]
-PassEnvironment=DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-EnvironmentFile=%h/.config/agent-of-empires/env
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+EnvironmentFile=-%h/.config/agent-of-empires/env
 ```
 
 For a user unit, populate the manager from your graphical session and restart the unit (`import-environment` does not touch running units); make it permanent with `~/.config/environment.d/*.conf`.
 
 ```bash
-systemctl --user import-environment DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-systemctl --user restart agent-of-empires
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+systemctl --user restart aoe.service
 ```
 
 To inspect what the running Daemon inherited on Linux:
@@ -458,7 +454,7 @@ A launch runs exactly one of `before_start` (sandboxed) and `before_session` (ho
 
 Sandbox preparation retains its durable lifecycle reservation while host hooks run, but releases title, lifecycle and store-transition flocks, including native-content admission. Native HTTP and WebSocket entrypoints release their API locks too, so hooks can call the Daemon. Competing lifecycle operations receive a conflict. Before runtime effects, AoE reacquires locks, revalidates the reservation and session, and re-admits native content.
 
-Sandbox launch reservations use a minimum 30-minute recovery window, shared with native preparation request deadlines. Ordinary lifecycle reservations retain their 10-minute window. This finite lease does not cancel filesystem I/O or admitted Daemon work; after expiry a newer generation can take ownership and fence late results.
+Sandbox launch reservations use a minimum 30-minute recovery window, shared with native preparation request deadlines. Ordinary lifecycle reservations retain their 10-minute window. A launch whose AoE process died outside a hook frees its session at once, when that process ran on the same machine, boot and PID namespace and is provably gone; otherwise the window applies. A pending switch from structured view to Terminal is the exception: its session stays reserved, even past the window, until the switch finishes or ends. The Daemon retries it; see [recovering a terminal handoff](session-resume.md#pinning-or-resetting-a-conversation) if it stays pending. This finite lease does not cancel filesystem I/O or admitted Daemon work; after expiry a newer generation can take ownership and fence late results.
 
 `before_session` runs before every host agent launch, including restart and a view switch that respawns it. It uses the same stdout and failure contract as `before_start`, and persists no values between launches.
 
@@ -492,11 +488,37 @@ vt_live = true
 |--------|---------|-------------|
 | `status_bar` | `"auto"` | Paint AoE's themed status bar on its sessions. `"auto"` defers whenever you have a tmux config; `"enabled"` always paints it. `"disabled"` reverts AoE's session-scoped `status*` overrides so your config governs, rather than hiding the bar. |
 | `mouse` | `"auto"` | Enable copy-mode scrolling on AoE sessions. `"auto"` defers only when your tmux config sets `mouse`, and enables it otherwise; `"enabled"` always enables it and `"disabled"` disables it. |
-| `clipboard` | `"auto"` | Forward OSC 52 clipboard writes to your terminal or dashboard using `set-clipboard on` and `allow-passthrough on`. `"auto"` defers to each option in your tmux config; `"enabled"` always sets them. Live-send forwarding stays on for both modes regardless of tmux config. `"disabled"` turns forwarding off. |
+| `clipboard` | `"auto"` | Forward OSC 52 clipboard writes to your terminal or dashboard using `set-clipboard on` and `allow-passthrough on`. `"auto"` defers to each option in your tmux config; `"enabled"` always sets them. AoE's own relay stays on in both modes, whatever your tmux config: the TUI forwards a copy from the agent or plugin page it shows (not in [pinned Live Send](live-mode.md#entering-and-leaving)), the dashboard from the terminal you have open. `"disabled"` turns forwarding off. |
 
 Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, `$XDG_CONFIG_HOME/tmux/tmux.conf`, and `~/.config/tmux/tmux.conf`, looking for a `set` / `setw` of the option. It is deliberately conservative: an option reached via `source-file`, wrapped in `if-shell`, guarded by a false `%if`, or set from inside a key binding (`bind m set -g mouse`) is not detected, and aoe applies its own value. Set the mode to `"disabled"` if you keep yours in one of those places. `/etc/tmux.conf` is not consulted; it is not your file.
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
-| `vt_live` | `true` | Render agent previews and the web dashboard's agent terminal from a persistent VT channel: `tmux pipe-pane` streams the pane into an in-process terminal grid, and on tmux 3.8 or newer keystrokes go back over the same socket (older tmux keeps `send-keys`). The paired host and container shells and every fallback keep tmux's rendered `capture-pane` snapshots to avoid prompt-paint races; there a raw observer retains OSC 52 clipboard forwarding and wakes the capture loop on pane output, without affecting rendering. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. Disabling this setting puts every surface on the slower `capture-pane` / `send-keys` path. Applies in place on the next TUI capture cycle. |
+| `vt_live` | `true` | Stream agent terminal output through a persistent [VT channel](live-mode.md#the-vt-live-transport). Disabling it switches rendering to `capture-pane` snapshots; it does not change managed input delivery. Applies on the next TUI capture cycle and when a web terminal reconnects. |
+
+### Relative tmux paths
+
+Use absolute paths for `AOE_TMUX_SOCKET` and `TMUX_TMPDIR` (tmux's own folder for its sockets). AoE runs tmux from its [app directory](#file-locations), so a relative path starts there. If a relative `TMUX_TMPDIR` folder doesn't exist there, tmux uses `/tmp` instead.
+
+Before v1.31.0 a relative path started from the folder you launched AoE in, so after an upgrade AoE can miss sessions that are still running. Recover them from a shell outside tmux, because inside tmux AoE can use the server it's in instead of the one in `TMUX_TMPDIR`. For an AoE that was started from `/srv/aoe`:
+
+- `TMUX_TMPDIR=sockets`: quit the TUI, run `aoe serve --stop`, then start AoE with `TMUX_TMPDIR=/srv/aoe/sockets`.
+- `AOE_TMUX_SOCKET=aoe.sock`: the absolute path finds the sessions, but AoE can't start or stop them, because that server reports its socket as `aoe.sock`.
+  1. Finish your work with `tmux -S /srv/aoe/aoe.sock attach`.
+  2. Run `tmux -S /srv/aoe/aoe.sock kill-server`. This ends the sessions left on it.
+  3. Quit the TUI, run `aoe serve --stop`, then start AoE with `AOE_TMUX_SOCKET=/srv/aoe/aoe.sock`.
+
+If a service manager runs the Daemon, set the variable in its service and restart that instead of `aoe serve --stop`. Export the same absolute path in every shell where you run `aoe` commands, because they don't read the service's environment.
+
+- **systemd**: a restart can stop the tmux server and its sessions, depending on `KillMode` and `survive_daemon_restart`. Check both under [systemd](#systemd), or finish your work in tmux first. After editing a user unit, run `systemctl --user daemon-reload`, then restart it.
+- **macOS LaunchAgent**: unload it with `launchctl bootout gui/$(id -u)/<label>`, where `<label>` is the `Label` in the plist you edited. Then load that file with `launchctl bootstrap gui/$(id -u) <path-to-plist>`.
+
+After the restart, check the tmux server itself, because `aoe list` shows saved sessions even when they aren't running:
+
+- `TMUX_TMPDIR`: run `TMUX_TMPDIR=/srv/aoe/sockets tmux -L <name> list-sessions`, where `<name>` is your `tmux.socket_name`, or `default` if it's unset. The sessions you expect to be running should be listed.
+- `AOE_TMUX_SOCKET`: start a new Terminal session in AoE, then run `tmux -S /srv/aoe/aoe.sock list-sessions`. The new session should be listed.
+
+If the absolute path is over about 100 bytes, tmux can't open it; use a shorter symlink to the folder.
+
+AoE started inside a pane of a server with a relative socket misses it too, even with neither variable set. Use the `AOE_TMUX_SOCKET` steps.
 
 ## systemd
 
@@ -514,7 +536,7 @@ tasks_max = 0
 | `enabled` | `true` | Start every session through `systemd-run --user --scope`, so it runs in its own transient systemd scope. Sessions start unscoped when `systemd-run` is missing or the user manager is unreachable. `false` only prevents new scopes and skips the check below; stopping, deleting and trashing sessions still stop their existing scopes. Global only. |
 | `slice` | `"background-aoe-{profile}-{session}.slice"` | Template for the slice a session's scopes live in; must end in `.slice`. `{profile}` expands to the session's profile name and `{session}` to its id, both escaped for systemd: every byte other than ASCII alphanumerics, `:` and `.` becomes `_<hex>` (so `-` and `_` are escaped too, as are spaces, `/` and non-ASCII characters). A value without a placeholder is used as is. An invalid value falls back to the default with a warning. Global only. |
 | `survive_daemon_restart` | `true` | Keep sessions running when the aoe daemon service stops: agents live in their own scopes, outside the daemon's cgroup. `false` binds the scopes the daemon creates to its service with `PartOf=`, so stopping or restarting the daemon service stops them, and systemd does not start them again; this only takes effect when the daemon itself runs as a `.service`, otherwise it is ignored with a warning. Scopes created from the CLI or TUI are never bound. Global only. |
-| `memory_max` | unset | Memory cap for each session scope, a number followed by `b`, `k`, `m`, or `g` (e.g. `4G`, `512M`, `512b`). Unset or empty means unlimited; any other value is ignored with a warning. Global only. |
+| `memory_max` | unset | Memory cap for each session scope, a number followed by `b`, `k`, `m`, or `g` (e.g. `4G`, `512M`, `512b`). Unset or empty means unlimited; any other value is ignored with a warning. When the cap cannot be met (a host with swap swaps first), the kernel kills one process (usually the largest, which can be the agent), not the whole session; sessions already running keep the old behavior until restarted. Global only. |
 | `tasks_max` | `0` | Task cap for each session scope (0 to 4194304). `0` means unlimited. Global only. |
 
 Each session start runs the agent through a fresh unit named `aoe-session-<escaped-id>-<app-namespace>-<start-ms>-<nonce>.scope`. The app-directory namespace and random per-launch nonce distinguish separate installations and repeated starts; they are ownership-consistency keys, not authentication. The scope description contains only the first eight id characters, and `aoe list` maps the id to the title. With the default `slice` template each session gets its own slice, `background.slice/background-aoe.slice/background-aoe-<profile>.slice/background-aoe-<profile>-<id>.slice`; a custom slice has its own hierarchy. Inspect them with:
@@ -561,8 +583,11 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. Turning the switch off clears the saved Web launch policy. It does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+
 ```toml
 [serve]
+enabled = false           # start the dashboard automatically with saved settings
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
 remote = false            # open a public tunnel when AoE autostarts the Daemon
@@ -575,7 +600,9 @@ no_tailscale = false      # use Cloudflare even when Tailscale is installed
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
 
-`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. A change applies the next time AoE autostarts the Daemon; `aoe serve --restart` replays the recorded launch and keeps the running exposure. `config.toml` never holds the passphrase: autostart reads it from `AOE_SERVE_PASSPHRASE`, a running Daemon keeps a plaintext copy in the app directory, and an autostart with `remote` on fails without a passphrase of at least 8 characters. Global only; saving them from the web dashboard needs the passphrase step-up.
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` configure Tunnel replay on CLI and TUI autostart. The Tunnel opens only if Web TCP serving is enabled, `remote` is on, and either MCP is enabled or the Tunnel was explicitly enabled through the Daemon. To enable replay through the Daemon, run `aoe serve --remote` against a running Daemon or save `serve.remote = true` through its settings API. Promoting a private Daemon with only `--port` does not enable a dormant Tunnel.
+
+An explicit fresh `aoe serve` uses its own flags. `aoe serve --restart` replays the recorded launch and keeps its exposure. Tunnel autostart requires `AOE_SERVE_PASSPHRASE` with at least 8 characters. `config.toml` never holds that passphrase, but a running Daemon keeps a plaintext copy in the app directory. These settings are global. Saving them from the web dashboard requires passphrase step-up.
 
 ## Tools
 
@@ -601,13 +628,14 @@ move-row-up = []
 activate = ["C-Enter"]
 ```
 
-`activate` (Enter) opens the selected session the way `default_attach_mode` says, and `activate-alt` (Tab) does the other of live mode and tmux attach. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
+`activate` (Enter) opens the selected session in [live mode](live-mode.md), and `activate-alt` (Tab) attaches its tmux pane; give each the other's key to swap them. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
 
 **Settings > Global > TUI keys & live-send** lists every action name with its current keys, read-only, checked against the hotkey mode, leader and exit chord the TUI uses for the current profile. An entry is ignored, with a warning on that page and when the TUI loads config, if it names an unknown action, has a key that does not parse, or adds a key already in use: another action's key in the current hotkey mode, a tool hotkey, `Ctrl+C`, `Ctrl+L`, or the navigation keys (arrows, `j` `k` `h` `l`, `G`, `{` `}`, `<` `>`, Home, End, Page Up/Down, Esc). Keeping one of the action's own default keys is always allowed. `cancel-image-pull` cannot use a bare `y`, which confirms the cancel. `quit` takes its key under every modifier, so no other action or tool hotkey can use that key with Ctrl or Alt, and `quit` itself cannot use Ctrl or Alt, or Shift on a key other than a letter, such as `S-F10` or `S-Space`. The actions live mode keeps from the Agent (`preview-scroll-up`, `preview-scroll-down`) also cannot use the live-send leader or exit chord, or a character key, Enter, Tab, Backspace, Delete or Shift+Tab without Ctrl or Alt. An ignored entry leaves its action on the default keys. Dialog keys are not configurable. Global only: a `[keybinds]` table in a profile's `config.toml` is ignored.
 
 ## Profiles
 
 Profiles have separate sessions, groups, and overrides of profile-overridable settings. Press `P` in the TUI to choose from the last applied Daemon profile list. Reopen it to see later changes. A removed profile stays selected until you choose another filter; choose `all` to see remaining profiles.
+If you try to create a session with a removed profile, the TUI asks you to choose another profile instead of switching to the default automatically.
 
 ```bash
 aoe                        # "default" profile

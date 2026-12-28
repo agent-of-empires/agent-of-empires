@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from "react";
+import { useEffect, useEffectEvent, type RefObject } from "react";
 
 /**
  * While `active`, a mousedown outside every ref or an Escape keydown calls `onDismiss`. The Escape is
@@ -10,16 +10,18 @@ export function useOutsideDismiss(
   refs: RefObject<HTMLElement | null>[],
   onDismiss: (e: MouseEvent | KeyboardEvent) => void,
 ) {
+  // The newest `onDismiss`, also before this render's effects have run.
+  const dismiss = useEffectEvent(onDismiss);
   useEffect(() => {
     if (!active) return;
     const onMouseDown = (e: MouseEvent) => {
       if (refs.some((r) => r.current?.contains(e.target as Node))) return;
-      onDismiss(e);
+      dismiss(e);
     };
     const onKeydown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
-      onDismiss(e);
+      dismiss(e);
     };
     document.addEventListener("mousedown", onMouseDown);
     document.addEventListener("keydown", onKeydown);
@@ -27,7 +29,7 @@ export function useOutsideDismiss(
       document.removeEventListener("mousedown", onMouseDown);
       document.removeEventListener("keydown", onKeydown);
     };
-    // Refs are stable containers; `onDismiss` identity changes do not need a resubscribe.
+    // Refs are stable containers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 }

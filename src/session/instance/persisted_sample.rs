@@ -48,6 +48,7 @@ pub(crate) fn instance() -> Value {
         "capture": {"Omp": omp},
         "container": container,
         "container_cwd": "/workspace",
+        "capture_plugin": "p",
     });
     let state = json!({
         "tool": "claude",
@@ -57,6 +58,7 @@ pub(crate) fn instance() -> Value {
         "resume_binding": conversation,
         "active": active,
         "pi_session_path": "/pi",
+        "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
     });
     let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
     let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});
@@ -101,6 +103,7 @@ pub(crate) fn instance() -> Value {
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "omp_capture_metadata": omp,
             "confirm_desired_conversation": true,
+            "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
             "receipt": {"identity": pane, "server": server},
             "birth_inventory": {
                 "socket": "/tmux",
@@ -155,6 +158,7 @@ pub(crate) fn instance() -> Value {
         "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
+    row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
         "account_pinned": true,
         "pending_initial_turn": {
@@ -182,6 +186,10 @@ pub(crate) fn instance() -> Value {
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,
         "prompt_receipts": { "prompt-id": "delivered" },
+        "scheduled_prompts": [{
+            "id": "later", "text": "check", "due_at": when, "delivery_started": true,
+            "delivery_attempt": "00000000-0000-4000-8000-000000000001",
+        }],
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,
@@ -242,12 +250,17 @@ pub(crate) fn instance() -> Value {
         }],
     });
     let rest2 = json!({
+        "hidden_at": when,
         "terminal_info": {"created": true},
         "agent_session_id": "sid",
         "agent_session_binding": conversation,
         "resume_binding": conversation,
         "active_execution": active,
         "sandbox_launch": {"launch_id": "l", "container": container},
+        "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
+        "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
+        "unwritten_pin": {"session_id": "sid", "launch_id": "l"},
+        "host_terminal_takeover_owner": "agent-of-empires.prime-agent",
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
         "unproven_native_birth_generation": 5_000_000_000_u64,
@@ -259,6 +272,7 @@ pub(crate) fn instance() -> Value {
             "launched": state,
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "launch_executable": "/bin/claude",
+            "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
             "omp_capture_metadata": omp,
         },
         "prior_tool_session_ids": {"claude": {
@@ -296,5 +310,29 @@ pub(crate) fn instance() -> Value {
             .unwrap()
             .extend(part.as_object().unwrap().clone());
     }
+    row.as_object_mut().unwrap().insert(
+        "pending_attach_move".to_owned(),
+        json!({
+            "from": "/work/primary",
+            "to": "/workspace/primary",
+            "primary": {"dev": 1, "ino": 2},
+            "source_parent": {"dev": 1, "ino": 3},
+            "workspace": {"dev": 1, "ino": 4},
+            "main_repo": "/repo",
+            "repair": {
+                "admin": "/repo/.git/worktrees/primary",
+                "admin_identity": {"dev": 1, "ino": 5},
+                "gitfile": [1],
+                "backlink": [2],
+                "relative": false,
+                "submodules": [{
+                    "checkout": {"relative": [1], "gitdir": [2]},
+                    "worktree_identity": {"dev": 1, "ino": 6},
+                    "admin_identity": {"dev": 1, "ino": 7},
+                    "gitfile": [3]
+                }]
+            }
+        }),
+    );
     round_trip_sample::<Instance>(row)
 }

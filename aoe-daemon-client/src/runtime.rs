@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 7;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 9;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -32,6 +32,7 @@ pub enum SessionMutation {
     Archive(super::UpdateArchiveBody),
     Access,
     Pin(super::UpdatePinBody),
+    Hidden(super::UpdateHiddenBody),
     Group(super::UpdateGroupBody),
     McpAccess(super::UpdateMcpAccessBody),
     Notifications(super::UpdateNotificationsBody),
@@ -51,6 +52,7 @@ impl SessionMutation {
             Self::Archive(_) => "archive",
             Self::Access => "access",
             Self::Pin(_) => "pin",
+            Self::Hidden(_) => "hidden",
             Self::Group(_) => "group",
             Self::McpAccess(_) => "mcp-access",
             Self::Notifications(_) => "notifications",
@@ -143,15 +145,35 @@ pub struct RuntimeInfo {
     /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
     #[serde(default)]
     pub cli_set_base_selection: bool,
+    /// Supports profile-fenced CLI renames, including an exact branch name.
+    #[serde(default)]
+    pub cli_rename: bool,
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Supports CLI project attachment with a selected-profile fence.
+    #[serde(default)]
+    pub cli_attach_project: bool,
     /// Honours `cli.no_sandbox`.
     #[serde(default)]
     pub cli_no_sandbox: bool,
     /// Supports the epoch- and profile-fenced Terminal stop route.
     #[serde(default)]
     pub cli_terminal_stop: bool,
+    /// Supports Terminal start with selection fencing and physical pane admission.
+    #[serde(default)]
+    pub cli_terminal_start: bool,
+    /// Supports the Daemon-owned Terminal restart batch.
+    #[serde(default)]
+    pub cli_terminal_restart_all: bool,
+    #[serde(default)]
+    pub cli_orphan_session_cleanup: bool,
+    #[serde(default)]
+    pub cli_session_import_per_target: bool,
+    #[serde(default)]
+    pub cli_set_session_id: bool,
+    #[serde(default)]
+    pub cli_worktree_cleanup_guarded: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

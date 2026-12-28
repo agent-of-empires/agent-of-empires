@@ -102,7 +102,7 @@ impl PreAssignment {
 /// restart, its launch lease and the replacement's connection, which takes
 /// them once its session exists.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CarriedPrompts(std::sync::Arc<Mutex<CarriedState>>);
+pub struct CarriedPrompts(std::sync::Arc<Mutex<CarriedState>>);
 
 #[derive(Debug, Default)]
 struct CarriedState {
@@ -112,7 +112,7 @@ struct CarriedState {
 }
 
 impl CarriedPrompts {
-    pub(crate) fn extend(&self, prompts: Vec<PromptInput>) {
+    pub fn extend(&self, prompts: Vec<PromptInput>) {
         let _ = self.try_extend(prompts);
     }
 
@@ -138,7 +138,7 @@ impl CarriedPrompts {
     }
 
     /// Leaves the list empty, so each prompt is delivered or dropped once.
-    pub(crate) fn take(&self) -> Vec<PromptInput> {
+    pub fn take(&self) -> Vec<PromptInput> {
         std::mem::take(&mut self.0.lock().expect("carried prompts mutex").prompts)
     }
 
@@ -190,8 +190,8 @@ impl CarriedPrompts {
         taken
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(texts: &[&str]) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test(texts: &[&str]) -> Self {
         let carried = Self::default();
         carried.extend(
             texts
@@ -212,8 +212,8 @@ impl CarriedPrompts {
         state.prompts.iter().map(PromptInput::text).collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_texts_for_test(&self) -> Vec<String> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn take_texts_for_test(&self) -> Vec<String> {
         self.take().iter().map(PromptInput::text).collect()
     }
 }

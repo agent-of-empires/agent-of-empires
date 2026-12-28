@@ -91,6 +91,7 @@ export function ProjectStep({
   // owns the adapter; a configured custom adapter never grants import.
   const importAgents = agents
     .filter((a) => a.kind !== "custom" && a.acp_capable && a.installed && a.acp_installed && a.acp_allowed !== false)
+    .sort((a, b) => Number(!!b.default) - Number(!!a.default))
     .map((a) => a.name);
 
   const tabs: { id: Tab; label: string }[] = [
@@ -187,7 +188,11 @@ export function ProjectStep({
       {!loading &&
         activeTab === "import" &&
         importAgents.length > 0 &&
-        (profile ? (
+        (data.sandboxRequired ? (
+          <p className="text-[15px] md:text-sm text-text-muted">
+            Imported sessions run on the host, and <code>sandbox.required</code> is on in the global config.
+          </p>
+        ) : profile ? (
           <ImportSessionPicker
             agents={importAgents}
             profile={profile}

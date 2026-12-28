@@ -214,6 +214,103 @@ describe("ApprovalCard option lists", () => {
       "Pi select",
     );
 
+  it("renders the focused option's markdown preview", () => {
+    mount(
+      question({
+        options: [
+          {
+            option_id: "a",
+            name: "Option Alpha",
+            kind: "allow_once",
+            preview: "**alpha detail** ![pic](https://example.test/x.png)",
+          },
+          { option_id: "b", name: "Option Bravo", kind: "allow_once" },
+        ],
+      }),
+    );
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Option Alpha" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    expect(screen.getByTestId("option-preview").querySelector("img")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Option Bravo" }));
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Option Alpha" }));
+    fireEvent.focus(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+  });
+
+  it("shows a reject option's preview on the Deny button of an allow/deny approval", () => {
+    mount(
+      makeApproval({
+        options: [
+          { option_id: "ok", name: "Allow", kind: "allow_once" },
+          { option_id: "no", name: "Reject", kind: "reject_once", preview: "**why not**" },
+        ],
+      }),
+    );
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Deny" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("why not");
+    fireEvent.focus(screen.getByRole("button", { name: "Allow" }));
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+  });
+
+  it("offers no Deny in the plan modal when the request has no reject option", () => {
+    mount(makeApproval({ plan: "# Plan", options: [{ option_id: "ok", name: "Yes", kind: "allow_once" }] }));
+    fireEvent.click(screen.getByRole("button", { name: "View plan" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Allow" })).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: "Deny" })).toBeNull();
+  });
+
+  it("labels the trio's preview toggles and shares one toggle when Allow and Always are the same option", () => {
+    const opt = (option_id: string, kind: ApprovalOption["kind"]) => ({
+      option_id,
+      name: option_id,
+      kind,
+      preview: `${option_id} detail`,
+    });
+    mount(makeApproval({ options: [opt("ok", "allow_once"), opt("all", "allow_always"), opt("no", "reject_once")] }));
+    expect(screen.getAllByRole("button", { name: /^Preview / }).map((b) => b.textContent)).toEqual([
+      "Preview Allow",
+      "Preview Always",
+      "Preview Deny",
+    ]);
+    cleanup();
+    mount(makeApproval({ nonce: "n-same", options: [opt("ok", "allow_once"), opt("no", "reject_once")] }));
+    expect(screen.getAllByRole("button", { name: /^Preview / }).map((b) => b.textContent)).toEqual([
+      "Preview Allow",
+      "Preview Deny",
+    ]);
+  });
+
+  it("pins an option's preview with a toggle that never submits", () => {
+    const onResolve = mount(
+      question({
+        options: [
+          { option_id: "a", name: "Option Alpha", kind: "allow_once", preview: "**alpha detail**" },
+          { option_id: "b", name: "Option Bravo", kind: "allow_once", preview: "**bravo detail**" },
+        ],
+      }),
+    );
+    expect(screen.getAllByRole("button", { name: "Preview Option Alpha" })).toHaveLength(1);
+    const toggle = screen.getByRole("button", { name: "Preview Option Alpha" });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    // Competing focus and hover keep the pinned preview.
+    fireEvent.focus(screen.getByRole("button", { name: "Option Bravo" }));
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Option Bravo" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    // Unpinning hides the preview even though Bravo was hovered meanwhile; hover shows it again.
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Option Bravo" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("bravo detail");
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
   // A bare Deny would be mapped to the first reject-kind option and sent as an answer.
   it("dismisses by cancelling, while an explicitly picked reject option still answers", () => {
     // Each card is its own request: one nonce's state carries across a remount.
@@ -340,6 +437,31 @@ describe("ApprovalCard plan viewer", () => {
       fireEvent.click(screen.getByText("View plan"));
       fireEvent.click(within(screen.getByRole("dialog")).getByText(label));
       expect(onResolve).toHaveBeenCalledExactlyOnceWith(decision, undefined);
+      cleanup();
+    }
+  });
+
+  it("offers only the choices the request carries", () => {
+    const k = (kind: ApprovalOption["kind"]): ApprovalOption => ({ option_id: kind, name: kind, kind });
+    // An absent list is legacy (the trio, covered above); an explicit empty one offers nothing.
+    for (const [kinds, offered] of [
+      [[], []],
+      [["reject_once"], ["Deny"]],
+      [["allow_once"], ["Allow"]],
+      [["allow_always"], ["Always"]],
+      [
+        ["allow_once", "allow_always"],
+        ["Allow", "Always"],
+      ],
+    ] as const) {
+      mount(makeApproval({ plan: PLAN, nonce: `n-${kinds.join()}`, options: kinds.map(k) }, "{}", "Ready to code?"));
+      fireEvent.click(screen.getByText("View plan"));
+      const dialog = screen.getByRole("dialog");
+      for (const label of ["Allow", "Always", "Deny"]) {
+        expect(within(dialog).queryByText(label) !== null, `${kinds.join()} ${label}`).toBe(
+          (offered as readonly string[]).includes(label),
+        );
+      }
       cleanup();
     }
   });

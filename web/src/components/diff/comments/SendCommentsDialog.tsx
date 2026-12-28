@@ -131,7 +131,7 @@ export function SendCommentsDialog({
         onClose();
       } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
-        void send();
+        if (!e.repeat) void send();
       }
     };
     document.addEventListener("keydown", onKey);
@@ -157,7 +157,7 @@ export function SendCommentsDialog({
       }
       footer={
         <>
-          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-meta text-text-secondary cursor-pointer">
+          <label className="mr-auto max-md:basis-full phone-landscape:basis-auto max-md:min-h-11 flex items-center gap-2 text-meta text-text-secondary cursor-pointer">
             <input
               type="checkbox"
               checked={clearAfterSend}

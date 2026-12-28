@@ -2,12 +2,15 @@
 
 import { renderHook, act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginUiNotification, PluginUiState } from "../lib/api";
-import { fetchPluginUiState } from "../lib/api";
+import type { PluginUiEntry, PluginUiNotification, PluginUiState } from "../lib/api";
+import { fetchPluginPane, fetchPluginUiState } from "../lib/api";
+import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { PluginUiProvider } from "../lib/pluginUiContext";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
+import { useLazyPane } from "./useLazyPane";
 import { usePluginUiState } from "./usePluginUiState";
 
-vi.mock("../lib/api", () => ({ fetchPluginUiState: vi.fn() }));
+vi.mock("../lib/api", () => ({ fetchPluginPane: vi.fn(), fetchPluginUiState: vi.fn() }));
 vi.mock("../lib/toastBus", () => ({ reportError: vi.fn(), reportInfo: vi.fn(), reportOpenLink: vi.fn() }));
 
 const fetchMock = vi.mocked(fetchPluginUiState);
@@ -85,6 +88,46 @@ describe("usePluginUiState hung request", () => {
   });
 });
 
+describe("usePluginUiState capability revisions", () => {
+  it("publishes the registry and config revisions even when UI entries stay empty", async () => {
+    const { result } = mountPolling(
+      { ...snapshot(), registry_revision: 4, config_revision: 7 },
+      { ...snapshot(), registry_revision: 5, config_revision: 8 },
+    );
+    await tick(0);
+    expect(result.current.registryRevision).toBe(4);
+    expect(result.current.configRevision).toBe(7);
+    await tick(3000);
+    expect(result.current.registryRevision).toBe(5);
+    expect(result.current.configRevision).toBe(8);
+  });
+});
+
+describe("usePluginUiState identity", () => {
+  it("keeps each unchanged value across polls and replaces a changed one", async () => {
+    const badge = { plugin_id: "acme.kit", slot: "row-badge", id: "b", session_id: "s1", payload: { text: "1" } };
+    const page = { plugin_id: "acme.kit", id: "p", title: "Kit", icon: null, url: "/p", capabilities: [] };
+    const poll = (rev: number): PluginUiState => ({
+      ...snapshot(),
+      entries: [badge],
+      revisions: { "acme.kit": { s1: rev } },
+      pages: [page],
+    });
+    const { result } = mountPolling(poll(1), poll(1), poll(2));
+    await tick(0);
+    const first = result.current;
+
+    await tick(3000);
+    expect(result.current.entries).toBe(first.entries);
+    expect(result.current.revisions).toBe(first.revisions);
+    expect(result.current.pages).toBe(first.pages);
+
+    await tick(3000);
+    expect(result.current.revisions).toEqual({ "acme.kit": { s1: 2 } });
+    expect(result.current.entries).toBe(first.entries);
+  });
+});
+
 describe("usePluginUiState generation", () => {
   const revised = (revisions: Record<string, Record<string, number>>): PluginUiState => ({
     ...snapshot(),
@@ -96,5 +139,42 @@ describe("usePluginUiState generation", () => {
     await tick(0);
     await tick(3000);
     expect(result.current.generation).toBe(1);
+  });
+
+  it.each([
+    { name: "keeps an open pane when the same Daemon comes back", restarted: false, pollFails: false, extraLoads: 0 },
+    {
+      name: "loads an open pane again after a restart no poll noticed",
+      restarted: true,
+      pollFails: false,
+      extraLoads: 1,
+    },
+    {
+      name: "loads an open pane only once more when a poll failed too",
+      restarted: true,
+      pollFails: true,
+      extraLoads: 1,
+    },
+  ])("$name", async ({ restarted, pollFails, extraLoads }) => {
+    fetchMock.mockResolvedValue(revised({ "acme.kit": { s1: 1 } }));
+    const paneMock = vi.mocked(fetchPluginPane).mockResolvedValue({ title: "Pane" });
+    const entry = { plugin_id: "acme.kit", id: "p", session_id: "s1", slot: "pane", payload: {}, lazy: true };
+    const seen: (string | undefined)[] = [];
+    renderHook(() => seen.push(useLazyPane(entry as PluginUiEntry)?.status), { wrapper: PluginUiProvider });
+    await tick(0);
+    expect(seen.at(-1)).toBe("ready");
+    seen.length = 0;
+    paneMock.mockClear();
+    if (pollFails) fetchMock.mockResolvedValueOnce(null);
+    act(() => setServerDown(true));
+    if (pollFails) await tick(3000);
+    act(() => {
+      setServerDown(false);
+      if (restarted) noteDaemonChanged();
+    });
+    for (let i = 0; i < 3; i++) await tick(3000);
+    expect(paneMock).toHaveBeenCalledTimes(extraLoads);
+    expect(seen.filter((status, i) => status === "loading" && seen[i - 1] !== "loading")).toHaveLength(extraLoads);
+    expect(seen.at(-1) ?? "ready").toBe("ready");
   });
 });

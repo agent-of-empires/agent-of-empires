@@ -10,6 +10,41 @@ use super::approvals::ApprovalDecision;
 use super::state::{DiffComment, Event};
 use crate::daemon::PromptAttachmentKind;
 
+/// CLI restart requires a Daemon that preserves rate-limit continuations.
+/// Older Daemons reject this media type before the restart handler mutates anything.
+pub const ACP_RESTART_CONTENT_TYPE: &str = "application/vnd.aoe.acp-restart";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopAcpWorkerBody {
+    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_only: bool,
+}
+
+impl StopAcpWorkerBody {
+    pub fn stop(timeout_secs: u64) -> Self {
+        Self {
+            timeout_secs,
+            worker_only: false,
+        }
+    }
+
+    pub fn kill() -> Self {
+        Self {
+            timeout_secs: 0,
+            worker_only: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StopAcpWorkerReceipt {
+    Absent { session_id: String },
+    Stopped { session_id: String, pid: u32 },
+}
+
 /// `BackgroundAgentLaunched::output_file` and a workflow's `transcript_dir`
 /// are host filesystem paths: persisted in event_json so a restarted daemon can
 /// re-tail them, but never sent to clients. Every place an `Event` is
@@ -55,6 +90,9 @@ pub struct AcpBroadcastFrame {
     /// The sidebar status right after this frame's event was folded, when the
     /// control cache was warm at publish. Never serialized.
     pub sidebar_status: Option<crate::session::Status>,
+    /// When the event was recorded in the log, so a live fold stamps rows with
+    /// the time a later replay reads. Never serialized.
+    pub recorded_at: Option<crate::time::Timestamp>,
 }
 
 impl Serialize for AcpBroadcastFrame {
@@ -84,6 +122,7 @@ impl<'de> Deserialize<'de> for AcpBroadcastFrame {
             event: Arc::new(w.event),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         })
     }
 }
@@ -197,6 +236,9 @@ pub struct ReplayQuery {
     /// Required retained snapshot identity after the first page.
     #[serde(default)]
     pub history_identity: Option<String>,
+    /// Set `handoffs=1` to get `PromptHandoffFailed` among the raw frames.
+    #[serde(default)]
+    pub handoffs: Option<u8>,
 }
 
 /// `GET /api/sessions/{id}/acp/replay` response.
@@ -229,6 +271,10 @@ pub struct ReplayResponse {
     /// Content identity for `view=retained`, including empty histories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_identity: Option<String>,
+    /// When each of `frames` was recorded, by seq, so a client folding them
+    /// stamps rows with that time rather than its own clock.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recorded_at: std::collections::BTreeMap<u64, crate::time::Timestamp>,
 }
 
 /// `GET /api/sessions/{id}/acp/files` response.
@@ -385,6 +431,7 @@ mod tests {
             event: Arc::new(event),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         };
         let agent = frame(Event::BackgroundAgentLaunched {
             agent_id: "a1".into(),

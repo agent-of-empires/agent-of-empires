@@ -6,6 +6,7 @@ mod creation;
 mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;
+mod hover_preview;
 pub(crate) use icons::get_indent;
 pub(in crate::tui) mod icons;
 mod input;
@@ -17,8 +18,10 @@ mod live_send;
 mod live_send_prep;
 mod operations;
 mod overlays;
+pub(in crate::tui) mod pane_focus;
 pub(in crate::tui) mod panes;
 mod persistence;
+pub(in crate::tui) mod plugin_pages;
 mod pollers;
 mod preview;
 mod profiles;
@@ -45,7 +48,8 @@ use ratatui::prelude::Rect;
 use tui_input::Input;
 
 use crate::session::{
-    append_archived_section, append_archived_section_by_project, append_trash_section,
+    append_archived_section, append_archived_section_by_project, append_hidden_section,
+    append_trash_section,
     config::{load_config, update_app_state, update_config, GroupByMode, SortOrder},
     flatten_tree, flatten_tree_all_profiles, resolve_config_or_warn, DefaultTerminalMode, Group,
     GroupTree, Instance, Item, Storage,
@@ -67,8 +71,8 @@ use super::structured_view::PromptDraft;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
+    ICON_HOME_TERMINAL, ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
 use self::rows::{project_group_key, project_view_path};
@@ -319,6 +323,7 @@ pub(in crate::tui) struct ReadyNativeAttachment {
     pub id: String,
     pub tmux_name: String,
     pub recovery: Option<crate::tui::session_feed::RecoveryPane>,
+    pub input_pane: Option<crate::session::LegacyToolObservation>,
     pub lease: crate::tui::session_feed::NativeLease,
     /// What the caller asked to do with this pane once it was ready.
     pub intent: crate::tui::home::panes::PaneIntent,
@@ -384,7 +389,6 @@ pub struct HomeView {
     pub(super) agent_clipboard_forward: bool,
     pub(super) hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks,
     pub(super) vt_live_enabled: bool,
-    pub(super) profile_default_attach_mode: crate::session::AttachMode,
     pub(super) project_group_collapsed: HashMap<String, bool>,
     pub(super) registered_projects: Vec<crate::session::Project>,
 
@@ -522,6 +526,7 @@ pub struct HomeView {
     pub(super) passive_fleet_armed: Option<Vec<(String, u16, u16)>>,
     /// Resize only when geometry repeats on two refreshes, so a one-frame toast can't resize the agent twice.
     pub(super) preview_pane_pending: Option<(String, u16, u16)>,
+    hover_preview: hover_preview::HoverPreview,
     pub(super) pending_paste: Option<String>,
     /// Input for a row whose mount is still connecting, split at each Enter.
     pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,
@@ -563,14 +568,10 @@ pub struct HomeView {
     pub(super) search_match_index: usize,
 
     pub(super) available_tools: AvailableTools,
-    /// The bundled adapter could start a turn here, as the detection worker last
-    /// found it. Cached because the check spawns a node process.
-    pub(super) bundled_ready: bool,
-    /// What the detection worker found, for the first-run wizard. Cached for the
-    /// same reason as `bundled_ready`.
-    pub(super) detection: crate::acp::quickstart::Detection,
-
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
+    pub(super) command_palette_target_session: Option<String>,
+    /// Daemon-resolved provider display names for sessions started from a suggestion.
+    pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,
     pub(super) show_shortcut_bar: bool,
     pub(super) preview_link_prefixes: Vec<String>,
@@ -596,6 +597,9 @@ pub struct HomeView {
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Pending approvals for pane runtimes, which answer through the integration
+    /// dialog and need its `accepted_decision`/`retry` metadata.
+    pub(super) integration_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Display-only child rows under a structured session's row, with the
     /// session's total subagent count, by session id.
     pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,
@@ -620,6 +624,10 @@ pub struct HomeView {
     pub(super) terminal_preview_cache: PreviewCache,
     pub(super) container_terminal_preview_cache: PreviewCache,
     pub(super) tool_preview_cache: PreviewCache,
+    pub(super) plugin_page_cache: PreviewCache,
+    pending_plugin_page: Option<plugin_pages::PendingPluginPage>,
+    /// The page whose restart is being confirmed.
+    pub(super) pending_page_restart: Option<crate::plugin::ui_state::TerminalPage>,
 
     pub(super) preview_timings: PreviewTimings,
     pub(super) preview_scroll_offset: u16,
@@ -629,7 +637,11 @@ pub struct HomeView {
     pub(super) preview_pane_area: Rect,
     pub(super) preview_visible_rows: usize,
     pub(super) preview_text_view: PreviewTextView,
+    /// The half of a split that isn't focused; empty while it has no pane on screen.
+    pub(super) split_passive_view: PreviewTextView,
     pub(in crate::tui) preview_outer_area: Rect,
+    /// What the last frame drew into those areas; `None` while it shows a hovered row.
+    drawn_preview: Option<pane_focus::PreviewView>,
     pub(super) diff_area: Rect,
     pub(super) list_area: Rect,
     pub(super) list_inner_area: Rect,
@@ -685,6 +697,8 @@ pub struct HomeView {
     pub(super) drag_state: Option<DragKind>,
 
     pub(super) mouse_forward_btn: Option<u16>,
+    pane_press: Option<pane_focus::PanePress>,
+    held_input: Option<pane_focus::Held>,
 
     pub(super) hover_forward_cell: Option<(u16, u16)>,
 
@@ -712,6 +726,7 @@ pub struct HomeView {
     pub(super) split_capture_worker: Option<live_send::LiveCaptureWorker>,
     pub(super) split_capture_target: Option<String>,
     pub(super) archived_section_collapsed: bool,
+    pub(super) hidden_section_collapsed: bool,
 
     /// Stopped sessions inside groups are left out of the sidebar, for this run only.
     pub(super) hide_stopped_in_groups: bool,

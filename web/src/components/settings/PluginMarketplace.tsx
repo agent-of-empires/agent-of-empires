@@ -2,7 +2,7 @@ import { Sparkles } from "lucide-react";
 
 import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY, CARD, INPUT } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
-import { PILL } from "./PluginCard";
+import { PILL } from "./PluginBadges";
 import { sourceFromCommand, type PluginMarketplaceState } from "./pluginFlows";
 import { isImeComposing } from "../../lib/ime";
 

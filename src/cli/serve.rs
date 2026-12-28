@@ -28,6 +28,8 @@ pub(crate) use crate::daemon::status::{daemon_status, DaemonStatus};
 use crate::server::exposure_auth::{
     host_is_localhost, validate_auth_combination, validate_remote_passphrase,
 };
+use crate::session::config::ServeConfig;
+use crate::tmux::env::SECRET_ENV;
 use anyhow::{bail, Context, Result};
 use clap::builder::{EnumValueParser, TypedValueParser};
 use clap::{Args, ValueEnum};
@@ -67,9 +69,9 @@ pub struct ServeArgs {
     #[arg(long)]
     pub port: Option<u16>,
 
-    /// Host/IP to bind to (use 0.0.0.0 for LAN/VPN access)
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    /// Host/IP to bind to (defaults to 127.0.0.1; use 0.0.0.0 for LAN/VPN access)
+    #[arg(long)]
+    pub host: Option<String>,
 
     /// Authentication mode: `token` (default, random URL token),
     /// `passphrase` (no token URL, passphrase login wall only),
@@ -269,6 +271,14 @@ pub struct ServeArgs {
         "tunnel_url", "funnel_port", "no_open", "allowed_host", "allowed_origin",
     ])]
     pub rollback: bool,
+
+    /// `AOE_SERVE_PASSPHRASE`, held by [`ServeArgs::take_env_secrets`].
+    #[arg(skip)]
+    env_passphrase: Option<String>,
+
+    /// [`BUNDLE_TOKEN_ENV`], held by [`ServeArgs::take_env_secrets`].
+    #[arg(skip)]
+    bundle_token: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -278,6 +288,29 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
+    /// In the process that will host the Daemon, unset `SECRET_ENV` so agents
+    /// do not inherit it, keeping the two values the Daemon itself uses. A
+    /// launching parent keeps its environment for the child to inherit.
+    ///
+    /// # Safety
+    /// Call before any other thread reads the environment.
+    pub unsafe fn take_env_secrets(&mut self) {
+        if !self.hosts_daemon(crate::process::supervisor()) {
+            return;
+        }
+        self.env_passphrase = std::env::var(PASSPHRASE_ENV).ok();
+        self.bundle_token = std::env::var(BUNDLE_TOKEN_ENV).ok();
+        for name in SECRET_ENV {
+            // SAFETY: forwarded to the caller.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+
+    fn hosts_daemon(&self, supervisor: Option<&'static str>) -> bool {
+        let control = self.stop || self.status || self.restart || self.rollback;
+        !control && detaches(self, supervisor) != Ok(true)
+    }
+
     /// Consume CLI-only secret inputs before any daemon lock is taken.
     pub fn take_cli_secrets(&mut self) -> Result<()> {
         if self.passphrase_stdin && std::io::stdin().is_terminal() {
@@ -305,26 +338,59 @@ impl ServeArgs {
         Ok(from_argv)
     }
 
+    fn host(&self) -> &str {
+        self.host.as_deref().unwrap_or("127.0.0.1")
+    }
+
+    fn bind_host(&self) -> &str {
+        if self.remote || self.tailnet {
+            "127.0.0.1"
+        } else {
+            self.host()
+        }
+    }
+
+    fn requests_serve_settings(&self) -> bool {
+        (self.remote
+            || self.host.is_some()
+            || self.port.is_some()
+            || self.auth.is_some()
+            || self.no_auth)
+            && detaches(self, crate::process::supervisor()) == Ok(true)
+    }
+
     /// Fresh acquisition uses global service opt-ins; explicit serve and replay retain their mode.
     fn resolve_launch(&mut self, requested: Option<LaunchMode>) -> Result<()> {
-        let mode = match requested {
-            Some(mode) => mode,
+        let (mode, configured) = match requested {
+            Some(mode) => (mode, None),
             None => {
                 let config = crate::session::config::Config::load()?;
-                if config.mcp.enabled && !crate::cli::graft::web_disabled(&config) {
-                    LaunchMode::Tcp
+                if (config.mcp.enabled || config.serve.enabled)
+                    && !crate::cli::graft::web_disabled(&config)
+                {
+                    let mut serve = config.serve;
+                    if serve.remote && !config.mcp.enabled && !serve.tunnel_opt_in {
+                        eprintln!("Remote access is configured but has not been enabled. Run `aoe serve --remote` to open a tunnel.");
+                        serve.remote = false;
+                    }
+                    if !serve.enabled && serve.bootstrap.take().is_some() {
+                        serve.remote = false;
+                    }
+                    (LaunchMode::Tcp, Some(serve))
                 } else {
-                    LaunchMode::CoreOnly
+                    (LaunchMode::CoreOnly, None)
                 }
             }
         };
         self.core_only = matches!(mode, LaunchMode::CoreOnly);
         if !self.core_only {
+            let held = self.env_passphrase.take();
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
-                std::env::var("AOE_SERVE_PASSPHRASE").ok()
+                held.or_else(|| std::env::var(PASSPHRASE_ENV).ok())
             });
-            if requested.is_none() {
-                self.fill_tunnel(crate::session::config::ServeConfig::load()?);
+            if let Some(configured) = configured {
+                let requires_passphrase = self.apply_saved_exposure(configured);
+                self.check_saved_passphrase(requires_passphrase)?;
             }
             self.resolve_port(|| match requested {
                 None => crate::acp::client::autostart::load_or_generate_port(),
@@ -336,7 +402,40 @@ impl ServeArgs {
         Ok(())
     }
 
-    /// Fresh autostart only: copy `[serve]` tunnel settings, which are inert while `remote` is off.
+    fn apply_saved_exposure(
+        &mut self,
+        mut configured: crate::session::config::ServeConfig,
+    ) -> bool {
+        let mut requires_passphrase = false;
+        if let Some(bootstrap) = configured.bootstrap.take() {
+            self.host = Some(bootstrap.host);
+            self.auth = Some(bootstrap.auth);
+            self.behind_proxy = bootstrap.behind_proxy;
+            self.tailnet = bootstrap.tailnet && !configured.remote;
+            self.read_only |= bootstrap.read_only;
+            self.cityhall |= bootstrap.cityhall;
+            self.allowed_host = bootstrap.allowed_host;
+            self.allowed_origin = bootstrap.allowed_origin;
+            requires_passphrase = bootstrap.require_passphrase;
+        }
+        self.fill_tunnel(configured);
+        requires_passphrase
+    }
+
+    fn check_saved_passphrase(&self, required: bool) -> Result<()> {
+        anyhow::ensure!(
+            !required
+                || self.auth == Some(AuthMode::None)
+                || self
+                    .passphrase
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty()),
+            "Your saved Web settings need a passphrase. Set AOE_SERVE_PASSPHRASE and try again"
+        );
+        Ok(())
+    }
+
+    /// Tunnel options are inert while `remote` is off.
     fn fill_tunnel(&mut self, configured: crate::session::config::ServeConfig) {
         if !configured.remote {
             return;
@@ -609,9 +708,14 @@ pub async fn lock_for_startup(
     let mut approve_hooks = false;
     if may_ask_about_hooks(args, announce) {
         let core_only = args.core_only;
+        let updates_settings = args.requests_serve_settings();
         let starts = tokio::task::spawn_blocking(move || {
+            let status = daemon_status();
+            if updates_settings && matches!(status, DaemonStatus::Verified(_)) {
+                return false;
+            }
             launch_starts_daemon(
-                daemon_status(),
+                status,
                 // A historical record counts: the reconciliation under the lock accepts it too.
                 |pid| {
                     replayable_launch(pid).is_ok_and(|launch| launch.is_some_and(|l| l.core_only))
@@ -629,13 +733,27 @@ pub async fn lock_for_startup(
     } else {
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
+    let status = tokio::task::spawn_blocking(daemon_status).await?;
+    if let DaemonStatus::Verified(pid) = status {
+        if pid != std::process::id() && announce && args.requests_serve_settings() {
+            if transaction.try_lifetime()?.is_some() {
+                return Err(serve_settings_unsupported());
+            }
+            // The Daemon owns the replacement transaction; the request pins its Unix peer.
+            drop(transaction);
+            let open_browser = args.opens_browser();
+            apply_serve_settings(pid, ServeSettingsChange::take(args, profile), open_browser)
+                .await?;
+            return Ok(None);
+        }
+    }
     let requested = if args.core_only {
         LaunchMode::CoreOnly
     } else {
         LaunchMode::Tcp
     };
     args.resolve_launch(Some(requested))?;
-    match tokio::task::spawn_blocking(daemon_status).await? {
+    match status {
         DaemonStatus::Verified(pid) if pid != std::process::id() => {
             transaction = migrate_managed_launch(transaction, false).await?;
             let launch = tokio::task::spawn_blocking(move || managed_launch(pid)).await??;
@@ -706,69 +824,67 @@ fn daemon_running_error(pid: u32) -> anyhow::Error {
     )
 }
 
-impl ServeLaunch {
-    /// Rebuild the `ServeArgs` needed to relaunch this daemon. The
-    /// effective auth mode is replayed via `--auth`; clap's `--no-auth`
-    /// alias is not needed since `--auth=none` covers it. The passphrase
-    /// is resolved and injected by the caller (see
-    /// [`resolve_launch_passphrase`]).
-    fn to_serve_args(&self, passphrase: Option<String>) -> ServeArgs {
-        ServeArgs {
-            core_only: self.core_only,
-            port: (!self.core_only).then_some(self.port),
-            host: self.host.clone(),
-            auth: (!self.core_only).then_some(self.auth_mode),
-            no_auth: false,
-            behind_proxy: self.behind_proxy,
-            dangerously_allow_plaintext_remote: self.allow_plaintext_remote,
-            read_only: self.read_only,
-            cityhall: self.cityhall,
-            remote: self.remote,
-            tunnel_name: self.tunnel_name.clone(),
-            no_tailscale: self.no_tailscale,
-            tunnel_url: self.tunnel_url.clone(),
-            funnel_port: self.funnel_port,
-            tailnet: self.tailnet,
-            daemon: false,
-            foreground: false,
-            stop: false,
-            status: false,
-            passphrase,
-            passphrase_stdin: false,
-            no_open: false,
-            daemon_child: false,
-            read_acquisition: false,
-            restart: false,
-            rollback: false,
-            allowed_host: self.allowed_host.clone(),
-            allowed_origin: self.allowed_origin.clone(),
-        }
+/// Rebuild the `ServeArgs` needed to relaunch this daemon. The
+/// effective auth mode is replayed via `--auth`; clap's `--no-auth`
+/// alias is not needed since `--auth=none` covers it. The passphrase
+/// is resolved and injected by the caller (see
+/// [`resolve_launch_passphrase`]).
+fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs {
+    ServeArgs {
+        core_only: launch.core_only,
+        port: (!launch.core_only).then_some(launch.port),
+        host: Some(launch.host.clone()),
+        auth: (!launch.core_only).then_some(launch.auth_mode),
+        no_auth: false,
+        behind_proxy: launch.behind_proxy,
+        dangerously_allow_plaintext_remote: launch.allow_plaintext_remote,
+        read_only: launch.read_only,
+        cityhall: launch.cityhall,
+        remote: launch.remote,
+        tunnel_name: launch.tunnel_name.clone(),
+        no_tailscale: launch.no_tailscale,
+        tunnel_url: launch.tunnel_url.clone(),
+        funnel_port: launch.funnel_port,
+        tailnet: launch.tailnet,
+        daemon: false,
+        foreground: false,
+        stop: false,
+        status: false,
+        passphrase,
+        passphrase_stdin: false,
+        no_open: false,
+        daemon_child: false,
+        read_acquisition: false,
+        restart: false,
+        rollback: false,
+        allowed_host: launch.allowed_host.clone(),
+        allowed_origin: launch.allowed_origin.clone(),
+        env_passphrase: None,
+        bundle_token: None,
     }
 }
 
-impl ServeLaunch {
-    /// Replay the recorded launch, taking only what the TUI restart controls
-    /// (bind, exposure, port, dashboard enablement, passphrase) from `requested`,
-    /// so recorded policy such as `--read-only` and the allowlists survives.
-    fn overlay_tui_args(&self, requested: ServeArgs) -> ServeArgs {
-        let mut args = self.to_serve_args(None);
-        if self.core_only {
-            args.auth = requested.auth;
-        }
-        args.core_only = requested.core_only;
-        args.port = requested.port.or(args.port);
-        args.host = requested.host;
-        args.tailnet = self.tailnet && requested.remote && !requested.no_tailscale;
-        args.remote = requested.remote && !args.tailnet;
-        if !args.remote {
-            args.tunnel_name = None;
-            args.tunnel_url = None;
-        }
-        args.no_tailscale = requested.no_tailscale;
-        args.funnel_port = requested.funnel_port.or(args.funnel_port);
-        args.passphrase = requested.passphrase;
-        args
+/// Replay the recorded launch, taking only what the TUI restart controls
+/// (bind, exposure, port, dashboard enablement, passphrase) from `requested`,
+/// so recorded policy such as `--read-only` and the allowlists survives.
+fn overlay_tui_args(launch: &ServeLaunch, requested: ServeArgs) -> ServeArgs {
+    let mut args = to_serve_args(launch, None);
+    if launch.core_only {
+        args.auth = requested.auth;
     }
+    args.core_only = requested.core_only;
+    args.port = requested.port.or(args.port);
+    args.host = requested.host;
+    args.tailnet = launch.tailnet && requested.remote && !requested.no_tailscale;
+    args.remote = requested.remote && !args.tailnet;
+    if !args.remote {
+        args.tunnel_name = None;
+        args.tunnel_url = None;
+    }
+    args.no_tailscale = requested.no_tailscale;
+    args.funnel_port = requested.funnel_port.or(args.funnel_port);
+    args.passphrase = requested.passphrase;
+    args
 }
 
 fn managed_launch(pid: u32) -> Result<ServeLaunch> {
@@ -793,6 +909,13 @@ struct RollbackPassphrase<S> {
     passphrase: Option<S>,
 }
 
+fn check_serve_lock(pid: u32) -> Result<()> {
+    try_lock_serve().with_context(|| {
+        format!("Cannot use serve.lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
+}
+
 fn retain_rollback_launch(
     transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
@@ -804,12 +927,7 @@ fn retain_rollback_launch(
     );
     // An invalid lock refuses the replacement, so the pair retained before it must survive.
     check_lifetime_lock(transaction, launch.pid)?;
-    try_lock_serve().with_context(|| {
-        format!(
-            "Cannot use serve.lock; the Daemon (PID {}) was left running",
-            launch.pid
-        )
-    })?;
+    check_serve_lock(launch.pid)?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -881,6 +999,7 @@ async fn rollback_daemon() -> Result<()> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
+            check_serve_lock(pid)?;
             stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
@@ -888,7 +1007,9 @@ async fn rollback_daemon() -> Result<()> {
     }
     let transaction = migrate_managed_launch(transaction, true).await?;
     tracing::info!(target: "serve.lifecycle", "rolling back to retained launch");
-    complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, true).await)
+    complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, true).await)?;
+    println!("Restored the running Daemon. Saved Web autostart settings were not changed.");
+    Ok(())
 }
 
 fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
@@ -957,6 +1078,18 @@ fn browser_url(urls: &[ServeUrl], allow_plaintext_remote: bool) -> Option<String
     } else {
         loopback_url(urls)
     }
+}
+
+/// The port and host of a running `--tailnet` Daemon's route, from `serve.url`: the launch
+/// record keeps a requested `--port 0`, and a node rename doesn't move the route.
+fn tailnet_route(requested: u16, urls: &[ServeUrl]) -> Option<(u16, String)> {
+    let public = reqwest::Url::parse(&urls.first()?.url).ok()?;
+    let host = public.host_str().filter(|_| public.scheme() == "https")?;
+    let port = match requested {
+        0 => reqwest::Url::parse(&loopback_url(urls)?).ok()?.port()?,
+        port => port,
+    };
+    Some((port, host.to_owned()))
 }
 
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
@@ -1085,6 +1218,15 @@ const SERVE_STATE_FILES: [&str; 5] = [
     "serve.funnel",
 ];
 
+/// Records this process as the Daemon. A killed predecessor leaves its address behind, which a
+/// Client would otherwise read as this Daemon's until it publishes its own.
+fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
+    let _lock = lock_serve_state()?;
+    let _ = std::fs::remove_file(path.with_file_name("serve.url"));
+    let _ = std::fs::write(path, std::process::id().to_string());
+    Ok(())
+}
+
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
 fn clear_serve_state(expected_pid: i32) -> bool {
@@ -1115,6 +1257,45 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
+/// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
+/// Its output stays out of the log: the restart announces the successor's URL, which can hold the token.
+pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    let mut cmd = daemon_helper_command(exe);
+    cmd.args(["serve", "--restart"]);
+    cmd
+}
+
+fn daemon_helper_command(exe: &std::path::Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.env_remove(SERVE_INSTANCE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    new_session(&mut cmd);
+    cmd
+}
+
+pub(crate) fn launch_is_replayable(pid: u32) -> bool {
+    replayable_launch(pid).is_ok_and(|launch| launch.is_some())
+}
+
+/// Create a new session so the child is not killed by SIGHUP when the parent terminal closes.
+fn new_session(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
+        // only requirement for pre_exec closures.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::other)?;
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
 fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
@@ -1135,7 +1316,7 @@ fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
 pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
-    if !replayable_launch(pid).is_ok_and(|launch| launch.is_some()) {
+    if !launch_is_replayable(pid) {
         return OutdatedDaemonRemedy::External;
     }
     match DaemonIncarnation::of(pid) {
@@ -1199,7 +1380,7 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
             args.passphrase.is_some(),
             args.behind_proxy || args.tailnet,
             args.remote,
-            &args.host,
+            args.host(),
         )?;
     }
     validate_behind_proxy_allowlist(args.behind_proxy, args.remote, &args.allowed_host)?;
@@ -1213,8 +1394,11 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
     }
     if args.remote {
         validate_remote_passphrase(args.passphrase.as_deref())?;
-        let dev_plugins: Vec<String> = crate::plugin::registry()
+        // An edited one counts too: held, it could not keep its sandbox MCP filter in force.
+        let registry = crate::plugin::registry();
+        let dev_plugins: Vec<String> = registry
             .active()
+            .chain(registry.edited())
             .filter(|p| p.validation == crate::plugin::registry::ValidationState::Dev)
             .map(|p| p.id().to_string())
             .collect();
@@ -1280,84 +1464,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     if args.remote {
         crate::plugin::set_remote_exposure();
     }
-    let is_localhost = host_is_localhost(&args.host);
-
-    if args.behind_proxy && args.remote {
-        let msg = "--behind-proxy is ignored when --remote is set; \
-             --remote already enables the equivalent cookie-Secure and \
-             trusted-XFF behavior and manages its own ingress.";
-        eprintln!("Note: {msg}");
-        tracing::warn!(target: "serve", "{msg}");
-    }
-
-    let host = if args.remote || args.tailnet {
-        "127.0.0.1".to_string()
-    } else {
-        args.host.clone()
-    };
-
-    // Warn about security implications of network binding (non-remote, non-localhost)
-    if !is_localhost && !args.remote && !args.tailnet {
-        eprintln!("==========================================================");
-        eprintln!("  SECURITY WARNING: Binding to {}", args.host);
-        eprintln!("==========================================================");
-        eprintln!();
-        eprintln!("  This exposes terminal access to your network.");
-        eprintln!("  Anyone with the auth token can execute commands");
-        eprintln!("  as your user on this machine.");
-        eprintln!();
-        if args.dangerously_allow_plaintext_remote {
-            eprintln!("  Traffic is NOT encrypted (HTTP, not HTTPS), and");
-            eprintln!("  --dangerously-allow-plaintext-remote lets remote clients");
-            eprintln!("  send credentials in the clear.");
-        } else {
-            eprintln!("  Plain-HTTP requests from other machines are refused");
-            eprintln!("  (426). Put a TLS proxy in front of a loopback bind");
-            eprintln!("  (--behind-proxy), or pass");
-            eprintln!("  --dangerously-allow-plaintext-remote to accept them.");
-        }
-        eprintln!("  Use a VPN (Tailscale, WireGuard) or SSH tunnel");
-        eprintln!("  for remote access. Do NOT expose this to the");
-        eprintln!("  public internet without TLS termination.");
-        eprintln!();
-        eprintln!("  Or use: aoe serve --remote");
-        eprintln!("  for automatic HTTPS via Tailscale Funnel");
-        eprintln!("  (preferred) or Cloudflare Tunnel.");
-        eprintln!();
-        if args.read_only {
-            eprintln!("  Read-only mode is ON: terminal input is disabled.");
-            eprintln!();
-        }
-        // A wildcard bind trusts loopback + any routable IP literal (which
-        // cannot be DNS-rebound), so the by-IP URLs printed below work as-is.
-        // Only access by a HOSTNAME/mDNS name still needs an allowlist entry.
-        // See #2735.
-        if crate::server::is_wildcard_bind(&args.host) && args.allowed_host.is_empty() {
-            let msg = "Wildcard bind: the LAN/VPN IP URLs above work as-is. \
-                       To reach this server by a HOSTNAME or mDNS name \
-                       (e.g. my-box.local), re-run with --allowed-host <name> \
-                       (repeatable).";
-            eprintln!("  {msg}");
-            eprintln!();
-            tracing::info!(target: "serve", "{msg}");
-        }
-        if std::env::var_os("AOE_CITYHALL_MODE").is_some() {
-            eprintln!("  CityHall client mode is ON: dashboard is locked to a");
-            eprintln!("  composer + structured-view end-user client. Requires an");
-            eprintln!("  ACP-capable default agent; session creation is rejected");
-            eprintln!("  otherwise.");
-            eprintln!();
-        }
-        eprintln!("==========================================================");
-        eprintln!();
-    }
-
-    // Passphrase strength check
-    if let Some(ref passphrase) = args.passphrase {
-        if let Some(warning) = crate::server::login::check_passphrase_strength(passphrase) {
-            eprintln!("{}", warning);
-            eprintln!();
-        }
+    let host = args.bind_host().to_owned();
+    for warning in serve_launch_warnings(&args) {
+        eprintln!("{warning}");
     }
 
     if args.daemon {
@@ -1377,21 +1486,15 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         start_daemon(profile, &args, &transaction, true).await?;
         // The child owns the Daemon now; a text browser can block for as long as it runs.
         drop(transaction);
-        if args.opens_browser() && !args.remote && !args.tailnet && cfg!(feature = "web") {
-            if let Some(url) =
-                browser_url(&read_serve_urls(), args.dangerously_allow_plaintext_remote)
-            {
-                if let Err(e) = crate::util::open_url::open_url(&url) {
-                    tracing::info!(target: "serve.daemon", "browser open skipped: {e}");
-                }
-            }
-        }
+        maybe_open_local_dashboard(&args, args.opens_browser(), &read_serve_urls());
         return Ok(());
     }
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
-    apply_cityhall_bundle().await?;
+    let cityhall_plugins = apply_cityhall_bundle(args.bundle_token.take()).await?;
+    // After the bundle, which can name the tmux server: the first tmux command settles it.
+    clear_tmux_secrets().await;
 
     tracing::info!(
         target: "serve.daemon",
@@ -1411,8 +1514,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 
     // Write PID file for non-daemon mode too (so --stop works either way)
     if let Ok(path) = pid_file_path() {
-        let _lock = lock_serve_state()?;
-        let _ = std::fs::write(&path, std::process::id().to_string());
+        publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
 
@@ -1438,6 +1540,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             open_browser: args.opens_browser(),
             extra_allowed_hosts: args.allowed_host.clone(),
             extra_allowed_origins: args.allowed_origin.clone(),
+            cityhall_plugins,
         },
         transaction,
     )
@@ -1453,6 +1556,28 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 const BUNDLE_URL_ENV: &str = "AOE_CITYHALL_BUNDLE_URL";
 /// Bearer token for [`BUNDLE_URL_ENV`]. CityHall issues one per workspace.
 const BUNDLE_TOKEN_ENV: &str = "AOE_CITYHALL_BUNDLE_TOKEN";
+const PASSPHRASE_ENV: &str = "AOE_SERVE_PASSPHRASE";
+
+fn has_cityhall_bundle() -> bool {
+    std::env::var(BUNDLE_URL_ENV).is_ok_and(|url| !url.trim().is_empty())
+}
+
+/// A tmux server that outlived an older Daemon still hands [`SECRET_ENV`] to new panes.
+async fn clear_tmux_secrets() {
+    let error =
+        match tokio::task::spawn_blocking(|| crate::tmux::env::unset_global_env(&SECRET_ENV)).await
+        {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(error) => error.into(),
+        };
+    eprintln!(
+        "Warning: could not remove {} from the running tmux server ({error}). If it holds them, \
+         new sessions can read them until that server restarts.",
+        SECRET_ENV.join(", ")
+    );
+}
+
 /// The bundle is small and the workspace cannot serve until it lands, so a short
 /// ceiling is better than a slow start behind an unresponsive CityHall.
 const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1473,7 +1598,9 @@ const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// A bundle that arrives but is malformed or carries an unknown settings key is
 /// fatal either way: that is an admin error, and swallowing it would leave the
 /// admin believing a broken document had been applied.
-async fn apply_cityhall_bundle() -> Result<()> {
+async fn apply_cityhall_bundle(
+    token: Option<String>,
+) -> Result<Vec<crate::session::cityhall_bundle::BundlePlugin>> {
     use crate::session::cityhall_bundle::{self, CityHallBundle};
 
     let Some(url) = std::env::var(BUNDLE_URL_ENV)
@@ -1481,9 +1608,9 @@ async fn apply_cityhall_bundle() -> Result<()> {
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty())
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let token = std::env::var(BUNDLE_TOKEN_ENV).unwrap_or_default();
+    let token = token.unwrap_or_default();
     let cache = cityhall_bundle::cache_path()?;
 
     let raw = match fetch_cityhall_bundle(&url, &token).await {
@@ -1494,7 +1621,15 @@ async fn apply_cityhall_bundle() -> Result<()> {
                 error = %e,
                 "could not refresh the CityHall config bundle; serving the cached configuration"
             );
-            return Ok(());
+            // The cache was written before deferred plugin provisioning, so it may carry plugins that
+            // never finished installing. Preserve that pending intent without reapplying settings,
+            // projects or MCP servers, which the previous boot already applied.
+            let cached_plugins = std::fs::read_to_string(&cache)
+                .ok()
+                .and_then(|raw| CityHallBundle::from_toml(&raw).ok())
+                .map(|bundle| bundle.plugins)
+                .unwrap_or_default();
+            return Ok(cached_plugins);
         }
         Err(e) => {
             return Err(e.context(
@@ -1505,7 +1640,7 @@ async fn apply_cityhall_bundle() -> Result<()> {
 
     let bundle = CityHallBundle::from_toml(&raw)
         .map_err(|_| anyhow::anyhow!("Invalid CityHall config bundle"))?;
-    let report = cityhall_bundle::apply(&bundle)?;
+    let report = cityhall_bundle::apply_base(&bundle)?;
     tracing::info!(
         target: "serve.cityhall",
         settings = report.settings_applied,
@@ -1513,6 +1648,7 @@ async fn apply_cityhall_bundle() -> Result<()> {
         registered = ?report.registered,
         preserved = ?report.preserved,
         mcp_servers = ?report.mcp_servers,
+        deferred_plugins = bundle.plugins.len(),
         "applied the CityHall config bundle"
     );
     for failure in &report.failures {
@@ -1524,7 +1660,7 @@ async fn apply_cityhall_bundle() -> Result<()> {
     if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
         tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
     }
-    Ok(())
+    Ok(bundle.plugins)
 }
 
 async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
@@ -1551,6 +1687,10 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
     Ok(daemon::decode_text(response).await?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
+pub(crate) struct LocalAutostartDisabled;
+
 /// `None` selects read acquisition; `Some` preserves native profile admission.
 pub(crate) async fn ensure_local_daemon(
     native_profile: Option<&str>,
@@ -1574,10 +1714,7 @@ pub(crate) async fn ensure_local_daemon(
         DaemonStatus::Absent => None,
     };
     let started = if existing.is_none() {
-        anyhow::ensure!(
-            allow_start,
-            "Local daemon autostart is disabled; start one with `aoe serve --core-only`"
-        );
+        anyhow::ensure!(allow_start, LocalAutostartDisabled);
         let transaction = tokio::task::spawn_blocking(move || {
             let lock = try_lock_serve()?.context("Another daemon or migration owns serve.lock")?;
             crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &lock)?;
@@ -1602,9 +1739,22 @@ pub(crate) async fn ensure_local_daemon(
             unreachable!()
         };
         args.read_acquisition = native_profile.is_none();
-        args.resolve_launch(None)?;
-        validate_launch_args(profile, &args).await?;
-        start_daemon(profile, &args, &transaction, false).await?;
+        async {
+            args.resolve_launch(None)?;
+            validate_launch_args(profile, &args).await?;
+            start_daemon(profile, &args, &transaction, false).await
+        }
+        .await
+        .map_err(|error| {
+            if args.core_only {
+                error
+            } else {
+                anyhow::anyhow!(
+                    "AoE could not start with the configured settings: {error:#}. Your Sessions are saved. \
+                     Run `aoe serve --core-only` to work without the Web dashboard."
+                )
+            }
+        })?;
         daemon_pid()
     } else {
         None
@@ -1762,7 +1912,7 @@ fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
             "--port",
             &args.resolved_port().to_string(),
             "--host",
-            &args.host,
+            args.host(),
         ]);
     }
     if args.no_auth {
@@ -1817,7 +1967,7 @@ fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
 /// 443, the only port those builds used, so it gets 443 here rather than the setting, and the
 /// new `serve.launch` records it.
 fn rollback_args(launch: &ServeLaunch, passphrase: Option<String>) -> Result<ServeArgs> {
-    let mut args = launch.to_serve_args(passphrase);
+    let mut args = to_serve_args(launch, passphrase);
     args.fill_funnel_port(|| Ok(crate::session::config::FunnelPort::Port443))?;
     Ok(args)
 }
@@ -1839,9 +1989,10 @@ async fn start_daemon(
     if let Some(existing) = tokio::task::spawn_blocking(daemon_pid).await? {
         bail!("aoe serve daemon already running (PID {existing}); not starting another");
     }
-    crate::daemon::host_transport::ensure_socket_path_fits(
-        &crate::daemon::host_transport::local_socket_path()?,
-    )?;
+    let socket_path = crate::daemon::host_transport::local_socket_path()?;
+    crate::daemon::host_transport::ensure_socket_path_fits(&socket_path)?;
+    let endpoint = crate::acp::client::discovery::local_unix_endpoint(socket_path);
+    let client = endpoint.daemon_client()?;
     let exe = std::env::current_exe()?;
     let instance_id = uuid::Uuid::new_v4().to_string();
     let mut cmd = Command::new(exe);
@@ -1856,20 +2007,7 @@ async fn start_daemon(
 
     cmd.stdin(transaction.handoff()?);
 
-    // Create a new session so the daemon is not killed by SIGHUP when the
-    // parent terminal closes. setsid() is async-signal-safe.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
-        // only requirement for pre_exec closures.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
+    new_session(&mut cmd);
 
     // Route the child's stdout/stderr into the configured log file so panic
     // backtraces and stray prints land alongside structured tracing rather
@@ -1913,7 +2051,7 @@ async fn start_daemon(
         pid,
         profile = %profile,
         port = args.resolved_port(),
-        host = %args.host,
+        host = %args.host(),
         remote = args.remote,
         "daemon child spawned",
     );
@@ -1924,7 +2062,7 @@ async fn start_daemon(
         instance_id: Some(instance_id),
         profile: profile.to_string(),
         core_only: args.core_only,
-        host: args.host.clone(),
+        host: args.host().to_owned(),
         port: args.resolved_port(),
         auth_mode: if args.core_only {
             AuthMode::None
@@ -1953,10 +2091,6 @@ async fn start_daemon(
         return Err(error);
     }
     drop(_state_lock);
-    let endpoint = crate::acp::client::discovery::local_unix_endpoint(
-        crate::daemon::host_transport::local_socket_path()?,
-    );
-    let client = endpoint.daemon_client()?;
     // A remote child stops itself at the tunnel deadline with the reason in the log, so wait
     // past it rather than killing it first with nothing to say.
     let readiness = if args.remote || args.tailnet {
@@ -2004,23 +2138,78 @@ async fn start_daemon(
     }
 
     if announce {
-        println!("aoe is running in the background (PID {pid}).");
-        let urls = read_serve_urls();
-        let remote = args.remote || args.tailnet;
-        if remote {
-            if let Some(url) = urls.first() {
-                crate::server::tunnel::print_qr_code(&url.url);
-            }
-        } else if args.dangerously_allow_plaintext_remote {
-            for url in &urls {
-                println!("  {}", url.url);
-            }
-        } else if let Some(url) = local_browser_url(&urls) {
-            println!("  {url}");
-        }
-        println!("Stop it with `aoe serve --stop`.");
+        // The Daemon's own notice went to its log.
+        clear_tmux_secrets().await;
+        print_serve_endpoint(pid, args, &read_serve_urls());
     }
     Ok(())
+}
+
+fn serve_launch_warnings(args: &ServeArgs) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if args.behind_proxy && args.remote {
+        warnings.push("Note: --behind-proxy is ignored when --remote is set; --remote manages its own TLS ingress.".into());
+    }
+    if !args.core_only && !host_is_localhost(args.host()) && !args.remote && !args.tailnet {
+        warnings.push(format!(
+            "SECURITY WARNING: Binding to {} exposes terminal access to your network. \
+             Anyone with the auth token can execute commands as your user.",
+            args.host()
+        ));
+        warnings.push(if args.dangerously_allow_plaintext_remote {
+            "Traffic is not encrypted. --dangerously-allow-plaintext-remote lets remote clients send credentials in the clear.".into()
+        } else {
+            "Plain HTTP from other machines is refused (426). Use a TLS proxy, VPN, SSH tunnel, or `aoe serve --remote` for remote access.".into()
+        });
+        if args.read_only {
+            warnings.push("Read-only mode is on: terminal input is disabled.".into());
+        }
+        if crate::server::is_wildcard_bind(args.host()) && args.allowed_host.is_empty() {
+            warnings.push("Wildcard bind: direct LAN/VPN IP URLs work as-is. Reaching it by hostname requires --allowed-host.".into());
+        }
+        if args.cityhall {
+            warnings.push(
+                "CityHall mode requires an ACP-capable default agent to create Sessions.".into(),
+            );
+        }
+    }
+    if !args.core_only && args.dangerously_allow_plaintext_remote {
+        warnings.push("Plain HTTP access from other machines applies to this run only.".into());
+    }
+    if let Some(warning) = args
+        .passphrase
+        .as_deref()
+        .and_then(crate::server::login::check_passphrase_strength)
+    {
+        warnings.push(warning.to_string());
+    }
+    warnings
+}
+
+fn maybe_open_local_dashboard(args: &ServeArgs, open: bool, urls: &[ServeUrl]) {
+    if open && !args.remote && !args.tailnet && cfg!(feature = "web") {
+        if let Some(url) = browser_url(urls, args.dangerously_allow_plaintext_remote) {
+            if let Err(error) = crate::util::open_url::open_url(&url) {
+                tracing::info!(target: "serve.daemon", "browser open skipped: {error}");
+            }
+        }
+    }
+}
+
+fn print_serve_endpoint(pid: u32, args: &ServeArgs, urls: &[ServeUrl]) {
+    println!("aoe is running in the background (PID {pid}).");
+    if args.remote || args.tailnet {
+        if let Some(url) = urls.first() {
+            crate::server::tunnel::print_qr_code(&url.url);
+        }
+    } else if args.dangerously_allow_plaintext_remote {
+        for url in urls {
+            println!("  {}", url.url);
+        }
+    } else if let Some(url) = local_browser_url(urls) {
+        println!("  {url}");
+    }
+    println!("Stop it with `aoe serve --stop`.");
 }
 
 /// Propagates probe failures; deadline expiry alone leaves startup unconfirmed.
@@ -2049,7 +2238,7 @@ async fn await_daemon_ready<'a>(
     .await;
     wait.unwrap_or_else(|_| {
         Err(anyhow::anyhow!(
-            "Daemon startup remains unconfirmed after {}s (PID {pid}); stopping it.{log}",
+            "Daemon startup remains unconfirmed after {}s (PID {pid}).{log}",
             started.elapsed().as_secs()
         ))
     })
@@ -2168,8 +2357,8 @@ fn replay_args(
     resolve_port: impl FnOnce(&mut ServeArgs) -> Result<()>,
 ) -> Result<ServeArgs> {
     let mut args = match override_args {
-        Some(requested) => launch.overlay_tui_args(requested),
-        None => launch.to_serve_args(None),
+        Some(requested) => overlay_tui_args(launch, requested),
+        None => to_serve_args(launch, None),
     };
     args.passphrase =
         resolve_launch_passphrase(args.passphrase.take(), Some(predecessor_passphrase), || {
@@ -2186,11 +2375,6 @@ async fn replay_managed_launch(
     announce: bool,
     progress: Option<crate::migrations::progress::Reporter>,
 ) -> Result<ServeLaunch> {
-    let stage = |message: &str| {
-        if let Some(progress) = &progress {
-            progress(crate::migrations::progress::Event::Step(message.to_owned()));
-        }
-    };
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
         bail!(
             "No running aoe serve daemon to restart.\n\
@@ -2214,7 +2398,53 @@ async fn replay_managed_launch(
             args.resolve_funnel_port()
         },
     )?;
-    validate_launch_args(&launch.profile, &args).await?;
+    replace_managed_launch(
+        transaction,
+        (launch, predecessor_passphrase),
+        args,
+        announce,
+        progress,
+        None,
+    )
+    .await
+}
+
+fn check_serve_settings_credentials(passphrase: Option<&str>) -> Result<()> {
+    let app = crate::session::get_app_dir()?;
+    if crate::session::Config::load()?.auth.persist_sessions {
+        crate::server::login::check_preserved_sessions(&app, passphrase)?;
+    }
+    crate::server::passkeys::check_preserved_passkeys(&app, passphrase)
+}
+
+async fn replace_managed_launch(
+    transaction: crate::daemon::lifecycle::Transaction,
+    (launch, predecessor_passphrase): (ServeLaunch, Option<String>),
+    args: ServeArgs,
+    announce: bool,
+    progress: Option<crate::migrations::progress::Reporter>,
+    settings_profile: Option<&str>,
+) -> Result<ServeLaunch> {
+    let pid = launch.pid;
+    let profile = settings_profile
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&launch.profile);
+    let stage = |message: &str| {
+        if let Some(progress) = &progress {
+            progress(crate::migrations::progress::Event::Step(message.to_owned()));
+        }
+    };
+    validate_launch_args(profile, &args).await?;
+    if settings_profile.is_some() {
+        let recorded = to_serve_args(&launch, None);
+        if daemon_child_args(&args, profile) == daemon_child_args(&recorded, &launch.profile)
+            && args.passphrase == predecessor_passphrase
+        {
+            persist_serve_settings(&launch, true)?;
+            return Ok(launch);
+        }
+        preflight_serve_bind(&launch, &args).await?;
+    }
     // Refuse a disallowed Funnel port before the running Daemon is stopped.
     if let Some(port) = args.funnel_port {
         use crate::server::tunnel::{preflight_funnel_port, skips_tailscale, tailscale_probe};
@@ -2227,13 +2457,23 @@ async fn replay_managed_launch(
             preflight_funnel_port(port.number()).await?;
         }
     }
+    if settings_profile.is_some() {
+        check_serve_settings_credentials(args.passphrase.as_deref())?;
+    }
+    if args.tailnet {
+        let running = launch
+            .tailnet
+            .then(|| tailnet_route(launch.port, &read_serve_urls()))
+            .flatten();
+        crate::server::tunnel::preflight_tailnet_port(running).await?;
+    }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
 
     if announce {
         println!("Restarting aoe serve daemon (PID {pid})…");
     }
     tracing::info!(target: "serve.lifecycle", old_pid = pid, "restarting daemon");
-    let replaced = async {
+    let replaced: Result<_> = async {
         stage("Stopping the old Daemon");
         stop_daemon_locked(&transaction, AfterStop::Replacement, announce).await?;
         stage("Applying data migrations");
@@ -2241,14 +2481,28 @@ async fn replay_managed_launch(
             .clone()
             .unwrap_or_else(crate::cli::migrate::stderr_reporter);
         let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
+        if settings_profile.is_some() {
+            check_serve_settings_credentials(args.passphrase.as_deref())?;
+        }
         stage("Starting the new Daemon");
-        complete_rollback_after(
-            start_daemon(&launch.profile, &args, &transaction, announce).await,
-        )?;
-        tokio::task::spawn_blocking(|| {
+        start_daemon(profile, &args, &transaction, announce).await?;
+        let successor = tokio::task::spawn_blocking(|| {
             managed_launch(daemon_pid().context("Restart successor is unavailable")?)
         })
-        .await?
+        .await??;
+        if settings_profile.is_some() {
+            if let Err(error) = persist_serve_settings(&successor, false) {
+                return Err(error.context("The new Daemon is running, but Web settings were not saved. Run `aoe serve --status` or `aoe serve --rollback`."));
+            }
+            if !launch.core_only {
+                if let Err(error) = complete_rollback_after(Ok(())) {
+                    tracing::warn!(target: "serve.lifecycle", "Could not consume rollback state: {error:#}");
+                }
+            }
+        } else {
+            complete_rollback_after(Ok(()))?;
+        }
+        Ok(successor)
     }
     .await;
     let successor = match replaced {
@@ -2262,6 +2516,509 @@ async fn replay_managed_launch(
     };
     tracing::info!(target: "serve.lifecycle", old_pid = pid, new_pid = successor.pid, "daemon restarted");
     Ok(successor)
+}
+
+async fn preflight_serve_bind(launch: &ServeLaunch, args: &ServeArgs) -> Result<()> {
+    let host = args.bind_host();
+    let port = args.resolved_port();
+    let diagnostic =
+        || format!("Cannot bind Web Daemon to {host}:{port}. The running Daemon was not changed.");
+    let predecessor = if !launch.core_only && launch.port == port {
+        let host = if launch.remote || launch.tailnet {
+            "127.0.0.1"
+        } else {
+            &launch.host
+        };
+        tokio::net::lookup_host((host, port))
+            .await
+            .ok()
+            .and_then(|mut addresses| addresses.next())
+    } else {
+        None
+    };
+    let mut failure = None;
+    for address in tokio::net::lookup_host((host, port))
+        .await
+        .with_context(diagnostic)?
+    {
+        // An overlapping listener can only be checked after stopping the predecessor.
+        // If another listener blocks startup, the retained launch remains available.
+        match tokio::net::TcpListener::bind(address).await {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && predecessor.is_some_and(|old| {
+                        old.is_ipv4() == address.is_ipv4()
+                            && (old.ip() == address.ip()
+                                || old.ip().is_unspecified()
+                                || address.ip().is_unspecified())
+                    }) =>
+            {
+                return Ok(())
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| std::io::Error::other("no addresses resolved")))
+        .with_context(diagnostic)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ServeSettingsOutcome {
+    pid: u32,
+    instance: Option<String>,
+    restarted: bool,
+    warnings: Vec<String>,
+}
+
+pub const APPLY_SERVE_SETTINGS_HELPER: &str = "__apply-serve-settings";
+const SERVE_SETTINGS_FD: std::os::fd::RawFd = 4;
+const SERVE_SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
+const SERVE_SETTINGS_RESULT_PREFIX: &str = "serve.settings-result.";
+
+fn serve_settings_result(id: uuid::Uuid) -> Result<crate::session::ResolvedDataFile> {
+    launch_file(&format!("{SERVE_SETTINGS_RESULT_PREFIX}{id}"))
+}
+
+fn expire_serve_settings_results() {
+    use std::time::Duration;
+
+    let Ok(dir) = crate::session::get_app_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(SERVE_SETTINGS_RESULT_PREFIX))
+        else {
+            continue;
+        };
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            continue;
+        };
+        if entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600))
+        {
+            let _ = serve_settings_result(id).and_then(|file| file.remove());
+        }
+    }
+}
+
+fn save_serve_settings_result(
+    id: uuid::Uuid,
+    result: std::result::Result<ServeSettingsOutcome, String>,
+) -> Result<()> {
+    serve_settings_result(id)?.replace(&serde_json::to_vec(&result)?)
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ServeSettingsChange {
+    request_id: uuid::Uuid,
+    profile: String,
+    port: Option<u16>,
+    host: Option<String>,
+    auth: Option<AuthMode>,
+    remote: bool,
+    tunnel_name: Option<String>,
+    tunnel_url: Option<String>,
+    no_tailscale: bool,
+    funnel_port: Option<crate::session::config::FunnelPort>,
+    tailnet: bool,
+    behind_proxy: bool,
+    allow_plaintext_remote: bool,
+    read_only: bool,
+    cityhall: bool,
+    allowed_host: Vec<String>,
+    allowed_origin: Vec<String>,
+    passphrase: Option<String>,
+    env_passphrase: Option<String>,
+    env_port: Option<std::ffi::OsString>,
+    cityhall_bundle: bool,
+}
+
+impl ServeSettingsChange {
+    fn take(args: &mut ServeArgs, profile: &str) -> Self {
+        Self {
+            request_id: uuid::Uuid::new_v4(),
+            profile: profile.to_owned(),
+            port: args.port,
+            host: args.host.take(),
+            auth: args.auth.or(args.no_auth.then_some(AuthMode::None)),
+            remote: args.remote,
+            tunnel_name: args.tunnel_name.take(),
+            tunnel_url: args.tunnel_url.take(),
+            no_tailscale: args.no_tailscale,
+            funnel_port: args.funnel_port,
+            tailnet: args.tailnet,
+            behind_proxy: args.behind_proxy,
+            allow_plaintext_remote: args.dangerously_allow_plaintext_remote,
+            read_only: args.read_only,
+            cityhall: args.cityhall || std::env::var_os("AOE_CITYHALL_MODE").is_some(),
+            allowed_host: std::mem::take(&mut args.allowed_host),
+            allowed_origin: std::mem::take(&mut args.allowed_origin),
+            passphrase: args.passphrase.take(),
+            env_passphrase: std::env::var(PASSPHRASE_ENV).ok(),
+            env_port: std::env::var_os("AOE_SERVE_PORT"),
+            cityhall_bundle: has_cityhall_bundle(),
+        }
+    }
+
+    fn overlay(
+        self,
+        launch: &ServeLaunch,
+        passphrase: Option<&str>,
+        saved: crate::session::config::ServeConfig,
+    ) -> Result<ServeArgs> {
+        anyhow::ensure!(
+            self.remote || self.host.is_some() || self.port.is_some() || self.auth.is_some(),
+            "Specify a Web serving setting to update"
+        );
+        anyhow::ensure!(self.port != Some(0), "Expected a port between 1 and 65535");
+        anyhow::ensure!(
+            !(self.tailnet && (self.remote || self.behind_proxy)),
+            "--tailnet conflicts with --remote and --behind-proxy"
+        );
+
+        let mut args = to_serve_args(launch, None);
+        args.core_only = false;
+        anyhow::ensure!(
+            !self.cityhall_bundle && !has_cityhall_bundle(),
+            "Stop the Daemon and start it explicitly with the CityHall bundle environment"
+        );
+        args.port = self.port.or(args.port);
+        let host_changed = self.host.as_deref().is_some_and(|host| host != launch.host);
+        args.host = self.host.or(args.host);
+        let saved_policy = saved
+            .bootstrap
+            .as_ref()
+            .filter(|_| launch.core_only && saved.enabled);
+        if let Some(policy) = saved_policy {
+            args.read_only |= policy.read_only;
+            args.cityhall |= policy.cityhall;
+            args.behind_proxy = policy.behind_proxy;
+            args.allowed_host.clone_from(&policy.allowed_host);
+            args.allowed_origin.clone_from(&policy.allowed_origin);
+        }
+        let inherited_auth = (!host_changed)
+            .then(|| {
+                args.auth.or_else(|| {
+                    saved_policy
+                        .map(|policy| policy.auth)
+                        .filter(|auth| *auth != AuthMode::None)
+                })
+            })
+            .flatten();
+        args.auth = Some(resolve_auth_mode(self.auth.or(inherited_auth), false));
+        anyhow::ensure!(
+            self.auth != Some(AuthMode::None) || self.env_passphrase.is_none(),
+            "--auth none cannot be combined with AOE_SERVE_PASSPHRASE"
+        );
+        args.passphrase = self.passphrase.or_else(|| match args.auth {
+            Some(AuthMode::None) => None,
+            _ => passphrase.map(str::to_owned).or(self.env_passphrase),
+        });
+        anyhow::ensure!(
+            !args.passphrase.as_deref().is_some_and(str::is_empty),
+            "The Web serving passphrase must not be empty"
+        );
+        args.check_saved_passphrase(saved_policy.is_some_and(|policy| policy.require_passphrase))?;
+        if self.remote && launch.remote {
+            let named = self.tunnel_name.is_some() || self.tunnel_url.is_some();
+            if named {
+                args.tunnel_name = self.tunnel_name;
+                args.tunnel_url = self.tunnel_url;
+            }
+            args.no_tailscale |= self.no_tailscale;
+            args.funnel_port = self.funnel_port.or(args.funnel_port);
+        } else if self.remote || self.tailnet {
+            args.remote = self.remote;
+            args.tailnet = self.tailnet;
+            args.tunnel_name = self.tunnel_name;
+            args.tunnel_url = self.tunnel_url;
+            args.no_tailscale = self.no_tailscale;
+            args.funnel_port = self.funnel_port;
+        }
+        args.behind_proxy = !args.tailnet && (args.behind_proxy || self.behind_proxy);
+        args.dangerously_allow_plaintext_remote = self.allow_plaintext_remote
+            || (args.dangerously_allow_plaintext_remote
+                && args.host() == launch.host
+                && args.port == Some(launch.port)
+                && args.remote == launch.remote
+                && args.tailnet == launch.tailnet);
+        args.read_only |= self.read_only;
+        args.cityhall |= self.cityhall;
+        if !self.allowed_host.is_empty() {
+            args.allowed_host = self.allowed_host;
+        }
+        if !self.allowed_origin.is_empty() {
+            args.allowed_origin = self.allowed_origin;
+        }
+        args.fill_port(self.env_port, || Ok(saved.port))?;
+        args.fill_funnel_port(|| Ok(saved.funnel_port))?;
+        Ok(args)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ServeSettingsRequest {
+    id: uuid::Uuid,
+    predecessor: u32,
+    change: ServeSettingsChange,
+}
+
+fn serve_settings_unsupported() -> anyhow::Error {
+    anyhow::anyhow!(
+        "The running Daemon does not support updating Web serving settings. Nothing was changed. \
+         Upgrade AoE if needed, run `aoe serve --restart`, then retry."
+    )
+}
+
+async fn apply_serve_settings(
+    pid: u32,
+    change: ServeSettingsChange,
+    open_browser: bool,
+) -> Result<()> {
+    use crate::daemon::{ApiErrorCode, DaemonClientError};
+    use reqwest::StatusCode;
+
+    let client =
+        crate::daemon::local_unix_client(crate::daemon::host_transport::local_socket_path()?)?;
+    let request_id = change.request_id;
+    match client.patch_serve_settings(pid, &change).await {
+        Ok(id) if uuid::Uuid::parse_str(&id).ok() == Some(request_id) => {}
+        Err(DaemonClientError::Status {
+            status:
+                StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::UNPROCESSABLE_ENTITY,
+            ..
+        }) => return Err(serve_settings_unsupported()),
+        Err(DaemonClientError::Status { status, code, .. }) => match code {
+            Some(ApiErrorCode::LifecycleLocked) => bail!("The Daemon is starting, stopping, or restarting. Nothing was changed. Try again in a moment."),
+            Some(ApiErrorCode::CityhallMode) => bail!("CityHall mode does not allow changes to Web serving settings."),
+            Some(ApiErrorCode::ReadOnly) => bail!("The Daemon is read-only. Web serving settings were not changed."),
+            Some(ApiErrorCode::LocalOwnerRequired) => bail!("Only the local Daemon owner can change Web serving settings."),
+            Some(ApiErrorCode::DaemonRestartFailed) => bail!("The Daemon could not start the Web settings update. Nothing was changed. See `aoe serve --status` or the Daemon log."),
+            _ if status.is_client_error() => bail!("The Daemon refused the Web settings update ({status}). Nothing was changed."),
+            _ => {}
+        },
+        // An interrupted response does not imply the request was rejected.
+        _ => {}
+    }
+    println!("Waiting for the Daemon to apply Web serving settings…");
+    let file = serve_settings_result(request_id)?;
+    let receipt = tokio::time::timeout(SERVE_SETTINGS_WAIT, async {
+        loop {
+            if let Some(raw) = file.read()? {
+                return Ok::<_, anyhow::Error>(raw);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let raw = match receipt {
+        Ok(Ok(raw)) => raw,
+        _ => {
+            tracing::warn!(target: "serve.lifecycle", %request_id, "Web settings update unconfirmed");
+            bail!("AoE could not confirm that the new Web settings took effect. Your Sessions are saved. \
+                   Run `aoe serve --status`. If no Daemon is running, run `aoe serve --rollback` to restore the previous launch.");
+        }
+    };
+    let outcome: std::result::Result<ServeSettingsOutcome, String> = serde_json::from_str(&raw)?;
+    if let Err(error) = file.remove() {
+        tracing::warn!(target: "serve.lifecycle", "Could not remove Web settings receipt: {error:#}");
+    }
+    let outcome = outcome.map_err(anyhow::Error::msg)?;
+    for warning in outcome.warnings {
+        eprintln!("{warning}");
+    }
+    if !outcome.restarted {
+        println!(
+            "The running Daemon already matches the requested settings; no restart was needed."
+        );
+    }
+    println!("Web serving settings were saved for future automatic starts. Turn off Web dashboard on autostart in Settings to disable them.");
+    if let Ok(launch) = managed_launch(outcome.pid) {
+        if launch.instance_id == outcome.instance {
+            let args = to_serve_args(&launch, None);
+            let urls = read_serve_urls();
+            if managed_launch(outcome.pid)
+                .is_ok_and(|launch| launch.instance_id == outcome.instance)
+            {
+                print_serve_endpoint(launch.pid, &args, &urls);
+                maybe_open_local_dashboard(&args, open_browser, &urls);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn send_serve_settings_payload(
+    command: &mut std::process::Command,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut payload = tempfile::tempfile_in(crate::session::get_app_dir()?)?;
+    payload.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    require_private_serve_payload(&payload)?;
+    serde_json::to_writer(&mut payload, value)?;
+    crate::process::inherit_file_at_fd(command, payload, SERVE_SETTINGS_FD)?;
+    Ok(())
+}
+
+pub(crate) fn stage_serve_settings(
+    change: ServeSettingsChange,
+) -> Result<(uuid::Uuid, tokio::process::Child)> {
+    anyhow::ensure!(
+        !change.request_id.is_nil(),
+        "Missing Web settings request ID"
+    );
+    let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
+    expire_serve_settings_results();
+    let id = change.request_id;
+    anyhow::ensure!(
+        serve_settings_result(id)?.read()?.is_none(),
+        "Web serving request ID already admitted"
+    );
+    let request = ServeSettingsRequest {
+        id,
+        predecessor: std::process::id(),
+        change,
+    };
+    let mut command = daemon_helper_command(&crate::process::executable_for_native_launch()?);
+    command
+        .arg(APPLY_SERVE_SETTINGS_HELPER)
+        .stdin(transaction.handoff()?);
+    send_serve_settings_payload(&mut command, &request)?;
+    let child = tokio::process::Command::from(command).spawn()?;
+    Ok((request.id, child))
+}
+
+pub(crate) async fn reap_serve_settings_helper(id: uuid::Uuid, mut child: tokio::process::Child) {
+    let detail = match child.wait().await {
+        Ok(status) if status.success() => return,
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    // The detached successor can still start after the helper exits.
+    tracing::warn!(target: "serve.lifecycle", %id, %detail, "Web settings helper exited without confirming the outcome");
+}
+
+fn require_private_serve_payload(file: &std::fs::File) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file()
+            && meta.nlink() == 0
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        "Web serving settings require a private, unlinked handoff file"
+    );
+    Ok(())
+}
+
+fn receive_serve_settings_payload<T: serde::de::DeserializeOwned>() -> Result<T> {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: fcntl checks the inherited descriptor and returns a fresh descriptor on success.
+    let fd = unsafe { nix::libc::fcntl(SERVE_SETTINGS_FD, nix::libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Missing Web serving settings handoff");
+    }
+    // SAFETY: the successful duplication transferred ownership to this process.
+    let payload = unsafe { std::fs::File::from_raw_fd(fd) };
+    require_private_serve_payload(&payload)?;
+    nix::unistd::close(SERVE_SETTINGS_FD)?;
+    Ok(serde_json::from_reader(payload)?)
+}
+
+/// Complete a settings change admitted by the Daemon's Unix settings route.
+pub async fn finish_serve_settings() -> Result<()> {
+    let transaction = crate::daemon::lifecycle::Transaction::receive()?;
+    let mut request: ServeSettingsRequest = receive_serve_settings_payload()?;
+    let profile = std::mem::take(&mut request.change.profile);
+    let outcome = async {
+        anyhow::ensure!(
+            daemon_pid() == Some(request.predecessor),
+            "The Daemon changed before the Web serving update"
+        );
+        let transaction = migrate_managed_launch(transaction, false).await?;
+        let launch = managed_launch(request.predecessor)?;
+        let passphrase = recall_serve_passphrase(&launch)?;
+        let saved = ServeConfig::load_strict()?;
+        let args = request
+            .change
+            .overlay(&launch, passphrase.as_deref(), saved)?;
+        let warnings = serve_launch_warnings(&args);
+        let successor = replace_managed_launch(
+            transaction,
+            (launch, passphrase),
+            args,
+            false,
+            None,
+            Some(&profile),
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(ServeSettingsOutcome {
+            pid: successor.pid,
+            instance: successor.instance_id,
+            restarted: successor.pid != request.predecessor,
+            warnings,
+        })
+    };
+    save_serve_settings_result(
+        request.id,
+        outcome.await.map_err(|error| format!("{error:#}")),
+    )
+}
+
+fn persist_serve_settings(launch: &ServeLaunch, skip_unchanged: bool) -> Result<()> {
+    let save = |serve: &mut ServeConfig| {
+        serve.enabled = true;
+        serve.port = launch.port;
+        serve.remote = launch.remote;
+        serve.tunnel_opt_in = launch.remote;
+        if launch.remote {
+            serve.tunnel_name.clone_from(&launch.tunnel_name);
+            serve.tunnel_url.clone_from(&launch.tunnel_url);
+            serve.no_tailscale = launch.no_tailscale;
+        }
+        if let Some(port) = launch.funnel_port {
+            serve.funnel_port = port;
+        }
+        serve.bootstrap = Some(crate::session::config::ServeBootstrap {
+            host: launch.host.clone(),
+            auth: launch.auth_mode,
+            require_passphrase: launch.has_passphrase,
+            behind_proxy: launch.behind_proxy,
+            tailnet: launch.tailnet,
+            read_only: launch.read_only,
+            cityhall: launch.cityhall,
+            allowed_host: launch.allowed_host.clone(),
+            allowed_origin: launch.allowed_origin.clone(),
+        });
+    };
+    if skip_unchanged {
+        let existing = ServeConfig::load_strict()?;
+        let mut requested = existing.clone();
+        save(&mut requested);
+        if existing == requested {
+            return Ok(());
+        }
+    }
+    crate::session::update_config(|config| save(&mut config.serve))
+        .context("Could not save Web serving settings")
 }
 
 /// Says how to start AoE again when a failed restart left no Daemon behind.
@@ -2821,6 +3578,68 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[serial_test::serial]
+    fn only_a_hosting_process_takes_the_secrets_out_of_the_environment() {
+        use super::{BUNDLE_TOKEN_ENV, PASSPHRASE_ENV, SECRET_ENV};
+        use clap::Parser;
+        let parse = |argv: &[&str]| match crate::cli::Cli::try_parse_from(
+            ["aoe", "serve"].iter().chain(argv),
+        )
+        .unwrap()
+        .command
+        {
+            Some(crate::cli::Commands::Serve(args)) => args,
+            _ => panic!("not serve"),
+        };
+        let systemd = Some("NOTIFY_SOCKET is set");
+        for (argv, supervisor, hosts) in [
+            (&["--foreground"][..], None, true),
+            (&["--daemon-child"], None, true),
+            (&[], systemd, true),
+            (&[], None, false),
+            (&["--stop"], systemd, false),
+            (&["--status"], systemd, false),
+            (&["--restart"], systemd, false),
+            (&["--rollback"], systemd, false),
+        ] {
+            assert_eq!(parse(argv).hosts_daemon(supervisor), hosts, "{argv:?}");
+        }
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (argv, passphrase) in [
+            (&["--foreground"][..], Some("from-env")),
+            (&["--daemon-child"], Some("from-env")),
+            (&["--foreground", "--passphrase", "argv"], Some("argv")),
+            (&["--foreground", "--core-only"], None),
+        ] {
+            let _env =
+                crate::session::test_support::EnvGuard::set(&SECRET_ENV.map(|n| (n, "unused")))
+                    .and_set(PASSPHRASE_ENV, "from-env")
+                    .and_set(BUNDLE_TOKEN_ENV, "bundle");
+            let mut args = parse(argv);
+            let from_argv = args.passphrase.is_some();
+            // SAFETY: serial, and nextest runs each test in its own process.
+            unsafe { args.take_env_secrets() };
+            for name in SECRET_ENV {
+                assert!(std::env::var_os(name).is_none(), "{argv:?} kept {name}");
+            }
+            assert_eq!(args.bundle_token.as_deref(), Some("bundle"), "{argv:?}");
+            assert_eq!(
+                args.take_cli_secrets_from(&b""[..]).unwrap(),
+                from_argv,
+                "{argv:?} warning"
+            );
+            let mode = if args.core_only {
+                super::LaunchMode::CoreOnly
+            } else {
+                super::LaunchMode::Tcp
+            };
+            args.resolve_launch(Some(mode)).unwrap();
+            assert_eq!(args.passphrase.as_deref(), passphrase, "{argv:?}");
+        }
+    }
+
+    #[test]
     fn hooks_are_never_asked_from_the_tui_a_daemon_child_or_foreground() {
         use clap::Parser;
         let parse = |argv: &[&str]| {
@@ -2872,6 +3691,25 @@ mod tests {
             };
             assert_eq!(super::detaches(&args, supervisor), want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn the_running_tailnet_route_is_read_from_serve_url() {
+        let urls = [
+            super::ServeUrl {
+                label: None,
+                url: "https://node.ts.net/".into(),
+            },
+            super::ServeUrl {
+                label: Some("localhost".into()),
+                url: "http://127.0.0.1:54321/?token=t".into(),
+            },
+        ];
+        let route = |port| Some((port, "node.ts.net".to_owned()));
+        assert_eq!(super::tailnet_route(0, &urls), route(54321));
+        assert_eq!(super::tailnet_route(8081, &urls), route(8081));
+        // A withdrawn URL leaves only loopback: no route to claim.
+        assert_eq!(super::tailnet_route(8081, &urls[1..]), None);
     }
 
     #[test]
@@ -3100,9 +3938,8 @@ mod tests {
         let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let down_url = format!("http://{}/bundle", down.local_addr().unwrap());
         drop(down);
-        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)])
-            .and_set(BUNDLE_TOKEN_ENV, "t");
-        assert!(apply_cityhall_bundle().await.is_err());
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)]);
+        assert!(apply_cityhall_bundle(None).await.is_err());
         assert!(!cache.exists());
 
         // Boot 1: the bundle applies but its project cannot be cloned.
@@ -3125,7 +3962,7 @@ mod tests {
             stream.write_all(head.as_bytes()).await.unwrap();
         });
         let boot1 = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, url)]);
-        apply_cityhall_bundle().await.unwrap();
+        apply_cityhall_bundle(None).await.unwrap();
         server.await.unwrap();
         assert!(!crate::session::get_app_dir()
             .unwrap()
@@ -3141,7 +3978,61 @@ mod tests {
 
         // Boot 2: the service is down, the cache lets the workspace start.
         drop(boot1);
-        apply_cityhall_bundle().await.unwrap();
+        apply_cityhall_bundle(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_startup_defers_plugin_provisioning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let body = format!("schema_version = 3\n[[plugins]]\nsource = \"{source}\"\n");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+        let served = body.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
+                served.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+        });
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, url)]);
+        let plugins = apply_cityhall_bundle(None).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].source, source);
+        assert!(
+            !crate::plugin::plugins_dir()
+                .unwrap()
+                .join("acme.widget")
+                .exists(),
+            "startup must not wait for plugin provisioning"
+        );
+        assert!(crate::session::Config::load().unwrap().plugins.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_cached_plugins_are_returned_when_the_refresh_fails() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = crate::session::cityhall_bundle::cache_path().unwrap();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let body = format!("schema_version = 3\n[[plugins]]\nsource = \"{source}\"\n");
+        crate::session::cityhall_bundle::write_owner_only(&cache, &body).unwrap();
+
+        // Service is down, so the fetch fails and the cached bundle's plugins are returned.
+        let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down_url = format!("http://{}/bundle", down.local_addr().unwrap());
+        drop(down);
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)]);
+        let plugins = apply_cityhall_bundle(None).await.unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].source, source);
     }
 
     #[test]
@@ -3417,7 +4308,7 @@ mod tests {
 
             let restored = read_serve_launch()?;
             assert_eq!(restored, launch);
-            assert_eq!(restored.to_serve_args(None).auth, Some(mode));
+            assert_eq!(to_serve_args(&restored, None).auth, Some(mode));
         }
 
         Ok(())
@@ -3890,20 +4781,26 @@ mod tests {
         };
         let mut recorded = sample_launch();
         recorded.auth_mode = AuthMode::Token;
-        let local = recorded.overlay_tui_args(tui_args(&[
-            "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
-        ]));
-        let tunnel = recorded.overlay_tui_args(tui_args(&[
-            "aoe",
-            "serve",
-            "--daemon",
-            "--port",
-            "8080",
-            "--remote",
-            "--host",
-            "127.0.0.1",
-            "--no-tailscale",
-        ]));
+        let local = overlay_tui_args(
+            &recorded,
+            tui_args(&[
+                "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
+            ]),
+        );
+        let tunnel = overlay_tui_args(
+            &recorded,
+            tui_args(&[
+                "aoe",
+                "serve",
+                "--daemon",
+                "--port",
+                "8080",
+                "--remote",
+                "--host",
+                "127.0.0.1",
+                "--no-tailscale",
+            ]),
+        );
         for args in [&local, &tunnel] {
             assert!(args.read_only && args.behind_proxy && args.cityhall);
             assert!(args.dangerously_allow_plaintext_remote);
@@ -3912,15 +4809,15 @@ mod tests {
             assert_eq!(args.auth, Some(AuthMode::Token));
             assert_eq!(args.port, Some(8080));
         }
-        assert!(!local.remote && local.host == "0.0.0.0");
-        assert!(tunnel.remote && tunnel.host == "127.0.0.1");
-        let portless = recorded.overlay_tui_args(tui_args(&["aoe", "serve", "--daemon"]));
+        assert!(!local.remote && local.host() == "0.0.0.0");
+        assert!(tunnel.remote && tunnel.host() == "127.0.0.1");
+        let portless = overlay_tui_args(&recorded, tui_args(&["aoe", "serve", "--daemon"]));
         assert_eq!(portless.port, Some(recorded.port));
 
         let mut tailnet = sample_launch();
         tailnet.tailnet = true;
         tailnet.remote = false;
-        let request = |argv: &[&str]| tailnet.overlay_tui_args(tui_args(argv));
+        let request = |argv: &[&str]| overlay_tui_args(&tailnet, tui_args(argv));
         let kept = request(&[
             "aoe",
             "serve",
@@ -3957,9 +4854,12 @@ mod tests {
 
         let mut core = sample_launch();
         core.core_only = true;
-        let dashboard = core.overlay_tui_args(tui_args(&[
-            "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
-        ]));
+        let dashboard = overlay_tui_args(
+            &core,
+            tui_args(&[
+                "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
+            ]),
+        );
         assert!(!dashboard.core_only);
         assert_eq!((dashboard.port, dashboard.auth), (Some(8080), None));
     }
@@ -4313,6 +5213,28 @@ mod tests {
 
         #[test]
         #[serial]
+        fn a_new_pid_is_never_paired_with_a_killed_daemons_address() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let dir = crate::session::get_app_dir().unwrap();
+            publish(&dir, 4242);
+
+            publish_serve_pid(&pid_file_path().unwrap()).unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
+                std::process::id().to_string()
+            );
+            assert!(read_serve_urls().is_empty());
+            for (file, why) in [
+                ("serve.launch", "the launcher wrote it for the new daemon"),
+                ("serve.funnel", "Tailscale may still route here"),
+            ] {
+                assert!(dir.join(file).exists(), "{file}: {why}");
+            }
+        }
+
+        #[test]
+        #[serial]
         fn cleanup_deletes_only_the_state_it_inspected() {
             let _guard = crate::session::test_support::isolate_app_dir();
             let dir = crate::session::get_app_dir().unwrap();
@@ -4366,6 +5288,9 @@ mod tests {
                             ),
                             capabilities: vec![],
                             env_policy: None,
+                            run_files: Default::default(),
+                            takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -4400,6 +5325,15 @@ mod tests {
                 err.to_string().contains("dev plugins are active: acme.dev"),
                 "{err}"
             );
+            let edit_run_file = |config: &mut crate::session::Config| {
+                let grant = config.plugins.get_mut("acme.dev").unwrap().grant.as_mut();
+                let files = &mut grant.unwrap().run_files;
+                files.insert("bin/worker".into(), "sha256:approved".into());
+            };
+            update_config(edit_run_file).unwrap();
+            crate::plugin::reload_registry();
+            assert!(validate_launch_args("default", &remote).await.is_err());
+            install_dev_plugin("acme.dev", true);
             let err = validate_launch_args("default", &short_remote)
                 .await
                 .unwrap_err();

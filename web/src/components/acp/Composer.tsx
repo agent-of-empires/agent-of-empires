@@ -2,16 +2,27 @@
 // `/` command trigger popovers, attachments, queue recall, and draft persistence.
 
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
+import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
-import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AtSign, AudioLines, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
+import { useDictation } from "../../hooks/useDictation";
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
+import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
-import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import { consumeComposerPrefill, requestComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
+import {
+  clearScheduleAttempt,
+  clearSentDraft,
+  getScheduleAttempt,
+  saveScheduleAttempt,
+  useScheduleAttempt,
+  type ScheduleAttempt,
+} from "../../lib/acpDrafts";
+import { newRandomId } from "../../lib/randomId";
+import { reportError } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -20,18 +31,21 @@ import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
-  clearPendingSwitchAgent,
+  consumePendingSwitchAgent,
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
+import { DictationControls, DictationNotices } from "../Dictation";
+import { MessageField } from "../MessageField";
+import { SendButton } from "../SendButton";
+import { MESSAGE_FRAME, messageFieldClass } from "../messageFieldClasses";
+import { PluginComposerActionRows, PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
   AttachmentChips,
   ModePicker,
   PopoverItems,
   QueueSendButton,
-  SendButton,
   StopButton,
   ToolbarButton,
   AuthStatusHint,
@@ -39,6 +53,8 @@ import {
 } from "./ComposerControls";
 import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
+import { SendLaterMenu } from "./ScheduledPrompts";
+import type { useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -51,8 +67,11 @@ import {
   insertRawTextAtCaret,
   insertSlashCommand,
   IOS_ACCESSORY_BAR_PX,
+  writeDictatedText,
 } from "./composerInput";
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
+import { ComposerSheet, MobileComposerControls } from "./MobileComposerControls";
+import { buildMobileOptionRows } from "./mobileComposerOptions";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 import {
   useAttachments,
@@ -73,6 +92,8 @@ interface Props {
   /** False for a hidden or covered retained view: it takes no focus requests. */
   active?: boolean;
   sessionId: string;
+  /** Helps the Speech server spell the Session's name. */
+  sessionTitle?: string;
   currentAgent: AcpState["agent"];
   /** Pinned LLM backend, or null when the host environment decides. */
   currentProvider: string | null;
@@ -115,6 +136,8 @@ interface Props {
   /** Set while mounted, so an unsent send can refill this field (AcpRuntime). */
   composerFieldRef?: React.RefObject<ComposerField | null>;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  /** After a send: empties the box and clears stored files only while they are this tab's. */
+  clearSentAttachments: () => void;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
@@ -122,8 +145,12 @@ interface Props {
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
   /** Opens the hands-free voice loop over this session. */
   onOpenVoice?: () => void;
+  /** Voice mode has the microphone, or the composer is folded away. */
+  dictationOff?: boolean;
+  scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
+const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
@@ -136,6 +163,8 @@ export function Composer(props: Props) {
   const { fileAdapter, slashAdapter } = useTriggerAdapters(sessionId, props.availableCommands);
   const skillIndex = useSkillIndex();
   const isMobile = useIsMobileInput();
+  const isWideViewport = useIsWideViewport();
+  const phoneLayout = isMobile && !isWideViewport;
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
@@ -143,9 +172,41 @@ export function Composer(props: Props) {
   const clearing = props.queueClearState !== null;
   const clearUnconfirmed = clearing && props.queueClearState !== "pending";
   const canResumeAfterClear = props.queueClearState === "resumable";
-  const recall = useQueueRecall(editableQueue, client, loadText, clearing);
+  // Whether dictation wrote the stored draft, which a recalled queued message is not.
+  const dictated = useRef(false);
+  // A recalled message kept in the box becomes the draft, which dictation did not write.
+  const keepRecalled = useCallback(() => {
+    dictated.current = false;
+  }, []);
+  const recall = useQueueRecall(editableQueue, client, loadText, clearing, keepRecalled);
   const { recallRef } = recall;
-  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
+  const dictating = props.active !== false && !props.blockedReason && !props.dictationOff;
+  const markEdited = useCallback(() => {
+    if (!recallRef.current) dictated.current = false;
+  }, [recallRef]);
+  /** Loads text that replaces the draft like an edit, so it is stored even when dictation wrote the old one. */
+  const loadEdit = useCallback(
+    (text: string, focus = true) => {
+      markEdited();
+      loadText(text, focus);
+    },
+    [loadText, markEdited],
+  );
+  const dictation = useDictation(
+    {
+      read: () => {
+        const { text, selectionStart, selectionEnd } = pluginSnapshot(client, taRef);
+        return { text, start: selectionStart, end: selectionEnd };
+      },
+      write: (text, caret) => {
+        writeDictatedText(taRef, text, caret);
+        if (!recallRef.current) dictated.current = true;
+      },
+    },
+    // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
+    { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating, scope: recall.recallId },
+  );
+  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[]; dictated: object | null } | null>(null);
   const cancelPendingSend = useCallback(() => {
     pendingSend.current = null;
   }, []);
@@ -155,14 +216,39 @@ export function Composer(props: Props) {
   };
   // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
   const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
-  const canSend =
-    !props.blockedReason && !offForClear && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const scheduled = props.scheduled;
+  const scheduleAttempt = useScheduleAttempt(sessionId);
+  const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
+  const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
+  const canSubmitDraft =
+    !props.blockedReason &&
+    !dictation.busy &&
+    !offForClear &&
+    (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const canSend = canSubmitDraft && !scheduleSendBlocked;
   // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
   // message needs no line: the strip above the field says Enter saves.
   // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
   const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
-  const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
-  const line = offForClear || saves ? null : props.sendReason;
+  // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
+  // and keeps the text as a draft.
+  const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
+  const recalledQueued = queuedPrompts.some((p) => p.id === recall.recallId && !p.held);
+  // A touch keyboard's Enter adds a line, so there Send is what submits.
+  const submitKey = isMobile ? "Send" : "Enter";
+  const sendReason = offForClear
+    ? null
+    : saves
+      ? "Save queued message"
+      : recalledHeld
+        ? "Keep as draft"
+        : props.sendReason;
+  const line =
+    offForClear || saves || recalledHeld
+      ? null
+      : awaitingSave && !scheduled?.pending
+        ? "Retry the scheduled save before sending this draft."
+        : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
   // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
   // holds Send off can keep.
@@ -171,17 +257,106 @@ export function Composer(props: Props) {
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const scheduleLifetime = useRef<AbortSignal | null>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    scheduleLifetime.current = lifetime.signal;
+    return () => lifetime.abort();
+  }, [sessionId]);
+  const savedAttempt = useRef<ScheduleAttempt | null>(null);
+  /** Clears the draft if it still is `text`: in the box, or beneath a recalled message, which stays. */
+  const clearSaved = (text: string) => {
+    const cursor = recallRef.current;
+    if ((cursor ? cursor.stashedDraft : client.getState().text) !== text) return false;
+    if (cursor) cursor.stashedDraft = "";
+    else loadText("");
+    clearSentDraft(sessionId);
+    return true;
+  };
+  /** A confirmed save's text is scheduled, even when another tab settled the attempt first, unless a newer attempt
+   *  took its place. */
+  const clearConfirmed = (attempt: ScheduleAttempt) => {
+    const marker = getScheduleAttempt(attempt.sessionId);
+    if (marker && (marker.id !== attempt.id || !clearScheduleAttempt(attempt))) return false;
+    return clearSaved(attempt.text);
+  };
+  const saveForLater = async (dueAt: string | null) => {
+    if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
+    const prior = getScheduleAttempt(sessionId);
+    const text = client.getState().text;
+    if (!prior && (!text.trim() || props.pendingAttachments.length > 0)) return false;
+    const attempt = prior ?? { id: newRandomId(), text, dueAt, sessionId };
+    if (!prior && !saveScheduleAttempt(attempt)) return false;
+    const lifetime = scheduleLifetime.current;
+    const dictated = dictation.latest();
+    const result = await scheduled.update({
+      action: "create",
+      id: attempt.id,
+      text: attempt.text,
+      due_at: attempt.dueAt,
+      ...(prior ? { retry: true } : {}),
+    });
+    // A replacement Composer may already have restored this draft. Let it resolve
+    // the attempt with the same ID instead of clearing text from the old mount.
+    if (lifetime?.aborted || result === "unknown") return result === "saved";
+    // A dictation started meanwhile may still write into this text. Until it ends, the attempt stays, so that a reload
+    // still knows the text as scheduled.
+    if (result === "saved" && dictation.running()) {
+      savedAttempt.current = attempt;
+      return true;
+    }
+    if (result !== "saved") {
+      clearScheduleAttempt(attempt);
+      return false;
+    }
+    if (clearConfirmed(attempt) && !dictation.unfinished(dictated)) dictation.sent();
+    return true;
+  };
+  // Text the dictation left as it was is scheduled already: another Send would send it twice.
+  const settleSaved = useEffectEvent(() => {
+    const attempt = savedAttempt.current;
+    savedAttempt.current = null;
+    if (attempt) clearConfirmed(attempt);
+  });
+  useEffect(() => {
+    if (!dictation.busy) settleSaved();
+  }, [dictation.busy]);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
+  const openVoice = speechRecognitionSupported() ? props.onOpenVoice : undefined;
+  const phoneOptionsSheet =
+    phoneLayout &&
+    buildMobileOptionRows({
+      configOptions: props.configOptions,
+      provider: provider.current,
+      includeProvider: !!provider.set,
+    }).length > 0;
 
+  /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
+  const retireDictation = useCallback(() => {
+    if (!client.getState().text.trim() && attachments.supported.length === 0) return;
+    dictation.sent();
+    dictated.current = false;
+  }, [client, attachments.supported, dictation]);
   const submitComposer = useCallback(() => {
-    if (props.blockedReason || clearUnconfirmed) return;
+    if (
+      props.blockedReason ||
+      clearUnconfirmed ||
+      dictation.busy ||
+      props.scheduled?.pending ||
+      getScheduleAttempt(sessionId)?.text.trim() === client.getState().text.trim()
+    )
+      return;
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
       const prompt = queuedPrompts.find((p) => p.id === cur.id);
       const draft = client.getState().text;
       if (savesRecalled(queuedPrompts, cur.id, draft)) {
+        const spoken = dictation.latest();
         void props.editQueuedPrompt(cur.id, draft.trim()).then((saved) => {
           if (!saved || recall.recallRef.current !== cur || client.getState().text !== draft) return;
+          // Leaving the message would drop a recording made meanwhile.
+          if (dictation.unfinished(spoken)) return;
           recall.applyRecall(null);
           client.setText("");
           if (taRef.current) taRef.current.style.height = "auto";
@@ -189,30 +364,52 @@ export function Composer(props: Props) {
         return;
       }
       recall.applyRecall(null);
-      if (prompt?.held) return;
+      if (prompt?.held) return keepRecalled();
     }
     if (clearing) {
       const text = client.getState().text;
       const files = attachments.supported;
-      if (text.trim() || files.length) pendingSend.current = { text, files };
+      if (text.trim() || files.length) pendingSend.current = { text, files, dictated: dictation.latest() };
       return;
     }
     pendingSend.current = null;
+    retireDictation();
     sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
-      props.setPendingAttachments([]),
+      props.clearSentAttachments(),
     );
-  }, [client, props, sessionId, attachments.supported, queuedPrompts, recall, clearing, clearUnconfirmed]);
+  }, [
+    client,
+    props,
+    sessionId,
+    attachments.supported,
+    queuedPrompts,
+    recall,
+    clearing,
+    clearUnconfirmed,
+    dictation,
+    retireDictation,
+    keepRecalled,
+  ]);
+
+  /** A save stays a save: once the message can't be edited, its text must not go out as a new one. */
+  const sendDictated = (pressed: string) => {
+    if (pressed !== STOP_AND_SAVE || recalledQueued) return submitComposer();
+    reportError("Queued message not saved: it can no longer be edited. Your text is still in the box.");
+  };
 
   const completePendingSend = useEffectEvent(() => {
     if (props.active === false || clearUnconfirmed || props.blockedReason) {
       pendingSend.current = null;
       return;
     }
-    if (clearing) return;
+    // A dictation keeps a waiting Send until it ends: unchanged text then still goes.
+    if (clearing || dictation.busy) return;
     const pending = pendingSend.current;
     pendingSend.current = null;
     if (
       pending &&
+      // A recording made since then can still be tried again: the text is not complete.
+      !dictation.unfinished(pending.dictated) &&
       pending.text === client.getState().text &&
       pending.files.length === attachments.supported.length &&
       pending.files.every((file, index) => file === attachments.supported[index])
@@ -222,38 +419,39 @@ export function Composer(props: Props) {
   });
   useEffect(() => {
     completePendingSend();
-  }, [props.active, props.blockedReason, props.queueClearState]);
+  }, [props.active, props.blockedReason, props.queueClearState, dictation.busy]);
 
-  usePluginDraftOperations(sessionId, client, taRef);
+  usePluginDraftOperations(sessionId, client, taRef, markEdited);
   const { composerFieldRef } = props;
   useEffect(() => {
     if (!composerFieldRef) return;
     const field = {
       occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
-      load: (text: string) => loadText(text, false),
+      load: (text: string) => loadEdit(text, false),
     };
     composerFieldRef.current = field;
     return () => {
       if (composerFieldRef.current === field) composerFieldRef.current = null;
     };
-  }, [composerFieldRef, client, loadText, recallRef]);
-  usePrimerPrefill(props.primerPrefill, loadText);
+  }, [composerFieldRef, client, loadEdit, recallRef]);
+  usePrimerPrefill(props.primerPrefill, loadEdit);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
     [draftTextRef, recallRef],
   );
-  useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend);
+  useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend, dictated);
+  const consumePrefill = useEffectEvent(() => {
+    // Neither a recalled queued edit nor an unfinished recording is the Session draft.
+    if (recallRef.current || dictation.running()) return;
+    const text = consumeComposerPrefill(sessionId, draftTextRef.current);
+    if (text !== null) loadEdit(text);
+  });
   useEffect(() => {
-    const consume = () => {
-      const text = consumeComposerPrefill(sessionId);
-      if (text === null) return;
-      const current = draftTextRef.current;
-      loadText(current ? `${current}\n\n${text}` : text);
-    };
+    const consume = () => consumePrefill();
     const unsubscribe = subscribeComposerPrefill(consume);
     consume();
     return unsubscribe;
-  }, [sessionId, draftTextRef, loadText]);
+  }, [sessionId, recall.recallId, dictation.busy]);
   useInitialFocus(isMobile, taRef);
   // Sidebar session selection focuses the composer even when already mounted.
   useFocusTerminalTarget("composer", taRef, props.active);
@@ -267,6 +465,12 @@ export function Composer(props: Props) {
   const dictationGuard = useDictationBurstGuard((text) => client.setText(text));
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Dictation first: its Escape keeps a recalled message open, and the next one leaves it.
+    if (dictation.busy && (e.key === "Enter" || e.key === "Escape")) {
+      e.preventDefault();
+      if (e.key === "Escape") dictation.cancel();
+      return;
+    }
     // Esc while browsing restores the draft, ahead of the primitive's own Escape handling.
     if (e.key === "Escape" && recall.recallRef.current != null) {
       e.preventDefault();
@@ -295,14 +499,19 @@ export function Composer(props: Props) {
       browsing,
       queueLen: editableQueue.length,
     });
-    if (!clearing && recallAction !== "default") {
+    if (!clearing && !dictation.busy && recallAction !== "default") {
       e.preventDefault();
       e.stopPropagation();
       recall.recall(recallAction);
       return;
     }
     const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
-    if (decideEnterAction(keys, { isMobile, intercept: turnActive || browsing || attachmentOnly }) === "default")
+    if (
+      decideEnterAction(keys, {
+        isMobile,
+        intercept: turnActive || browsing || attachmentOnly || scheduleSendBlocked,
+      }) === "default"
+    )
       return;
     e.preventDefault();
     e.stopPropagation();
@@ -328,15 +537,13 @@ export function Composer(props: Props) {
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
             onSubmit={(e) => {
-              if (!clearing && !recall.recallRef.current) return;
+              // A form in a portal, such as the Speech server's setup, bubbles its submit here too.
+              if (e.target !== e.currentTarget) return;
+              if (!clearing && !dictation.busy && !recall.recallRef.current) return retireDictation();
               e.preventDefault();
               submitComposer();
             }}
-            className={[
-              "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
-              "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
-              "transition-colors duration-150",
-            ].join(" ")}
+            className={MESSAGE_FRAME}
           >
             {recall.recallInfo && (
               <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs md:text-meta text-text-secondary">
@@ -344,10 +551,13 @@ export function Composer(props: Props) {
                   <Pencil className="h-3.5 w-3.5 text-brand-400" />
                   Editing queued message {recall.recallInfo.pos} of {recall.recallInfo.total}
                 </span>
+                {/* A non-breaking space glues each separator to the text before it, so a wrap never starts a line with it. */}
                 <span className="text-text-dim">
                   {clearing
-                    ? "Waiting for Clear… · Esc restores draft"
-                    : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
+                    ? "Waiting for Clear…\u00a0· Esc restores draft"
+                    : recalledHeld
+                      ? `Delivery unconfirmed\u00a0· ${submitKey} keeps it as a draft\u00a0· Esc restores draft`
+                      : `${submitKey} saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse`}
                 </span>
               </div>
             )}
@@ -366,70 +576,77 @@ export function Composer(props: Props) {
             </ComposerPrimitive.Unstable_TriggerPopover>
 
             {/* asChild: the default TextareaAutosize writes inline heights that override field-sizing. */}
-            <ComposerPrimitive.Input
-              asChild
-              ref={taRef}
-              rows={2}
-              // Touch-primary Enter inserts a newline; sending is the Send button's job.
-              unstable_insertNewlineOnTouchEnter
-              // Cancel stays behind the Stop button; a stray Escape must not abort a turn.
-              cancelOnEscape={false}
-              disabled={!!props.blockedReason}
-              aria-describedby={reasonId}
-              placeholder={
-                props.blockedReason ??
-                (turnActive
-                  ? connected && promptCapabilities?.steering
-                    ? "Add to the current turn… (the agent picks it up mid-work)"
-                    : "Queue a follow-up… (sent when current turn ends)"
-                  : "Send a message…  Type @ for files, / for commands")
-              }
-              onInput={(e) => fitTextareaFallback(e.currentTarget)}
-              onFocus={() => {
-                // Belt and braces for UAs that lag the keyboard's layout-viewport update.
-                if (!isMobile) return;
-                window.setTimeout(() => {
-                  taRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
-                }, 300);
-              }}
-              onBeforeInput={(e) => {
-                const ne = e.nativeEvent as InputEvent;
-                if (decideBeforeInputAction(ne.inputType, ne.isComposing, { isMobile }) === "newline") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  insertNewlineAtCaret(taRef);
-                  return;
+            <MessageField dictation={dictation} size="text-sm">
+              <ComposerPrimitive.Input
+                asChild
+                ref={taRef}
+                rows={2}
+                // Touch-primary Enter inserts a newline; sending is the Send button's job.
+                unstable_insertNewlineOnTouchEnter
+                // Cancel stays behind the Stop button; a stray Escape must not abort a turn.
+                cancelOnEscape={false}
+                disabled={!!props.blockedReason}
+                aria-readonly={dictation.busy}
+                aria-describedby={reasonId}
+                placeholder={
+                  props.blockedReason ??
+                  (dictation.busy
+                    ? "Listening…"
+                    : turnActive
+                      ? connected && promptCapabilities?.steering
+                        ? "Add to the current turn… (the agent picks it up mid-work)"
+                        : "Queue a follow-up… (sent when current turn ends)"
+                      : "Send a message…  Type @ for files, / for commands")
                 }
-                // Must run before the primitive's onChange calls setText.
-                dictationGuard.observeInputType(ne.inputType, Date.now());
-              }}
-              onChange={(e) => {
-                cancelPendingSend();
-                // defaultPrevented makes the primitive skip its controlled-value flush during dictation.
-                if (dictationGuard.shouldSuppressUpstream(e.currentTarget.value)) e.preventDefault();
-              }}
-              // Flush dictation before a Send click reads the text.
-              onBlur={() => dictationGuard.flushOnBlur()}
-              onKeyDown={onKeyDown}
-              onPaste={(e) => {
-                if (!attachments.enabled) return;
-                const files = Array.from(e.clipboardData?.items ?? [])
-                  .filter((it) => it.kind === "file")
-                  .map((it) => it.getAsFile())
-                  .filter((f): f is File => f != null);
-                if (files.length === 0) return;
-                e.preventDefault();
-                addFiles(files);
-              }}
-              autoFocus={!isMobile}
-              className={[
-                "field-sizing-content min-h-[56px] max-h-[200px] resize-none bg-transparent",
-                "px-4 pt-3 pb-1 text-sm leading-6 text-text-primary",
-                "placeholder:text-text-dim focus:outline-none",
-              ].join(" ")}
-            >
-              <textarea />
-            </ComposerPrimitive.Input>
+                onInput={(e) => fitTextareaFallback(e.currentTarget)}
+                onFocus={() => {
+                  // Belt and braces for UAs that lag the keyboard's layout-viewport update.
+                  if (!isMobile) return;
+                  window.setTimeout(() => {
+                    taRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+                  }, 300);
+                }}
+                onBeforeInput={(e) => {
+                  const ne = e.nativeEvent as InputEvent;
+                  if (decideBeforeInputAction(ne.inputType, ne.isComposing, { isMobile }) === "newline") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    insertNewlineAtCaret(taRef);
+                    return;
+                  }
+                  // Must run before the primitive's onChange calls setText.
+                  dictationGuard.observeInputType(ne.inputType, Date.now());
+                }}
+                onChange={(e) => {
+                  // Only the user's own edits: a plugin's insert has no second chance.
+                  if (e.nativeEvent.isTrusted && !dictation.accepts(e.currentTarget.value)) {
+                    e.preventDefault();
+                    return;
+                  }
+                  if (e.nativeEvent.isTrusted) markEdited();
+                  cancelPendingSend();
+                  // defaultPrevented makes the primitive skip its controlled-value flush during dictation.
+                  if (dictationGuard.shouldSuppressUpstream(e.currentTarget.value)) e.preventDefault();
+                }}
+                // Flush dictation before a Send click reads the text.
+                onBlur={() => dictationGuard.flushOnBlur()}
+                onKeyDown={onKeyDown}
+                onPaste={(e) => {
+                  if (!attachments.enabled) return;
+                  const files = Array.from(e.clipboardData?.items ?? [])
+                    .filter((it) => it.kind === "file")
+                    .map((it) => it.getAsFile())
+                    .filter((f): f is File => f != null);
+                  if (files.length === 0) return;
+                  e.preventDefault();
+                  addFiles(files);
+                }}
+                autoFocus={!isMobile}
+                className={messageFieldClass(dictation.busy, "text-sm", "max-h-[200px]")}
+              >
+                <textarea />
+              </ComposerPrimitive.Input>
+            </MessageField>
 
             <AttachmentChips
               attachments={attachments.supported}
@@ -454,36 +671,59 @@ export function Composer(props: Props) {
               </div>
             )}
 
-            {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
+            {dictating && (
+              <div className="px-4 empty:hidden">
+                <DictationNotices dictation={dictation} />
+              </div>
+            )}
+
+            {/* The left cluster wraps on desktop rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
-              className="flex flex-wrap items-end gap-x-2 gap-y-1 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+              className={`flex flex-wrap items-end gap-y-1 border-t border-surface-800/60 pb-2 pt-1.5 ${
+                phoneLayout ? "gap-x-1 px-1" : "gap-x-2 px-2"
+              }`}
             >
-              <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1">
-                <ToolbarButton
-                  icon={<AtSign className="h-3.5 w-3.5" />}
-                  label="Add file context (@)"
-                  hint="@"
-                  onClick={() => insertAtCaret(taRef, "@")}
-                />
-                <ToolbarButton
-                  icon={<Slash className="h-3.5 w-3.5" />}
-                  label="Slash command (/)"
-                  hint="/"
-                  onClick={() => insertAtCaret(taRef, "/")}
-                />
-                <ToolbarButton
-                  icon={<Paperclip className="h-3.5 w-3.5" />}
-                  label={
-                    attachments.enabled
-                      ? "Attach files (image / audio / resource)"
-                      : promptCapabilities
-                        ? "This agent does not accept attachments"
-                        : "Waiting for agent capabilities…"
-                  }
-                  disabled={!attachments.enabled}
-                  onClick={() => fileInputRef.current?.click()}
-                />
+              <div
+                className={`flex min-w-0 flex-1 items-center ${
+                  phoneLayout ? "basis-0 flex-nowrap gap-x-px" : "basis-64 flex-wrap gap-x-1 gap-y-1"
+                } ${dictation.busy ? "hidden" : ""}`}
+              >
+                {phoneLayout ? (
+                  <ToolbarButton
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                    label="Add to your message"
+                    phone
+                    onClick={() => setAddSheetOpen(true)}
+                  />
+                ) : (
+                  <>
+                    <ToolbarButton
+                      icon={<AtSign className="h-3.5 w-3.5" />}
+                      label="Add file context (@)"
+                      hint="@"
+                      onClick={() => insertAtCaret(taRef, "@")}
+                    />
+                    <ToolbarButton
+                      icon={<Slash className="h-3.5 w-3.5" />}
+                      label="Slash command (/)"
+                      hint="/"
+                      onClick={() => insertAtCaret(taRef, "/")}
+                    />
+                    <ToolbarButton
+                      icon={<Paperclip className="h-3.5 w-3.5" />}
+                      label={
+                        attachments.enabled
+                          ? "Attach files (image / audio / resource)"
+                          : promptCapabilities
+                            ? "This agent does not accept attachments"
+                            : "Waiting for agent capabilities…"
+                      }
+                      disabled={!attachments.enabled}
+                      onClick={() => fileInputRef.current?.click()}
+                    />
+                  </>
+                )}
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -497,60 +737,95 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
-                {props.onOpenVoice && speechRecognitionSupported() && (
-                  <ToolbarButton
-                    icon={<Mic className="h-3.5 w-3.5" />}
-                    label="Voice mode"
-                    onClick={props.onOpenVoice}
-                  />
+                {!phoneLayout && openVoice && (
+                  <ToolbarButton icon={<AudioLines className="h-3.5 w-3.5" />} label="Voice mode" onClick={openVoice} />
                 )}
-                <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
-                <ModePicker
-                  sessionId={sessionId}
-                  availableModes={props.availableModes}
-                  currentModeId={props.currentModeId}
-                  legacyMode={props.legacyMode}
-                  configOptions={props.configOptions}
-                  pendingConfigOption={props.pendingConfigOption}
-                  setConfigOption={props.setConfigOption}
-                />
-                <SessionConfigControls
-                  configOptions={props.configOptions}
-                  pendingConfigOption={props.pendingConfigOption}
-                  onSetConfigOption={props.setConfigOption}
-                  provider={provider.current}
-                  providerPending={provider.pending}
-                  onSetProvider={provider.set}
-                  providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
-                  modelDefault={props.modelDefault}
-                />
-                <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                {!phoneLayout && <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />}
+                {phoneLayout ? (
+                  <>
+                    <MobileComposerControls
+                      sessionId={sessionId}
+                      availableModes={props.availableModes}
+                      currentModeId={props.currentModeId}
+                      legacyMode={props.legacyMode}
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      setConfigOption={props.setConfigOption}
+                      provider={provider.current}
+                      providerPending={provider.pending}
+                      onSetProvider={provider.set}
+                      providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
+                      modelDefault={props.modelDefault}
+                      sessionUsage={props.sessionUsage}
+                      authStatus={props.authStatus}
+                      signIn={props.signIn}
+                    />
+                    {/* Kept while an Agent restart empties the status: it holds which steps were closed. */}
+                    {(!phoneOptionsSheet || (props.authStatus?.kind ?? "none") === "none") && (
+                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} signInPlacement="composer" />
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <ModePicker
+                      sessionId={sessionId}
+                      availableModes={props.availableModes}
+                      currentModeId={props.currentModeId}
+                      legacyMode={props.legacyMode}
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      setConfigOption={props.setConfigOption}
+                    />
+                    <SessionConfigControls
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      onSetConfigOption={props.setConfigOption}
+                      provider={provider.current}
+                      providerPending={provider.pending}
+                      onSetProvider={provider.set}
+                      providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
+                      modelDefault={props.modelDefault}
+                    />
+                    <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                  </>
+                )}
                 {/* Last in the wrapping cluster: on a narrow footer it takes its own row instead of pushing Stop and Send off screen. */}
                 <div
                   data-testid="composer-trailing"
                   className="ml-auto flex min-w-0 max-w-full items-center gap-2 pl-2 empty:hidden"
                 >
                   <PluginComposerStatus sessionId={sessionId} />
-                  <UsageHint usage={props.sessionUsage} />
+                  {!phoneOptionsSheet && <UsageHint usage={props.sessionUsage} />}
                 </div>
               </div>
 
-              <div data-testid="composer-actions" className="ml-auto flex shrink-0 items-center gap-2">
-                <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
-                {turnActive ? (
-                  <>
-                    <StopButton />
-                    <QueueSendButton
-                      connected={connected}
-                      waitingFor={props.waitingFor}
-                      connecting={props.connecting}
-                      steering={!!promptCapabilities?.steering}
-                      disabled={!canSend}
-                      title={sendTitle}
-                      label={sendLabel}
-                      onSend={submitComposer}
-                    />
-                  </>
+              <div
+                data-testid="composer-actions"
+                className={`ml-auto flex items-center ${phoneLayout ? "gap-1" : "gap-2"} ${dictation.busy ? "min-w-0 flex-1" : "shrink-0"}`}
+              >
+                {!dictation.busy && !phoneLayout && (
+                  <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
+                )}
+                {/* The agent can still be stopped while dictating. */}
+                {turnActive && <StopButton />}
+                {dictating && (
+                  <DictationControls
+                    dictation={dictation}
+                    onSend={offForClear || scheduleSendBlocked ? undefined : sendDictated}
+                    sendLabel={recalledQueued ? STOP_AND_SAVE : undefined}
+                  />
+                )}
+                {dictation.busy ? null : turnActive ? (
+                  <QueueSendButton
+                    connected={connected}
+                    waitingFor={props.waitingFor}
+                    connecting={props.connecting}
+                    steering={!!promptCapabilities?.steering}
+                    disabled={!canSend}
+                    title={sendTitle}
+                    label={sendLabel}
+                    onSend={submitComposer}
+                  />
                 ) : (
                   <SendButton
                     connected={connected}
@@ -562,12 +837,28 @@ export function Composer(props: Props) {
                     onSend={submitComposer}
                   />
                 )}
+                {/* A phone has no room for it beside Stop and the microphone: Send later waits for the turn to end. */}
+                {scheduled && !(phoneLayout && turnActive) && (
+                  <SendLaterMenu
+                    disabled={
+                      !!props.blockedReason ||
+                      offForClear ||
+                      !!recall.recallInfo ||
+                      (!scheduleAttempt && (!canSubmitDraft || props.pendingAttachments.length > 0))
+                    }
+                    pending={scheduled.pending}
+                    attachments={props.pendingAttachments.length > 0}
+                    save={saveForLater}
+                    retry={scheduleAttempt ? { dueAt: scheduleAttempt.dueAt } : undefined}
+                  />
+                )}
               </div>
             </div>
           </ComposerPrimitive.Root>
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
         {/* Mounted while empty, so a reason that appears or changes is announced. */}
         <div role="status" data-testid="composer-reason-status">
+          {recalledHeld && <span className="sr-only">Delivery unconfirmed: {submitKey} keeps it as a draft.</span>}
           {line && (
             <p
               id={reasonId}
@@ -582,12 +873,136 @@ export function Composer(props: Props) {
       <SwitchAgentModal
         open={pendingSwitchAgentSessionId === sessionId}
         sessionId={sessionId}
+        sessionTitle={props.sessionTitle}
         currentAgent={props.currentAgent}
-        onClose={() => clearPendingSwitchAgent()}
-        onPrefill={loadText}
+        onClose={() => consumePendingSwitchAgent(sessionId)}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
         trigger="manual"
       />
+      {phoneLayout && addSheetOpen && (
+        <AddToMessageSheet
+          attachAvailable={attachments.enabled}
+          attachDetail={attachDetail(promptCapabilities)}
+          onAttach={() => {
+            setAddSheetOpen(false);
+            fileInputRef.current?.click();
+          }}
+          onMention={() => {
+            setAddSheetOpen(false);
+            insertAtCaret(taRef, "@");
+          }}
+          onCommand={() => {
+            setAddSheetOpen(false);
+            insertAtCaret(taRef, "/");
+          }}
+          onVoice={
+            openVoice &&
+            (() => {
+              setAddSheetOpen(false);
+              openVoice();
+            })
+          }
+          sessionId={sessionId}
+          getSnapshot={() => pluginSnapshot(client, taRef)}
+          onClose={() => setAddSheetOpen(false)}
+        />
+      )}
     </div>
+  );
+}
+
+function attachDetail(caps: PromptCapabilities | null): string {
+  if (!caps) return "Waiting for agent capabilities…";
+  const kinds: string[] = [];
+  if (caps.image) kinds.push("images");
+  if (caps.audio) kinds.push("audio");
+  if (caps.embeddedContext) kinds.push("files");
+  if (kinds.length === 0) return "This agent does not accept attachments";
+  return `Photo, camera or file · ${kinds.join(", ")}`;
+}
+
+function AddToMessageSheet({
+  attachAvailable,
+  attachDetail: detail,
+  onAttach,
+  onMention,
+  onCommand,
+  onVoice,
+  sessionId,
+  getSnapshot,
+  onClose,
+}: {
+  attachAvailable: boolean;
+  attachDetail: string;
+  onAttach: () => void;
+  onMention: () => void;
+  onCommand: () => void;
+  onVoice?: () => void;
+  sessionId: string;
+  getSnapshot: () => { text: string; selectionStart: number; selectionEnd: number };
+  onClose: () => void;
+}) {
+  const rows = [
+    {
+      id: "attach",
+      icon: <Paperclip className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Attach",
+      detail,
+      disabled: !attachAvailable,
+      onClick: onAttach,
+    },
+    {
+      id: "mention",
+      icon: <AtSign className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Mention a file",
+      detail: "From the workspace · @",
+      disabled: false,
+      onClick: onMention,
+    },
+    {
+      id: "command",
+      icon: <Slash className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Run a command",
+      detail: "Slash commands · /",
+      disabled: false,
+      onClick: onCommand,
+    },
+    ...(onVoice
+      ? [
+          {
+            id: "voice",
+            icon: <AudioLines className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+            label: "Voice mode",
+            detail: "Talk with the agent, hands-free",
+            disabled: false,
+            onClick: onVoice,
+          },
+        ]
+      : []),
+  ];
+  return (
+    <ComposerSheet title="Add to your message" label="Add to your message" testId="add-sheet" onClose={onClose}>
+      <p className="px-1 pb-2 text-meta text-text-secondary">You can also type @ or / in the message.</p>
+      <div role="group" aria-label="Add to your message" className="flex flex-col gap-1">
+        {rows.map((row) => (
+          <button
+            key={row.id}
+            type="button"
+            data-testid={`mobile-add-${row.id}`}
+            disabled={row.disabled}
+            onClick={row.onClick}
+            className={`${MENU_OPTION_ROW} rounded-lg ${row.disabled ? "opacity-50" : ""}`}
+          >
+            {row.icon}
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium text-text-primary">{row.label}</span>
+              <span className="block text-meta text-text-secondary">{row.detail}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+      <PluginComposerActionRows sessionId={sessionId} getSnapshot={getSnapshot} />
+    </ComposerSheet>
   );
 }
 
@@ -606,9 +1021,11 @@ function usePluginDraftOperations(
   sessionId: string,
   client: ComposerClient,
   taRef: React.RefObject<HTMLTextAreaElement | null>,
+  markEdited: () => void,
 ) {
   const apply = useCallback(
     (operation: ComposerDraftOperation) => {
+      markEdited();
       const ta = taRef.current;
       if (operation.kind === "set-text") {
         client.setText(operation.text);
@@ -626,7 +1043,7 @@ function usePluginDraftOperations(
         insertRawTextAtCaret(ta, operation.text, operation.kind === "replace-selection");
       }
     },
-    [client, taRef],
+    [client, taRef, markEdited],
   );
   const pluginUiEntries = usePluginUiEntries();
   const entries = useMemo(
@@ -694,7 +1111,7 @@ function sendFromTextarea(
   if (!text && attachments.length === 0) return;
   void enqueuePrompt(text, attachments.length > 0 ? attachments : undefined);
   client.setText("");
-  clearDraft(sessionId);
+  clearSentDraft(sessionId);
   clearAttachments();
   if (taRef.current) taRef.current.style.height = "auto";
 }

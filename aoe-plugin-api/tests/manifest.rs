@@ -126,6 +126,86 @@ deny = [{ kind = "literal", value = "n" }]
 }
 
 #[test]
+fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
+    let body = |var: &str, dir: &str, pin: bool| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\n\
+             pin_per_conversation = {pin}\n"
+        )
+    };
+    let ok = body("EXAMPLE_HOME", ".example", true);
+    assert!(parse(68, &ok).agent_integrations[0].store.is_some());
+    for (api, text, expected) in [
+        (67, ok.clone(), "store requires api_version >= 68"),
+        (
+            68,
+            body("EXAMPLE_TOKEN", ".example", true),
+            "store.config_dir_env",
+        ),
+        (68, body("EXAMPLE_HOME", "/abs", true), "store.default_dir"),
+        (
+            68,
+            body("EXAMPLE_HOME", "../out", true),
+            "store.default_dir",
+        ),
+        (
+            68,
+            body("EXAMPLE_HOME", ".example", false),
+            "store.pin_per_conversation",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
+    let body = |resume: &str, backend: &str| {
+        format!(
+            r#"
+[[agent_integrations]]
+tool = "example"
+command = "example"
+[agent_integrations.launch.resume]
+{resume}
+[agent_integrations.launch.capture]
+backend = "{backend}"
+host = "pane_scoped"
+sandbox = "unsupported"
+preassign = true
+"#
+        )
+    };
+    let pair = "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"";
+    let ok = body(pair, "extension_sidecar");
+    parse(62, &ok);
+    for (api, text, expected) in [
+        (61, ok.clone(), "preassign requires api_version >= 62"),
+        (
+            62,
+            body("kind = \"flag\"\nflag = \"--resume\"", "extension_sidecar"),
+            "preassign requires resume kind = \"flag_pair\"",
+        ),
+        (
+            62,
+            body(pair, "omp"),
+            "launch.capture.preassign requires backend = \"extension_sidecar\"",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_integrations_require_api_capability_and_unique_valid_tools() {
     let base = r#"
 id = "acme.session-agent"
@@ -237,7 +317,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "CWD = \"{cwd}\"\nHOME_DIR = \"{home}/store\"\nLAUNCH = \"{launch_id}\"\nID = \"{instance_id}\"\n",
         "PLAIN = \"literal\"\n",
     ] {
-        let parsed = parse(40, &manifest(env));
+        let parsed = parse(54, &manifest(env));
         assert!(!parsed.agent_integrations[0]
             .launch
             .as_ref()
@@ -255,14 +335,47 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "PWD = \"{cwd}\"\n",
         "AOE_STORE = \"{instance_dir}\"\n",
     ] {
-        let errors = invalid(40, &manifest(env));
+        let errors = invalid(54, &manifest(env));
         assert!(
             errors.iter().any(|error| error.contains("launch.env")),
             "{env:?}: {errors:?}"
         );
     }
-    // The key is part of schema 40, so a 39 manifest carrying it is rejected.
-    assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+    // launch.env would move the directory the host's hook writers resolve.
+    let errors = invalid(
+        54,
+        &agent(&format!(
+            "{HOOKS}[agent_integrations.launch.env]\nEXAMPLE_CONFIG_DIR = \"{{home}}/x\"\n"
+        )),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("must not also be a launch.env key")),
+        "{errors:?}"
+    );
+    let errors = invalid(
+        54,
+        &manifest(
+            "EXT_DIR = \"{home}/x\"\n[agent_integrations.extension]\nconfig_dir = \".agent\"\n\
+             config_dir_env_var = \"EXT_DIR\"\n\
+             [[agent_integrations.extension.files]]\nsource = \"a.js\"\ntarget = \"a.js\"\n",
+        ),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("extension.config_dir_env_var must not also be a launch.env key")),
+        "{errors:?}"
+    );
+    // A host older than 54 never applies the map, so a nonempty one needs 54.
+    let errors = invalid(53, &manifest("STORE = \"{cwd}\"\n"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("launch.env requires api_version >= 54")),
+        "{errors:?}"
+    );
 
     // A rejected name comes from the manifest unchecked, and the diagnostic
     // reaches install errors and the consent preview, so it is escaped rather
@@ -271,7 +384,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
         "STORE = \"{store\\u202e}\"\n",
         "STORE = \"{\\u001b}]8;;http://example.invalid\\u0007}\"\n",
     ] {
-        let errors = invalid(40, &manifest(env));
+        let errors = invalid(54, &manifest(env));
         let joined = errors.join("\n");
         assert!(joined.contains("launch.env"), "{env:?}: {joined}");
         assert!(
@@ -1085,18 +1198,63 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
     let reparsed = PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).unwrap();
     assert_eq!(reparsed.agent_integrations[0], m.agent_integrations[0]);
 
+    // The removed schedule and harness lists still parse, at any api_version.
+    let deprecated = PROFILE.replace(
+        "skill_names = [\"Skill\"]\n",
+        "skill_names = [\"Skill\"]\nschedule_names = [\"Cron\"]\nharness_names = [\"Run\"]\n",
+    );
+    for api in [35, aoe_plugin_api::API_VERSION] {
+        parse(api, &deprecated);
+    }
+
     for extra in [
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
         "fullscreen_probe = \"x\"\n",
-        "clear_aliases = [\"/clear\"]\n",
-        "compact_aliases = [\"/compact\"]\n",
-        "clear_requires_driven_reset = true\n",
-        "yolo_mode_id = \"bypass\"\n",
+        "native_config_agent = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
         let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn agent_profile_execution_fields_need_api_57_acp_and_slash_tokens() {
+    const EXECUTION: &str = "[agent_integrations.profile]\nclear_aliases = [\"/reset\"]\n\
+        compact_aliases = [\"/squash\"]\nclear_requires_driven_reset = true\n\
+        yolo_mode_id = \"bypass\"\nlegacy_mode_fallback = false\n";
+    let body = acp_body(&format!("{EXECUTION}{ACP}"));
+    let profile = parse(57, &body).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    assert_eq!(profile.clear_aliases, ["/reset"]);
+    assert_eq!(profile.yolo_mode_id.as_deref(), Some("bypass"));
+    assert_eq!(profile.legacy_mode_fallback, Some(false));
+    let errors = invalid(56, &body);
+    let want = "profile execution fields require api_version >= 57";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    let errors = invalid(57, &agent(EXECUTION));
+    let want = "profile execution fields require acp";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    for (fields, want) in [
+        ("clear_aliases = [\"reset\"]", "clear_aliases"),
+        ("clear_aliases = [\"/re set\"]", "clear_aliases"),
+        ("compact_aliases = [\"/\"]", "compact_aliases"),
+        (
+            "clear_aliases = [\"/x\"]\ncompact_aliases = [\"/x\"]",
+            "overlap",
+        ),
+        ("yolo_mode_id = \"by pass\"", "yolo_mode_id"),
+    ] {
+        let body = acp_body(&format!("[agent_integrations.profile]\n{fields}\n{ACP}"));
+        let errors = invalid(57, &body);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{fields}: {errors:?}"
+        );
     }
 }
 
@@ -1127,6 +1285,50 @@ fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
                 .any(|e| e.contains("agent_integrations[0].profile.mcp_title_separator must")),
             "{separator:?}: {errors:?}"
         );
+    }
+}
+
+#[test]
+fn agent_profile_help_needs_api_74_and_is_bounded() {
+    let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
+    let ok = with(
+        "use_agent_wording = false\n\
+         sign_in = { command = \"x login\", api_key_env = \"X_API_KEY\", sandbox_command = \"x login --device\" }\n\
+         startup_error_hints = [{ match = \"failed to launch\", title = \"T\", body = \"B\", docs_url = \"https://e.com/#a\" }]",
+    );
+    let profile = parse(74, &ok).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    assert_eq!(
+        profile.sign_in.unwrap().sandbox_command.as_deref(),
+        Some("x login --device")
+    );
+    assert_eq!(profile.startup_error_hints[0].pattern, "failed to launch");
+    parse(
+        74,
+        &with("startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\" }]"),
+    );
+    let errors = invalid(73, &ok);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("require api_version >= 74")),
+        "{errors:?}"
+    );
+    for (extra, want) in [
+        ("sign_in = { command = \" \", api_key_env = \"K\" }", "sign_in.command"),
+        ("sign_in = { command = \"x\", api_key_env = \"1K\" }", "sign_in.api_key_env"),
+        ("startup_error_hints = [{ match = \"\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc \", title = \"T\", body = \"B\" }]", ".match must be"),
+        (
+            "startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\", docs_url = \"javascript:alert(1)\" }]",
+            "docs_url",
+        ),
+    ] {
+        let errors = invalid(74, &with(extra));
+        assert!(errors.iter().any(|e| e.contains(want)), "{extra}: {errors:?}");
     }
 }
 
@@ -1385,6 +1587,140 @@ fn agent_profile_is_validated() {
 }
 
 #[test]
+fn tool_presentations_are_validated() {
+    let entry = |title: &str, body: &str| {
+        format!("[agent_integrations.profile.tool_presentations.\"{title}\"]\n{body}\n")
+    };
+    let table = |title: &str, body: &str| acp_body(&format!("{}{ACP}", entry(title, body)));
+    let ok = table("Wake", "label = \"Wake\"");
+    let titles = (0..33)
+        .map(|n| format!("[agent_integrations.profile.tool_presentations.t{n}]\n"))
+        .collect::<String>();
+    let cases = [
+        (
+            ok.clone(),
+            68,
+            "tool_presentations requires api_version >= 74",
+        ),
+        (
+            agent(&entry("Wake", "label = \"Wake\"")),
+            74,
+            "tool_presentations require acp",
+        ),
+        (format!("{PROFILE}{titles}"), 74, "at most 32 tools"),
+        (table(&"x".repeat(65), ""), 74, "at most 64 bytes"),
+        (table("Wake", "icon = \"Bad_Icon\""), 74, ".icon"),
+        (table("Wake", "label = \"\""), 74, ".label"),
+        (
+            table("Wake", "primary_args = [\"a\", \"b\", \"c\", \"d\", \"e\"]"),
+            74,
+            ".primary_args",
+        ),
+        (
+            table("Wake", &format!("primary_args = [\"{}\"]", "a".repeat(65))),
+            74,
+            ".primary_args",
+        ),
+        (
+            table(
+                "Wake",
+                "chips = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\"]",
+            ),
+            74,
+            ".chips",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a}\", \"{b}\", \"{c}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("primary_templates = [\"{{a}}{}\"]", "x".repeat(94)),
+            ),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"no placeholder\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a:flag}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a:hours}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a}: '\\\"'\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("fallback_primary = \"{}\"", "x".repeat(49)),
+            ),
+            74,
+            ".fallback_primary",
+        ),
+        (
+            table(
+                "Wake",
+                "chip_templates = [\"{a}\", \"{b}\", \"{c}\", \"{d}\"]",
+            ),
+            74,
+            ".chip_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("chip_templates = [\"{{a}}{}\"]", "x".repeat(46)),
+            ),
+            74,
+            ".chip_templates",
+        ),
+        (
+            table("Wake", "omit_args = [\"a\", \"b\", \"c\"]"),
+            74,
+            ".omit_args",
+        ),
+        (
+            table("Wake", &format!("omit_args = [\"{}\"]", "a".repeat(49))),
+            74,
+            ".omit_args",
+        ),
+    ];
+    parse(
+        74,
+        &table(
+            "Wake",
+            "primary_templates = [\"in {d:duration}: {r}\"]\nfallback_primary = \"later\"\n\
+             chip_templates = [\"{p:flag}\", \"{t:duration_ms}\"]\nomit_args = [\"prompt\"]",
+        ),
+    );
+    parse(74, &ok);
+    for (body, api, want) in cases {
+        let errors = invalid(api, &body);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{want}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn hooks_declarations_are_validated() {
     let with = |from: &str, to: &str| agent(&HOOKS.replace(from, to));
     let cases = [
@@ -1429,6 +1765,107 @@ fn hooks_declarations_are_validated() {
     }
     // The same event may repeat with different matchers.
     parse(28, &agent(&format!("{HOOKS}[[agent_integrations.hooks.events]]\nevent = \"Notification\"\nmatcher = \"idle_prompt\"\nstatus = \"idle\"\n")));
+}
+
+#[test]
+fn named_group_hooks_need_api_58_and_refuse_waiting_tools() {
+    let named = HOOKS
+        .replace("json_settings", "json_named_groups")
+        .replace("waiting_tools = [\"AskUserQuestion\"]\n", "");
+    // A json_settings declaration, so only the identity field needs API 58.
+    let root = HOOKS.replace(
+        "status = \"waiting\"",
+        "status = \"waiting\"\nidentity_field = \"root_conversation_id\"",
+    );
+    let invocation = HOOKS.replace("\"PreToolUse\"", "\"PreInvocation\"");
+    for body in [&named, &root, &invocation] {
+        let errors = invalid(57, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 58"),
+            "{body}: {errors}"
+        );
+        parse(58, &agent(body));
+    }
+    let waiting = invalid(
+        58,
+        &agent(&HOOKS.replace("json_settings", "json_named_groups")),
+    );
+    assert!(
+        waiting
+            .iter()
+            .any(|error| error.contains("waiting_tools is not supported")),
+        "{waiting:?}"
+    );
+}
+
+#[test]
+fn home_trust_files_and_list_appends_need_api_59() {
+    let home = TRUST
+        .replace("config_dir_or_home", "home")
+        .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", "")
+        .replace(".example.json", ".example/cli/settings.json");
+    let append = TRUST
+        .replace("/projects/{path}/trusted", "/trustedWorkspaces/-")
+        .replace("value = true", "value = \"{path}\"");
+    for body in [&home, &append] {
+        let errors = invalid(58, &agent(body)).join("\n");
+        assert!(
+            errors.contains("require api_version >= 59"),
+            "{body}: {errors}"
+        );
+        parse(59, &agent(body));
+    }
+    for (body, want) in [
+        (
+            TRUST.replace("config_dir_or_home", "home"),
+            "not supported with location",
+        ),
+        (home.replace(".example/cli", "../cli"), "trust.file"),
+        (
+            append.replace("value = \"{path}\"", "value = true"),
+            "trust.value must be",
+        ),
+        (
+            append.replace("/trustedWorkspaces/-", "/-"),
+            "trust.pointer",
+        ),
+    ] {
+        let errors = invalid(59, &agent(&body)).join("\n");
+        assert!(errors.contains(want), "{want}: {errors}");
+    }
+
+    // In either direction, with the hooks file moved by its variable (so only the host
+    // paths meet) or not (so the sandbox paths meet too).
+    for variable in ["config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", ""] {
+        for (hooks, trust, ok) in [
+            ("a/hooks.json", "a/hooks.json/trust.json", false),
+            ("a/b.json/hooks.json", "a/b.json", false),
+            ("a/hooks.json", "a/hooks.json", false),
+            ("a/hooks.json", "a/hooks.json.d/trust.json", true),
+            ("a/hooks.json", "a/trust.json", true),
+        ] {
+            let hooks_table = HOOKS
+                .replace(".example/settings.json", hooks)
+                .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", variable);
+            let trust_table = home.replace(".example/cli/settings.json", trust);
+            let body = agent(&format!("{hooks_table}{trust_table}"));
+            match PluginManifest::from_toml_str(&manifest(59, &body)) {
+                Ok(_) => assert!(ok, "{hooks} and {trust} overlap"),
+                Err(error) => {
+                    assert!(!ok, "{hooks} and {trust}: {error}");
+                    assert!(
+                        error.to_string().contains("or one below the other"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Only the default paths meet here: one variable moves both files into one directory.
+    let relocated =
+        format!("{HOOKS}{TRUST}").replace(".example/settings.json", ".example.json/settings.json");
+    parse(28, &agent(&relocated));
 }
 
 #[test]
@@ -1518,14 +1955,14 @@ fn declaration_bounds_each_reject() {
     let cases: Vec<(String, &str)> = vec![
         (
             home_relative(".example.json/settings.json"),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             agent(&format!(
                 "{HOOKS}{}",
                 TRUST.replace(".example.json", "settings.json")
             )),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             hooks_with(".example/settings.json", &long_path),
@@ -1709,7 +2146,7 @@ const ACP: &str = "[agent_integrations.acp]\n\
     failure_policy = \"neutral_boot\"\n\
     [agent_integrations.acp.proxy]\n\
     command = \"bin/proxy\"\n\
-    protocol_version = 1\n\
+    protocol_version = 2\n\
     primitive_schema_version = 3\n\
     [agent_integrations.acp.adapter]\n\
     upstream_package = \"@example/acp\"\n\
@@ -1766,7 +2203,7 @@ fn acp_declaration_is_gated_and_round_trips() {
 
 #[test]
 fn acp_declaration_rejects_bad_fields() {
-    let cases: [(&str, &str, &str); 41] = [
+    let cases: [(&str, &str, &str); 43] = [
         ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
         ("id = \"example\"", "id = \"\"", "acp.id"),
         ("[\"example-cli\"]", "[\"example\"]", "aliases"),
@@ -1775,8 +2212,9 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"/bin/proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
-        ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
+        ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
@@ -1808,6 +2246,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("steering = \"1.1.0\"", "fork = \"1.1.0\"", "capability_min_versions"),
         ("id = \"plan\"", "id = \"\"", "profile.modes"),
         ("approval_class = \"guarded\"\n", "approval_class = \"guarded\"\n[[agent_integrations.acp.profile.modes]]\nid = \"plan\"\napproval_class = \"interactive\"\n", "profile.modes"),
+        ("[[agent_integrations.acp.profile.modes]]", "[agent_integrations.acp.profile]\ninitial_mode = \"build\"\n[[agent_integrations.acp.profile.modes]]", "must name a declared"),
     ];
     for (from, to, want) in cases {
         assert!(ACP.contains(from), "{from}");
@@ -1820,12 +2259,178 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
-fn session_transcript_provide_is_gated_on_v47() {
-    let body = "capabilities = [\"session.transcript.provide\"]\n";
-    let errors = invalid(46, body);
-    let want = "the session.transcript.provide capability requires api_version >= 47";
+fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
+    let body = |binary: &str, env: &str| {
+        acp_body(&ACP.replace(
+            "[agent_integrations.acp.adapter.binary]\n",
+            &format!(
+                "[agent_integrations.acp.adapter.agent_cli]\nbinary = \"{binary}\"\nenv = \"{env}\"\n[agent_integrations.acp.adapter.binary]\n"
+            ),
+        ))
+    };
+    let ok = body("example", "EXAMPLE_CLI_PATH");
+    let parsed = parse(75, &ok);
+    let adapter = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(
+        adapter
+            .adapter
+            .as_ref()
+            .unwrap()
+            .agent_cli
+            .as_ref()
+            .unwrap()
+            .binary,
+        "example"
+    );
+    for (api, text, want) in [
+        (74, ok, "agent_cli requires api_version >= 75"),
+        (
+            75,
+            body("bin/example", "EXAMPLE_CLI_PATH"),
+            "agent_cli.binary",
+        ),
+        (
+            75,
+            body("--example", "EXAMPLE_CLI_PATH"),
+            "agent_cli.binary",
+        ),
+        (75, body("example", "NODE_OPTIONS"), "agent_cli.env"),
+        (75, body("example", "AOE_CLI_PATH"), "agent_cli.env"),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{want}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn acp_initial_mode_requires_api_60() {
+    let body = acp_body(&ACP.replace(
+        "[[agent_integrations.acp.profile.modes]]",
+        "[agent_integrations.acp.profile]\ninitial_mode = \"plan\"\n[[agent_integrations.acp.profile.modes]]",
+    ));
+    let acp = parse(60, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.profile.initial_mode.as_deref(), Some("plan"));
+    let errors = invalid(59, &body);
+    let want = "acp.profile.initial_mode requires api_version >= 60";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
-    parse(47, body);
+}
+
+#[test]
+fn a_capability_is_gated_on_its_version() {
+    for (capability, version) in [
+        ("session.transcript.provide", 47),
+        ("speech.input", 74),
+        ("suggestions.read", 75),
+        ("suggestions.write", 75),
+    ] {
+        let body = format!("capabilities = [\"{capability}\"]\n");
+        let errors = invalid(version - 1, &body);
+        let want = format!("the {capability} capability requires api_version >= {version}");
+        assert!(errors.iter().any(|e| e.contains(&want)), "{errors:?}");
+        parse(version, &body);
+    }
+}
+
+#[test]
+fn resume_command_requires_api_72_and_one_id_placeholder() {
+    let declaration = |command: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch]\nresume_command = \"{command}\"\n"
+        )
+    };
+    let launch = parse(72, &declaration("/resume {id}")).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap();
+    assert_eq!(launch.resume_command.as_deref(), Some("/resume {id}"));
+
+    let errors = invalid(62, &declaration("/resume {id}"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("resume_command requires api_version >= 72")),
+        "{errors:?}"
+    );
+    let long = format!("/{} {{id}}", "a".repeat(130));
+    for bad in [
+        "/resume",
+        "/resume {id} {id}",
+        "/resume {id}; ls",
+        "/resume {x}",
+        " /resume {id}",
+        &long,
+    ] {
+        let errors = invalid(72, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains("resume_command must be")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn managed_argv_requires_api_72_and_strict_tokens() {
+    let declaration = |table: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\n{table}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--continue\"]\n\
+                 hook_disabling_unless = [{ option = \"--setting-sources\", contains = \"user\" }]";
+    let argv = parse(72, &declaration(valid)).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap()
+        .managed_argv
+        .unwrap();
+    assert_eq!(argv.value_options, ["--model", "-m"]);
+    let errors = invalid(62, &declaration(valid));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("managed_argv requires api_version >= 72")),
+        "{errors:?}"
+    );
+    let many = format!(
+        "switches = [{}]",
+        (0..65)
+            .map(|n| format!("\"--s{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (bad, field) in [
+        ("switches = [\"--x;ls\"]", "switches"),
+        ("value_options = [\"--model=x\"]", "value_options"),
+        (
+            "forbidden_subcommands = [\"-mcp\"]",
+            "forbidden_subcommands",
+        ),
+        (
+            "hook_disabling = [\"--bare\", \"--bare\"]",
+            "hook_disabling",
+        ),
+        (many.as_str(), "switches"),
+        (
+            "switches = [\"--x\"]\nvalue_options = [\"--x\"]",
+            "both a switch",
+        ),
+        (
+            "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
+            "selector or resume flag",
+        ),
+    ] {
+        let errors = invalid(72, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains(field)),
+            "{bad}: {errors:?}"
+        );
+    }
+    assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
 }
 
 #[test]
@@ -1866,6 +2471,85 @@ fn session_name_flag_and_cheap_model_require_api_52() {
         assert!(
             errors.iter().any(|error| error.contains(want)),
             "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
+    let body = |mount: &str, env: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch]\n{env}\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \".agent\"\ncontainer_dir = \".agent\"\n{mount}"
+        )
+    };
+    let env = "container_env = { AGENT_DIR = \"/root/.agent\" }";
+    let valid = body(
+        "config_dir_env_var = \"AGENT_DIR\"\ncopy_files = [\"a.json\", \"b.json\"]\n\
+         preserve_files = [\"b.json\"]\nnative_state = [\"projects/*/mem.md\"]\n\
+         home_seed_files = [{ name = \".claude.json\", seed = \"claude_onboarding\" }]\n",
+        env,
+    );
+    assert_eq!(
+        parse(55, &valid).agent_integrations[0].sandbox_mounts[0]
+            .copy_files
+            .len(),
+        2
+    );
+    assert!(invalid(54, &valid)
+        .iter()
+        .any(|m| m.contains("sandbox_mounts requires api_version >= 55")));
+
+    for (bad, want) in [
+        ("copy_files = [\"../a\"]\n", "copy_files entry"),
+        ("copy_files = [\"/etc/a\"]\n", "copy_files entry"),
+        ("copy_dirs = [\"skills/*\"]\n", "copy_dirs entry"),
+        ("native_state = [\"a/**\"]\n", "native_state entry"),
+        (
+            "copy_files = [\"a\"]\npreserve_files = [\"b\"]\n",
+            "preserve_files must be a subset of copy_files",
+        ),
+        ("copy_files = [\".credentia\u{17f}.json\"]\n", "must be ASCII"),
+        (
+            "copy_files = [\"a\"]\nfollow_imports_in = [\"b\"]\n",
+            "follow_imports_in entries must be in copy_files and not in preserve_files",
+        ),
+        (
+            "copy_files = [\"a\"]\npreserve_files = [\"a\"]\nfollow_imports_in = [\"a\"]\n",
+            "follow_imports_in entries must be in copy_files and not in preserve_files",
+        ),
+        (
+            "copy_files = [\"rules/main.md\"]\ncopy_dirs = [\"rules\"]\n",
+            "copy_files entries must not equal or sit under a copy_dirs entry",
+        ),
+        (
+            "host_process_markers = [\"a/.in_use\"]\n",
+            "host_process_markers entries must be a single file name",
+        ),
+        (
+            "config_dir_env_var = \"AGENT_DIR\"\n",
+            "config_dir_env_var must name a launch.container_env key whose value is /root/<container_dir>",
+        ),
+        (
+            "home_seed_files = [{ name = \".gitconfig\", seed = \"github_credential_gitconfig\" }]\n",
+            "home_seed_files[0].name must be unique and the seed's own file name",
+        ),
+        (
+            "home_seed_files = [{ name = \"x/.claude.json\", seed = \"claude_onboarding\" }]\n",
+            "home_seed_files[0].name must be unique and the seed's own file name",
+        ),
+    ] {
+        let wrong_env = body(bad, "container_env = { AGENT_DIR = \"/root/.other\" }");
+        let manifest = if bad.contains("config_dir_env_var") {
+            wrong_env
+        } else {
+            body(bad, env)
+        };
+        let errors = invalid(55, &manifest);
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{bad}: {errors:?}"
         );
     }
 }

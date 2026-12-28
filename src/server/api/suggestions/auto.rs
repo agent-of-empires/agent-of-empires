@@ -3,8 +3,9 @@
 //! path a click takes.
 //!
 //! An item is started only when the Start button would need nothing from the
-//! user: one linked project, no hooks review, no YOLO preset. Anything else stays a suggestion
-//! with a note. Each item is attempted at most once; see `plugin::suggestions::auto`.
+//! user: one linked project, no hooks review, no YOLO preset or always-YOLO agent.
+//! Anything else stays a suggestion with a note. Each item is attempted at most
+//! once; see `plugin::suggestions::auto`.
 use std::collections::HashMap;
 
 use super::*;
@@ -68,12 +69,15 @@ impl Allowance {
 /// What a prefill would need from the user, as the note saying so; `Ok` with the
 /// Project's path when nothing. Read again at the create, because the item or
 /// its preset can change while the sweep awaits a start.
-pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
+pub(super) fn eligible(
+    prefill: &serde_json::Value,
+    session: &crate::session::config::SessionConfig,
+) -> Result<String, String> {
     let Some(path) = prefill["project"]["path"].as_str() else {
         return Err("no Project is linked to it".into());
     };
-    if prefill["yolo"].as_bool().unwrap_or(false) {
-        return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
+    if let Some(reason) = yolo_refusal(prefill, session) {
+        return Err(reason.into());
     }
     if prefill["extra_projects"]
         .as_array()
@@ -84,6 +88,70 @@ pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
     Ok(path.to_string())
 }
 
+/// Why the prefill would start in YOLO mode, if it would: its preset or an
+/// agent that always runs in YOLO mode.
+pub(super) fn yolo_refusal(
+    prefill: &serde_json::Value,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    if prefill["yolo"].as_bool().unwrap_or(false) {
+        return Some("its preset runs the agent in YOLO mode, which needs your approval");
+    }
+    let tool = prefill["tool"].as_str().unwrap_or_default();
+    // An override replaces the plugin's command, and its launch declaration with it.
+    let declared = session
+        .agent_command_override
+        .get(tool)
+        .is_none_or(|command| command.trim().is_empty())
+        .then(|| {
+            crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                tool,
+                session
+                    .custom_agents
+                    .iter()
+                    .filter(|(_, command)| !command.trim().is_empty())
+                    .map(|(name, _)| name.as_str()),
+            )
+        })
+        .flatten();
+    let launch = declared
+        .as_ref()
+        .and_then(|agent| agent.contribution().launch.as_ref());
+    // Either view, since the spawn may fall back from Structured to Terminal.
+    let always_yolo = [
+        crate::session::View::Terminal,
+        crate::session::View::Structured,
+    ]
+    .into_iter()
+    .any(|view| {
+        crate::plugin::agent_integration::runs_always_yolo(
+            launch,
+            tool,
+            view,
+            &session.agent_acp_cmd,
+            &session.agent_detect_as,
+        )
+    });
+    always_yolo.then_some("its agent always runs in YOLO mode, which needs your approval")
+}
+
+/// The settings an auto start launches its agent with: the profile's, with the
+/// linked Project's repo config.
+pub(super) fn launch_session(
+    profile: &str,
+    prefill: &serde_json::Value,
+) -> crate::session::config::SessionConfig {
+    match prefill["project"]["path"].as_str() {
+        Some(path) => crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            std::path::Path::new(path),
+        ),
+        None => crate::session::config::profile_config::resolve_config_or_warn(profile),
+    }
+    .session
+}
+
 /// What Start would need from the user, as the note saying so; `Ok` with the
 /// Project's path when nothing.
 fn needs_nothing(
@@ -92,7 +160,7 @@ fn needs_nothing(
     id: &str,
     profile: &str,
 ) -> Result<String, String> {
-    let prefill = match prefill_for(host, provider, id) {
+    let prefill = match prefill_for(host, provider, id, None) {
         Ok(Some(Ok(prefill))) => prefill,
         Ok(Some(Err(PrepareRefusal::Stale))) | Ok(None) => {
             return Err("it is no longer open".into())
@@ -108,7 +176,7 @@ fn needs_nothing(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let path = eligible(&prefill)?;
+    let path = eligible(&prefill, &launch_session(profile, &prefill))?;
     let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(&path))
         .map_err(|error| error.to_string())?;
     if review.hooks_need_trust || review.mcp_need_trust {
@@ -254,7 +322,9 @@ async fn stale_in_a_complete_inventory(
 
 /// The error code and message of a refused or failed start.
 async fn failure(response: axum::response::Response) -> (String, String) {
-    let (status, body) = super::response_json(response).await;
+    let (status, body) = super::response_json(response)
+        .await
+        .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, json!({})));
     (
         body["error"].as_str().unwrap_or_default().to_string(),
         body["message"].as_str().map_or_else(
@@ -375,11 +445,22 @@ async fn sweep_criterion(
         cap,
         in_flight: in_flight_limit,
     } = start;
+    let live_ids: std::collections::HashSet<String> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|inst| !inst.is_trashed())
+            .map(|inst| inst.id.clone())
+            .collect()
+    };
     let candidates = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
         run(host, move |conn, profile| {
             let provider = find_provider(&provider_id)?;
-            suggestions::auto_candidates(conn, profile, &provider, &criterion).ok()
+            suggestions::auto_candidates(conn, profile, &provider, &criterion, &|id| {
+                live_ids.contains(id)
+            })
+            .ok()
         })
         .await
         .flatten()
@@ -482,15 +563,27 @@ async fn sweep_criterion(
             continue;
         }
         // Recorded before the create: a crash or a failed create must not start it twice.
-        let (provider_id, id) = (provider.id.clone(), item.id.clone());
-        let claimed = run(host, move |conn, profile| {
-            suggestions::claim_auto(conn, profile, &provider_id, &id).unwrap_or(false)
+        // The claim rechecks the exact occurrence the sweep selected, so a
+        // publish between admission and claim cannot spend it on another item.
+        let occurrence = suggestions::trigger_hash(&item);
+        let selected = item.clone();
+        let claim_provider = provider.clone();
+        let claim_criterion = criterion.to_string();
+        let attempt = run(host, move |conn, profile| {
+            suggestions::claim_auto_occurrence(
+                conn,
+                profile,
+                &claim_provider,
+                &claim_criterion,
+                &selected,
+            )
+            .unwrap_or(None)
         })
         .await
-        .unwrap_or(false);
-        if !claimed {
+        .flatten();
+        let Some(attempt) = attempt else {
             continue;
-        }
+        };
         *remaining -= 1;
         // The admitted path travels with the start, so a relink between the two
         // reads is refused rather than charged to the wrong Project.
@@ -499,6 +592,8 @@ async fn sweep_criterion(
             .map(|project_path| suggestions::AutoOrigin {
                 criterion: criterion.to_string(),
                 project_path: project_path.clone(),
+                attempt: Some(attempt),
+                occurrence: Some(occurrence),
             });
         let response = super::start_suggestion_with(
             state,
@@ -511,6 +606,8 @@ async fn sweep_criterion(
                 review_fingerprint: None,
             })),
             auto,
+            None,
+            None,
         )
         .await;
         let status = response.status();
@@ -533,7 +630,16 @@ async fn sweep_criterion(
         }
         let (code, reason) = failure(response).await;
         // Started by hand between the check and the create.
-        if matches!(code.as_str(), "already_started" | "stale_suggestion") {
+        if code == "already_started" {
+            continue;
+        }
+        // A rename can move the attempt while the start still asks for the old id.
+        if code == "stale_suggestion" {
+            let provider_id = provider.id.clone();
+            run(host, move |conn, profile| {
+                suggestions::release_auto_attempt(conn, profile, &provider_id, attempt)
+            })
+            .await;
             continue;
         }
         // The item or its preset started needing the user between admission and
@@ -543,9 +649,9 @@ async fn sweep_criterion(
         if code == "eligibility_changed" {
             let note = format!("{SKIPPED}{reason}");
             skips.push((item.id.clone(), note.clone()));
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+                suggestions::fail_auto_attempt(conn, profile, &provider_id, attempt, &note)
             })
             .await;
             continue;
@@ -558,9 +664,9 @@ async fn sweep_criterion(
                 item.id.clone(),
                 format!("{SKIPPED}its Project changed; the next refresh tries it again"),
             ));
-            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            let provider_id = provider.id.clone();
             run(host, move |conn, profile| {
-                suggestions::release_auto(conn, profile, &provider_id, &id)
+                suggestions::release_auto_attempt(conn, profile, &provider_id, attempt)
             })
             .await;
             continue;
@@ -569,10 +675,10 @@ async fn sweep_criterion(
             target: "plugin.suggestions",
             provider = %provider.id, item = %item.id, %reason, "auto start failed"
         );
-        let (provider_id, id) = (provider.id.clone(), item.id.clone());
+        let provider_id = provider.id.clone();
         let note = format!("Auto start failed: {reason}. Start it by hand.");
         run(host, move |conn, profile| {
-            suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+            suggestions::fail_auto_attempt(conn, profile, &provider_id, attempt, &note)
         })
         .await;
     }
@@ -602,6 +708,26 @@ mod tests {
         );
         allowance = Allowance::default();
         assert_eq!(*allowance.left(key.clone(), 3), 3, "a publish refills");
+    }
+
+    /// An agent that always runs in YOLO mode is never started unattended, even
+    /// when its preset leaves YOLO off. A plugin agent says so in its launch declaration.
+    #[test]
+    #[serial_test::serial]
+    fn an_always_yolo_agent_is_not_auto_started() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::test_support::install_agent_plugin(
+            "acme.yolo",
+            "id = \"acme.yolo\"\nname = \"Y\"\nversion = \"1.0.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zzyolo\"\ncommand = \"zzyolo\"\n\
+             [agent_integrations.launch.yolo]\nkind = \"always\"\n",
+        );
+        let prefill = |tool: &str| serde_json::json!({ "project": { "path": "/repo" }, "tool": tool, "yolo": false });
+        let session = Default::default();
+        assert!(eligible(&prefill("pi"), &session).is_err());
+        assert!(eligible(&prefill("zzyolo"), &session).is_err());
+        assert_eq!(eligible(&prefill("claude"), &session), Ok("/repo".into()));
     }
 
     fn running(id: &str, project_path: Option<&str>) -> suggestions::AutoSession {

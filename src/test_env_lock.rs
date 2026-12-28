@@ -24,11 +24,11 @@ pub(crate) fn observe_env_lock_contention(waiting: std::sync::mpsc::Sender<()>) 
     LOCK_WAITING.with_borrow_mut(|slot| *slot = Some(waiting));
 }
 
-/// Acquire [`ENV_LOCK`] unless this thread already holds it, calling
+/// Acquire `ENV_LOCK` unless this thread already holds it, calling
 /// `contended` when another guard had to be waited out. `Some` means this
 /// thread took the lock and must pass `true` to [`release_env_lock`] on drop;
 /// `None` means it is nested inside an outer guard and holds nothing.
-pub(crate) fn acquire_env_lock(contended: impl FnOnce()) -> Option<MutexGuard<'static, ()>> {
+pub fn acquire_env_lock(contended: impl FnOnce()) -> Option<MutexGuard<'static, ()>> {
     if ENV_LOCK_HELD.with(Cell::get) {
         return None;
     }
@@ -52,7 +52,7 @@ pub(crate) fn acquire_env_lock(contended: impl FnOnce()) -> Option<MutexGuard<'s
 
 /// Release the thread-local nesting mark for a guard that took the lock.
 /// Pair with [`acquire_env_lock`], whose `Option` says which case this is.
-pub(crate) fn release_env_lock(acquired: bool) {
+pub fn release_env_lock(acquired: bool) {
     if acquired {
         ENV_LOCK_HELD.with(|held| held.set(false));
     }

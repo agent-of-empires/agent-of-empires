@@ -18,6 +18,8 @@ import {
   Sparkles,
   Square,
   Workflow,
+  Wrench,
+  type LucideIcon,
 } from "lucide-react";
 
 import { useSkillIndex } from "../../hooks/useSkillIndex";
@@ -46,7 +48,6 @@ import {
   CardChrome,
   HighlightedBlock,
   RawBlock,
-  formatDurationSeconds,
   isAcpBookkeepingKey,
   statusFor,
   useToolArgs,
@@ -186,8 +187,11 @@ export function SkillToolCard({ tool, result, skillName }: ToolCardProps & { ski
   );
 }
 
+/** A `workflow` presentation role marks the tool; otherwise the profile's workflow names match. */
 export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean {
   if (tool.kind !== "other") return false;
+  const role = tool.tool_presentation?.role;
+  if (role) return role === "workflow";
   const args = parseJsonObject(tool.args_preview);
   // A permission start can retitle the call; the wire name survives.
   const title = (
@@ -266,6 +270,13 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
             </div>
           )}
           {script && <RawBlock label="input" text={script} />}
+          {/* A role-marked tool may carry no script or run: keep its payload visible. */}
+          {!script && !run && agents.length === 0 && (
+            <>
+              {tool.args_preview.trim() !== "" && <ToolInputBlock rawText={tool.args_preview} />}
+              {result?.text && callStatus !== "err" && <ToolOutputBlock text={result.text} />}
+            </>
+          )}
         </ToolErrorBody>
       }
     />
@@ -421,133 +432,45 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
   );
 }
 
-type Args = Record<string, unknown> | null;
-interface SpecialHeader {
-  icon: React.ReactNode;
-  label: string;
-  primary: React.ReactNode;
-  meta?: React.ReactNode;
-}
-
-const numberArg = (raw: unknown) => (typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN);
-const mono = (text: string | null, fallback: string) => (text ? <span className="font-mono">{text}</span> : fallback);
-
-function withReason(main: React.ReactNode, reason: string | null) {
-  return (
-    <span>
-      {main}
-      {reason ? <span className="text-text-dim">: {reason}</span> : null}
-    </span>
-  );
-}
-
-/** Claude scheduling and agent-runtime tools, name-matched because the adapter
- *  sends them as `kind: "other"`. Titles map to header builders. */
-const SPECIAL_TOOLS = {
-  ScheduleWakeup: (tool: ToolCall, args: Args): SpecialHeader => {
-    const delaySeconds = numberArg(args ? args["delaySeconds"] : undefined);
-    const started = Date.parse(tool.started_at);
-    const wakeAt =
-      Number.isFinite(started) && Number.isFinite(delaySeconds) ? new Date(started + delaySeconds * 1000) : null;
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return {
-      icon: <Clock className={ICON} />,
-      label: "scheduled wakeup",
-      primary: withReason(
-        Number.isFinite(delaySeconds) ? `in ${formatDurationSeconds(delaySeconds)}` : "scheduled",
-        pickStr(args, "reason"),
-      ),
-      meta: wakeAt && (
-        <span className={TABULAR_META}>
-          wakes at {pad(wakeAt.getHours())}:{pad(wakeAt.getMinutes())}
-        </span>
-      ),
-    };
-  },
-  CronCreate: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <CalendarPlus className={ICON} />,
-    label: "cron schedule created",
-    primary: withReason(
-      mono(pickStr(args, "schedule", "cron", "expression"), "schedule created"),
-      pickStr(args, "reason"),
-    ),
-  }),
-  CronList: (): SpecialHeader => ({
-    icon: <Calendar className={ICON} />,
-    label: "cron schedules",
-    primary: "list active schedules",
-  }),
-  CronDelete: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <CalendarX className={ICON} />,
-    label: "cron schedule deleted",
-    primary: mono(pickStr(args, "id", "name"), "deleted"),
-  }),
-  ToolSearch: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <Search className={ICON} />,
-    label: "tool search",
-    primary: mono(pickStr(args, "query"), "search tools"),
-  }),
-  Monitor: (_tool: ToolCall, args: Args): SpecialHeader => {
-    const description = pickStr(args, "description");
-    const timeoutMs = numberArg(args ? args["timeout_ms"] : undefined);
-    const chip =
-      (args ? args["persistent"] : undefined) === true
-        ? "persistent"
-        : Number.isFinite(timeoutMs)
-          ? formatDurationSeconds(timeoutMs / 1000)
-          : null;
-    return {
-      icon: <Activity className={ICON} />,
-      label: "monitor",
-      primary: description ? <span>{description}</span> : "background watch",
-      meta: chip && <span className={TABULAR_META}>{chip}</span>,
-    };
-  },
-  TaskStop: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <Square className={ICON} />,
-    label: "task stop",
-    primary: mono(pickStr(args, "task_id", "shell_id"), "stop task"),
-  }),
-  SendMessage: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <Send className={ICON} />,
-    label: "send message",
-    primary: withReason(mono(pickStr(args, "to"), "agent"), pickStr(args, "summary")),
-  }),
+const PRESENTATION_ICONS: Record<string, LucideIcon> = {
+  activity: Activity,
+  brain: Brain,
+  calendar: Calendar,
+  "calendar-plus": CalendarPlus,
+  "calendar-x": CalendarX,
+  clock: Clock,
+  plug: Plug,
+  search: Search,
+  send: Send,
+  sparkles: Sparkles,
+  square: Square,
+  workflow: Workflow,
 };
 
-export type SpecialToolName = keyof typeof SPECIAL_TOOLS;
-
-export const SCHEDULE_TOOLS: readonly SpecialToolName[] = ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"];
-export const HARNESS_TOOLS: readonly SpecialToolName[] = ["ToolSearch", "Monitor", "TaskStop", "SendMessage"];
-
-/** The `family` tool this call is, when its title is also in the profile's `allowed` list. */
-export function classifySpecialTool(
-  tool: ToolCall,
-  allowed: readonly string[],
-  family: readonly SpecialToolName[],
-): SpecialToolName | null {
-  if (tool.kind !== "other") return null;
-  const title = (pickStr(parseJsonObject(tool.args_preview), "_aoe_title") ?? tool.name ?? "").trim();
-  return allowed.includes(title) && family.includes(title as SpecialToolName) ? (title as SpecialToolName) : null;
-}
-
-export function SpecialToolCard({ tool, result, name }: ToolCardProps & { name: SpecialToolName }) {
+/** A generic header the agent or its profile described, for tools no dedicated card covers. */
+export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
   const output = result?.text ?? "";
-  // A wakeup's `prompt` is a loop sentinel or a repeat of the user's input.
-  const omit = name === "ScheduleWakeup" ? "prompt" : undefined;
+  const { icon, label, primary, chips, omit_args: omit } = tool.tool_presentation ?? {};
+  const Icon = (icon && Object.hasOwn(PRESENTATION_ICONS, icon) ? PRESENTATION_ICONS[icon] : undefined) ?? Wrench;
   const hasRawInput = args
-    ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && k !== omit)
+    ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
     : Boolean(tool.args_preview);
-  const header = SPECIAL_TOOLS[name](tool, args);
   const hasBody = hasRawInput || Boolean(output) || status === "err";
 
   return (
     <CardChrome
       status={status}
-      {...header}
+      icon={<Icon className={ICON} />}
+      label={label ?? tool.name}
+      primary={primary}
+      meta={chips?.map((chip, i) => (
+        <span key={`${i}-${chip}`} className={TABULAR_META}>
+          {chip}
+        </span>
+      ))}
       expanded={open}
       onToggle={hasBody ? () => setOpen((v) => !v) : undefined}
       startedAt={tool.started_at}

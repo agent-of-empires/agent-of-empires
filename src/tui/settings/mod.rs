@@ -107,6 +107,8 @@ impl ListEditHits {
 #[derive(Debug, Clone)]
 pub(super) struct SearchHit {
     pub category: SettingsCategory,
+    /// The plugin whose setting this is; it shows only while that plugin is open.
+    pub plugin_id: Option<String>,
     /// Stable identity used to relocate the cursor on jump, since fields are
     /// rebuilt from the schema per category.
     pub field_ident: String,
@@ -242,9 +244,8 @@ pub struct SettingsView {
     /// category.
     pub(super) plugin_manager: crate::tui::dialogs::PluginManagerDialog,
 
-    /// Plugins right pane sub-focus: `true` targets the settings fields below
-    /// the manager. Tab toggles; reset when the field list rebuilds.
-    pub(super) plugins_fields_focus: bool,
+    /// The plugin whose settings fill the Plugins pane; `None` shows the list.
+    pub(super) open_plugin: Option<String>,
 }
 
 impl SettingsView {
@@ -325,7 +326,7 @@ impl SettingsView {
             list_edit_hits: ListEditHits::default(),
             list_hover: Default::default(),
             plugin_manager: crate::tui::dialogs::PluginManagerDialog::embedded(),
-            plugins_fields_focus: false,
+            open_plugin: None,
         };
 
         // 0 is the leading section divider; land on the first real Tab.
@@ -337,6 +338,10 @@ impl SettingsView {
     /// Shared web groups and page order, filtered only where a scope has no editable content.
     fn categories_for_scope(scope: SettingsScope) -> Vec<CategoryRow> {
         let visible = |id: &str| {
+            // Profiles holds only its notice until a Profile's description is on hand.
+            if id == "profiles" {
+                return scope == SettingsScope::Profile;
+            }
             if scope == SettingsScope::Global {
                 return true;
             }
@@ -345,9 +350,6 @@ impl SettingsView {
             }
             if id == "hooks" {
                 return true;
-            }
-            if id == "profiles" {
-                return scope == SettingsScope::Profile;
             }
             crate::session::config::settings_schema::schema_ref()
                 .iter()
@@ -467,31 +469,57 @@ impl SettingsView {
         let built =
             fields::build_fields_for_category(category, scope_for_fields, global_ref, profile_ref);
         self.fields = built;
-        // Master-detail on the Plugins tab: the fields pane tracks the
-        // manager's selected plugin, so only that plugin's settings render
-        // beneath the list (moving the list selection swaps the pane).
         if category == SettingsCategory::PLUGINS {
-            let selected = self.plugin_manager.selected().map(|p| p.id.clone());
+            let open = self.open_plugin.as_deref();
             self.fields.retain(|f| {
-                f.schema_section()
-                    .and_then(crate::session::config::settings_schema::section_plugin_id)
-                    == selected.as_deref()
+                let owner = f.plugin_id();
+                f.is_section_header() || (owner.is_some() && owner == open)
             });
+            // "Advanced" heads every plugin's fields, so this one may have none.
+            if self.fields.last().is_some_and(|f| f.is_section_header()) {
+                self.fields.pop();
+            }
+        }
+        if category != SettingsCategory::PLUGINS || self.fields.is_empty() {
+            self.open_plugin = None;
         }
         if self.selected_field >= self.fields.len() {
             self.selected_field = 0;
         }
         self.fields_scroll_offset = 0;
-        // With no fields there is no pane to sub-focus; otherwise keep the
-        // Plugins sub-focus where the user left it (a save or plugin mutation
-        // rebuilds this list and must not yank focus back to the manager).
-        if self.fields.is_empty() {
-            self.plugins_fields_focus = false;
-        }
         // If the (clamped) selected_field landed on a non-interactive
         // section divider, advance to the next real field so the user
         // never sees the cursor parked on a heading.
         self.snap_to_interactive_field_forward();
+    }
+
+    /// Show the Plugins page with `id`'s settings, or its row when it has none.
+    pub fn show_plugin(&mut self, id: &str) {
+        self.select_category(SettingsCategory::PLUGINS);
+        self.open_plugin_settings(id);
+        self.focus = SettingsFocus::Fields;
+    }
+
+    pub(super) fn open_plugin_settings(&mut self, id: &str) {
+        self.plugin_manager.select_plugin(id);
+        self.open_plugin = Some(id.to_owned());
+        self.selected_field = 0;
+        self.rebuild_fields();
+    }
+
+    pub(super) fn close_plugin_settings(&mut self) {
+        self.open_plugin = None;
+        self.rebuild_fields();
+    }
+
+    fn select_category(&mut self, category: SettingsCategory) {
+        if let Some(idx) = self
+            .categories
+            .iter()
+            .position(|r| *r == CategoryRow::Tab(category))
+        {
+            self.selected_category = idx;
+        }
     }
 
     /// Re-sync the in-memory `plugins` config after the embedded manager
@@ -930,6 +958,31 @@ impl SettingsView {
                 ) {
                     *slot = saved.clone();
                 }
+                let mut exposure = serde_json::Map::new();
+                for key in ["enabled", "remote"] {
+                    if edited["serve"][key] != baseline["serve"][key] {
+                        exposure.insert(key.to_owned(), edited["serve"][key].clone());
+                        edited["serve"][key] = baseline["serve"][key].clone();
+                    }
+                }
+                let exposure_changed = !exposure.is_empty();
+                if exposure_changed {
+                    let patch = serde_json::json!({"serve": exposure});
+                    let client = crate::daemon::local_unix_client(
+                        crate::daemon::host_transport::local_socket_path()?,
+                    )?;
+                    let runtime = tokio::runtime::Handle::try_current()?;
+                    tokio::task::block_in_place(|| runtime.block_on(client.patch_settings(&patch)))
+                        .map_err(|error| match error {
+                            crate::daemon::DaemonClientError::Status {
+                                code: Some(crate::daemon::ApiErrorCode::ReadOnly),
+                                ..
+                            } => anyhow::anyhow!(
+                                "Read-only. Run `aoe serve --stop`, then `aoe serve --core-only`."
+                            ),
+                            _ => anyhow::anyhow!("Could not change Web autostart: {error}"),
+                        })?;
+                }
                 let baseline_plugins: std::collections::BTreeMap<
                     String,
                     crate::session::PluginConfig,
@@ -993,6 +1046,9 @@ impl SettingsView {
                 }
                 self.resolved_base =
                     merge_configs(self.global_config.clone(), &self.profile_config);
+                if exposure_changed {
+                    self.rebuild_fields();
+                }
                 // Persist + live-apply the logging filter so a running
                 // `aoe serve` daemon (and its structured view runners) pick up the
                 // change without a restart. No-ops when no controller is
@@ -1154,6 +1210,7 @@ impl SettingsView {
                 scored.push((
                     SearchHit {
                         category,
+                        plugin_id: field.plugin_id().map(str::to_owned),
                         field_ident: field.ident(),
                         field_label: field.label.clone(),
                         category_label: category.label(),
@@ -1182,23 +1239,10 @@ impl SettingsView {
         let Some(hit) = self.search_hits.get(self.search_selected).cloned() else {
             return;
         };
-        if let Some(idx) = self
-            .categories
-            .iter()
-            .position(|r| *r == CategoryRow::Tab(hit.category))
-        {
-            self.selected_category = idx;
-        }
-        self.rebuild_fields();
-        // A hit inside the Plugins category belongs to one plugin's virtual
-        // section: select that plugin's manager row first, then rebuild so
-        // the master-detail filter keeps the target field.
-        if self.current_category() == SettingsCategory::PLUGINS
-            && self
-                .plugin_manager
-                .select_plugin_owning_ident(&hit.field_ident)
-        {
-            self.rebuild_fields();
+        self.select_category(hit.category);
+        match &hit.plugin_id {
+            Some(id) => self.open_plugin_settings(id),
+            None => self.rebuild_fields(),
         }
         if let Some(idx) = self
             .fields
@@ -1209,10 +1253,6 @@ impl SettingsView {
             self.ensure_field_visible(self.fields_viewport_height);
         }
         self.focus = SettingsFocus::Fields;
-        // A hit inside the Plugins category targets a plugin settings field,
-        // not the manager pane above it: give the field list the sub-focus so
-        // the jump lands on an editable row.
-        self.plugins_fields_focus = self.current_category() == SettingsCategory::PLUGINS;
         self.close_search();
     }
 }
@@ -1479,6 +1519,9 @@ mod dirty_tracking_tests {
                 manifest_hash: "sha256:abc".into(),
                 capabilities: vec!["net".into()],
                 env_policy: None,
+                run_files: Default::default(),
+                takeover_policy: None,
+                adapter_digests: Default::default(),
                 granted_at: crate::time::Timestamp::now(),
             });
         })
@@ -1626,7 +1669,7 @@ mod dirty_tracking_tests {
         assert!(!view.global_config.plugins["acme.staged"].enabled);
         assert!(view.has_changes);
         drop(lease);
-        for builtin in crate::plugin::registry::BUILTINS {
+        for builtin in crate::plugin::registry::builtins() {
             let manifest =
                 aoe_plugin_api::PluginManifest::from_toml_str(builtin.manifest_toml).unwrap();
             let id = manifest.id.as_str().to_owned();

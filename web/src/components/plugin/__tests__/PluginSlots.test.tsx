@@ -6,11 +6,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { PluginUiEntry } from "../../../lib/api";
 import { PluginPaneBody } from "../PluginPane";
 import {
+  PluginComposerActionRows,
   PluginComposerActions,
   PluginComposerStatus,
   PluginHeaderStartSegments,
   PluginHomePanes,
   PluginRowBadges,
+  PluginRowColumn,
 } from "../PluginSlots";
 import { TopBarPluginStrip } from "../TopBarPluginStrip";
 import { composerDraftOperation } from "../composerDraftOperation";
@@ -49,6 +51,8 @@ const rowBadge = (payload: Record<string, unknown>, session_id = "s1"): PluginUi
   payload,
 });
 const REFRESH = { kind: "action", label: "Refresh", method: "github.refresh" };
+const action = (id: number) => ({ kind: "action", label: `Merge ${id}`, method: "demo.merge", params: { id } });
+const section = (title: string, ...children: object[]) => ({ kind: "section", collapsible: true, title, children });
 const renderStatusBar = () =>
   render(
     <MemoryRouter>
@@ -107,6 +111,38 @@ describe("plugin slots", () => {
     entriesRef.current = [rowBadge({ items: [] })];
     const { container } = render(<PluginRowBadges sessionId="s1" />);
     expect(container.querySelector("a, span")).toBeNull();
+  });
+
+  it("row-column renders an href as a safe link that does not bubble", () => {
+    const column = (id: string, payload: Record<string, unknown>): PluginUiEntry => ({
+      plugin_id: "acme.linear",
+      plugin_name: "Linear",
+      slot: "row-column",
+      id,
+      session_id: "s1",
+      payload,
+    });
+    entriesRef.current = [
+      column("issue", {
+        text: "In Progress",
+        href: "https://linear.example/issue/1",
+        tooltip: "ENG-1",
+      }),
+      column("unsafe", { text: "Unsafe", href: "javascript:alert(1)" }),
+    ];
+    const rowClick = vi.fn();
+    render(
+      <div onClick={rowClick}>
+        <PluginRowColumn sessionId="s1" />
+      </div>,
+    );
+    const link = screen.getByRole("link", { name: "In Progress" });
+    expect(link.getAttribute("href")).toBe("https://linear.example/issue/1");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("title")).toBe("ENG-1");
+    fireEvent.click(link);
+    expect(rowClick).not.toHaveBeenCalled();
+    expect(screen.getByText("Unsafe").closest("a")).toBeNull();
   });
 
   describe("grouped badge items", () => {
@@ -256,6 +292,25 @@ describe("plugin slots", () => {
     expect(pokeMock).toHaveBeenCalled();
   });
 
+  it("the phone + sheet's plugin group appears only when a plugin action exists", () => {
+    const getSnapshot = () => ({ text: "hello", selectionStart: 1, selectionEnd: 5 });
+    const { container, rerender } = render(<PluginComposerActionRows sessionId="s1" getSnapshot={getSnapshot} />);
+    expect(container.firstChild).toBeNull();
+    entriesRef.current = [
+      {
+        plugin_id: "acme.voice",
+        slot: "composer-action",
+        id: "dictate",
+        session_id: "s1",
+        payload: { label: "Voice", method: "voice.start", icon: "mic" },
+      },
+    ];
+    rerender(<PluginComposerActionRows sessionId="s1" getSnapshot={getSnapshot} />);
+    expect(screen.getByRole("group", { name: "From plugins" })).toBeTruthy();
+    expect(screen.getByText("From plugins")).toBeTruthy();
+    expect(screen.getByTestId("plugin-composer-action").textContent).toContain("Voice");
+  });
+
   it.each([
     [
       { kind: "insert-text", id: "op-1", text: "hello" },
@@ -279,6 +334,108 @@ describe("pane actions", () => {
     expect(btn.textContent).toContain("Refresh");
     fireEvent.click(btn);
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("acme.kit", "github.refresh", "s1", {}));
+  });
+
+  it.each<[string, Record<string, unknown>[], "Merge" | "pane"]>([
+    ["its place and text change", [{ ...action(13) }, { ...action(12), label: "Merge now" }], "Merge"],
+    ["it moves to another section", [section("Ready", action(12)), section("Rest", action(13))], "Merge"],
+    ["one of two equal ones goes", [action(12)], "Merge"],
+    ["it moves and has a twin", [section("Ready", action(12), action(12))], "pane"],
+  ])("a refresh keeps the focus on the action, never on another one, when %s", (_, after, expected) => {
+    const entry = (blocks: Record<string, unknown>[]) => <PluginPaneBody entry={pane({ blocks })} />;
+    const { rerender } = render(entry([action(12), action(12), action(13)]));
+    screen.getAllByText("Merge 12")[1]!.focus();
+    rerender(entry(after));
+    const focused = document.activeElement as HTMLElement;
+    if (expected === "pane") expect(focused.getAttribute("tabindex")).toBe("-1");
+    else expect(focused.dataset.paneAction).toContain('"id":12');
+  });
+
+  it.each([
+    ["its address changes", [1]],
+    ["its row goes and one with the same action stays", [1, 2]],
+  ])("a row's focused link does not become another link when %s", (_, before) => {
+    const row = (pr: number) => ({ ...action(12), kind: "row", href: `https://example.com/${pr}` });
+    const { rerender } = renderBlocks(...before.map(row));
+    screen.getAllByRole("link")[0]!.focus();
+    rerender(<PluginPaneBody entry={pane({ blocks: [row(2)] })} />);
+    expect(document.activeElement!.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it.each([
+    ["a row's link", { kind: "row", href: "https://example.com/1" }, { kind: "row", href: "https://example.com/2" }],
+    ["an action's link", { href: "https://example.com/1" }, { href: "https://example.com/2" }],
+    ["the way to say no params", { params: undefined }, { params: {} }],
+    ["null for no params", { params: null }, { params: {} }],
+    ["what the Daemon overwrites", { params: { id: 12, session_id: "s1", origin: "x" } }, { params: { id: 12 } }],
+    ["the order of the params", { params: { id: 12, at: { x: 1, y: 2 } } }, { params: { at: { y: 2, x: 1 }, id: 12 } }],
+  ])("a refresh that changes only %s while the action is sent does not let it be sent twice", (_, before, after) => {
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    const { rerender } = renderBlocks({ ...action(12), ...before });
+    fireEvent.click(screen.getByRole("button"));
+    rerender(<PluginPaneBody entry={pane({ blocks: [{ ...action(12), ...after }] })} />);
+    const button = screen.getByRole<HTMLButtonElement>("button");
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("an action stays busy in its own session while another one is shown", async () => {
+    let answer!: (accepted: { baselineRevision: number }) => void;
+    invokeMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const show = (session_id: string) => <PluginPaneBody entry={{ ...pane({ blocks: [action(12)] }), session_id }} />;
+    const { rerender } = render(show("s1"));
+    const isDisabled = () => screen.getByRole<HTMLButtonElement>("button").disabled;
+    fireEvent.click(screen.getByRole("button"));
+
+    rerender(show("s2"));
+    expect(isDisabled()).toBe(false);
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(true);
+
+    // The answer arrives in the other session; the plugin has yet to push.
+    rerender(show("s2"));
+    await act(async () => answer({ baselineRevision: 0 }));
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(true);
+    revisionRef.current = 1;
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(false);
+  });
+
+  it("an earlier press with the same baseline does not end a later one", async () => {
+    vi.useFakeTimers();
+    try {
+      // The Daemon is one revision ahead of the page, so the first press does not hold the button yet.
+      invokeMock.mockResolvedValue({ baselineRevision: 1 });
+      const entry = pane({ blocks: [action(12)] });
+      const { rerender } = render(<PluginPaneBody entry={entry} />);
+      const button = screen.getByRole<HTMLButtonElement>("button");
+      const press = () => act(async () => void fireEvent.click(button));
+      const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      await press();
+      await wait(5000);
+      await press();
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      revisionRef.current = 1;
+      rerender(<PluginPaneBody entry={entry} />);
+
+      await wait(10_000);
+      expect(button.disabled).toBe(true);
+      await wait(5000);
+      expect(button.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {
+    const { container, rerender } = renderBlocks(action(12), section("Checks (2)", REFRESH));
+    const fold = container.querySelector("details")!;
+    fold.open = false;
+    rerender(<PluginPaneBody entry={pane({ blocks: [section("Checks (1)", REFRESH)] })} />);
+    expect(container.querySelector("details")).toBe(fold);
+    expect(fold.open).toBe(false);
   });
 
   it("holds the spinner until the plugin revision advances, not just until the POST resolves", async () => {

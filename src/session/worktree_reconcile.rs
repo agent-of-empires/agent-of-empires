@@ -98,14 +98,18 @@ impl ReconcileCache {
 }
 
 /// Inspect a missing checkout without committing a repaired path.
-pub(crate) fn inspect_worktree_path(
+pub fn inspect_worktree_path(
     inst: &Instance,
     cache: &mut ReconcileCache,
 ) -> crate::git::error::Result<WorktreePathResolution> {
     let Some(info) = inst.worktree_info.as_ref() else {
         return Ok(WorktreePathResolution::Current);
     };
-    if inst.is_trashed() || !info.managed_by_aoe || Path::new(&inst.project_path).exists() {
+    if inst.pending_attach_move.is_some()
+        || inst.is_trashed()
+        || !info.managed_by_aoe
+        || Path::new(&inst.project_path).exists()
+    {
         return Ok(WorktreePathResolution::Current);
     }
     Ok(resolve_worktree_path(
@@ -115,13 +119,20 @@ pub(crate) fn inspect_worktree_path(
     ))
 }
 
+/// The other session working in `found`, as its own checkout or as one of a multi-repo workspace.
 fn worktree_path_claimant<'a>(
     rows: &'a [Instance],
     id: &str,
     found: &Path,
 ) -> Option<&'a Instance> {
+    let is_found = |path: &str| Path::new(path).canonicalize().ok().as_deref() == Some(found);
     rows.iter().find(|row| {
-        row.id != id && Path::new(&row.project_path).canonicalize().ok().as_deref() == Some(found)
+        row.id != id
+            && (is_found(&row.project_path)
+                || row
+                    .all_repos()
+                    .iter()
+                    .any(|repo| is_found(&repo.worktree_path)))
     })
 }
 
@@ -159,7 +170,7 @@ pub fn reconcile_and_persist(
 }
 
 /// Caller retains identity exclusion from the row/cache reads through commit.
-pub(crate) fn reconcile_and_persist_locked(
+pub fn reconcile_and_persist_locked(
     storage: &dyn crate::session::SessionStore,
     inst: &mut Instance,
     cache: &mut ReconcileCache,
@@ -381,6 +392,38 @@ mod tests {
             Path::new(&storage.load().unwrap()[0].project_path),
             live.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn a_multi_repo_sessions_checkout_is_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("workspace/api");
+        std::fs::create_dir_all(&live).unwrap();
+        let found = live.canonicalize().unwrap();
+        let mut workspace = Instance::new("both", dir.path().join("workspace").to_str().unwrap());
+        workspace.workspace_info = Some(crate::session::WorkspaceInfo {
+            branch: "feat".into(),
+            workspace_dir: workspace.project_path.clone(),
+            repos: vec![crate::session::WorkspaceRepo {
+                name: "api".into(),
+                source_path: "/repos/api".into(),
+                branch: "feat".into(),
+                worktree_path: live.to_str().unwrap().into(),
+                main_repo_path: "/repos/api".into(),
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+                diff_base_generation: 0,
+            }],
+            created_at: crate::time::Timestamp::now(),
+            cleanup_on_delete: true,
+        });
+        let rows = [Instance::new("lost", "/gone"), workspace];
+
+        let claimant = worktree_path_claimant(&rows, &rows[0].id, &found);
+        assert_eq!(claimant.map(|row| &row.id), Some(&rows[1].id));
+        assert!(worktree_path_claimant(&rows, &rows[1].id, &found).is_none());
     }
 
     #[test]

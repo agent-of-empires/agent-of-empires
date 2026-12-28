@@ -1,13 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import { filterFlat, makeRowFilter, menuTests, renderedOrder, sunkViews, type MenuSelection } from "./filterGroups";
+import {
+  filterFlat,
+  makeRowFilter,
+  menuOptionCounts,
+  menuTests,
+  renderedOrder,
+  sunkViews,
+  type MenuSelection,
+} from "./filterGroups";
 
 type SessionStub = {
   id: string;
   status?: string;
   tool?: string;
+  unread?: boolean;
   archived_at?: string;
+  hidden?: boolean;
+  hidden_group?: string;
 };
 
 const workspace = (id: string, sessions: SessionStub[]): Workspace => ({ id, sessions }) as unknown as Workspace;
@@ -61,6 +72,32 @@ describe("renderedOrder", () => {
     expect(renderedOrder([], false, true, groups)).toEqual(["Waiting::w1", "Stopped::w2"]);
     expect(renderedOrder([], false, false, groups)).toEqual([]);
   });
+
+  it("keys the Hidden section after the list: hidden Groups' rows unless folded, then rows hidden alone", () => {
+    const view = (id: string, sessions: SessionStub[]) => ({ key: `${id}-row`, workspace: workspace(id, sessions) });
+    const groups = [
+      group("g", [
+        view("alone", [{ id: "a", hidden: true }]),
+        live("shown"),
+        // A live sibling keeps the row in the list.
+        view("mixed", [{ id: "m1", hidden: true }, { id: "m2" }]),
+        view("byGroup", [{ id: "b", hidden: true, hidden_group: "old" }]),
+      ]),
+    ];
+    expect(renderedOrder(groups, false, false)).toEqual(["shown-row", "mixed-row"]);
+    expect(renderedOrder(groups, false, false, groups, { expanded: true })).toEqual([
+      "shown-row",
+      "mixed-row",
+      "byGroup-row",
+      "alone-row",
+    ]);
+    const folded = new Set(["old"]);
+    expect(renderedOrder(groups, false, false, groups, { expanded: true, folded })).toEqual([
+      "shown-row",
+      "mixed-row",
+      "alone-row",
+    ]);
+  });
 });
 
 describe("the Filter menu", () => {
@@ -84,7 +121,7 @@ describe("the Filter menu", () => {
     ]),
   ];
   const shown = (sel: MenuSelection, extra: ((s: Workspace["sessions"][number]) => boolean)[] = []) => {
-    const t = menuTests(sel);
+    const t = menuTests(sel, true);
     const keep = makeRowFilter("", t.path, [...(t.session ? [t.session] : []), ...extra]);
     return filterFlat(groups, keep).flatMap((g) => g.workspaces.map((v) => v.key));
   };
@@ -98,5 +135,31 @@ describe("the Filter menu", () => {
     const onM2 = (s: Workspace["sessions"][number]) => s.id === "m2";
     expect(shown(pick({}), [onM1, onM2])).toEqual([]);
     expect(shown(pick({}), [onM1])).toEqual(["mixed"]);
+  });
+
+  it("counts a Session with the unread dot under Unread and not under Idle, while the indicator is on", () => {
+    const rows = [
+      group("g", [
+        view("w", "/r/aoe", [
+          { id: "dot", status: "Idle", unread: true },
+          { id: "seen", status: "Idle" },
+          // A live status outranks the dot.
+          { id: "working", status: "Running", unread: true },
+        ]),
+      ]),
+    ];
+    const passing = (status: string, unreadOn: boolean) => {
+      const keep = menuTests(pick({ status: [status] }), unreadOn).session!;
+      return rows[0]!.workspaces[0]!.workspace.sessions.filter(keep).map((s) => s.id);
+    };
+    expect([...menuOptionCounts(rows, true).status]).toEqual([
+      ["Unread", 1],
+      ["Idle", 1],
+      ["Running", 1],
+    ]);
+    expect(passing("Unread", true)).toEqual(["dot"]);
+    expect(passing("Idle", true)).toEqual(["seen"]);
+    expect(passing("Idle", false)).toEqual(["dot", "seen"]);
+    expect(menuTests(pick({ status: ["Unread"] }), false).session).toBeNull();
   });
 });

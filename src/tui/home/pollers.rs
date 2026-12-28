@@ -252,6 +252,10 @@ impl HomeView {
     /// Opens the regular new-session dialog, prefilled, over Home; when the
     /// dialog cannot open the list shows why.
     pub(super) fn start_suggestion(&mut self, start: Start) {
+        if self.pick_profile_if_missing() {
+            self.unfocus_suggestions();
+            return;
+        }
         match self.suggestion_dialog(start) {
             Ok(dialog) => {
                 self.unfocus_suggestions();

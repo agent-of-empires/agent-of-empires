@@ -16,7 +16,7 @@ mod tests;
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
-use crate::acp::state::{Event, IntegrationLostReason};
+use crate::acp::state::{Event, IntegrationLostReason, StartupCause};
 use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationScope, KillTerminalRequest,
@@ -54,7 +54,7 @@ use notifications::Shared;
 
 /// After a cancel, declare the adapter unresponsive if no prompt response
 /// arrives. A transport-wedge defense even for adapters that cancel promptly.
-pub(crate) const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
+pub const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
 
 /// A detached runner's control channel, which owns the ACP handshake and the
 /// turn; everything else is relayed through the crate transport.
@@ -71,7 +71,7 @@ pub(super) struct ConnectionParams {
     pub(super) cmd_rx: mpsc::Receiver<ClientCmd>,
     /// Killed when the task ends. `None` for a runner, which owns its agent
     /// and outlives this connection.
-    pub(super) child: Option<Arc<Mutex<tokio::process::Child>>>,
+    pub child: Option<Arc<Mutex<tokio::process::Child>>>,
     pub(super) pending_responders: PendingResponders,
     pub(super) resources: SessionResources,
     pub(super) mode: ConnectMode,
@@ -188,6 +188,10 @@ impl PromptTestSession {
         }
     }
 
+    pub(super) fn drop_kept_captures(&self) {
+        self.session.as_ref().unwrap().shared.drop_kept_captures();
+    }
+
     pub(super) fn commands(&self) -> mpsc::Sender<ClientCmd> {
         self.commands.clone()
     }
@@ -210,6 +214,7 @@ impl PromptTestSession {
             .unwrap()
             .finish_adopted_turn(outcome)
             .await
+            .expect("adopted turn ends without a missing login")
     }
 
     pub(super) async fn remote_message(&self, notification: serde_json::Value) {
@@ -397,16 +402,18 @@ pub(super) async fn run_connection_task<W, R>(
                             }
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
-                                    if let Some(outcome) =
-                                        control.deliver_prompt_completion(marker, |pending| {
+                                    if let Some(outcome) = control.deliver_prompt_completion(
+                                        marker,
+                                        |pending| {
                                             shared
                                                 .runner_completion_pending
                                                 .store(pending, Ordering::Release);
                                             if !pending {
                                                 shared.local_prompt_settled.notify_waiters();
                                             }
-                                        })
-                                    {
+                                        },
+                                        || shared.drop_kept_captures(),
+                                    ) {
                                         shared.adopted_completion_tx.send_replace(Some(outcome));
                                     }
                                 }
@@ -475,6 +482,9 @@ pub(super) async fn run_connection_task<W, R>(
                                 shared.event_tx.clone(),
                                 pending,
                                 profile,
+                                shared.aoe.handled(),
+                                shared.aoe.is_proxied(),
+                                &shared.tool_presentations,
                                 shared.tool_context_cache.clone(),
                                 Some(guard),
                             )
@@ -706,6 +716,11 @@ async fn report_connection_error(
     let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
     let rate_limit = classify_rate_limit_error(e, captured.as_ref(), now);
     let mut pending_ready = ready_tx.lock().await.take();
+    let message = format!(
+        "Agent connection failed: {}",
+        super::errors::public_error_message(e)
+    );
+    let needs_auth = shared.connection_needs_auth(&message);
     // The hello already proved the proxy; losing it before ready is a lost
     // integration, not a launch failure the supervisor would relaunch raw.
     if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
@@ -726,15 +741,13 @@ async fn report_connection_error(
                 );
                 AcpError::RateLimited(Box::new(info))
             }
-            None => AcpError::Spawn(format!(
-                "ACP connection failed: {}",
-                super::errors::public_error_message(e)
-            )),
+            None if needs_auth => AcpError::AuthRequired(message),
+            None => AcpError::Spawn(message),
         };
         let _ = tx.send(Err(err));
     } else if control_lost {
         // The supervisor decides between reattaching and reporting the loss.
-    } else if let Some(info) = rate_limit {
+    } else if let Some(info) = rate_limit.filter(|_| !shared.prompt_needs_auth(e)) {
         info!(
             target: "acp.protocol",
             session = %label,
@@ -765,10 +778,11 @@ async fn report_connection_error(
             .await;
     } else {
         let _ = event_tx
-            .send(Event::startup_error(format!(
-                "ACP connection failed: {}",
-                super::errors::public_error_message(e)
-            )))
+            .send(Event::AgentStartupError {
+                message,
+                cause: needs_auth.then_some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+            })
             .await;
     }
 }

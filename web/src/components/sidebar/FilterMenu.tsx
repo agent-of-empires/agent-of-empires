@@ -1,16 +1,20 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ListFilter } from "lucide-react";
-import type { SessionStatus } from "../../lib/types";
 import { MENU } from "../../lib/surfaces";
 import { STATUS_TEXT_CLASS } from "../../lib/session";
 import { StatusGlyph } from "../StatusGlyph";
+import type { MenuStatus } from "./filterGroups";
 import type { MenuSection } from "./useMenuFilters";
 
-/** A Status's static glyph in its colour, as the list draws it. */
-export function StatusMark({ status }: { status: SessionStatus }) {
+/** The unread dot, or a Status's static glyph in its colour, as the list draws them. */
+export function StatusMark({ status }: { status: MenuStatus }) {
+  const unread = status === "Unread";
   return (
-    <span aria-hidden className={`inline-flex w-3 justify-center font-mono ${STATUS_TEXT_CLASS[status]}`}>
-      <StatusGlyph status={status} createdAt={null} animate={false} />
+    <span
+      aria-hidden
+      className={`inline-flex w-3 justify-center font-mono ${unread ? "text-status-unread" : STATUS_TEXT_CLASS[status]}`}
+    >
+      {unread ? "●" : <StatusGlyph status={status} createdAt={null} animate={false} />}
     </span>
   );
 }
@@ -105,7 +109,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
           {sections.map((section) => (
             <fieldset
               key={section.id}
-              className="border-0 m-0 p-0 [&+&]:border-t [&+&]:border-surface-700/60 [&+&]:mt-1"
+              className="min-w-0 border-0 m-0 p-0 [&+&]:border-t [&+&]:border-surface-700/60 [&+&]:mt-1"
             >
               <legend className="px-2 pt-2 pb-1 text-[10px] md:text-meta font-mono uppercase tracking-wider text-text-dim">
                 {section.legend}

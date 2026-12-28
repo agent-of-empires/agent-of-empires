@@ -59,7 +59,7 @@ pub(super) struct PendingAgentCall {
 /// A handshake response whose following stdout dispatch waits for publication.
 pub(super) struct HandshakeResponse {
     pub(super) value: serde_json::Value,
-    pub(super) release: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -86,6 +86,136 @@ pub(super) enum QueuedKind {
     SessionReplayed,
     /// Stands for adapter frames shed from the queue; never itself shed.
     AdapterFramesShed,
+    /// An open prompt's `turn_error` or `rate_limit` update; never shed, since the
+    /// completion is classified by it.
+    TurnSignal,
+    /// A delivered completion queued again behind kept turn-signal frames; delivering it
+    /// again does not cache it, so it cannot outlive a newer prompt.
+    ReplayedCompletion,
+}
+
+/// Entries a prompt keeps for an adopting daemon: one per window, one for `turn_error`.
+const MAX_KEPT_TURN_SIGNALS: usize = 8;
+
+/// A turn primitive a daemon adopting the turn needs to classify its completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TurnSignal {
+    TurnError,
+    /// `rejection` is a rejected window's: whether it names a reset.
+    RateLimit {
+        window: String,
+        rejection: Option<bool>,
+    },
+}
+
+impl TurnSignal {
+    /// A report replaces the older ones of its window, but an undated rejection replaces
+    /// only an undated one: the daemon chooses among the rest by when each was received.
+    fn supersedes(&self, older: &Self) -> bool {
+        match (self, older) {
+            (
+                Self::RateLimit { window, rejection },
+                Self::RateLimit {
+                    window: older_window,
+                    rejection: older_rejection,
+                },
+            ) => {
+                window == older_window
+                    && (*rejection != Some(false) || *older_rejection == Some(false))
+            }
+            _ => self == older,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TurnSignals {
+    signals: Vec<TurnSignal>,
+    /// Replayed instead of the frame itself when its content already reached the transcript.
+    replay: Option<Arc<[u8]>>,
+}
+
+fn update_session(params: &serde_json::Value) -> Option<&str> {
+    params
+        .get("sessionId")
+        .or_else(|| params.get(0))
+        .and_then(|id| id.as_str())
+}
+
+/// Stamps an update with its receipt time, over any the agent sent.
+fn stamp_received_at(params: &mut serde_json::Value) {
+    if aoe_meta::session_update_of(params).is_none() {
+        return;
+    }
+    let meta = match params {
+        serde_json::Value::Array(fields) => {
+            fields.resize(3, serde_json::Value::Null);
+            &mut fields[2]
+        }
+        fields => &mut fields["_meta"],
+    };
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_millis().into();
+}
+
+fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
+    let Some(aoe) = update.pointer("/_meta/aoe") else {
+        return Vec::new();
+    };
+    let mut signals = Vec::new();
+    if !aoe["turn_error"].is_null() {
+        signals.push(TurnSignal::TurnError);
+    }
+    let limit = &aoe["rate_limit"];
+    if !limit.is_null() {
+        let rejected = limit["status"] == "rejected" && limit["overage"] != "allowed";
+        signals.push(TurnSignal::RateLimit {
+            // An absent `window` and `""` are one, as the daemon keys them.
+            window: limit["window"].as_str().unwrap_or_default().to_owned(),
+            rejection: rejected.then(|| !limit["resets_at"].is_null()),
+        });
+    }
+    signals
+}
+
+/// An ephemeral copy carrying only the signals, with the key and anchor of the
+/// original so it takes the same adapter number.
+fn signal_only_frame(
+    session: &str,
+    received: &serde_json::Value,
+    update: &serde_json::Value,
+) -> Option<Arc<[u8]>> {
+    let aoe = update.pointer("/_meta/aoe")?;
+    let mut copy = serde_json::Map::new();
+    for field in [
+        "v",
+        "key",
+        "after_adapter_sequence",
+        "turn_error",
+        "rate_limit",
+    ] {
+        if let Some(value) = aoe.get(field).filter(|value| !value.is_null()) {
+            copy.insert(field.into(), value.clone());
+        }
+    }
+    copy.insert("ephemeral".into(), true.into());
+    let mut params = serde_json::json!({"sessionId": session, "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": ""},
+        "_meta": {"aoe": copy},
+    }});
+    let meta = received.get("_meta").or_else(|| received.get(2));
+    if let Some(at) = meta.and_then(|meta| meta.get(aoe_meta::RECEIVED_AT_META)) {
+        params["_meta"] = serde_json::json!({ aoe_meta::RECEIVED_AT_META: at });
+    }
+    control_protocol::encode_frame(&ControlBody::Notify {
+        method: "session/update".into(),
+        params,
+    })
+    .ok()
+    .map(Into::into)
 }
 
 pub(super) struct QueuedControl {
@@ -96,6 +226,57 @@ pub(super) struct QueuedControl {
     /// Adapter frames the daemon numbers on receiving this entry: 1 for an
     /// unanchored `session/update`, the shed count for a marker.
     pub(super) adapter_frames: u64,
+    pub(super) turn_signals: Option<TurnSignals>,
+}
+
+/// The open prompt's delivered turn-signal frames that no newer one supersedes.
+pub(super) struct KeptTurn {
+    /// The prompt's session: a subagent's frames are not kept.
+    session: Option<String>,
+    frames: Vec<QueuedControl>,
+}
+
+/// A kept frame's window, and whether it carries a `turn_error`.
+fn kept_entries(frame: &QueuedControl) -> (Option<&str>, bool) {
+    let mut entries = (None, false);
+    for signal in frame.turn_signals.iter().flat_map(|t| &t.signals) {
+        match signal {
+            TurnSignal::TurnError => entries.1 = true,
+            TurnSignal::RateLimit { window, .. } => entries.0 = Some(window.as_str()),
+        }
+    }
+    entries
+}
+
+impl KeptTurn {
+    /// Past the bound the stalest window goes with all its frames, but not the one
+    /// beside the latest `turn_error`.
+    fn evict(&mut self) {
+        loop {
+            // Stalest first.
+            let mut windows = Vec::new();
+            let mut error = None;
+            for (window, failed) in self.frames.iter().map(kept_entries) {
+                if let Some(window) = window {
+                    windows.retain(|kept| *kept != window);
+                    windows.push(window);
+                }
+                if failed {
+                    error = Some(window);
+                }
+            }
+            if windows.len() + usize::from(error.is_some()) <= MAX_KEPT_TURN_SIGNALS {
+                return;
+            }
+            let beside = error.flatten();
+            let Some(stale) = windows.into_iter().find(|&window| Some(window) != beside) else {
+                return;
+            };
+            let stale = stale.to_owned();
+            self.frames
+                .retain(|frame| kept_entries(frame).0 != Some(stale.as_str()));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -107,6 +288,9 @@ pub(super) struct ControlChannel {
     pub(super) next_entry_id: u64,
     pub(super) in_flight: Option<u64>,
     pub(super) last_prompt_completion: Option<Arc<[u8]>>,
+    /// Queued again, with the completion once it is delivered, for each attachment
+    /// until the next prompt.
+    pub(super) kept_turn: Option<KeptTurn>,
     /// Every adapter frame the agent sent, including shed ones, so the count
     /// matches the proxy's numbering.
     pub(super) adapter_frames: u64,
@@ -120,8 +304,15 @@ impl ControlChannel {
     }
 
     pub(super) fn make_room(&mut self, incoming_bytes: usize) -> bool {
-        while self.queue.len() >= control_protocol::MAX_CONTROL_QUEUE_FRAMES
-            || self.queued_bytes.saturating_add(incoming_bytes)
+        // Room is reserved for the frames the next attachment gets in front.
+        let (kept_frames, kept_bytes) =
+            self.turn_replay().fold((0, 0), |(n, bytes), (_, wire, _)| {
+                (n + 1, bytes + wire.len())
+            });
+        while self.queue.len() + kept_frames >= control_protocol::MAX_CONTROL_QUEUE_FRAMES
+            || self
+                .queued_bytes
+                .saturating_add(kept_bytes + incoming_bytes)
                 > control_protocol::MAX_CONTROL_QUEUE_BYTES
         {
             let Some(index) = self.queue.iter().position(|frame| {
@@ -164,6 +355,7 @@ impl ControlChannel {
                     kind: QueuedKind::AdapterFramesShed,
                     wire,
                     adapter_frames: count,
+                    turn_signals: None,
                 },
             );
             return;
@@ -193,6 +385,7 @@ impl ControlChannel {
         kind: QueuedKind,
         wire: Arc<[u8]>,
         adapter_frames: u64,
+        turn_signals: Option<TurnSignals>,
     ) {
         let id = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.wrapping_add(1);
@@ -203,7 +396,87 @@ impl ControlChannel {
             kind,
             wire,
             adapter_frames,
+            turn_signals,
         });
+    }
+
+    /// The kept frames, then the completion once delivered, as (kind, wire,
+    /// adapter frames).
+    fn turn_replay(&self) -> impl Iterator<Item = (QueuedKind, &Arc<[u8]>, u64)> {
+        let frames = self.kept_turn.iter().flat_map(|kept| &kept.frames);
+        let completion = self
+            .last_prompt_completion
+            .as_ref()
+            .filter(|_| self.has_kept_frames());
+        frames
+            .map(|f| (QueuedKind::TurnSignal, &f.wire, f.adapter_frames))
+            .chain(completion.map(|wire| (QueuedKind::ReplayedCompletion, wire, 0)))
+    }
+
+    /// A queued signal frame a newer one supersedes may be shed again.
+    fn unprotect_superseded(&mut self, latest: &[TurnSignal]) {
+        let in_flight = self.in_flight;
+        for frame in &mut self.queue {
+            let superseded = frame.kind == QueuedKind::TurnSignal
+                && in_flight != Some(frame.id)
+                && frame.turn_signals.as_ref().is_some_and(|t| {
+                    t.signals
+                        .iter()
+                        .all(|old| latest.iter().any(|new| new.supersedes(old)))
+                });
+            if superseded {
+                frame.kind = QueuedKind::Notify;
+            }
+        }
+    }
+
+    /// Drops the copies an earlier attachment or turn left queued. `renumber` credits
+    /// their adapter frames to a marker, for a daemon already told to number them.
+    fn drop_replay_copies(&mut self, renumber: bool) {
+        let mut index = 0;
+        while index < self.queue.len() {
+            let frame = &self.queue[index];
+            let copy = matches!(
+                frame.kind,
+                QueuedKind::TurnSignal | QueuedKind::ReplayedCompletion
+            ) && frame.turn_signals.is_none()
+                && self.in_flight != Some(frame.id);
+            if !copy {
+                index += 1;
+                continue;
+            }
+            let dropped = self.remove_at(index);
+            if renumber && dropped.adapter_frames > 0 {
+                self.record_shed(index, dropped.scope, dropped.adapter_frames);
+            }
+        }
+    }
+
+    fn has_kept_frames(&self) -> bool {
+        self.kept_turn
+            .as_ref()
+            .is_some_and(|kept| !kept.frames.is_empty())
+    }
+
+    fn keep_turn_signal(&mut self, mut frame: QueuedControl) {
+        let Some(kept) = self.kept_turn.as_mut() else {
+            return;
+        };
+        let Some(signals) = frame.turn_signals.as_mut() else {
+            return;
+        };
+        if let Some(replay) = signals.replay.take() {
+            frame.wire = replay;
+        }
+        let latest = signals.signals.clone();
+        kept.frames.retain(|k| {
+            !k.turn_signals
+                .iter()
+                .flat_map(|t| &t.signals)
+                .all(|old| latest.iter().any(|new| new.supersedes(old)))
+        });
+        kept.frames.push(frame);
+        kept.evict();
     }
 
     pub(super) fn purge_attachment(&mut self, attachment_id: u64) {
@@ -270,7 +543,7 @@ pub(super) async fn write_control_frame(
 pub(super) const MAX_OUTSTANDING_REQUESTS: usize = 1024;
 
 impl RunnerShared {
-    pub(super) fn new(registry_owner: Option<(String, u32)>) -> Self {
+    pub fn new(registry_owner: Option<(String, u32)>) -> Self {
         Self {
             prompt_requests: Mutex::new(HashSet::new()),
             control: Mutex::new(ControlChannel::default()),
@@ -407,11 +680,14 @@ impl RunnerShared {
             return;
         }
 
-        if let Some((method, params)) = parse_notification(line) {
+        if let Some((method, mut params)) = parse_notification(line) {
             if SessionReplayed::matches_method(&method)
                 || PromptCompletedMarker::matches_method(&method)
             {
                 return;
+            }
+            if method == "session/update" {
+                stamp_received_at(&mut params);
             }
             self.enqueue(
                 DeliveryScope::Persistent,
@@ -551,6 +827,7 @@ impl RunnerShared {
             QueuedKind::ServerCall,
             wire,
             0,
+            None,
         );
         drop(pending);
         drop(channel);
@@ -704,9 +981,37 @@ impl RunnerShared {
         mut body: ControlBody,
     ) -> bool {
         let announces_session = matches!(&body, ControlBody::SessionReady { .. });
-        let adapter_frame = matches!(&body, ControlBody::Notify { method, params }
-            if method == "session/update"
-                && aoe_meta::session_update_of(params).is_some_and(|u| !aoe_meta::is_anchored(u)));
+        let update = match &body {
+            ControlBody::Notify { method, params } if method == "session/update" => {
+                aoe_meta::session_update_of(params).map(|update| (params, update))
+            }
+            _ => None,
+        };
+        let adapter_frame = update.is_some_and(|(_, u)| !aoe_meta::is_anchored(u));
+        let mut signals = None;
+        if let Some((params, update)) = update {
+            let found = turn_signals(update);
+            let session = update_session(params);
+            let ephemeral = update.pointer("/_meta/aoe/ephemeral") == Some(&true.into());
+            if let (false, Some(session)) = (found.is_empty(), session) {
+                let replay = match ephemeral {
+                    true => Some(None),
+                    false if self.ephemeral_claimed().await => {
+                        signal_only_frame(session, params, update).map(Some)
+                    }
+                    false => None,
+                };
+                signals = replay.map(|replay| {
+                    (
+                        session.to_owned(),
+                        TurnSignals {
+                            signals: found,
+                            replay,
+                        },
+                    )
+                });
+            }
+        }
         let wire: Arc<[u8]> = match control_protocol::encode_frame(&body) {
             Ok(frame) => frame.into(),
             Err(error) => {
@@ -714,6 +1019,8 @@ impl RunnerShared {
                 return false;
             }
         };
+        // A turn signal waits for room, so the frame is counted on the first pass only.
+        let mut counted = false;
         loop {
             let space = self.control_space.notified();
             {
@@ -723,7 +1030,7 @@ impl RunnerShared {
                         return false;
                     }
                 }
-                if adapter_frame {
+                if adapter_frame && !std::mem::replace(&mut counted, true) {
                     channel.adapter_frames += 1;
                     #[cfg(debug_assertions)]
                     if let Some(path) = std::env::var_os("AOE_E2E_ADAPTER_FRAMES_FILE") {
@@ -733,6 +1040,23 @@ impl RunnerShared {
                             .expect("publish e2e adapter frame count");
                     }
                 }
+                let turn_signals = signals
+                    .as_ref()
+                    .filter(|(session, _)| {
+                        channel.last_prompt_completion.is_none()
+                            && channel
+                                .kept_turn
+                                .as_ref()
+                                .is_some_and(|kept| kept.session.as_deref() == Some(session))
+                    })
+                    .map(|(_, signals)| signals.clone());
+                let kind = match &turn_signals {
+                    Some(signals) => {
+                        channel.unprotect_superseded(&signals.signals);
+                        QueuedKind::TurnSignal
+                    }
+                    None => kind,
+                };
                 if channel.make_room(wire.len()) {
                     // Read under the lock, after shedding, so it matches the
                     // backlog this reply is queued ahead of.
@@ -745,7 +1069,7 @@ impl RunnerShared {
                         }
                         _ => Arc::clone(&wire),
                     };
-                    channel.push(scope, kind, wire, u64::from(adapter_frame));
+                    channel.push(scope, kind, wire, u64::from(adapter_frame), turn_signals);
                     if announces_session {
                         channel.session_announced = true;
                     }
@@ -801,17 +1125,58 @@ impl RunnerShared {
             let mut channel = self.control.lock().await;
             channel.active_attachment = Some(attachment_id);
             channel.session_announced = false;
+            // The new SessionReady counts what stays queued, so no marker is needed.
+            channel.drop_replay_copies(false);
+            // Delivered before anything still queued, so they go back in front.
+            let replay: Vec<_> = channel
+                .turn_replay()
+                .map(|(kind, wire, adapter_frames)| (kind, Arc::clone(wire), adapter_frames))
+                .collect();
+            for (kind, wire, adapter_frames) in replay.into_iter().rev() {
+                let id = channel.next_entry_id;
+                channel.next_entry_id = channel.next_entry_id.wrapping_add(1);
+                channel.queued_bytes += wire.len();
+                channel.queue.push_front(QueuedControl {
+                    id,
+                    scope: DeliveryScope::Persistent,
+                    kind,
+                    wire,
+                    adapter_frames,
+                    turn_signals: None,
+                });
+            }
         }
         self.control_space.notify_waiters();
         self.control_wake.notify_one();
         attachment_id
     }
+    /// Written ahead of the handshake, unless it follows kept frames in the queue.
     pub(super) async fn cached_prompt_completion(&self) -> Option<Arc<[u8]>> {
-        self.control.lock().await.last_prompt_completion.clone()
+        let channel = self.control.lock().await;
+        channel
+            .last_prompt_completion
+            .clone()
+            .filter(|_| !channel.has_kept_frames())
     }
 
-    pub(super) async fn clear_prompt_completion(&self) {
-        self.control.lock().await.last_prompt_completion = None;
+    async fn ephemeral_claimed(&self) -> bool {
+        let handshake = self.handshake.lock().await;
+        let handles = handshake
+            .initialized
+            .as_ref()
+            .and_then(|result| result.pointer("/_meta/aoe/proxy/handles"))
+            .and_then(|handles| handles.as_array());
+        handles.is_none_or(|handles| handles.iter().any(|p| p == "ephemeral"))
+    }
+
+    pub(super) async fn open_prompt_turn(&self, session: Option<String>) {
+        let mut channel = self.control.lock().await;
+        channel.drop_replay_copies(true);
+        channel.last_prompt_completion = None;
+        channel.kept_turn = Some(KeptTurn {
+            session,
+            frames: Vec::new(),
+        });
     }
 
     pub(super) async fn install_control(
@@ -855,10 +1220,12 @@ impl RunnerShared {
         let mut channel = self.control.lock().await;
         if channel.active_attachment == Some(attachment_id) && channel.in_flight == Some(entry_id) {
             if let Some(index) = channel.queue.iter().position(|frame| frame.id == entry_id) {
-                if channel.queue[index].kind == QueuedKind::PromptCompleted {
-                    channel.last_prompt_completion = Some(Arc::clone(&channel.queue[index].wire));
+                let frame = channel.remove_at(index);
+                if frame.kind == QueuedKind::PromptCompleted {
+                    channel.last_prompt_completion = Some(frame.wire);
+                } else if channel.last_prompt_completion.is_none() {
+                    channel.keep_turn_signal(frame);
                 }
-                channel.remove_at(index);
             }
         }
         if channel.in_flight == Some(entry_id) {
@@ -935,13 +1302,16 @@ impl RunnerShared {
         {
             return None;
         }
-        self.clear_prompt_completion().await;
+        // Opened before the write, so a fast completion is not wiped.
+        self.open_prompt_turn(update_session(&params).map(str::to_owned))
+            .await;
         self.prompt_requests.lock().await.insert(id);
         if !self
             .write_agent_line(agent_stdin, &rpc_request(id, PROMPT_METHOD, params))
             .await
         {
             self.prompt_requests.lock().await.remove(&id);
+            self.control.lock().await.kept_turn = None;
             return None;
         }
         Some(id)
@@ -1366,12 +1736,19 @@ mod tests {
         shared.deliver_line(resp.as_bytes(), &stdin).await;
 
         assert!(shared.prompt_requests.lock().await.is_empty());
+        let mut frames = queued(&shared).await;
+        // Every update is stamped, not only a `_meta.aoe.rate_limit` one.
+        let ControlBody::Notify { params, .. } = &mut frames[1] else {
+            panic!("{frames:?}");
+        };
+        let stamp = params.as_object_mut().unwrap().remove("_meta").unwrap();
+        assert!(stamp[aoe_meta::RECEIVED_AT_META].as_i64() > Some(1_000_000_000_000));
         let usage = ControlBody::Notify {
             method: "session/update".into(),
             params: usage_update,
         };
         assert_eq!(
-            queued(&shared).await,
+            frames,
             vec![
                 ControlBody::PromptStarted { prompt_req_id: id },
                 usage,
@@ -1432,6 +1809,186 @@ mod tests {
             .await
             .is_none());
         assert!(read_agent_stdin(&stdin, &mut child).await.is_empty());
+    }
+
+    /// A daemon adopting the turn gets the `turn_error` the detached one consumed, ahead
+    /// of the completion it classifies, also when the detached one got the completion
+    /// (#7744). A non-ephemeral frame comes back as a signal-only copy (#7750).
+    #[tokio::test]
+    async fn adopting_attachment_gets_the_consumed_turn_error_first() {
+        for (ephemeral, completion_delivered) in [(true, false), (true, true), (false, false)] {
+            let (shared, stdin, _child) = shared_with_stdin().await;
+            let first = shared.begin_attachment().await;
+            shared.control.lock().await.session_announced = true;
+            let id = shared
+                .agent_prompt(&stdin, first, serde_json::json!({"sessionId": "s"}))
+                .await
+                .expect("prompt written");
+            let aoe = serde_json::json!({"v": 4, "key": "k", "ephemeral": ephemeral,
+                "turn_error": {"kind": "auth_required"}});
+            let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "seen"}, "_meta": {"aoe": aoe}}}});
+            let reply =
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"x"}}}}"#);
+            shared
+                .deliver_line(line.to_string().as_bytes(), &stdin)
+                .await;
+            if completion_delivered {
+                shared.deliver_line(reply.as_bytes(), &stdin).await;
+            }
+            while let Some((entry, _)) = shared.next_outbound(first).await {
+                shared.commit_outbound(first, entry).await;
+            }
+            shared.disconnect_control(first, &stdin, "s").await;
+            assert!(shared.cached_prompt_completion().await.is_none());
+            // An attachment lost before its replay drained leaves no second copy.
+            let second = shared.begin_attachment().await;
+            shared.disconnect_control(second, &stdin, "s").await;
+            shared.begin_attachment().await;
+            if !completion_delivered {
+                shared.deliver_line(reply.as_bytes(), &stdin).await;
+            }
+
+            let frames = queued(&shared).await;
+            let case = (ephemeral, completion_delivered);
+            let [ControlBody::Notify { params, .. }, ControlBody::PromptCompleted { .. }] =
+                &frames[..]
+            else {
+                panic!("{case:?}: {frames:?}");
+            };
+            let aoe = &params["update"]["_meta"]["aoe"];
+            assert_eq!(
+                (&aoe["ephemeral"], &aoe["turn_error"]["kind"]),
+                (&true.into(), &"auth_required".into()),
+                "{case:?}"
+            );
+            assert_eq!(
+                params["update"]["content"]["text"] == "",
+                !ephemeral,
+                "{case:?}"
+            );
+            assert_eq!(shared.control.lock().await.unreplayed_adapter_frames(), 0);
+        }
+    }
+
+    /// Each window keeps its latest dated and latest undated rejection, any other
+    /// report replaces both, and a replayed report carries the runner's receipt time.
+    #[tokio::test]
+    async fn kept_rate_limits_keep_what_the_daemon_judges_by() {
+        use serde_json::{json, Value};
+        let limit = |report: &Value| json!({"rate_limit": report});
+        let dated = json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"});
+        let mut named = dated.clone();
+        named["window"] = "".into();
+        let undated = json!({"status": "rejected"});
+        let allowed = json!({"status": "allowed"});
+        let overage = json!({"status": "rejected", "overage": "allowed"});
+        let failed = json!({"rate_limit": dated, "turn_error": {"kind": "other"}});
+        // Nine windows, each dated then undated: the first goes whole.
+        let windows: Vec<Value> = (0..9)
+            .flat_map(|n| {
+                [&dated, &undated].map(|report| {
+                    let mut report = report.clone();
+                    report["window"] = n.to_string().into();
+                    report
+                })
+            })
+            .collect();
+        for (sent, want) in [
+            (
+                windows.iter().map(limit).collect(),
+                windows[2..].iter().collect(),
+            ),
+            (
+                vec![limit(&dated), limit(&undated), limit(&undated)],
+                vec![&dated, &undated],
+            ),
+            (vec![limit(&undated), limit(&named)], vec![&named]),
+            (
+                vec![limit(&dated), limit(&undated), limit(&allowed)],
+                vec![&allowed],
+            ),
+            (vec![limit(&dated), limit(&overage)], vec![&overage]),
+            (
+                vec![failed.clone(), limit(&allowed), limit(&undated)],
+                vec![&dated, &allowed, &undated],
+            ),
+            (vec![failed, limit(&undated)], vec![&dated, &undated]),
+        ] {
+            for ephemeral in [true, false] {
+                let (shared, stdin, _child) = shared_with_stdin().await;
+                let attachment = shared.begin_attachment().await;
+                shared.control.lock().await.session_announced = true;
+                shared
+                    .agent_prompt(&stdin, attachment, json!({"sessionId": "s"}))
+                    .await
+                    .expect("prompt written");
+                for mut aoe in sent.clone() {
+                    aoe["v"] = 4.into();
+                    aoe["ephemeral"] = ephemeral.into();
+                    let line = json!({"jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": "s", "_meta": {aoe_meta::RECEIVED_AT_META: 1},
+                        "update": {"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": ""}, "_meta": {"aoe": aoe}}}});
+                    shared
+                        .deliver_line(line.to_string().as_bytes(), &stdin)
+                        .await;
+                }
+                while let Some((entry, _)) = shared.next_outbound(attachment).await {
+                    shared.commit_outbound(attachment, entry).await;
+                }
+                shared.disconnect_control(attachment, &stdin, "s").await;
+                shared.begin_attachment().await;
+
+                let frames = queued(&shared).await;
+                let replayed: Vec<_> = frames
+                    .iter()
+                    .filter_map(|frame| match frame {
+                        ControlBody::Notify { params, .. } => {
+                            let at = params["_meta"][aoe_meta::RECEIVED_AT_META].as_i64();
+                            assert!(at > Some(1_000_000_000_000), "{params}");
+                            Some(&params["update"]["_meta"]["aoe"]["rate_limit"])
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(replayed, want, "ephemeral {ephemeral}: {sent:?}");
+            }
+        }
+    }
+
+    /// Queue pressure sheds a plain update but not the turn's signal (#7750).
+    #[tokio::test]
+    async fn queue_pressure_keeps_the_turn_signal() {
+        let (shared, stdin, _child) = shared_with_stdin().await;
+        let attachment = shared.begin_attachment().await;
+        shared
+            .agent_prompt(&stdin, attachment, serde_json::json!({"sessionId": "s"}))
+            .await
+            .expect("prompt written");
+        for aoe in [
+            serde_json::json!({"v": 4, "key": "a"}),
+            serde_json::json!({"v": 4, "key": "b", "ephemeral": true, "turn_error": {"kind": "other"}}),
+        ] {
+            let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": ""}, "_meta": {"aoe": aoe}}}});
+            shared
+                .deliver_line(line.to_string().as_bytes(), &stdin)
+                .await;
+        }
+        let mut channel = shared.control.lock().await;
+        assert!(!channel.make_room(control_protocol::MAX_CONTROL_QUEUE_BYTES));
+        let kinds: Vec<_> = channel.queue.iter().map(|frame| frame.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                QueuedKind::PromptStarted,
+                QueuedKind::AdapterFramesShed,
+                QueuedKind::TurnSignal
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1506,7 +2063,7 @@ mod tests {
         let wire = |len| Arc::<[u8]>::from(vec![0; len]);
         let mut channel = ControlChannel::default();
         let push = |channel: &mut ControlChannel, kind, len| {
-            channel.push(DeliveryScope::Persistent, kind, wire(len), 0)
+            channel.push(DeliveryScope::Persistent, kind, wire(len), 0, None)
         };
         push(&mut channel, QueuedKind::AgentReply, 16);
         push(&mut channel, QueuedKind::Notify, 8);
@@ -1542,6 +2099,7 @@ mod tests {
             acp_session_id: "s".into(),
             result: serde_json::json!({}),
             adapter_frames: 0,
+            turn_signals_kept: true,
         };
         shared
             .enqueue_handshake(attachment, ready.clone(), true)

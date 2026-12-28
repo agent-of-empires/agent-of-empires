@@ -179,6 +179,7 @@ async fn readonly_trash_restore_bulk_purge_and_force_remove_leave_persisted_owne
         op: LifecycleOperation::Purge,
         generation: 9,
         at: crate::time::Timestamp::now(),
+        owner: None,
     });
     seed_profile("test", std::slice::from_ref(&row));
     let state = native_state(&["test"]).await;

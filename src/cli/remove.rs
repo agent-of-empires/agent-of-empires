@@ -123,19 +123,12 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
             cleanup_errors,
         } => {
             for msg in &messages {
-                println!("  {msg}");
+                println!("  {}", super::terminal_text(msg));
             }
             for err in &cleanup_errors {
-                eprintln!("Warning: {err}");
+                eprintln!("Warning: {}", super::terminal_text(err));
             }
         }
-    }
-
-    if !args.delete_worktree && session.has_cleanable_worktree {
-        println!(
-            "Worktree preserved at: {} (use --delete-worktree to remove)",
-            session.project_path
-        );
     }
     if session.is_sandboxed && args.keep_container {
         println!("Container preserved (--keep-container)");

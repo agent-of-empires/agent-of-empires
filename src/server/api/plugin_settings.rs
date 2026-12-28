@@ -103,11 +103,11 @@ pub async fn resolve_option_source(
 /// depending on the test host's PATH.
 fn installed_agent_options<'a>(
     entries: impl IntoIterator<Item = (&'a String, &'a crate::acp::AgentSpec)>,
-    present: impl Fn(&str) -> bool,
+    present: impl Fn(&crate::acp::AgentSpec) -> bool,
 ) -> Vec<SelectOption> {
     entries
         .into_iter()
-        .filter(|(_, spec)| present(&spec.command))
+        .filter(|(_, spec)| present(spec))
         .map(|(name, _)| SelectOption::new(name, name))
         .collect()
 }

@@ -1,9 +1,9 @@
 //! A validated, zeroed-on-drop login code.
 
-pub(crate) const MAX_CODE_LEN: usize = 512;
+pub const MAX_CODE_LEN: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum CodeError {
+pub enum CodeError {
     #[error("the code is empty")]
     Empty,
     #[error("the code is longer than 512 characters")]
@@ -12,7 +12,7 @@ pub(crate) enum CodeError {
     InvalidCharacter,
 }
 
-pub(crate) struct LoginCode(Vec<u8>);
+pub struct LoginCode(Vec<u8>);
 
 /// Best-effort: `black_box` keeps the zeroing from being optimized away in practice; not a
 /// guarantee (copies made elsewhere are not covered). The code is a one-time, PKCE-bound
@@ -25,7 +25,7 @@ fn wipe(bytes: &mut Vec<u8>) {
 
 impl LoginCode {
     /// Takes ownership so the caller's buffer is the one wiped.
-    pub(crate) fn parse(raw: String) -> Result<Self, CodeError> {
+    pub fn parse(raw: String) -> Result<Self, CodeError> {
         let mut bytes = raw.into_bytes();
         let end = bytes
             .iter()
@@ -58,7 +58,7 @@ impl LoginCode {
         &self.0
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).expect("validated ASCII")
     }
 }

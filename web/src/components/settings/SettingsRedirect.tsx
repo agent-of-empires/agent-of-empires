@@ -8,10 +8,13 @@ import { resolveSettingsRoute } from "./settingsRoutes";
  *  shows it: an earlier tab's id, or a `?field=` another page now holds. Query keys are kept. */
 export function SettingsRedirect({
   tab,
+  plugin = null,
   cityhall,
   children,
 }: {
   tab: string | null;
+  /** The plugin whose page the URL names. */
+  plugin?: string | null;
   cityhall: boolean;
   children: ReactNode;
 }) {
@@ -34,10 +37,10 @@ export function SettingsRedirect({
       unsubscribe();
     };
   }, [field]);
-  const route = resolveSettingsRoute(tab, field, cityhall, schema);
+  const route = resolveSettingsRoute(tab, field, cityhall, schema, plugin);
   const [rendered, setRendered] = useState(false);
   if (!route && !rendered) setRendered(true);
-  const redirect = route && <Navigate to={`/settings/${route}${location.search}`} replace />;
+  const redirect = route && <Navigate to={`${route}${location.search}`} replace />;
   // Before the page has rendered, the redirect replaces it, so an earlier tab's id never draws. After, the
   // children keep the same position in both branches, so React keeps them mounted.
   if (redirect && !rendered) return redirect;

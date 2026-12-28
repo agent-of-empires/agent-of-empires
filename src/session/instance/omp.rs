@@ -192,7 +192,7 @@ impl Instance {
             return None;
         }
         let args = crate::session::config::quote_model_value_in_args(&self.extra_args);
-        OmpCliCaptureOptions::parse(&args).ok()
+        OmpCliCaptureOptions::parse(&args, &self.declared_options()).ok()
     }
 
     /// Instrument the already resolved launch without resolving routing again.

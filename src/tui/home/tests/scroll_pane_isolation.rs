@@ -23,7 +23,7 @@ fn live_env_with_cursor(cursor: crate::tmux::PaneCursor) -> PreviewFixture {
     env.view.cursor = 1;
     env.view.update_selected();
     env.view.live_send = Some(LiveSendState {
-        session_id: "fake".to_string(),
+        session_id: Some("fake".to_string()),
         title: "fake".to_string(),
         tmux_name: "fake".to_string(),
         target: LiveSendTarget::Agent,
@@ -73,6 +73,7 @@ fn passive_env_with_cursor(cursor: crate::tmux::PaneCursor) -> PreviewFixture {
     env.view.preview_scroll_offset = 10;
     env.view.preview_capture_target = Some("fake".to_string());
     env.view.preview_cache.cursor = Some(cursor);
+    env.view.preview_cache.input_receipt = Some(synthetic_preview_receipt());
     env.view.preview_cache.capture_target = Some("fake".to_string());
     env.view.preview_cache.capture_generation = env
         .view
@@ -82,6 +83,25 @@ fn passive_env_with_cursor(cursor: crate::tmux::PaneCursor) -> PreviewFixture {
         .current_generation_for_test();
     let native_driver = Box::new(env.view.session_feed.terminal_driver_for_test());
     (env, native_driver)
+}
+
+fn synthetic_preview_receipt() -> std::sync::Arc<crate::session::LegacyToolObservation> {
+    use crate::session::{LegacyToolIdentity, LegacyToolObservation, TmuxServerIdentity};
+    std::sync::Arc::new(LegacyToolObservation {
+        identity: LegacyToolIdentity {
+            session_id: "$0".into(),
+            pane_id: "%0".into(),
+            pane_pid: None,
+        },
+        server: std::sync::Arc::new(TmuxServerIdentity {
+            socket: "/nonexistent/aoe-preview-fixture".into(),
+            pid: 0,
+            birth: crate::process::ProcessBirthIdentity {
+                boot_id: "fixture".into(),
+                start_id: "fixture".into(),
+            },
+        }),
+    })
 }
 
 fn alt_screen_cursor(
@@ -322,6 +342,7 @@ fn queued_preview_input_cannot_inherit_a_regranted_native_capability() {
     assert!(env.view.session_feed.native_interaction_available());
     assert!(!crate::tui::home::live_send::send_key_oneshot(
         &format!("aoe_absent_grant_probe_{}", uuid::Uuid::new_v4()),
+        synthetic_preview_receipt(),
         crate::tui::home::live_send::TmuxKey::Named("Enter".into()),
         lease,
     ));
@@ -357,7 +378,7 @@ fn wheel_over_list_in_live_mode_does_not_change_selection() {
     env.view.cursor = 1;
     env.view.update_selected();
     env.view.live_send = Some(LiveSendState {
-        session_id: "fake".to_string(),
+        session_id: Some("fake".to_string()),
         title: "fake".to_string(),
         tmux_name: "fake".to_string(),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -388,7 +409,7 @@ fn live_env_with_leader() -> TestEnv {
     let tmux_name = crate::tmux::Session::generate_name(&id, &title);
     crate::tmux::test_inject_session_into_cache(&tmux_name);
     env.view.live_send = Some(LiveSendState {
-        session_id: id,
+        session_id: Some(id),
         title,
         tmux_name,
         target: crate::tui::home::live_send::LiveSendTarget::Agent,

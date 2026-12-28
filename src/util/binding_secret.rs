@@ -1,10 +1,10 @@
 //! The secret that binds a dashboard login to a device.
 
 /// Length in raw bytes of the client-generated device binding secret.
-pub(crate) const BINDING_SECRET_BYTES: usize = 32;
+pub const BINDING_SECRET_BYTES: usize = 32;
 
 /// Decode a base64url-encoded device binding secret from the wire.
-pub(crate) fn decode_binding_secret(s: &str) -> Option<Vec<u8>> {
+pub fn decode_binding_secret(s: &str) -> Option<Vec<u8>> {
     use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
     let trimmed = s.trim();

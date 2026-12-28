@@ -150,6 +150,10 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path.starts_with("/plugins/")
         || path == "/api/login"
         || path == "/api/login/status"
+        // The signed token in the body is the credential: a service worker cannot present
+        // a device binding, so the handler binds the token to the device's stored
+        // subscription and to the login session that subscription belongs to.
+        || path == "/api/push/action"
         || path == "/api/login/passkey/start"
         || path == "/api/login/passkey/finish"
         || path == "/api/logout"
@@ -159,6 +163,14 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path == "/sw.js"
         || path.starts_with("/icon-")
         || path.starts_with("/fonts/")
+}
+
+/// Whether the request presents a notification action's signed capability instead of a
+/// dashboard token. A service worker cannot renew a token cookie, so the capability, which
+/// the handler verifies against this daemon's key, its device and its login session, is the
+/// credential.
+fn is_signed_capability_route(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST && normalize_path(path) == "/api/push/action"
 }
 
 /// Whether to append a sliding-window refresh of the `aoe_session` cookie on the response
@@ -306,6 +318,13 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
 
     // Device / login-session management.
     if path == "/api/login/logout-all" && method == Method::POST {
+        return true;
+    }
+    // Adding a device: making its code, then allowing the one that used it.
+    if method == Method::POST
+        && (path == "/api/login/device-codes"
+            || (path.starts_with("/api/login/device-codes/") && path.ends_with("/allow")))
+    {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/api/login/sessions/") {
@@ -850,7 +869,7 @@ pub struct CredentialFreeCaller(pub IpAddr);
 #[derive(Clone, Copy, Debug)]
 pub struct CallerAddress(pub IpAddr);
 
-fn rate_limited_response(remaining_secs: u64) -> Response {
+pub(super) fn rate_limited_response(remaining_secs: u64) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [("Retry-After", remaining_secs.to_string())],
@@ -926,11 +945,15 @@ pub async fn auth_middleware(
         if let Some(remaining_secs) = state.rate_limiter.check_locked_any(client_ip).await {
             return rate_limited_response(remaining_secs);
         }
-        tracing::trace!(target: "auth.middleware", path = %request.uri().path(), why, "credential-free route");
+        tracing::trace!(target: "auth.middleware", path = %super::router::log_route(&request), why, "credential-free route");
         request
             .extensions_mut()
             .insert(CredentialFreeCaller(client_ip));
         return next.run(request).await;
+    }
+    // The refusals below log the path, and this one may hold a key.
+    if super::api::plugin_files::is_page_file_path(request.uri().path()) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
     // Trace structured view ws specifically so we can see whether the browser ever reached
@@ -1027,6 +1050,27 @@ pub async fn auth_middleware(
         return handle_session_authenticated(&state, client_ip, request, next, session_id).await;
     }
 
+    // A browser can drop the token cookie, a frame load's only credential, so the dashboard puts
+    // a one-time ticket in the frame's address. It opens that page alone: the request gets no
+    // principal and the response no token.
+    let page_frame = match unbound_claim(&request) {
+        Some(UnboundClaim::PageTicket(claim)) if !login_enabled => Some(claim),
+        _ => None,
+    };
+    let ticket = request
+        .uri()
+        .query()
+        .and_then(|q| q.strip_prefix("ticket="));
+    if let (Some(claim), Some(ticket)) = (&page_frame, ticket) {
+        let redeemed = state
+            .login_manager
+            .redeem_page_ticket(ticket, &claim.plugin_id, &claim.page_id)
+            .await;
+        if redeemed {
+            return next.run(request).await;
+        }
+    }
+
     // Token-check path.
     let mut matched_source = None;
     let mut needs_upgrade = false;
@@ -1089,6 +1133,9 @@ pub async fn auth_middleware(
     let Some(source) = matched_source else {
         // No valid token and no valid session.
         let path = request.uri().path();
+        if is_signed_capability_route(request.method(), path) {
+            return next.run(request).await;
+        }
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
@@ -1113,14 +1160,18 @@ pub async fn auth_middleware(
             reason = %reason,
             "auth rejected"
         );
-        let mut response = (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Invalid or missing auth token"
-            })),
-        )
-            .into_response();
+        let mut response = if page_frame.is_some() {
+            super::api::plugins::page_sign_in_failed()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "unauthorized",
+                    "message": "Invalid or missing auth token"
+                })),
+            )
+                .into_response()
+        };
         if tokens
             .iter()
             .any(|(_, source)| matches!(source, TokenSource::Cookie))
@@ -1180,8 +1231,13 @@ pub async fn auth_middleware(
             }
         }
     }
-    let should_attach_token =
-        matches!(source, TokenSource::QueryParam | TokenSource::Bearer) || needs_upgrade;
+    // Refresh the token cookie on every token-authenticated answer so its Max-Age slides with use,
+    // except immutable static assets: a shared cache could store X-Aoe-Token and hand it out.
+    let should_attach_token = !path.starts_with("/assets/")
+        && (matches!(
+            source,
+            TokenSource::QueryParam | TokenSource::Bearer | TokenSource::Cookie
+        ) || needs_upgrade);
 
     let login_exempt = is_login_session_exempt(&path);
     // A verified derived credential is scoped to one server of a live session, so, like a
@@ -1312,6 +1368,165 @@ mod tests {
         ] {
             assert_eq!(elevation_verdict(enabled, owner, elevated), expected);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_locked_ip_is_refused_even_with_a_valid_bearer() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route("/api/probe", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let get =
+            || {
+                let mut request = Request::builder()
+                    .uri("/api/probe")
+                    .header("host", "localhost")
+                    .header("authorization", "Bearer secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1234".parse().unwrap()),
+                ));
+                app.clone().oneshot(request)
+            };
+
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+        let ip = "127.0.0.1".parse().unwrap();
+        let budget = super::super::rate_limit::AuthBudget::Token;
+        state.rate_limiter.lock_for_test(ip, budget).await;
+        let res = get().await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let secs: u64 = res.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(secs > 0);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"], "rate_limited");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap()
+            .contains(&secs.to_string()));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cookie_only_session_slides_the_token_cookie_and_header() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route("/api/probe", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let mut request = Request::builder()
+            .uri("/api/probe")
+            .header("host", "localhost")
+            .header("cookie", "aoe_token=secret-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(super::super::peer::ConnectionPeer::Tcp(
+                "127.0.0.1:1234".parse().unwrap(),
+            )));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookies: Vec<&str> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("aoe_token=secret-token;")
+                    && cookie.contains("Max-Age=3600")),
+            "{cookies:?}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-aoe-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("secret-token")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn static_assets_do_not_attach_token_headers() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |_| {},
+        );
+        let app = axum::Router::new()
+            .route(
+                "/assets/index-abc123.js",
+                axum::routing::get(|| async { "js" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+        let mut request = Request::builder()
+            .uri("/assets/index-abc123.js")
+            .header("host", "localhost")
+            .header("cookie", "aoe_token=secret-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(super::super::peer::ConnectionPeer::Tcp(
+                "127.0.0.1:1234".parse().unwrap(),
+            )));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("x-aoe-token").is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .count(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -1579,6 +1794,8 @@ mod tests {
             "/api/login/passkey/start",
             "/api/login/passkey/finish",
             "/api/logout",
+            // A service worker action carries its signed capability, not a binding.
+            "/api/push/action",
             // Static assets: pre-load the SPA shell before any auth.
             "/theme-bootstrap.js",
             "/assets/index.css",
@@ -1648,6 +1865,10 @@ mod tests {
             (Method::PATCH, "/api/sessions/abc123/mcp-access"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
+            (Method::POST, "/api/login/device-codes"),
+            (Method::POST, "/api/login/device-codes/"),
+            (Method::POST, "/api/login/device-codes/abc123/allow"),
+            (Method::POST, "/api/login/device-codes/abc123/allow/"),
             (Method::POST, "/api/passkeys/register/start"),
             (Method::POST, "/api/passkeys/register/finish"),
             (Method::DELETE, "/api/passkeys/abc123"),
@@ -1705,6 +1926,49 @@ mod tests {
         for (method, path) in ungated {
             assert!(!requires_elevation(&method, path), "{method} {path}");
         }
+    }
+
+    /// A service worker cannot renew the dashboard token cookie, so a notification button
+    /// has to reach its handler in token mode on the signed capability alone.
+    #[tokio::test]
+    async fn a_signed_capability_reaches_the_action_route_without_a_token() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let push = crate::server::push::PushState::init(dir.path()).unwrap();
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |state| {
+                state.push = Some(Arc::new(push));
+                state.push_enabled = true;
+                // The action handler refuses a read-only daemon before it looks at the
+                // capability, so its 403 (not the gate's 401) proves the request arrived.
+                state.read_only = true;
+            },
+        );
+        let post = |uri: &'static str| {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"token":"stale"}"#))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
+            ));
+            let app = crate::server::test_support::build_router_for_test(state.clone());
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+
+        assert_eq!(post("/api/push/action").await, StatusCode::FORBIDDEN);
+        // Every other push route still needs the token.
+        assert_eq!(post("/api/push/subscribe").await, StatusCode::UNAUTHORIZED);
     }
 
     /// Plugin page deep links and plugin icon `<img>` loads cannot carry a device binding
@@ -2037,10 +2301,10 @@ mod tests {
         }
     }
 
-    /// A session's own `/mcp` credential is scoped to `/mcp`; it must not also authenticate
-    /// unrelated REST API routes, which are a much larger surface than the MCP tool set.
+    /// Session and plugin credentials are scoped to `/mcp`; they must not also authenticate
+    /// unrelated REST API routes, least of all the home terminal, a host shell outside any sandbox.
     #[tokio::test]
-    async fn session_credential_does_not_authenticate_non_mcp_routes() {
+    async fn session_and_plugin_credentials_do_not_authenticate_non_mcp_routes() {
         use crate::server::session_credential::McpSessionSecret;
         use crate::session::Instance;
         use tower::ServiceExt;
@@ -2050,7 +2314,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let secret = McpSessionSecret::load_or_generate(&dir.path().join("mcp_session_secret"))
             .expect("load_or_generate");
-        let bearer = secret.credential_for(&id);
+        let bearers = [
+            secret.credential_for(&id),
+            secret.scoped_mcp_credential_for(&id),
+            secret.plugin_server_credential_for("acme.desks", "main", &id),
+        ];
         let state = crate::server::test_support::build_test_app_state_with_policy_configured(
             vec![inst],
             vec!["localhost".to_string()],
@@ -2060,22 +2328,28 @@ mod tests {
         );
         let app = crate::server::test_support::build_router_for_test(state);
 
-        let mut req = Request::builder()
-            .uri("/api/sessions")
-            .header("host", "localhost")
-            .header("authorization", format!("Bearer {bearer}"))
-            .header("x-aoe-session", &id)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(
-            "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
-        ));
-        let status = app.oneshot(req).await.unwrap().status();
-
-        assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "a valid /mcp session credential must not authenticate /api/sessions"
-        );
+        for bearer in &bearers {
+            for (method, uri) in [
+                ("GET", "/api/sessions"),
+                ("GET", "/api/home-terminal"),
+                ("POST", "/api/home-terminal"),
+                ("DELETE", "/api/home-terminal?index=1"),
+                ("GET", "/api/home-terminal/live-ws"),
+            ] {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .header("x-aoe-session", &id)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(
+                    "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
+                ));
+                let status = app.clone().oneshot(req).await.unwrap().status();
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            }
+        }
     }
 }

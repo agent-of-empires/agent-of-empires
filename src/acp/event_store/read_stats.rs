@@ -78,7 +78,7 @@ fn log_window(stats: &ReadStats, started_at: Instant) -> Instant {
 }
 
 /// Log the window's counts every `period` until `shutdown`.
-pub(crate) async fn report_every(period: Duration, shutdown: CancellationToken) {
+pub async fn report_every(period: Duration, shutdown: CancellationToken) {
     let mut window_started = start_window(&GLOBAL);
     loop {
         tokio::select! {

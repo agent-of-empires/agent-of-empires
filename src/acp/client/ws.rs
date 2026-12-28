@@ -129,8 +129,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
     /// A handle fed by the test, with no socket behind it.
-    #[cfg(test)]
-    pub(crate) fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
         let shutdown = tokio_util::sync::CancellationToken::new();
         Self {
             rx,
@@ -175,14 +175,15 @@ pub async fn connect(
     session_id: &str,
     since: u64,
 ) -> Result<WsHandle, WsError> {
-    let query = format!("since={since}&frames=1&bounded=0&protocol={RUNTIME_PROTOCOL_VERSION}");
+    let query =
+        format!("since={since}&frames=1&bounded=0&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}");
     open(endpoint, session_id, &query).await
 }
 
 /// [`connect`], with control over whether the server forwards the raw event
 /// frames. A consumer that renders only the folded projections (the native
 /// structured view since Tier 1.3) passes `forward_frames: false` so the
-/// replayed events are not shipped on every open.
+/// replayed events are not shipped on every open, except failed handoffs.
 pub async fn connect_with(
     endpoint: &DaemonEndpoint,
     session_id: &str,
@@ -190,7 +191,7 @@ pub async fn connect_with(
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
     let query = format!(
-        "since={since}&frames={}&protocol={RUNTIME_PROTOCOL_VERSION}",
+        "since={since}&frames={}&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
     open(endpoint, session_id, &query).await
@@ -536,7 +537,10 @@ mod tests {
                 assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
                 assert_eq!(
                     uri.query(),
-                    Some(format!("since=42&frames=0&protocol={RUNTIME_PROTOCOL_VERSION}").as_str())
+                    Some(
+                        format!("since=42&frames=0&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}")
+                            .as_str()
+                    )
                 );
                 assert_eq!(
                     headers.get("authorization").unwrap(),
@@ -607,7 +611,7 @@ mod tests {
     /// a full reconnect every 30 seconds on any quiet session.
     ///
     /// The `something_new` rows are the general case: a `frames=0` client
-    /// receives only `kind`-tagged control frames, so any `kind` this build
+    /// receives `kind`-tagged control frames, so any `kind` this build
     /// does not recognize (a newer daemon's sentinel) must be ignored rather
     /// than fall through to the event-frame parse. That fall-through failed
     /// with "missing field `event`" and drove acp.tui.ws into a tight

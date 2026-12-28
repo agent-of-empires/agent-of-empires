@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::event_store::{AccountState, WindowLimit};
-use crate::acp::state::RateLimitInfo;
+use crate::acp::state::{RateLimitInfo, StartupCause};
 use crate::server::api::sessions::FailoverError;
 use crate::server::AppState;
 use crate::session::Instance;
@@ -569,16 +569,20 @@ fn record_auth_failure(
     id: &str,
     since_ms: i64,
 ) {
-    let Some((message, at_ms, _)) = store.unassigned_startup_error(id) else {
+    let Some((message, at_ms, cause)) = store.unassigned_startup_error(id) else {
         return;
     };
-    if at_ms >= since_ms && is_auth_failure(&message) {
+    if at_ms >= since_ms && is_auth_failure(&message, cause.as_ref()) {
         store.record_account_unusable(key, at_ms + AUTH_FAILED_RETRY_MS, at_ms);
     }
 }
 
-fn is_auth_failure(message: &str) -> bool {
-    crate::acp::acp_client::is_authentication_failure(message)
+/// The text decides only for an error stored or published without a cause.
+fn is_auth_failure(message: &str, cause: Option<&StartupCause>) -> bool {
+    match cause {
+        Some(cause) => *cause == StartupCause::AuthRequired,
+        None => crate::acp::acp_client::is_authentication_failure(message),
+    }
 }
 
 struct InFlight(String);
@@ -799,6 +803,55 @@ pub(crate) fn pending_target(
     .map(|account| account.tool.clone())
 }
 
+/// Set when a parked `row` has no other pool account to go to.
+pub(crate) fn pool_exhausted(
+    row: &Instance,
+    settings: &Settings,
+    store: &crate::acp::event_store::EventStore,
+) -> Option<crate::daemon::PoolExhausted> {
+    if !settings.enabled || in_flight(&row.id) {
+        return None;
+    }
+    let current_key = account_key(row)?;
+    let pool = resolve_pool(row, &settings.accounts);
+    let now_ms = Timestamp::now().as_millis();
+    exhausted(&pool, &current_key, now_ms, |key| {
+        store.account_state_checked(key)
+    })
+}
+
+/// `None` when there is no account other than the current one, or one has headroom or cannot
+/// be read.
+fn exhausted(
+    pool: &[PoolAccount],
+    current_key: &str,
+    now_ms: i64,
+    state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
+) -> Option<crate::daemon::PoolExhausted> {
+    let mut limited = Vec::new();
+    for account in pool.iter().filter(|account| account.key != current_key) {
+        let state = state_of(&account.key).ok()??;
+        if state.has_headroom(now_ms) {
+            return None;
+        }
+        limited.push((account, state));
+    }
+    if limited.is_empty() {
+        return None;
+    }
+    let next_free = limited
+        .iter()
+        .filter_map(|(account, state)| Some((account, state.free_at_ms(now_ms)?)))
+        .min_by_key(|(_, until_ms)| *until_ms)
+        .and_then(|(account, until_ms)| {
+            Some(crate::daemon::NextFreeAccount {
+                account: account.tool.clone(),
+                free_at: Timestamp::from_millis(until_ms)?.to_rfc3339(),
+            })
+        });
+    Some(crate::daemon::PoolExhausted { next_free })
+}
+
 /// Starts a failover for the parked `row` when the pool has an account with headroom.
 /// Returns `true` when one is running for it (now or from an earlier pass) or waits for a
 /// restart slot, which means the caller leaves the session alone. `false` falls back to the
@@ -904,6 +957,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_typed_cause_decides_a_failed_login() {
+        let auth = StartupCause::AuthRequired;
+        assert!(is_auth_failure("sign in first", Some(&auth)));
+        let other = StartupCause::ContainerMissing;
+        assert!(!is_auth_failure("authentication required", Some(&other)));
+        assert!(is_auth_failure("Authentication required", None));
+    }
+
     fn state(limited_until_ms: i64, unusable_until_ms: i64) -> AccountState {
         AccountState {
             windows: vec![WindowLimit {
@@ -941,6 +1003,39 @@ mod tests {
             first_free(&pool, 1_000, |key| Ok(all_limited.get(key).cloned())),
             None,
             "nothing free keeps the session where it is"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_pool_names_the_account_free_first() {
+        // The session runs on `a`.
+        let pool = [account("a", "/a"), account("b", "/b"), account("c", "/c")];
+        let next = |now: i64, b: &AccountState, c: Option<&AccountState>| {
+            exhausted(&pool, "/a", now, |key| {
+                Ok(if key == "/b" { Some(b) } else { c }.cloned())
+            })
+            .map(|pool| pool.next_free.map(|reset| reset.account))
+        };
+        let (b, c) = (state(4_000, 0), state(3_000, 0));
+        let mut estimate = state(2_000, 0);
+        estimate.windows[0].estimated = true;
+        assert_eq!(next(1_000, &b, Some(&c)), Some(Some("c".into())));
+        assert_eq!(next(3_000, &b, Some(&c)), None, "c is free again");
+        assert_eq!(next(1_000, &b, None), None, "c was never limited");
+        assert_eq!(
+            next(1_000, &b, Some(&estimate)),
+            Some(Some("b".into())),
+            "an estimate is not a known reset"
+        );
+        assert_eq!(
+            next(1_000, &estimate, Some(&state(0, 2_000))),
+            Some(None),
+            "nor is the retry of a failed login"
+        );
+        assert_eq!(
+            exhausted(&pool, "/a", 1_000, |_| Err(rusqlite::Error::InvalidQuery)),
+            None,
+            "an unreadable account is not claimed to be limited"
         );
     }
 

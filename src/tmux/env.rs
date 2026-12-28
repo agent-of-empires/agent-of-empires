@@ -3,6 +3,14 @@
 use anyhow::bail;
 use std::collections::{HashMap, HashSet};
 
+/// Credentials no agent may inherit. The last two are for Clients only.
+pub const SECRET_ENV: [&str; 4] = [
+    "AOE_SERVE_PASSPHRASE",
+    "AOE_CITYHALL_BUNDLE_TOKEN",
+    "AOE_DAEMON_TOKEN",
+    "AOE_DAEMON_PASSPHRASE",
+];
+
 pub const AOE_INSTANCE_ID_KEY: &str = "AOE_INSTANCE_ID";
 pub const AOE_CAPTURED_SESSION_ID_KEY: &str = "AOE_CAPTURED_SESSION_ID";
 pub const AOE_OMP_CAPTURE_META_KEY: &str = "AOE_OMP_CAPTURE_META";
@@ -64,6 +72,20 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
         bail!("Failed to remove hidden env var: {}", stderr);
     }
     Ok(())
+}
+
+/// Remove `keys` from the environment a running server gives to new panes.
+/// Without tmux or a server there is nothing to remove.
+pub fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
+    let args = chain_segments(keys, |_, key| strings(["set-environment", "-g", "-u", key]));
+    match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(out) if out.status.success() || crate::tmux::tmux_no_server_running(&out.stderr) => {
+            Ok(())
+        }
+        Ok(out) => bail!("{}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
 }
 
 /// Join per-entry argv segments with `;` into one tmux invocation.
@@ -299,6 +321,81 @@ mod tests {
 
     fn marked(index: usize, body: &str) -> String {
         format!("{BATCH_MARKER}{index}\n{body}")
+    }
+
+    #[test]
+    fn a_tmux_command_hands_no_secret_to_a_server_it_starts() {
+        let command = crate::tmux::tmux_command();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        for name in SECRET_ENV {
+            assert!(removed.contains(&name.as_ref()), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_does_not_keep_a_descriptor_that_was_open_when_it_started() {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        // Inheritable, as every pipe is for a moment on macOS.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = fcntl(&null, FcntlArg::F_DUPFD(200)).unwrap();
+        // SAFETY: `fd` is new and owned here only.
+        let _open = unsafe { OwnedFd::from_raw_fd(fd) };
+        let temp = tempfile::tempdir().unwrap();
+        // A socket of its own, so that this command starts the server.
+        let tmux = |args: &[&str]| {
+            let mut command = crate::tmux::tmux_command();
+            command.arg("-S").arg(temp.path().join("own"));
+            let output = command.args(["-f", "/dev/null"]).args(args).output();
+            let output = output.unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let pid = tmux(&["new-session", "-d", "-P", "-F", "#{pid}", "sleep 60"]);
+        let open = std::path::Path::new("/proc").join(pid.trim()).join("fd");
+        let (stdin, kept) = (open.join("0").exists(), open.join(fd.to_string()).exists());
+        tmux(&["kill-server"]);
+        assert!(stdin, "the server's descriptors can be read");
+        assert!(!kept);
+    }
+
+    #[test]
+    fn unset_global_env_removes_every_name_from_a_running_server() {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let keys = [
+            "AOE_TEST_GLOBAL_A_7403",
+            "AOE_TEST_GLOBAL_UNSET_7403",
+            "AOE_TEST_GLOBAL_B_7403",
+        ];
+        let server = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_unset_global");
+        let tmux = |args: &[&str]| {
+            let output = crate::tmux::tmux_command().args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        tmux(&["new-session", "-d", "-s", server.name(), "sleep 60"]);
+        for key in [keys[0], keys[2]] {
+            tmux(&["set-environment", "-g", key, "made-up"]);
+        }
+        unset_global_env(&keys).unwrap();
+        let left = tmux(&["show-environment", "-g"]);
+        assert!(!left.contains("AOE_TEST_GLOBAL_"), "{left}");
+        assert!(unset_global_env(&["no=name"]).is_err(), "a refusal is told");
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", "/nonexistent")]);
+        unset_global_env(&keys).expect("no tmux holds nothing");
     }
 
     #[test]

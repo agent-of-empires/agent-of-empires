@@ -20,7 +20,7 @@ import {
   createSession,
   approveAgentHooks,
   reviewCreationTrust,
-  fetchCreateBootId,
+  fetchCreateOrigin,
   fetchCreateProgress,
   CREATE_OUTCOME_UNKNOWN,
   fetchVolumeIgnoresPreview,
@@ -35,6 +35,7 @@ import type { AgentExtensionOffer } from "../../lib/types";
 import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
+import { MissingAgentNotice } from "./MissingAgentNotice";
 import { StructuredViewReason } from "./StructuredViewReason";
 import {
   acpAdapterMissing,
@@ -52,7 +53,6 @@ import {
   noteCreatingSession,
 } from "../../lib/creatingSessions";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
-import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import {
   claimPendingCreate,
   isPendingCreateExpired,
@@ -72,6 +72,7 @@ import { ProjectStep } from "./steps/ProjectStep";
 import { ExtraReposPicker } from "./steps/ExtraReposPicker";
 import { AgentPanel } from "./steps/AgentPanel";
 import { WorktreePanel } from "./steps/WorktreePanel";
+import { InfoPopover } from "./InfoPopover";
 import { WorktreeInfo } from "./WorktreeInfo";
 import { SandboxPanel } from "./steps/SandboxPanel";
 import { ProfilePresetPicker } from "./steps/ProfilePresetPicker";
@@ -81,7 +82,15 @@ import { failureFields, failureView, type FailureAction } from "./createFailureV
 import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
-import { agentsView, applyEdits, initialData, reducer, type WizardData } from "./wizardReducer";
+import {
+  agentMissing,
+  agentsView,
+  applyEdits,
+  initialData,
+  PROFILE_FIELDS,
+  reducer,
+  type WizardData,
+} from "./wizardReducer";
 import { loadDraft, saveDraft, settleDraft } from "./sessionDraft";
 import { slugifyBranch } from "./sessionNames";
 import { buildCreateRequest, launchEligible } from "./createRequest";
@@ -89,7 +98,13 @@ import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from ".
 import { profileDefaults, type ProfileDefaults } from "./profileDefaults";
 import { useSandboxImageRowStatus } from "./useSandboxImageRowStatus";
 import { useLatestRef } from "../../hooks/useLatestRef";
-import { PULL_GATED_HINT, PULL_LATEST_HINT, pullLatestChecked, pullLatestOffer } from "./pullLatestImage";
+import {
+  PULL_GATED_HINT,
+  PULL_LATEST_HINT,
+  pullChoiceRef,
+  pullLatestChecked,
+  pullLatestOffer,
+} from "./pullLatestImage";
 import { WaitForUpdateChoice } from "./WaitForUpdateChoice";
 import { CopyCommand } from "../SandboxImageBanner";
 import { notifySandboxImagePulled, notifySandboxImagePullStarted } from "../../lib/sandboxImageEvents";
@@ -127,7 +142,7 @@ function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
 
 // Validated against the loaded agents list, since another install may have written it.
 function loadLastUsedTool(): string {
-  return safeGetItem(LAST_USED_TOOL_KEY) || "claude";
+  return safeGetItem(LAST_USED_TOOL_KEY) || "";
 }
 
 export interface WizardPrefill {
@@ -175,6 +190,7 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     scratch: lastProject === LAST_PROJECT_SCRATCH,
     tool: loadLastUsedTool(),
     baseTool: loadLastUsedTool(),
+    rememberedTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
@@ -242,6 +258,15 @@ const UNKNOWN_OUTCOME_ERROR =
 const AGENTS_UNAVAILABLE_ERROR = "Couldn't load the agent list, so Yolo mode can't be shown yet. Retrying…";
 const profileMissingError = (profile: string) =>
   `The profile "${profile}" no longer exists. Choose another profile to launch.`;
+
+/** One Launch. A form on Server default also keeps the Profile served when its request was built. */
+interface LaunchAttempt {
+  servedProfile: string | undefined;
+}
+
+const STALE_REQUEST_ERROR =
+  "The server's Profile changed or is being checked, so nothing was sent. Check the form, then launch again.";
+const CLOSED_BEFORE_SEND = "The New session form was closed before its launch was sent, so nothing was created.";
 
 const REGISTRY_UNRESOLVED_ERROR =
   "Could not load this project's settings, so its sandbox and worktree defaults are unknown. Select the project again to retry.";
@@ -343,6 +368,8 @@ interface Props {
   prefill?: WizardPrefill;
   /** Authority for implicit reads; the machine default is not the served profile. */
   servedProfile?: string;
+  /** Set while a Daemon change leaves `servedProfile` unconfirmed: an implicit create could go to another one. */
+  servedProfileCheck?: "checking" | "failed";
   onRetryServedProfile?: () => Promise<void>;
   /** CityHall client mode: only a title is asked; the server derives the rest. */
   nameOnly?: boolean;
@@ -434,6 +461,7 @@ export function SessionWizard({
   restore,
   prefill: openedWith,
   servedProfile,
+  servedProfileCheck,
   onRetryServedProfile,
   nameOnly = false,
   canFixStructuredView = false,
@@ -484,8 +512,6 @@ export function SessionWizard({
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
   const [rechecking, setRechecking] = useState(false);
-  // The remembered tool, until the first agents list confirms it exists.
-  const storedToolRef = useRef(prefill?.tool || restore ? null : safeGetItem(LAST_USED_TOOL_KEY));
   const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -553,8 +579,7 @@ export function SessionWizard({
   const backgroundRef = useRef(false);
   const unmountedRef = useRef(false);
   const approvingRef = useRef(false);
-  const extensionDecisionPendingRef = useRef(false);
-  const { keyboardHeight } = useMobileKeyboard();
+  const extensionDecisionPendingRef = useRef<LaunchAttempt | null>(null);
 
   // Launch-command preview maps, derived from the settings already fetched.
   const [commandMaps, setCommandMaps] = useState<CommandMaps>(EMPTY_COMMAND_MAPS);
@@ -562,26 +587,74 @@ export function SessionWizard({
   const [globConfirm, setGlobConfirm] = useState<{
     globs: VolumeIgnoresGlobPreview[];
     body: CreateSessionRequest;
+    attempt: LaunchAttempt;
     sent: WizardData;
   } | null>(null);
   // A create paused on the Daemon's companion extension offer, replayed once the user answers.
   const [extensionOffer, setExtensionOffer] = useState<{
     offer: AgentExtensionOffer;
     body: CreateSessionRequest;
+    attempt: LaunchAttempt;
     sent?: WizardData;
   } | null>(null);
   const [extensionOfferNotice, setExtensionOfferNotice] = useState<string | null>(null);
   const [hooksTrust, setHooksTrust] = useState<{
     info: HooksNeedTrust;
     body: CreateSessionRequest;
+    attempt: LaunchAttempt;
     tool: string;
     fingerprint: CreationTrustFingerprint;
     mcpSummaries: string[];
     sent?: WizardData;
   } | null>(null);
   const [defaultsProfile, setDefaultsProfile] = useState<string | null>(null);
+  // Each value the form holds is keyed by the Profile it was loaded for; handlers read these, not a render's state.
+  const defaultsFor = useRef<string | null>(null);
+  const markDefaults = (profile: string) => {
+    defaultsFor.current = profile;
+    setDefaultsProfile(profile);
+  };
+  // A served Profile whose defaults failed to load over another's: Launch would send the other's.
+  const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   const defaultsGeneration = useRef(0);
+  const overridesFor = useRef<string | null>(null);
+  const seedOverrides = (profile: string, overrides: ProjectOverrides | undefined, path?: string) => {
+    overridesFor.current = overrides ? profile : null;
+    dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path });
+  };
+  // An unedited image is the Profile's, so another Profile's gives way even to none.
+  const seedImage = (image: unknown, replacing: boolean) => {
+    if (editedRef.current.has("sandboxImage")) return;
+    if (typeof image === "string" && image) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
+    else if (replacing) dispatch({ type: "SET_FIELD", field: "sandboxImage", value: "" });
+  };
+  const servedRef = useLatestRef(servedProfile);
+  const servedCheckRef = useLatestRef(servedProfileCheck);
+  // The attempt the form waits on; one that is cancelled, or replaced by a later Launch, is no longer it.
+  const attemptRef = useRef<LaunchAttempt | null>(null);
+  // The Profile of the launch the failure box is about.
+  const [failedOn, setFailedOn] = useState<string>();
+  const startAttempt = (servedProfile: string | undefined) => (attemptRef.current = { servedProfile });
+  // Shown until the next Launch; the new Profile's values would clear a form error as they load.
+  const [launchDropped, setLaunchDropped] = useState(false);
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- the drop happens in a render
+    if (launchDropped) attemptRef.current = null;
+  }, [launchDropped]);
+  // What the form opened with outranks the defaults until a Profile pick resets it.
+  const openedRef = useRef<Pick<Props, "prefill" | "restore">>({ prefill, restore });
+  const editsSincePick = useRef(new Set<string>());
+  /** A pick resets what came before it, not choices made while it loaded. */
+  const keepEditsSincePick = (latest: WizardData) => {
+    openedRef.current = {};
+    const since = editsSincePick.current;
+    // The list already replaced an Agent it doesn't offer, so that edit is gone.
+    if (!latest.toolDirty) since.delete("tool");
+    for (const field of PROFILE_FIELDS) if (!since.has(field)) editedRef.current.delete(field);
+    const edits = PROFILE_FIELDS.filter((field) => since.has(field));
+    dispatch({ type: "KEEP_EDITS", edits: edits.map((field) => [field, latest[field]]) });
+  };
   const selectedProfile = useRef<string | null>(null);
   const resetImplicitDefaults = useRef(false);
   const profileSwitchRef = useRef(0);
@@ -595,6 +668,8 @@ export function SessionWizard({
   useEffect(() => {
     dataRef.current = state.data;
   }, [state.data]);
+  // The Daemon can serve another Profile while the form is open; agent lists answer for the new one.
+  useEffect(() => dispatch({ type: "SET_SERVED_PROFILE", profile: servedProfile ?? "" }), [servedProfile]);
   // Saved as the form closes: Esc, the backdrop, Close and the app all close it by unmounting.
   useEffect(
     () => () => {
@@ -675,18 +750,11 @@ export function SessionWizard({
           if (agentsProfile === servedProfile) setAgentNames(list);
           // A held agent cannot run, so a default naming it falls back as if it were not listed.
           const agents = list.filter((a) => !a.held_by_remote);
-          const stored = storedToolRef.current;
-          storedToolRef.current = null;
-          const resetTool =
-            stored && dataRef.current.tool === stored && !agents.some((a) => a.name === stored)
-              ? (agents[0]?.name ?? "claude")
-              : undefined;
           return dispatch({
             type: "SET_AGENTS",
             agents,
             agentsFor: agentsKey,
             agentsProject: fetchProjectKey,
-            resetTool,
           });
         }
         const missing = list === "profile_not_found";
@@ -726,6 +794,9 @@ export function SessionWizard({
     const initialPath = state.data.path;
     const initialResolution = resolutionRef.current;
     const resetDefaults = resetImplicitDefaults.current;
+    const { prefill, restore } = resetDefaults ? {} : openedRef.current;
+    const reseeding = overridesFor.current !== null && overridesFor.current !== effectiveProfile;
+    let loaded = false;
     const projectSeed =
       initialPath && !restore && !state.data.scratch && !state.data.importAcpSessionId
         ? fetchProjects({ profile: effectiveProfile }).then((projects) => {
@@ -742,12 +813,17 @@ export function SessionWizard({
               return;
             }
             const overrides = overridesForPath(projects, initialPath);
+            // Seeding nothing would reset a prefilled override; after another served Profile, it clears that one's.
             if (
               overrides?.worktree_enabled !== undefined ||
               overrides?.sandbox_enabled !== undefined ||
-              overrides?.default_tool !== undefined
+              overrides?.default_tool !== undefined ||
+              (reseeding &&
+                (current.projectWorktreeOverride !== undefined ||
+                  current.projectSandboxOverride !== undefined ||
+                  current.projectToolOverride !== undefined))
             ) {
-              dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
+              seedOverrides(effectiveProfile, overrides, initialPath);
             }
             knownResolutionRef.current = normalizeProjectPathKey(initialPath);
             setRegistryUnresolved(false);
@@ -756,33 +832,40 @@ export function SessionWizard({
     void Promise.all([fetchSettings(effectiveProfile), projectSeed])
       .then(([settings]) => {
         if (generation !== generations.current || !settings) return;
+        loaded = true;
         setCommandMaps(commandMapsFromSettings(settings));
+        dispatch({ type: "SET_SANDBOX_REQUIRED", required: settings.sandbox?.required === true });
         // A restored form already holds what was sent.
         if (restore) return;
-        const image = settings.sandbox?.default_image;
         // A chosen image, typed or from the draft, outranks the profile's.
-        if (typeof image === "string" && image && !editedRef.current.has("sandboxImage"))
-          dispatch({ type: "SET_FIELD", field: "sandboxImage", value: image });
-        const defaults = profileDefaults(settings, prefill?.tool ?? "", dataRef.current.tool);
+        seedImage(settings.sandbox?.default_image, defaultsFor.current !== null);
+        const latest = dataRef.current;
+        const defaults = profileDefaults(settings, prefill?.tool ?? "", latest.baseTool || latest.tool);
         dispatch({
           type: "APPLY_PROFILE_DEFAULTS",
           ...defaults,
-          yoloMode: resetDefaults ? defaults.yoloMode : (prefill?.yoloMode ?? defaults.yoloMode),
-          sandboxEnabled: resetDefaults
-            ? defaults.sandboxEnabled
-            : (prefill?.sandboxEnabled ?? defaults.sandboxEnabled),
+          yoloMode: prefill?.yoloMode ?? defaults.yoloMode,
+          sandboxEnabled: prefill?.sandboxEnabled ?? defaults.sandboxEnabled,
           skipIfDirty: !resetDefaults,
-          // A restored draft marks the profile dirty before these arrive; only what it edited stays.
-          edited: draft.length > 0 ? [...editedRef.current] : undefined,
+          // An edit or a restored draft marks the profile dirty before these arrive; only what it edited stays.
+          edited: [...editedRef.current],
         });
+        if (resetDefaults) keepEditsSincePick(latest);
         resetImplicitDefaults.current = false;
       })
       .catch(() => {})
       .finally(() => {
-        if (generation === generations.current) setDefaultsProfile(effectiveProfile);
+        if (generation !== generations.current) return;
+        // Without settings, the form's own first values or this Profile's earlier ones can launch, not another's.
+        const ready = loaded || (!resetDefaults && [null, effectiveProfile].includes(defaultsFor.current));
+        if (ready) markDefaults(effectiveProfile);
+        setDefaultsFailed(ready ? null : effectiveProfile);
       });
     return () => {
-      if (generation === generations.current) generations.current++;
+      if (generation !== generations.current) return;
+      generations.current++;
+      // The load left behind can have replaced some values, so the next one must finish before Launch.
+      setDefaultsProfile(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servedProfile]);
@@ -802,22 +885,21 @@ export function SessionWizard({
     };
   }, [probePath]);
 
-  const directEdits = useRef({ sandboxEnabled: 0, useWorktree: 0, useWorkspace: 0 });
   const handleChange = useCallback((field: string, value: unknown) => {
-    if (field === "sandboxEnabled" || field === "useWorktree" || field === "useWorkspace") directEdits.current[field]++;
+    editsSincePick.current.add(field);
     editedRef.current.add(field);
     touchedRef.current = true;
     dispatch({ type: "SET_FIELD", field, value });
   }, []);
 
-  const adoptSavedProject = (overrides: ProjectOverrides | null | undefined, path: string) => {
+  const adoptSavedProject = (profile: string, overrides: ProjectOverrides | null | undefined, path: string) => {
     const key = normalizeProjectPathKey(path);
     if (overrides === null) {
       // Unknown, not "none": a resolution that exists for this very project stays. Otherwise
       // another project's overrides are dropped and Launch waits for this one to load.
       if (key === normalizeProjectPathKey(dataRef.current.path) && knownResolutionRef.current === key) return;
       knownResolutionRef.current = null;
-      dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides: undefined });
+      seedOverrides(profile, undefined);
       setRegistryUnresolved(true);
       return;
     }
@@ -825,7 +907,7 @@ export function SessionWizard({
     resolutionRef.current += 1;
     knownResolutionRef.current = key;
     setRegistryUnresolved(false);
-    dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides });
+    seedOverrides(profile, overrides ?? undefined);
   };
 
   // With nothing remembered and a single registered Project, that Project is the obvious choice.
@@ -844,7 +926,7 @@ export function SessionWizard({
       if (cancelled || switched || !only || others.length > 0 || now.path || now.scratch) return;
       // Not an edit, so it stays out of the draft.
       dispatch({ type: "SET_FIELD", field: "path", value: only.path });
-      adoptSavedProject(only.overrides, only.path);
+      adoptSavedProject(profile, only.overrides, only.path);
     });
     return () => {
       cancelled = true;
@@ -921,13 +1003,14 @@ export function SessionWizard({
       if (!window.confirm("Selecting a profile will reset your settings to that profile's defaults. Continue?")) return;
     }
     setPanel(null);
-    const editsAtSelection = { ...directEdits.current };
+    editsSincePick.current.clear();
     dispatch({ type: "RESET_STRUCTURED_VIEW_DIRTY" });
     // Launch waits for this switch, and a response for a superseded profile is dropped.
     const switchId = ++profileSwitchRef.current;
     const isCurrent = () => profileSwitchRef.current === switchId;
-    const effectiveProfile = profileName || servedProfile;
+    let effectiveProfile = profileName || servedProfile;
     if (!effectiveProfile) {
+      setProfileSwitching(false);
       selectedProfile.current = null;
       resetImplicitDefaults.current = true;
       handleChange("profile", "");
@@ -937,10 +1020,14 @@ export function SessionWizard({
     }
     setProfileSwitching(true);
     try {
-      const [projects, settings] = await Promise.all([
-        fetchProjects({ profile: effectiveProfile }),
-        fetchSettings(effectiveProfile).catch(() => null),
-      ]);
+      const read = (profile: string) =>
+        Promise.all([fetchProjects({ profile }), fetchSettings(profile).catch(() => null)]);
+      let [projects, settings] = await read(effectiveProfile);
+      // The Daemon can serve another Profile by the time a Server default pick is read.
+      while (isCurrent() && !profileName && servedRef.current && servedRef.current !== effectiveProfile) {
+        effectiveProfile = servedRef.current;
+        [projects, settings] = await read(effectiveProfile);
+      }
       if (!isCurrent()) return;
       const latest = dataRef.current;
       const needsProject = latest.path && !latest.scratch && !latest.importAcpSessionId;
@@ -953,33 +1040,75 @@ export function SessionWizard({
       }
       defaultsGeneration.current++;
       selectedProfile.current = profileName || null;
-      resetImplicitDefaults.current = false;
+      resetImplicitDefaults.current = !profileName && !settings;
       handleChange("profile", profileName);
       knownResolutionRef.current = needsProject ? normalizeProjectPathKey(latest.path) : null;
       resolutionRef.current++;
       if (needsProject && projects)
-        dispatch({
-          type: "SEED_PROJECT_OVERRIDES",
-          overrides: overridesForPath(projects, latest.path),
-          path: latest.path,
-        });
+        seedOverrides(effectiveProfile, overridesForPath(projects, latest.path), latest.path);
       setRegistryUnresolved(false);
       if (settings) {
+        dispatch({ type: "SET_SANDBOX_REQUIRED", required: settings.sandbox?.required === true });
+        seedImage(settings.sandbox?.default_image, true);
         handleApplyProfileDefaults({
-          ...profileDefaults(settings, "", latest.tool),
+          ...profileDefaults(settings, "", latest.baseTool || latest.tool),
           commandMaps: commandMapsFromSettings(settings),
         });
-        // The confirmation resets earlier edits, not choices made while this read was pending.
-        for (const field of ["sandboxEnabled", "useWorktree", "useWorkspace"] as const) {
-          if (directEdits.current[field] !== editsAtSelection[field]) {
-            dispatch({ type: "SET_FIELD", field, value: latest[field] });
-          }
-        }
-      }
-      setDefaultsProfile(effectiveProfile);
+        keepEditsSincePick(latest);
+        markDefaults(effectiveProfile);
+      } else setDefaultsProfile(null);
+      setDefaultsFailed(settings ? null : effectiveProfile);
     } finally {
       if (isCurrent()) setProfileSwitching(false);
     }
+  };
+
+  const closeConfirmations = () => {
+    setGlobConfirm(null);
+    setExtensionOffer(null);
+    setExtensionOfferNotice(null);
+    setHooksTrust(null);
+    dispatch({ type: "SUBMIT_CANCEL" });
+  };
+  const cancelPending = () => {
+    attemptRef.current = null;
+    closeConfirmations();
+  };
+
+  // A confirmation open for a Profile the Daemon no longer serves goes with it.
+  const [confirmingFor, setConfirmingFor] = useState(servedProfile);
+  if (servedProfile && confirmingFor !== servedProfile) {
+    setConfirmingFor(servedProfile);
+    const confirming = globConfirm ?? extensionOffer ?? hooksTrust;
+    if (confirming?.attempt.servedProfile) {
+      closeConfirmations();
+      setLaunchDropped(true);
+    }
+  }
+
+  /** Whether a launch was cancelled or replaced before it was sent. Closing the form cancels it too: a closed form
+   *  can't confirm anything, nor learn that another Profile is served. */
+  const isCancelled = (attempt: LaunchAttempt): boolean => {
+    if (attemptRef.current !== attempt) return true;
+    if (!unmountedRef.current) return false;
+    attemptRef.current = null;
+    toastBus.handler?.info(CLOSED_BEFORE_SEND);
+    return true;
+  };
+
+  /** Whether a launch must stop before its first send: it is cancelled, or it is on Server default and the
+   *  Daemon may serve another Profile than it was built for, which is dropped here. Checked after each wait, before
+   *  the form changes; a retry of a sent request keeps going. `answered` is the Profile the Daemon itself just named. */
+  const dropStaleRequest = (attempt: LaunchAttempt, answered?: string): boolean => {
+    if (isCancelled(attempt)) return true;
+    if (!attempt.servedProfile) return false;
+    // A change the app hasn't noticed yet, so it must ask, or the next Launch would stop here too.
+    const unnoticed = !!answered && answered !== servedRef.current;
+    if (!unnoticed && !servedCheckRef.current && servedRef.current === attempt.servedProfile) return false;
+    if (unnoticed) void onRetryServedProfile?.();
+    cancelPending();
+    setLaunchDropped(true);
+    return true;
   };
 
   /** Reviews the repository's hooks for a create, showing the trust dialog when it asks
@@ -987,6 +1116,7 @@ export function SessionWizard({
   const openHooksTrust = async (
     body: CreateSessionRequest,
     tool: string,
+    attempt: LaunchAttempt,
     sent?: WizardData,
   ): Promise<CreateSessionRequest | null> => {
     const review = await reviewCreationTrust({
@@ -994,6 +1124,7 @@ export function SessionWizard({
       profile: body.profile,
       scratch: body.scratch,
     });
+    if (isCancelled(attempt)) return null;
     if (!review.ok) {
       dispatch({ type: "SUBMIT_ERROR", error: review.error });
       return null;
@@ -1001,6 +1132,7 @@ export function SessionWizard({
     if (!review.review.hooks_need_trust && !review.review.mcp_need_trust) {
       return { ...body, trust_hooks: undefined, trust_review: undefined };
     }
+    if (dropStaleRequest(attempt)) return null;
     setHooksTrust({
       info: {
         onCreate: review.review.merged_hooks.on_create ?? [],
@@ -1009,6 +1141,7 @@ export function SessionWizard({
         needsMcpTrust: review.review.mcp_need_trust,
       },
       body,
+      attempt,
       tool,
       fingerprint: review.review.fingerprint,
       mcpSummaries: review.review.mcp_summaries,
@@ -1020,19 +1153,32 @@ export function SessionWizard({
   // `resume` continues a create whose first send already went out: every send is then
   // a retry naming the daemon run that took the first one.
   /** `sent` is the form `body` came from; an adopted create has none, so it can't be reopened. */
-  const runCreate = async (body: CreateSessionRequest, tool: string, resume?: PendingCreate, sent?: WizardData) => {
+  const runCreate = async (
+    body: CreateSessionRequest,
+    tool: string,
+    attempt: LaunchAttempt,
+    resume?: PendingCreate,
+    sent?: WizardData,
+  ) => {
+    if (!resume && dropStaleRequest(attempt)) return;
     // The last snapshot outlives the request: a failed hook's output tail comes from it.
     setProgress(null);
     lastProgressRef.current = null;
-    resumedRef.current = sent ? null : { body, tool };
+    resumedRef.current = sent ? null : { body, tool, servedProfile: attempt.servedProfile };
     try {
-      await sendCreate(body, tool, resume, sent);
+      await sendCreate(body, tool, attempt, resume, sent);
     } finally {
       stopBackgroundPoll();
     }
   };
 
-  const sendCreate = async (body: CreateSessionRequest, tool: string, resume?: PendingCreate, sent?: WizardData) => {
+  const sendCreate = async (
+    body: CreateSessionRequest,
+    tool: string,
+    attempt: LaunchAttempt,
+    resume?: PendingCreate,
+    sent?: WizardData,
+  ) => {
     sendingRef.current = { body, tool };
     // A create can be sent twice: once, then again after a review that asks for no trust.
     for (let resend = 0; ; resend++) {
@@ -1045,7 +1191,7 @@ export function SessionWizard({
       const expired = () => !!key && isPendingCreateExpired(since);
       // The opened Session's view then asks the Daemon instead of waiting on this create.
       const settle = () => {
-        setProgressKey(null);
+        if (progressKeyRef.current === key) setProgressKey(null);
         if (openedIdRef.current) forgetCreatingSession(openedIdRef.current);
       };
       const giveUp = () => {
@@ -1058,9 +1204,15 @@ export function SessionWizard({
         }
       };
       if (expired()) return giveUp();
-      const origin = resume ? resume.origin : key ? await fetchCreateBootId() : null;
+      const daemon = resume || !key ? null : await fetchCreateOrigin();
+      if (!resume && dropStaleRequest(attempt, daemon?.profile)) return settle();
       const pending: PendingCreate | null = key
-        ? { body: { ...body, idempotency_key: key }, tool, since, origin }
+        ? {
+            body: { ...body, idempotency_key: key },
+            tool,
+            since,
+            origin: resume ? resume.origin : (daemon?.bootId ?? null),
+          }
         : null;
       // Recorded before the request goes out, so a reload mid-flight still has the key.
       if (pending) registerPendingCreate(pending, { claimed: true });
@@ -1115,7 +1267,8 @@ export function SessionWizard({
         const failure = result.failure;
         if (failure && onReopenFailure && sent) {
           const restored = {
-            data: sent,
+            // Named, so the values launched on one Profile don't go to another served since.
+            data: { ...sent, profile: body.profile ?? "" },
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
@@ -1139,6 +1292,7 @@ export function SessionWizard({
         const reviewed = await openHooksTrust(
           result.trustChanged ? { ...body, trust_hooks: undefined, trust_review: undefined } : body,
           tool,
+          attempt,
           sent,
         );
         if (!reviewed) return;
@@ -1149,6 +1303,7 @@ export function SessionWizard({
         body = reviewed;
         continue;
       } else if (result.failure) {
+        setFailedOn(body.profile);
         dispatch({ type: "SUBMIT_FAILED", failure: result.failure });
       } else {
         dispatch({ type: "SUBMIT_ERROR", error: result.error || "Unknown error" });
@@ -1162,23 +1317,27 @@ export function SessionWizard({
   // The ref holds the last send's choice for Allow and launch, which resends that request.
   const sentSkipOnCreateRef = useRef(restore?.skipOnCreate ?? false);
   // A create with no `sent` form was not built from this one, so Allow and launch resends its body.
-  const resumedRef = useRef<{ body: CreateSessionRequest; tool: string } | null>(null);
+  const resumedRef = useRef<{ body: CreateSessionRequest; tool: string; servedProfile?: string } | null>(null);
+  // The Daemon refuses a resumed create from another run, so its answer is about the Profile served now.
+  const resumeCreate = (pending: PendingCreate) =>
+    runCreate(pending.body, pending.tool, startAttempt(pending.body.profile ? undefined : servedRef.current), pending);
   const handleSubmit = async (
     overrides: Partial<WizardData> = {},
     runtimeUp = false,
     { skipOnCreate = false }: { skipOnCreate?: boolean } = {},
   ) => {
     dispatch({ type: "SUBMIT_START" });
+    setLaunchDropped(false);
     setRuntimeDown(false);
     if (unknownOutcome) {
-      await runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
+      await resumeCreate(unknownOutcome);
       return;
     }
     sentSkipOnCreateRef.current = skipOnCreate;
+    const attempt = startAttempt(state.data.profile ? undefined : servedProfile);
     const chosen = { ...state.data, ...overrides };
     const agent = agents.find((a) => a.name === chosen.tool);
-    // The bundled agent has no terminal UI, so it launches Structured whatever the stored choice.
-    const edited = agent?.structured_only ? { ...chosen, useStructuredView: true } : chosen;
+    const edited = chosen;
     const structured = structuredAvailable(agent, edited);
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
@@ -1188,7 +1347,7 @@ export function SessionWizard({
       setMoreOpen(true);
       dispatch({
         type: "SUBMIT_ERROR",
-        error: `Sandbox unavailable: ${blocked}. Turn it off to launch.`,
+        error: `Sandbox unavailable: ${blocked}.${d.sandboxRequired ? " sandbox.required is on." : " Turn it off to launch."}`,
       });
       return;
     }
@@ -1206,6 +1365,8 @@ export function SessionWizard({
         pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
         issueText,
       }),
+      // Always named: the Daemon that takes the request may serve another Profile than the form shows.
+      profile: d.profile || servedProfile,
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newRandomId(),
     };
@@ -1213,29 +1374,35 @@ export function SessionWizard({
     sentDataRef.current = { ...state.data, ...overrides };
     // A failed preview counts as nothing to confirm, so it never blocks creation.
     if (d.sandboxEnabled && !d.scratch && d.path) {
-      const preview = await fetchVolumeIgnoresPreview(d.path, d.profile || undefined);
+      const preview = await fetchVolumeIgnoresPreview(d.path, body.profile);
+      if (dropStaleRequest(attempt)) return;
       if (preview && !preview.acknowledged && preview.globs.length > 0) {
-        setGlobConfirm({ globs: preview.globs, body, sent: d });
+        setGlobConfirm({ globs: preview.globs, body, attempt, sent: d });
         return;
       }
     }
-    if (await promptExtensionOffer(body, d)) {
-      await runCreate(body, d.tool, undefined, d);
+    if (await promptExtensionOffer(body, attempt, d)) {
+      await runCreate(body, d.tool, attempt, undefined, d);
     }
   };
 
   /** Asks the Daemon for the agent's companion extension offer and pauses on the dialog when
    *  there is one. A failed or empty answer sends the create as it is. */
-  const promptExtensionOffer = async (body: CreateSessionRequest, sent?: WizardData): Promise<boolean> => {
+  const promptExtensionOffer = async (
+    body: CreateSessionRequest,
+    attempt: LaunchAttempt,
+    sent?: WizardData,
+  ): Promise<boolean> => {
     const answer = await fetchAgentExtensionOffer({
       tool: body.tool,
       profile: body.profile ?? "",
       path: body.path,
       sandbox: !!body.sandbox,
     });
+    if (dropStaleRequest(attempt)) return false;
     if (answer.ok && answer.offer) {
       setExtensionOfferNotice(null);
-      setExtensionOffer({ offer: answer.offer, body, sent });
+      setExtensionOffer({ offer: answer.offer, body, attempt, sent });
       return false;
     }
     return true;
@@ -1297,7 +1464,7 @@ export function SessionWizard({
     if (!unknownOutcome || state.isSubmitting) return;
     const retry = () => {
       dispatch({ type: "SUBMIT_START" });
-      void runCreate(unknownOutcome.body, unknownOutcome.tool, unknownOutcome);
+      void resumeCreate(unknownOutcome);
     };
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
@@ -1305,29 +1472,23 @@ export function SessionWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unknownOutcome, state.isSubmitting]);
 
-  const cancelPending = () => {
-    setGlobConfirm(null);
-    setExtensionOffer(null);
-    setExtensionOfferNotice(null);
-    setHooksTrust(null);
-    dispatch({ type: "SUBMIT_CANCEL" });
-  };
-
   const handleGlobConfirm = async (dontShowAgain: boolean) => {
     const pending = globConfirm;
     if (!pending) return;
     if (dontShowAgain) await markVolumeIgnoresGlobsAcknowledged();
+    if (dropStaleRequest(pending.attempt)) return;
     setGlobConfirm(null);
-    if (await promptExtensionOffer(pending.body, pending.sent)) {
-      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    if (await promptExtensionOffer(pending.body, pending.attempt, pending.sent)) {
+      await runCreate(pending.body, pending.body.tool, pending.attempt, undefined, pending.sent);
     }
   };
 
   /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
   const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
     const pending = extensionOffer;
-    if (!pending || extensionDecisionPendingRef.current) return false;
-    extensionDecisionPendingRef.current = true;
+    if (!pending || extensionDecisionPendingRef.current === pending.attempt) return false;
+    if (dropStaleRequest(pending.attempt)) return false;
+    extensionDecisionPendingRef.current = pending.attempt;
     try {
       setExtensionOfferNotice(null);
       const result = await decideAgentExtension({
@@ -1339,6 +1500,7 @@ export function SessionWizard({
         targets: pending.offer.targets,
         action: install ? "install" : "skip",
       });
+      if (attemptRef.current !== pending.attempt) return false;
       if (!result.ok && result.code === "elevation_required" && install) {
         setExtensionOfferNotice("Confirm your passphrase, then try again.");
         return false;
@@ -1360,9 +1522,9 @@ export function SessionWizard({
           `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "the Daemon did not confirm it"}`,
         );
       }
-      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+      await runCreate(pending.body, pending.body.tool, pending.attempt, undefined, pending.sent);
     } finally {
-      extensionDecisionPendingRef.current = false;
+      if (extensionDecisionPendingRef.current === pending.attempt) extensionDecisionPendingRef.current = null;
     }
   };
 
@@ -1373,12 +1535,23 @@ export function SessionWizard({
     await runCreate(
       { ...pending.body, trust_hooks: true, trust_review: pending.fingerprint },
       pending.tool,
+      pending.attempt,
       undefined,
       pending.sent,
     );
   };
 
   const handleFailureAction = async (action: FailureAction) => {
+    // Allow and launch on an adopted create resends that create, on its own Profile.
+    const relaunches =
+      action !== "change_image" && action !== "choose_project" && !(action === "allow_hooks" && resumedRef.current);
+    const moved = !state.data.profile && failedOn && servedProfile && failedOn !== servedProfile;
+    if (
+      relaunches &&
+      moved &&
+      !window.confirm(`This launch failed on profile "${failedOn}". Launch on "${servedProfile}" instead?`)
+    )
+      return;
     switch (action) {
       case "retry_runtime": {
         // The wizard's runtime check is from when it opened; ask again before resending.
@@ -1459,7 +1632,8 @@ export function SessionWizard({
         if (resumed) {
           // A new key: the server answers a reused key with the refusal's stored result.
           dispatch({ type: "SUBMIT_START" });
-          await runCreate({ ...resumed.body, idempotency_key: newRandomId() }, resumed.tool);
+          const attempt = startAttempt(resumed.servedProfile);
+          await runCreate({ ...resumed.body, idempotency_key: newRandomId() }, resumed.tool, attempt);
           return;
         }
         // Launch may be blocked now, or an edit made this closure's form stale.
@@ -1479,13 +1653,19 @@ export function SessionWizard({
     state.failure &&
     failureView(state.failure, {
       sandboxEnabled: d.sandboxEnabled,
+      sandboxRequired: d.sandboxRequired,
       runtimeDown,
       canSkipSetup: !nameOnly,
     });
   // A scratch session has no project whose overrides could be unknown.
   const projectUnresolved = registryUnresolved && !d.scratch && !d.importAcpSessionId;
-  // Only the Yolo row needs the agent list, and a name-only form has none.
-  const formReady = defaultsReady && (nameOnly || agentsStatus === "ready") && !profileSwitching && !projectUnresolved;
+  // A name-only form has no Agent row, so it waits for the list to settle the Agent but not for a list that fails.
+  const formReady =
+    defaultsReady &&
+    (agentsStatus === "ready" || (nameOnly && agentsStatus !== "loading")) &&
+    !profileSwitching &&
+    !projectUnresolved &&
+    !(servedProfileCheck && !state.data.profile);
   const canResend = launchEligible(d, { ready: formReady, offline, nameOnly });
   const canResendRef = useRef(canResend);
   useEffect(() => {
@@ -1503,9 +1683,19 @@ export function SessionWizard({
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
   // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
-  const structuredOnly = selectedAgent?.structured_only === true;
-  const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
+  const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
+  // Launch works with the form's own values when the Settings can't be read; the notice needs the real ones.
+  const settingsRead = defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS;
+  const missingAgent =
+    settingsRead &&
+    !viewPending &&
+    agentMissing(selectedAgent, agents, {
+      sandboxEnabled: d.sandboxEnabled,
+      commandOverride: d.commandOverride || commandMaps.agentCommandOverride[d.tool],
+    })
+      ? selectedAgent
+      : null;
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1572,8 +1762,14 @@ export function SessionWizard({
     if (document.activeElement === document.body) agentRowRef.current?.focus();
   }, [messageShown]);
   const openPanel = (next: Panel) => () => setPanel(next);
-  // A deleted Profile needs a way out even when only one other is left.
-  const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
+  // A deleted Profile needs a way out even when only one other is left, and a failed defaults read a pick to retry.
+  const profileRowShown =
+    state.profiles.length > 1 ||
+    agentsStatus === "missing" ||
+    (!!defaultsFailed && defaultsFailed === (d.profile || servedProfile));
+  // The title-only form has no Profile row to retry from.
+  const retryDefaults = nameOnly && !defaultsReady && !!defaultsFailed && defaultsFailed === servedProfile;
+  const retryServed = !d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed");
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
@@ -1601,7 +1797,7 @@ export function SessionWizard({
             onChange={handleChange}
             initialTab={prefill?.initialTab}
             agents={agents}
-            onSelectSavedProject={adoptSavedProject}
+            onSelectSavedProject={(overrides, path) => adoptSavedProject(effectiveProfile ?? "", overrides, path)}
             onPicked={() => setPanel(null)}
           />
         );
@@ -1693,6 +1889,7 @@ export function SessionWizard({
           value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
           onOpen={openPanel("agent")}
         />
+        {missingAgent && <MissingAgentNotice agent={missingAgent} agents={agents} onPickAgent={openPanel("agent")} />}
         {messageShown && (
           <textarea
             id="wizard-initial-prompt"
@@ -1763,18 +1960,16 @@ export function SessionWizard({
                   name: "Structured view",
                   disabled: !!structuredBlocked,
                 },
-                { value: "terminal", label: "Terminal", name: "Terminal view", disabled: structuredOnly },
+                { value: "terminal", label: "Terminal", name: "Terminal view" },
               ]}
               summary={
                 viewPending
                   ? "checking the agent…"
                   : structuredBlocked
                     ? "Terminal view only"
-                    : structuredOnly
-                      ? "Structured view only, it has no terminal UI"
-                      : d.useStructuredView
-                        ? "plan, tool calls and diffs as cards"
-                        : "the Agent's own terminal UI"
+                    : d.useStructuredView
+                      ? "plan, tool calls and diffs as cards"
+                      : "the Agent's own terminal UI"
               }
               note={
                 structuredBlocked && (
@@ -1782,6 +1977,7 @@ export function SessionWizard({
                     key={d.tool}
                     block={structuredBlocked}
                     name={selectedAgent?.display_name ?? d.tool}
+                    agentMissing={!!missingAgent}
                     installCommand={selectedAgent?.acp_install_command}
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {
@@ -1859,7 +2055,7 @@ export function SessionWizard({
             testId="wizard-sandbox-row"
             checked={d.sandboxEnabled}
             onChange={(v) => handleChange("sandboxEnabled", v)}
-            disabled={!!sandboxBlocked && !d.sandboxEnabled}
+            disabled={d.sandboxRequired || (!!sandboxBlocked && !d.sandboxEnabled)}
             highlight={failed?.row === "sandbox" ? "error" : undefined}
             summary={
               sandboxBlocked == null && d.sandboxEnabled ? (
@@ -1872,6 +2068,16 @@ export function SessionWizard({
               )
             }
             onConfigure={!sandboxBlocked && d.sandboxEnabled ? openPanel("sandbox") : undefined}
+            info={
+              d.sandboxRequired && (
+                <InfoPopover title="Why is the Sandbox required?">
+                  <p className="mt-1 text-text-secondary">
+                    <code>sandbox.required</code> is on in the global config on the computer running AoE, so every
+                    Session runs in a Sandbox. It can&apos;t be changed from the dashboard.
+                  </p>
+                </InfoPopover>
+              )
+            }
           />
           <FieldRow label="Group" htmlFor="wizard-group">
             <GroupCombobox
@@ -1895,6 +2101,7 @@ export function SessionWizard({
           <div ref={pullLatestRef} className="flex flex-col gap-1" data-testid="wizard-pull-latest">
             <label className={`flex items-center gap-2 ${pullOffer.command ? "" : "cursor-pointer"}`}>
               <input
+                ref={pullChoiceRef}
                 type="checkbox"
                 className="accent-brand-600"
                 checked={pullLatestChecked(pullOffer, d.pullLatestImage)}
@@ -1941,7 +2148,6 @@ export function SessionWizard({
         role: "dialog",
         "aria-modal": true,
         "aria-labelledby": "session-wizard-title",
-        style: { paddingBottom: keyboardHeight || undefined },
       }}
       outside={
         <>
@@ -1977,19 +2183,26 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {!nameOnly && !state.data.profile && !servedProfile && (
+        {(retryServed || retryDefaults) && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
           >
-            The server profile could not be loaded. Session defaults cannot be resolved yet.
+            {/* Which Profile is served decides whose defaults to load, so that retry comes first. */}
+            {retryServed
+              ? "The server profile could not be loaded. Session defaults cannot be resolved yet."
+              : `Could not load the defaults for profile ${defaultsFailed}.`}
             <button
               type="button"
-              disabled={resolvingServedProfile || !onRetryServedProfile}
-              onClick={() => void retryServedProfile()}
+              disabled={
+                retryServed
+                  ? resolvingServedProfile || !onRetryServedProfile
+                  : profileSwitching || servedProfileCheck === "checking"
+              }
+              onClick={() => void (retryServed ? retryServedProfile() : handleProfileChange(""))}
               className={`${BUTTON_INLINE} ml-2`}
             >
-              Retry server profile
+              {retryServed ? "Retry server profile" : "Retry defaults"}
             </button>
           </div>
         )}
@@ -2027,8 +2240,13 @@ export function SessionWizard({
               // A deleted Profile also fails the project lookup, which reselecting can't fix.
               (!nameOnly && agentsStatus === "missing" ? profileMissingError(agentsKey) : null) ??
               (projectUnresolved ? REGISTRY_UNRESOLVED_ERROR : null) ??
-              (!nameOnly && agentsStatus === "failed" ? AGENTS_UNAVAILABLE_ERROR : null) ??
-              (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null)
+              (defaultsFailed && !defaultsReady && defaultsFailed === (d.profile || servedProfile) && !retryDefaults
+                ? `Could not load the defaults for profile ${defaultsFailed}. Choose a Profile to retry.`
+                : null) ??
+              // A name-only form hides Yolo, so the list matters there only while it leaves no Agent to launch.
+              (agentsStatus === "failed" && (!nameOnly || !d.tool) ? AGENTS_UNAVAILABLE_ERROR : null) ??
+              (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null) ??
+              (launchDropped ? STALE_REQUEST_ERROR : null)
             }
             onSubmit={() => void handleSubmit()}
             onChooseProject={!nameOnly && !d.scratch && !d.path && !unknownOutcome ? openPanel("project") : undefined}

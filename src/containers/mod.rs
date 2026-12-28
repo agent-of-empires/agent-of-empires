@@ -14,15 +14,15 @@ use std::collections::{HashMap, HashSet};
 
 use crate::session::{Config, ContainerRuntimeName};
 use crate::util::truncate_id;
-pub(crate) use container_interface::InspectedContainer;
+pub use container_interface::InspectedContainer;
 pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
 };
 use error::Result;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
-pub(crate) use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
-pub(crate) use runtime::RuntimeKind;
+pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
+pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
 
 impl ContainerRuntimeName {
@@ -188,7 +188,7 @@ impl DockerContainer {
         Self::new(session_id, "", get_container_runtime())
     }
 
-    pub(crate) fn runtime(&self) -> &ContainerRuntime {
+    pub fn runtime(&self) -> &ContainerRuntime {
         &self.runtime
     }
 
@@ -227,7 +227,7 @@ impl DockerContainer {
         self.runtime.container_working_dir(&self.name)
     }
 
-    pub(crate) fn id(&self) -> Result<String> {
+    pub fn id(&self) -> Result<String> {
         self.runtime.inspect_container_id(&self.name)
     }
 
@@ -235,7 +235,7 @@ impl DockerContainer {
         self.runtime.sandbox_store_generation_matches(&self.name)
     }
 
-    pub(crate) fn inspect(&self) -> Result<Option<InspectedContainer>> {
+    pub fn inspect(&self) -> Result<Option<InspectedContainer>> {
         self.runtime.inspect_container(&self.name)
     }
 
@@ -315,7 +315,7 @@ impl DockerContainer {
         result
     }
 
-    pub(crate) fn remove_created(&self, container_id: &str) -> Result<()> {
+    pub fn remove_created(&self, container_id: &str) -> Result<()> {
         self.runtime.remove(container_id, true)
     }
 

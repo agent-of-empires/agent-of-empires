@@ -132,7 +132,7 @@ pub(super) struct JsonRpcResponsePeek {
 #[derive(Deserialize)]
 pub(super) struct JsonRpcErrorPeek {
     #[serde(default)]
-    pub(super) code: i32,
+    pub code: i32,
     #[serde(default)]
     pub(super) message: String,
     #[serde(default)]

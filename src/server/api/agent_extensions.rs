@@ -67,15 +67,21 @@ pub async fn agent_extension_offer(
                 Path::new(&query.path),
             ) {
                 if let Some(tool) = project.overrides.default_tool {
-                    config.session.default_tool = Some(tool);
+                    let retired = tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT;
+                    if !retired || crate::server::api::sessions::custom_agent_named_retired(&config)
+                    {
+                        config.session.default_tool = Some(tool);
+                    }
                 }
             }
         }
-        let tool = crate::server::api::sessions::resolve_offer_tool(
+        let Ok(tool) = crate::server::api::sessions::resolve_offer_tool(
             &query.tool,
             query.inherited_tool.as_deref(),
             &config,
-        );
+        ) else {
+            return Ok(None);
+        };
         let sandboxed = match query.sandbox {
             Some(sandboxed) => sandboxed,
             None => {

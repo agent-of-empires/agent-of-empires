@@ -28,7 +28,7 @@ const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/r
 const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/self-merge-guard',
   '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
 // Owned by maintainers so they can approve Dependabot bumps, but kept out of the lane.
-const SUPPLY_CHAIN_FILES = ['Cargo.toml', 'Cargo.lock', 'flake.lock'];
+const SUPPLY_CHAIN_FILES = ['Cargo.toml', 'aoe-core/Cargo.toml', 'Cargo.lock', 'flake.lock'];
 const RELAY_NAME = 'Self-merge guard relay';
 const ACTIONS_APP_ID = 15368;
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;

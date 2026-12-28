@@ -97,7 +97,11 @@ export function installAcpFakes(route: Route = () => undefined): Call[] {
         headers: (init?.headers ?? {}) as Record<string, string>,
       };
       calls.push(call);
-      const res = await route(call);
+      const cut = new Promise<never>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+      cut.catch(() => {}); // also aborted once the route answered
+      const res = await Promise.race([route(call), cut]);
       if (res) return res;
       return call.url.includes("/acp/replay") ? emptyReplay() : json({});
     }),

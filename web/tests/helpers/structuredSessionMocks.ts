@@ -43,7 +43,6 @@ export async function mockStructuredSessionApis(page: Page, opts: { id: string; 
             acp_worker_state: "running",
             // With an Agent session, so the running Worker reads as ready rather than starting.
             acp_session_id: "acp-mock",
-            claude_fullscreen: false,
           }),
         ],
         workspace_ordering: [],

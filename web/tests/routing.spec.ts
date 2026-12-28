@@ -13,7 +13,6 @@ function makeSession(id: string, projectPath = `/tmp/${id}`) {
     notify_on_waiting: null,
     notify_on_idle: null,
     notify_on_error: null,
-    claude_fullscreen: false,
   });
 }
 

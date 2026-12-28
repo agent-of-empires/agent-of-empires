@@ -17,11 +17,16 @@ export function ExpandableImage({
   alt,
   className,
   wrapperClassName = "",
+  onLoad,
+  caption,
 }: {
   src: string;
   alt?: string;
   className?: string;
   wrapperClassName?: string;
+  onLoad?: (image: HTMLImageElement) => void;
+  /** Shown in full under the expanded image, for text the thumbnail truncates. */
+  caption?: string;
 }) {
   const [open, setOpen] = useState(false);
   const thumbRef = useRef<HTMLButtonElement>(null);
@@ -54,7 +59,7 @@ export function ExpandableImage({
         className={`block max-w-full cursor-zoom-in ${wrapperClassName}`}
         onClick={() => setOpen(true)}
       >
-        <img className={className} src={src} alt={alt ?? ""} />
+        <img className={className} src={src} alt={alt ?? ""} onLoad={(e) => onLoad?.(e.currentTarget)} />
       </button>
       {open &&
         createPortal(
@@ -75,7 +80,16 @@ export function ExpandableImage({
             >
               <X className="h-5 w-5" />
             </button>
-            <img src={src} alt={alt ?? ""} className="max-h-full max-w-full object-contain" />
+            {caption ? (
+              <figure className="m-0 flex max-h-full max-w-full min-h-0 flex-col items-center gap-2">
+                <img src={src} alt={alt ?? ""} className="min-h-0 max-w-full flex-1 object-contain" />
+                <figcaption className="max-w-full text-center text-sm text-white [overflow-wrap:anywhere]">
+                  {caption}
+                </figcaption>
+              </figure>
+            ) : (
+              <img src={src} alt={alt ?? ""} className="max-h-full max-w-full object-contain" />
+            )}
           </div>,
           document.body,
         )}
@@ -85,13 +99,34 @@ export function ExpandableImage({
 
 /** Alt text stands in while loading and on failure, never a broken image.
  *  `expandable` opens the loaded image in a lightbox. */
-export function ArtifactImage({ url, alt, expandable }: { url: string; alt?: string; expandable?: boolean }) {
+export function ArtifactImage({
+  url,
+  alt,
+  expandable,
+  onLoad,
+  caption,
+}: {
+  url: string;
+  alt?: string;
+  expandable?: boolean;
+  onLoad?: (image: HTMLImageElement) => void;
+  caption?: string;
+}) {
   const objectUrl = useArtifactObjectUrl(url);
   if (!objectUrl) {
     return <span className="acp-inert-path">{alt || "artifact"}</span>;
   }
   if (expandable) {
-    return <ExpandableImage src={objectUrl} alt={alt} className="acp-artifact-image" wrapperClassName="self-end" />;
+    return (
+      <ExpandableImage
+        src={objectUrl}
+        alt={alt}
+        className="acp-artifact-image"
+        wrapperClassName="self-end"
+        onLoad={onLoad}
+        caption={caption}
+      />
+    );
   }
   return <img className="acp-artifact-image" src={objectUrl} alt={alt ?? ""} />;
 }

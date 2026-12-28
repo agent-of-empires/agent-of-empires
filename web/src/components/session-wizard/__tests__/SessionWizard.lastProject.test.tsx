@@ -29,7 +29,7 @@ const fetchProfileAgents = vi.fn();
 vi.mock("../../../lib/api", () => ({
   CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
-  fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
+  fetchCreateOrigin: vi.fn().mockResolvedValue({ bootId: "boot-1" }),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
   fetchProfileAgents: (...args: unknown[]) => fetchProfileAgents(...args),
   fetchIsGitRepo: (...args: unknown[]) => fetchIsGitRepo(...args),
@@ -86,6 +86,8 @@ describe("SessionWizard last-project memory", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    // With an empty agent list the form keeps the remembered agent, the only one it has.
+    localStorage.setItem("aoe-acp-last-tool", "claude");
     keepFolded();
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({});
@@ -279,6 +281,10 @@ describe("SessionWizard last-project memory", () => {
 
     await act(async () => resolveSettings({ sandbox: { enabled_by_default: true }, worktree: { enabled: true } }));
     await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
+    // The same press, still held: only a new one launches.
+    fireEvent.keyDown(window, { key: "Enter", metaKey: true, repeat: true });
+    // A started launch disables the button at once, and creates the session only later.
+    expect(launchButton(getByText).disabled).toBe(false);
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
@@ -287,6 +293,22 @@ describe("SessionWizard last-project memory", () => {
       sandbox: true,
       worktree_enabled: true,
     });
+  });
+
+  it("locks the sandbox on when the global config requires it, and says why", async () => {
+    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+    fetchSettings.mockResolvedValue({ sandbox: { required: true, enabled_by_default: false } });
+    const { getByText, getByRole } = renderWizard();
+
+    fireEvent.click(getByText("More options"));
+    const why = await waitFor(() => getByRole("button", { name: "Why is the Sandbox required?" }));
+    expect(getByRole("switch", { name: "Run in a safe container" })).toHaveProperty("disabled", true);
+    fireEvent.click(why);
+    expect(getByText("sandbox.required")).toBeTruthy();
+
+    await clickLaunch(getByText);
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(createSession.mock.calls[0][0]).toMatchObject({ sandbox: true });
   });
 
   it("still fetches and applies settings when the profiles fetch fails", async () => {

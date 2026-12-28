@@ -6,11 +6,11 @@ use super::runtime::RuntimeKind;
 use super::ContainerRuntime;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RuntimeExecutionSnapshot {
-    pub(crate) kind: crate::session::ContainerRuntimeName,
-    pub(crate) program: std::path::PathBuf,
+pub struct RuntimeExecutionSnapshot {
+    pub kind: crate::session::ContainerRuntimeName,
+    pub program: std::path::PathBuf,
     pub(crate) cwd: std::path::PathBuf,
-    pub(crate) endpoint: String,
+    pub endpoint: String,
     pub(crate) local_mounts: bool,
     pub(crate) routing: Vec<(String, Option<String>)>,
     /// Frozen transport flags for the inspected Docker endpoint.
@@ -116,7 +116,7 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
-    pub(crate) fn release_stopped_slot(
+    pub fn release_stopped_slot(
         &self,
         name: &str,
         id: &str,
@@ -191,7 +191,7 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
-    pub(crate) fn capture(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
+    pub fn capture(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
         Self::capture_with(runtime, &[])
     }
 
@@ -533,7 +533,7 @@ exit 3"#;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ContainerExecutionSnapshot {
+pub struct ContainerExecutionSnapshot {
     pub(crate) runtime: RuntimeExecutionSnapshot,
     pub(crate) name: String,
     pub(crate) id: String,

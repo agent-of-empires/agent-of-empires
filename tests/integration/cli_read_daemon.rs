@@ -19,7 +19,7 @@ impl Fixture {
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(
             app.join("config.toml"),
-            "default_profile = \"main\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
+            "default_profile = \"main\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n[acp]\nauto_install_adapters = false\n",
         )
         .unwrap();
         let mut row = Instance::new("Disk must not answer", "/isolated/project");
@@ -84,6 +84,10 @@ impl Drop for Fixture {
             .arg(self.home.path().join("tmux.sock"))
             .arg("kill-server")
             .output();
+        // npm outlives the Daemon and would fill the deleted home again.
+        if !std::thread::panicking() {
+            assert!(!self.app.join("acp-worker/adapter-versions").exists());
+        }
     }
 }
 
@@ -94,6 +98,347 @@ fn assert_refused(output: &Output, code: &str) {
     assert!(stderr.contains(code), "{stderr}");
     assert!(!stderr.contains("local store"), "{stderr}");
     assert!(!stderr.contains("Started aoe daemon"), "{stderr}");
+}
+
+#[tokio::test]
+#[parallel]
+async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
+    use axum::{
+        body::Bytes,
+        extract::Path,
+        http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let legacy_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { "[]" }))
+        .route(
+            "/api/sessions/legacy/acp/restart",
+            post({
+                let legacy_calls = legacy_calls.clone();
+                move |Json(_): Json<Value>| async move {
+                    legacy_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({"session_id": "legacy", "status": "running"}))
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/{id}/acp/{action}",
+            post({
+                let requests = requests.clone();
+                move |Path((id, action)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    assert_eq!(
+                        headers[CONTENT_TYPE],
+                        agent_of_empires::acp::protocol::ACP_RESTART_CONTENT_TYPE
+                    );
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    requests.lock().unwrap().push((id.clone(), action, body));
+                    async move {
+                        match id.as_str() {
+                            "accepted" => Json(
+                                json!({"session_id": id, "agent": "claude", "status": "running"}),
+                            )
+                            .into_response(),
+                            "refused" => {
+                                (StatusCode::CONFLICT, "restart_in_progress").into_response()
+                            }
+                            "missing" => {
+                                (StatusCode::NOT_FOUND, "session not found").into_response()
+                            }
+                            "unsupported" => StatusCode::NOT_FOUND.into_response(),
+                            "wrong-id" => {
+                                Json(json!({"session_id": "different", "status": "running"}))
+                                    .into_response()
+                            }
+                            _ => {
+                                Json(json!({"session_id": id, "status": "parked"})).into_response()
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ids = [
+        "accepted",
+        "refused",
+        "uncertain",
+        "wrong-id",
+        "missing",
+        "unsupported",
+    ];
+    for id in ids {
+        let command = fixture.command(&[
+            "--daemon-url",
+            &url,
+            "--profile",
+            "client-only",
+            "acp",
+            "restart",
+            id,
+        ]);
+        let output = tokio::process::Command::from(command)
+            .output()
+            .await
+            .unwrap();
+        match id {
+            "accepted" => {
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("is running"));
+                assert!(String::from_utf8_lossy(&output.stderr).contains("Restarting agent worker"));
+            }
+            "refused" | "missing" | "unsupported" => {
+                let reason = match id {
+                    "refused" => "restart_in_progress",
+                    "missing" => "session not found",
+                    _ => "does not support this command",
+                };
+                assert_refused(&output, reason);
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("could not confirm"));
+            }
+            _ => assert_refused(&output, "could not confirm ACP restart"),
+        }
+    }
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ids.map(|id| (id.into(), "restart".into(), json!({}))),
+    );
+    let command = fixture.command(&["--daemon-url", &url, "acp", "restart", "legacy"]);
+    let legacy = tokio::process::Command::from(command)
+        .output()
+        .await
+        .unwrap();
+    assert_refused(&legacy, "upgrade and restart it on its host");
+    assert_eq!(legacy_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.abort();
+    let _ = server.await;
+    let empty = fixture.run(&["--daemon-url", "", "acp", "restart", "daemon-only-row"]);
+    assert_refused(
+        &empty,
+        "invalid_endpoint: daemon endpoint must not be empty",
+    );
+    for url in ["", " \t "] {
+        let blank = fixture
+            .command(&["acp", "restart", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", url)
+            .output()
+            .unwrap();
+        assert_refused(&blank, "AOE_DAEMON_URL must not be empty");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = fixture
+            .command(&["acp", "restart", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", std::ffi::OsString::from_vec(vec![0xff]))
+            .output()
+            .unwrap();
+        assert_refused(&invalid, "AOE_DAEMON_URL must be valid UTF-8");
+    }
+    fixture.assert_not_started();
+}
+
+#[tokio::test]
+#[parallel]
+async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
+    use axum::{
+        extract::Path,
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{delete, get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new();
+    let sessions = fixture.app.join("profiles/main/sessions.json");
+    let session_bytes = std::fs::read(&sessions).unwrap();
+    #[cfg(unix)]
+    let (mut worker, record_path, record_bytes) = {
+        use agent_of_empires::process::worker_registry::WorkerRecord;
+        let worker = tokio::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let dir = fixture.app.join("acp-workers");
+        std::fs::create_dir(&dir).unwrap();
+        let record = WorkerRecord::new(
+            "absent".into(),
+            worker.id().unwrap(),
+            dir.join("absent.sock"),
+            "fixture".into(),
+            "fixture".into(),
+            fixture.home.path().to_owned(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("main".into()),
+        )
+        .with_generation(1);
+        assert!(record.runner_identity.is_some());
+        let path = dir.join("absent.json");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        (worker, path, bytes)
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { "[]" }))
+        .route(
+            "/api/sessions/{id}/acp",
+            delete({
+                let seen = seen.clone();
+                move |Path(id): Path<String>| {
+                    seen.lock().unwrap().push((id, None, None));
+                    async { StatusCode::NO_CONTENT }
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/{id}/acp/stop-worker",
+            post({
+                let seen = seen.clone();
+                move |Path(id): Path<String>, Json(body): Json<Value>| {
+                    let worker_only = body["worker_only"].as_bool();
+                    seen.lock().unwrap().push((
+                        id.clone(),
+                        body["timeout_secs"].as_u64(),
+                        worker_only,
+                    ));
+                    async move {
+                        match id.as_str() {
+                            "exact" => {
+                                Json(json!({"outcome": "stopped", "session_id": id, "pid": 42}))
+                                    .into_response()
+                            }
+                            "absent" => {
+                                Json(json!({"outcome": "absent", "session_id": id})).into_response()
+                            }
+                            "unbound" => (
+                                StatusCode::CONFLICT,
+                                "Worker identity could not be verified",
+                            )
+                                .into_response(),
+                            "pending" => (
+                                StatusCode::CONFLICT,
+                                [("aoe-error-code", "acp_worker_retirement_pending")],
+                            )
+                                .into_response(),
+                            "uncertain" => Json(
+                                json!({"outcome": "stopped", "session_id": "neighbor", "pid": 42}),
+                            )
+                            .into_response(),
+                            "legacy" if worker_only == Some(true) => {
+                                StatusCode::UNPROCESSABLE_ENTITY.into_response()
+                            }
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cases = [
+        ("stop", "exact", None),
+        ("stop", "absent", Some(0)),
+        ("stop", "unbound", Some(1)),
+        ("stop", "pending", Some(2)),
+        ("stop", "uncertain", Some(u64::MAX)),
+        ("stop", "legacy", None),
+        ("kill", "exact", None),
+        ("kill", "absent", None),
+        ("kill", "pending", None),
+        ("kill", "uncertain", None),
+        ("kill", "legacy", None),
+    ];
+    for (verb, id, timeout) in cases {
+        let mut command = fixture.command(&["--daemon-url", &url, "acp", verb, id]);
+        if let Some(timeout) = timeout {
+            command.args(["--timeout-secs", &timeout.to_string()]);
+        }
+        let output = tokio::process::Command::from(command)
+            .output()
+            .await
+            .unwrap();
+        match (verb, id) {
+            (_, "exact") | ("stop", "absent") => {
+                let text = match (verb, id) {
+                    ("kill", _) => "Killed agent worker for exact (PID 42).\n",
+                    (_, "exact") => "Stopped agent worker for exact (PID 42).\n",
+                    _ => "No matching agent workers.\n",
+                };
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, text.as_bytes());
+            }
+            ("kill", "absent") => assert_refused(
+                &output,
+                "No agent worker registry entry for session absent on the selected Daemon",
+            ),
+            (_, "unbound") => {
+                assert_refused(&output, "Worker identity could not be verified");
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("stop committed"));
+            }
+            (_, "pending") => {
+                assert_refused(
+                    &output,
+                    &format!("ACP {verb} committed for pending; Worker retirement is pending"),
+                );
+                assert!(String::from_utf8_lossy(&output.stderr).contains("before retrying"));
+            }
+            (_, "uncertain") => assert_refused(&output, &format!("ACP {verb} outcome unknown")),
+            _ => assert_refused(&output, "upgrade and restart it on its host"),
+        }
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        cases.map(|(verb, id, secs)| {
+            let kill = verb == "kill";
+            (
+                id.into(),
+                Some(secs.unwrap_or(if kill { 0 } else { 5 })),
+                kill.then_some(true),
+            )
+        })
+    );
+    let unused = tokio::net::TcpSocket::new_v4().unwrap();
+    unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", unused.local_addr().unwrap());
+    assert_refused(
+        &fixture.run(&["--daemon-url", &url, "acp", "kill", "absent"]),
+        "AOE_DAEMON_URL is set but the daemon at that URL is unreachable",
+    );
+    assert_refused(
+        &fixture.run(&["--no-autostart", "acp", "kill", "absent"]),
+        "aoe serve",
+    );
+    assert_eq!(std::fs::read(sessions).unwrap(), session_bytes);
+    #[cfg(unix)]
+    {
+        assert!(worker.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&record_path).unwrap(), record_bytes);
+        assert!(!record_path.with_extension("stop").exists());
+        worker.kill().await.unwrap();
+    }
+    fixture.assert_not_started();
+    server.abort();
+    let _ = server.await;
 }
 
 #[test]
@@ -190,6 +535,42 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     assert!(rows[0].is_pinned());
     assert!(!rows[0].is_archived());
     assert!(!pinned(&main));
+}
+
+#[test]
+#[parallel]
+fn hide_commands_change_the_named_session_or_group() {
+    let fixture = Fixture::new();
+    let profile = fixture.app.join("profiles/main");
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap()
+    };
+    let mut rows = read("sessions.json");
+    rows[0]["group_path"] = "work".into();
+    std::fs::write(profile.join("sessions.json"), rows.to_string()).unwrap();
+    let groups = r#"[{"name": "work", "path": "work", "collapsed": false}]"#;
+    std::fs::write(profile.join("groups.json"), groups).unwrap();
+    let start = fixture.run(&["serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let run = |noun, verb, name| fixture.run(&["--no-autostart", noun, verb, name]);
+
+    for (noun, verb, name, session_hidden, group_hidden) in [
+        ("session", "hide", "daemon-only-row", true, false),
+        ("group", "hide", "work", true, true),
+        ("session", "unhide", "daemon-only-row", false, true),
+        ("group", "unhide", "work", false, false),
+    ] {
+        let output = run(noun, verb, name);
+        assert!(output.status.success(), "{noun} {verb}: {output:?}");
+        let stored =
+            ["sessions.json", "groups.json"].map(|file| read(file)[0]["hidden_at"].is_string());
+        assert_eq!(stored, [session_hidden, group_hidden], "{noun} {verb}");
+    }
+    assert_refused(
+        &run("session", "hide", "missing"),
+        "Session not found: missing",
+    );
+    assert_refused(&run("group", "hide", "missing"), "HTTP 404");
 }
 
 #[tokio::test]
@@ -416,7 +797,7 @@ fn failed_local_acquisition_never_uses_the_store() {
 
 #[tokio::test]
 #[parallel]
-async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
+async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
     use std::process::Stdio;
     use std::time::Duration;
@@ -476,11 +857,9 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
-    assert_refused(&output, "daemon read: cityhall_mode");
-    assert_eq!(output.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("--daemon-url"), "{stderr}");
-    assert!(!stderr.contains("AOE_DAEMON_URL"), "{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "daemon-only-row");
     assert_eq!(
         std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
         pid
@@ -631,7 +1010,7 @@ async fn read_reuse_does_not_require_an_unadopted_startup_profile() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.app.join("config.toml"),
-        "[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
+        "[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n[acp]\nauto_install_adapters = false\n",
     )
     .unwrap();
     let started = fixture.run(&["list", "--json"]);

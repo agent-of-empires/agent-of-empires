@@ -1,0 +1,24 @@
+name: Fetch tool
+description: >
+  Puts Node or kache into the runner's tool cache, where setup-node and
+  kache-action look first. Their own download code waits 6 minutes on a stalled
+  github.com connection and then may never exit (actions/toolkit#2580).
+
+inputs:
+  tool:
+    description: node or kache
+    required: true
+
+outputs:
+  version:
+    description: The pinned version.
+    value: ${{ steps.fetch.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      shell: bash
+      env:
+        TOOL: ${{ inputs.tool }}
+      run: '"$GITHUB_ACTION_PATH/fetch-tool.sh" "$TOOL"'

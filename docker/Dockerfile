@@ -38,9 +38,9 @@ ENV PATH="/root/.local/bin:${PATH}"
 RUN curl -fsSL https://omp.sh/install | sh
 
 # Install OpenCode, pinned to a release in the attested list of
-# `OpenCodeSessionSchema::from_version_output`. The installer only serves 1.x.
-RUN curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.35
-ENV PATH="/root/.opencode/bin:${PATH}"
+# `OpenCodeSessionSchema::from_version_output`. From npm: the installer
+# fetches package names that 1.18.35 was never published under.
+RUN npm install -g opencode-ai@1.18.35
 # Without this OpenCode updates itself at startup, past the pinned release.
 ENV OPENCODE_DISABLE_AUTOUPDATE=1
 

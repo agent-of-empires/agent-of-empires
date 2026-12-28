@@ -118,7 +118,7 @@ test.describe("TopBar plugin strip", () => {
       const strip = header.getByTestId("topbar-plugin-strip");
       const more = header.getByTestId("topbar-plugin-more");
       await expect(more).toBeVisible();
-      // A floating phone header leaves the pages to the session drawer.
+      // A phone's header leaves the pages to the session drawer.
       const floating = width < 768;
       if (floating) await expect(header.getByRole("button", { name: /^(Board|Stats|Alarms)$/ })).toHaveCount(0);
       // Folded, the strip is only as wide as what it shows: "+N" ends it.

@@ -23,7 +23,6 @@ async function setup(page: Page, includeSibling = false) {
               view: "structured",
               acp_worker_state: "running",
               acp_session_id: "acp-mock",
-              claude_fullscreen: false,
             }),
             sessionResponse({
               id: "sess-acp-sibling",
@@ -33,7 +32,6 @@ async function setup(page: Page, includeSibling = false) {
               status: "Stopped",
               view: "structured",
               acp_worker_state: "stopped",
-              claude_fullscreen: false,
             }),
           ],
           workspace_ordering: [],

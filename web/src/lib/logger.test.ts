@@ -79,4 +79,47 @@ describe("logger", () => {
       }),
     ]);
   });
+
+  it("keeps entries enqueued while a flush is in flight and sends them on the next flush", async () => {
+    const { reportError } = await freshLogger();
+    const first = Promise.withResolvers<Response>();
+    fetchMock.mockImplementationOnce(() => first.promise).mockResolvedValue(new Response("ok"));
+    reportError(new Error("first"));
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    reportError(new Error("second"));
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    first.resolve(new Response("ok"));
+    await vi.advanceTimersByTimeAsync(0);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(entries(1).map((entry) => entry.message)).toEqual(["second"]);
+  });
+
+  it("aborts a hung flush so later entries deliver", async () => {
+    const { reportError } = await freshLogger();
+    let signal: AbortSignal | undefined;
+    fetchMock.mockImplementationOnce((_url: string, init: RequestInit) => {
+      const requestSignal = init.signal!;
+      signal = requestSignal;
+      return new Promise((_resolve, reject) => {
+        requestSignal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    });
+    reportError(new Error("hung"));
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signal?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(signal?.aborted).toBe(true);
+
+    reportError(new Error("after"));
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(entries(1).map((entry) => entry.message)).toEqual(["after"]);
+  });
 });

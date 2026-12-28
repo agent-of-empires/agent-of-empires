@@ -51,9 +51,10 @@ describe("resolveCommandLinks", () => {
     ],
     ["deduped hrefs", { items: [prA, prA] }, [{ href: prA.href, label: prA.tooltip }]],
     ["malformed items skipped", { items: [null, "nope", 42, prA] }, [{ href: prA.href, label: prA.tooltip }]],
+    ["items: [] clears the top-level href", { items: [], href: "https://github.com/o/a/pull/9" }, []],
     [
       "the top-level href fallback",
-      { items: [], href: "https://github.com/o/a/pull/9" },
+      { href: "https://github.com/o/a/pull/9" },
       [{ href: "https://github.com/o/a/pull/9", label: "https://github.com/o/a/pull/9" }],
     ],
   ])("%s", (_name, payload, expected) => {

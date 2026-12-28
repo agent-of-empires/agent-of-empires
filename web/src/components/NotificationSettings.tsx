@@ -1,7 +1,8 @@
 import { usePushSubscription } from "../hooks/usePushSubscription";
-import { CARD, CAPTION } from "../lib/surfaces";
+import { CARD } from "../lib/surfaces";
+import { SettingsGroup } from "./settings/SettingsGroup";
 
-import { installHint } from "../lib/platform";
+import { installHint, isNativeApp } from "../lib/platform";
 import { deniedGuidance, type PushHealth } from "../lib/pushHealth";
 import { INSTALL_STEPS } from "../lib/installSteps";
 
@@ -19,8 +20,7 @@ export function NotificationSettings() {
     state.kind === "loading";
 
   return (
-    <section>
-      <h3 className={CAPTION}>This device</h3>
+    <SettingsGroup title="This device" description={isNativeApp() ? undefined : "Push notifications in this browser."}>
       <div className={`${CARD} py-4`}>
         <StatusRow state={state} />
         <HealthRow health={health} />
@@ -63,7 +63,7 @@ export function NotificationSettings() {
         {/* The install banner's × promises these steps here, so the platform decides them, not the push state. */}
         {(hint === "ios" || hint === "other") && <InstallHelp hint={hint} />}
       </div>
-    </section>
+    </SettingsGroup>
   );
 }
 
@@ -109,6 +109,9 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
         </p>
       );
     case "unsupported":
+      if (state.reason === "native-app") {
+        return <p className="text-sm text-text-secondary">The app can't send notifications yet.</p>;
+      }
       if (state.reason === "insecure-origin") {
         return (
           <p className="text-sm text-text-secondary">
@@ -143,13 +146,15 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
 function HealthRow({ health }: { health: PushHealth }) {
   const message = {
     revoked: "Notifications stopped: this device dropped its subscription. Enable notifications again.",
+    "server-forgot":
+      "Notifications stopped: this device is not registered with the server. Enable notifications again.",
     "key-mismatch":
       "Notifications stopped: this device is registered with an old server key. Enable notifications again.",
     "delivery-failed": "The push service refused the last notification for this device. Enable notifications again.",
     "permission-denied": deniedGuidance(),
   }[health as string];
   if (!message) return null;
-  return <p className="mt-2 text-sm text-status-waiting">{message}</p>;
+  return <p className="mt-2 text-sm text-status-warning">{message}</p>;
 }
 
 function InstallHelp({ hint }: { hint: "ios" | "other" }) {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import { SNOOZE_MAX_MINUTES, SNOOZE_PRESETS } from "./format";
 import { SidebarModal } from "./SidebarModal";
 import { isImeComposing } from "../../lib/ime";
@@ -40,10 +40,12 @@ function untilMinutes(value: string): number | string {
 /** Snooze picker: TUI presets, a custom number plus unit, or an absolute date and time. */
 export function SnoozeModal({
   title,
+  returnFocusTo,
   onCancel,
   onPick,
 }: {
   title: string;
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onCancel: () => void;
   onPick: (minutes: number) => void;
 }) {
@@ -68,6 +70,7 @@ export function SnoozeModal({
       heading="Snooze"
       title={title}
       subtitle={<div className="mt-1 text-meta text-text-secondary">How long should this session sit out?</div>}
+      returnFocusTo={returnFocusTo}
       onCancel={onCancel}
     >
       <div className="flex flex-col py-2">

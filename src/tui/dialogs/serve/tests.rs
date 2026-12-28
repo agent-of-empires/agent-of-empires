@@ -32,7 +32,7 @@ fn error_state() -> ServeViewState {
     }
 }
 
-fn active_state(mode: ServeMode) -> ServeViewState {
+pub(super) fn active_state(mode: ServeMode) -> ServeViewState {
     ServeViewState::Active {
         mode,
         transport: (mode == ServeMode::Tunnel).then_some(TunnelTransport::Cloudflare),
@@ -64,7 +64,7 @@ fn wait_for_at(view: &mut ServeView, now: Instant, predicate: impl Fn(&ServeView
 }
 
 #[track_caller]
-fn wait_for(view: &mut ServeView, predicate: impl Fn(&ServeView) -> bool) {
+pub(super) fn wait_for(view: &mut ServeView, predicate: impl Fn(&ServeView) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !predicate(view) {
         view.tick();
@@ -377,6 +377,8 @@ fn held_work_leaves_keys_clicks_ticks_and_render_usable() {
             }
             exercise_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             view.tick();
+            // No Daemon answers here, so the link's own QR code stays.
+            wait_for(&mut view, |view| view.device != DeviceStep::Starting);
             assert!(matches!(
                 view.handle_key(KeyEvent::from(
                     code.filter(|_| held == Held::Restart)

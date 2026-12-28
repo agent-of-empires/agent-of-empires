@@ -16,8 +16,16 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
-import { hiddenLongEnough, listen } from "./domEvents";
+import {
+  isServerDown,
+  noteDaemonChanged,
+  setAuthLockout,
+  setServerDown,
+  wasAuthRejected,
+} from "../lib/connectionState";
+import { reportError } from "../lib/logger";
+import { pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "../lib/readRetry";
+import { LIVENESS_INTERVAL_MS, listen, RESUME_DIAL_GRACE_MS, SUSPEND_GAP_MS } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -32,6 +40,7 @@ import {
 
 const POLL_INTERVAL = 3000;
 const POLL_DEADLINE_MS = 15000;
+const POLL_STALL_MS = 10000;
 
 const keepIfSame = (next: string[]) => (prev: string[]) => (sameList(prev, next) ? prev : next);
 const keepIfSameOrder = (next: GroupOrder) => (prev: GroupOrder) => {
@@ -104,6 +113,7 @@ export function useSessions() {
   // What the Daemon last served, apart from this browser's own picks shown ahead of it.
   const [polledSidebarView, setPolledSidebarView] = useState<SidebarView | null>(null);
   const [groupOrder, setGroupOrder] = useState<GroupOrder>({});
+  const [hiddenGroups, setHiddenGroups] = useState<Record<string, string[]>>({});
   // This Client's own writes of each shared value, so a poll that predates one cannot undo it.
   const orderHold = useRef(newWriteHold());
   const repositoryHold = useRef(newWriteHold());
@@ -120,6 +130,7 @@ export function useSessions() {
   const [error, setError] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [trashedCount, setTrashedCount] = useState(0);
+  const [incomplete, setIncomplete] = useState(false);
   const [trashEpoch, setTrashEpoch] = useState<string | null>(null);
   // The last trash read failed or timed out; cleared by the next one that lands.
   const [trashError, setTrashError] = useState(false);
@@ -140,6 +151,8 @@ export function useSessions() {
   // GET admission is global; only installed rows attest individual mutation receipts.
   const floorGet = useRef<RuntimeCursor | null>(null);
   const abandonedEpochs = useRef(new Set<string>());
+  // A read this Client gave up for a newer one, or one refused for sign-in, is not a failure.
+  const readFailed = useRef(false);
   // Newest pushed status per row. A push is a partial observation: it is compared with each row's own observation,
   // never with the global floor, and one from an epoch not yet installed waits for a read of that epoch.
   const pushedRef = useRef(new Map<string, PushedStatus>());
@@ -248,17 +261,21 @@ export function useSessions() {
   );
 
   const applyResult = useCallback(
-    (data: SessionsEnvelope | null) => {
+    (data: SessionsEnvelope | null, authRejected = false) => {
       setLoaded(true);
       if (data !== null) {
         setError(false);
-        setServerDown(false);
+        if (isServerDown()) {
+          setServerDown(false);
+          reportError("server up", { level: "info", target: "sessions.lifecycle" });
+        }
         const cursor = data.cursor;
         const floor = floorGet.current;
         if (abandonedEpochs.current.has(cursor.epoch)) return;
         if (floor?.epoch === cursor.epoch && cursor.revision < floor.revision) return;
-        const newEpoch = !!floor && floor.epoch !== cursor.epoch;
-        if (newEpoch) abandonedEpochs.current.add(floor.epoch);
+        // Before the first epoch, a failed read may be all that showed of a restart.
+        const newEpoch = floor ? floor.epoch !== cursor.epoch : readFailed.current;
+        if (floor && newEpoch) abandonedEpochs.current.add(floor.epoch);
         floorGet.current = cursor;
         if (newEpoch) noteDaemonChanged();
         const pushed = pushedRef.current;
@@ -285,6 +302,7 @@ export function useSessions() {
           if (!present.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
         }
         setTrashedCount(data.trashed_count ?? 0);
+        setIncomplete(data.incomplete ?? false);
         setState((prev) => {
           // A row last observed at a newer revision of this epoch than this read (a trash read, for one) is not rolled
           // back, whether this read carries it or omits it. Rows of another epoch are not kept: the next read of this
@@ -336,6 +354,7 @@ export function useSessions() {
           read.groups = data.group_order ?? {};
           setGroupOrder(keepIfSameOrder(read.groups));
         }
+        setHiddenGroups(keepIfSameOrder(data.hidden_groups ?? {}));
         const polledView = data.sidebar_view ?? DEFAULT_SIDEBAR_VIEW;
         setPolledSidebarView((prev) => (prev && sameView(prev, polledView) ? prev : polledView));
         if (pollMayReplace(viewHold.current, cursor)) {
@@ -346,7 +365,14 @@ export function useSessions() {
         for (const listener of sharedReadListeners.current) listener(read);
       } else {
         setError(true);
-        setServerDown(true);
+        if (!authRejected) {
+          readFailed.current = true;
+          setAuthLockout(null);
+          if (!isServerDown()) {
+            setServerDown(true);
+            reportError("server down", { level: "info", target: "sessions.lifecycle" });
+          }
+        }
       }
     },
     [noteSeen],
@@ -443,27 +469,42 @@ export function useSessions() {
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
     let refreshQueued = false;
+    let lastReadStartedAt = 0;
+    // When the page last came back, so a read it fails before its network is up gets a pause instead of the banner.
+    let resumedAt = 0;
+    let nextPollAt = 0;
     const scheduleNext = () => {
       controller = undefined;
       if (refreshQueued) {
         refreshQueued = false;
         void readList(false);
       } else {
+        nextPollAt = Date.now() + POLL_INTERVAL;
         timer = setTimeout(() => void readList(true), POLL_INTERVAL);
       }
     };
     const readList = async (poll: boolean) => {
+      lastReadStartedAt = Date.now();
       const request = new AbortController();
       controller = request;
       deadline = setTimeout(() => {
         request.abort();
-        applyResult(null);
+        reportError("poll deadline", { level: "info", target: "sessions.lifecycle" });
+        applyResult(null, wasAuthRejected(request.signal));
         scheduleNext();
       }, POLL_DEADLINE_MS);
-      const data = await fetchSessions(request.signal);
+      let data = await fetchSessions(request.signal);
+      // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
+      // same deadline, before saying down. A known auth rejection is not a connection cut. A phone's return fails
+      // its first read before the network is back, so that one waits for the network first.
+      if (data === null && controller === request && !wasAuthRejected(request.signal)) {
+        readFailed.current = true;
+        if (Date.now() - resumedAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS);
+        if (controller === request) data = await fetchSessions(request.signal);
+      }
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data);
+      applyResult(data, wasAuthRejected(request.signal));
       if (poll) void syncTrash();
       scheduleNext();
     };
@@ -486,31 +527,60 @@ export function useSessions() {
       void readList(false);
     };
     retryList.current = retry;
-    // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
-    const stopOnline = listen(retry, [window, "online"]);
-    // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
-    // With no read in flight, the status stream's own resume refetches the list.
-    let hiddenAt = 0;
-    const onResume = () => {
+    const logLifecycle = (message: string) => reportError(message, { level: "info", target: "sessions.lifecycle" });
+    // A suspended page's timers may not fire on return, so any return always redials and restarts the poll loop.
+    // A burst of resume events is deduped by when the last read actually started.
+    const onResume = (event: string) => {
+      logLifecycle(`${event} ${document.visibilityState}`);
       if (document.visibilityState !== "visible") return;
-      const suspended = hiddenLongEnough(hiddenAt);
-      hiddenAt = 0;
-      if (suspended && controller) retry();
+      resumedAt = Date.now();
+      // A read in flight across a network change may be hanging, so online always redials.
+      // When the Daemon is marked down, the first resume redials even inside the grace window, but a probe it
+      // just started stays in flight: a later event in the same burst must not abort it and start another.
+      if (
+        event !== "online" &&
+        Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS &&
+        (!isServerDown() || controller !== undefined)
+      ) {
+        logLifecycle("resume skip deduped");
+        return;
+      }
+      logLifecycle(`resume retry inflight=${controller !== undefined} down=${isServerDown()}`);
+      retry();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
+        logLifecycle(`visibility ${document.visibilityState}`);
         return;
       }
-      onResume();
+      onResume("visibility");
     };
+    const onPageshow = () => onResume("pageshow");
+    const onOnline = () => onResume("online");
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopPageshow = listen(onResume, [window, "pageshow"]);
+    const stopPageshow = listen(onPageshow, [window, "pageshow"]);
+    const stopOnline = listen(onOnline, [window, "online"]);
+    // Recovery must not depend on page events while visible: a skipped interval means the page was suspended, and a
+    // visible page with no read started for POLL_STALL_MS has a dead poll loop. A hidden page redials on its return.
+    let lastTick = Date.now();
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      const gap = now - lastTick;
+      lastTick = now;
+      if (document.visibilityState !== "visible") return;
+      if (
+        gap > SUSPEND_GAP_MS ||
+        (controller === undefined && now > nextPollAt && now - lastReadStartedAt > POLL_STALL_MS)
+      ) {
+        onResume("watchdog");
+      }
+    }, LIVENESS_INTERVAL_MS);
     void readList(true);
     return () => {
       stopOnline();
       stopVisibility();
       stopPageshow();
+      clearInterval(watchdog);
       refreshList.current = null;
       retryList.current = null;
       clearTimeout(timer);
@@ -623,6 +693,7 @@ export function useSessions() {
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,
@@ -631,6 +702,7 @@ export function useSessions() {
     error,
     loaded,
     trashedCount,
+    incomplete,
     // A restart installs a new epoch whose trash is unread, so a link to a trashed session must wait for it.
     trashLoaded: trashEpoch !== null && trashEpoch === state.epoch,
     trashError,

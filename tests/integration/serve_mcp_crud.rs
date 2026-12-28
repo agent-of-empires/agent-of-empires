@@ -104,3 +104,40 @@ async fn global_servers_are_writable_and_other_layers_are_not() {
     );
     assert_eq!(mcp_json(), before);
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn an_omitted_agent_lists_the_servers_of_the_default_agent_create_picks() {
+    let mut home = crate::common::hermetic_home();
+    let claude_dir = home.path().to_path_buf();
+    home.env.set("CLAUDE_CONFIG_DIR", claude_dir);
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
+    )
+    .unwrap();
+    let detected = agent_of_empires::tmux::AgentAvailabilityGuard::capture();
+    for agent in agent_of_empires::agents::listed_agents() {
+        detected.seed(agent.name, agent.name == "codex");
+    }
+    let app = build_router_for_test(build_test_app_state(Vec::new()));
+    let (status, body) = call(&app, Method::GET, "/api/mcp/servers", Value::Null).await;
+    assert_eq!(
+        (status, body["agent"].as_str()),
+        (StatusCode::OK, Some("codex"))
+    );
+
+    let app_dir = agent_of_empires::session::get_app_dir().unwrap();
+    std::fs::write(
+        app_dir.join("config.toml"),
+        "[session]\ndefault_tool = \"Claude\"\n",
+    )
+    .unwrap();
+
+    let (status, body) = call(&app, Method::GET, "/api/mcp/servers", Value::Null).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent"], "claude");
+    assert_eq!(body["effective"][0]["name"], "native");
+    assert_eq!(body["effective"][0]["provenance"], "agent-native:claude");
+}

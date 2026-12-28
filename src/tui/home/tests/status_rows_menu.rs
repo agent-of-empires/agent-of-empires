@@ -174,7 +174,7 @@ fn right_click_trash_header_shows_bulk_menu() {
             .unwrap()
             .items_for_test()
             .iter()
-            .map(|(_, l)| *l)
+            .map(|(_, l)| l.as_str())
             .collect();
         assert_eq!(labels, vec!["Empty Trash", "Restore All", "Collapse"]);
     }
@@ -208,7 +208,7 @@ fn right_click_trash_header_shows_bulk_menu() {
             .unwrap()
             .items_for_test()
             .iter()
-            .map(|(_, l)| *l)
+            .map(|(_, l)| l.as_str())
             .collect();
         assert_eq!(labels, vec!["Restore All", "Collapse"]);
     }

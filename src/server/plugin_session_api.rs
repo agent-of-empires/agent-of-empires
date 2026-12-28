@@ -20,17 +20,20 @@ use aoe_plugin_api::acp::{
 };
 use aoe_plugin_api::session::{
     LastTurnRequest, LastTurnResponse, MessageDisposition, MessageSendRequest, MessageSendResponse,
-    SessionsCreateRequest, SessionsCreateResponse, TranscriptAppendRequest,
-    TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
+    ReachCheckRequest, ReachCheckResponse, SessionsCreateRequest, SessionsCreateResponse,
+    TranscriptAppendRequest, TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
 };
 
+use super::mcp::reach::reach_for;
 use crate::acp::control_cache::ControlStateCache;
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
 use crate::acp::state::{ConfigOptionCategory, Event, ToolCall};
 use crate::plugin::automation_policy::{
-    classify_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
+    classify_mode, session_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
 };
-use crate::plugin::host_api::{DispatchError, PluginRpcContext};
+use crate::plugin::host_api::{
+    plugin_api_version, DispatchError, PluginRpcContext, CAP_SESSION_READ,
+};
 use crate::plugin::message_keys::delivery_timeout;
 use crate::plugin::protocol::codes;
 use crate::plugin::session_rpc::{
@@ -49,7 +52,7 @@ use crate::server::session_spawn::StructuredSessionSpec;
 /// trigger an unbounded chain of blocking `canonicalize` calls.
 const MAX_EXTRA_PROJECT_PATHS: usize = 16;
 
-const CAP_SESSION_UNATTENDED: &str = "session.unattended";
+pub(crate) const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 
 /// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
 /// entry emits two events and every call ends the turn with one more, so the entry cap keeps
@@ -135,6 +138,20 @@ async fn dispatch(
             ctx.require(CAP_ACP_CAPABILITIES_PROBE)?;
             capabilities_probe(&deps.profile, params).await
         }
+        "sessions.reach.check" => {
+            ctx.require(CAP_SESSION_READ)?;
+            if plugin_api_version(ctx) < REACH_CHECK_API_VERSION {
+                return Err(DispatchError::method_not_found(method));
+            }
+            sessions_reach_check(deps, params).await
+        }
+        "sessions.status.list" => {
+            ctx.require(CAP_SESSION_READ)?;
+            if plugin_api_version(ctx) < STATUS_LIST_API_VERSION {
+                return Err(DispatchError::method_not_found(method));
+            }
+            sessions_status_list(deps).await
+        }
         "sessions.create" => {
             ctx.require(CAP_SESSION_CREATE)?;
             sessions_create(deps, ctx, params).await
@@ -159,6 +176,58 @@ async fn dispatch(
             "session_api routed unknown method {other:?}"
         ))),
     }
+}
+
+const REACH_CHECK_API_VERSION: u32 = 75;
+
+const MAX_REACH_TARGETS: usize = 50;
+
+async fn sessions_reach_check(
+    deps: &Arc<SessionRpcDeps>,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: ReachCheckRequest = serde_json::from_value(params.clone())
+        .map_err(|e| DispatchError::invalid_params(format!("sessions.reach.check params: {e}")))?;
+    if !(1..=MAX_REACH_TARGETS).contains(&req.target_session_ids.len()) {
+        return Err(DispatchError::invalid_params(format!(
+            "\"target_session_ids\" takes 1 to {MAX_REACH_TARGETS} ids"
+        )));
+    }
+    let home = crate::session::config::effective_profile(&deps.profile);
+    let rows = &deps.session_service.instances;
+    let reach = reach_for(rows, &req.session_id).await;
+    let rows = rows.read().await;
+    let at_home = |id: &str| rows.iter().any(|i| i.id == id && i.source_profile == home);
+    let mut reachable = req.target_session_ids;
+    reachable.retain(|id| at_home(&req.session_id) && at_home(id) && reach.reaches(&rows, id));
+    serde_json::to_value(ReachCheckResponse { reachable })
+        .map_err(|e| DispatchError::internal(format!("reach response encode failed: {e}")))
+}
+
+const STATUS_LIST_API_VERSION: u32 = 75;
+
+/// `sessions.status.list`: the status the Daemon shows Clients, for every session of the
+/// host's profile. `at` shares its clock with `session.status.changed`, which is stamped
+/// after the row moved: a change stamped no later than `at` is in this reply.
+async fn sessions_status_list(deps: &SessionRpcDeps) -> Result<Value, DispatchError> {
+    let state = deps
+        .session_service
+        .native_state()
+        .map_err(|e| DispatchError::internal(e.to_string()))?;
+    let profile = crate::session::config::effective_profile(&deps.profile);
+    let instances = crate::server::acp_events::settled_instances(&state, &profile).await;
+    let at = crate::time::Timestamp::now();
+    let sessions: Vec<Value> = instances
+        .iter()
+        .filter(|i| i.effective_profile() == profile)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": i.id,
+                "status": i.shown_status().wire_str(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "at": at.to_rfc3339(), "sessions": sessions }))
 }
 
 /// Merge the static agent registry with the last advertised option catalog
@@ -559,9 +628,8 @@ async fn admit_and_create(
         worktree_branch: None,
         create_new_branch: false,
         base_branch: None,
-        // The plugin opts into sandboxing; the host resolves the image from its
-        // own config (a plugin cannot pick an image). Sandboxing only contains
-        // the agent, so it rides on session.create.
+        // The host resolves the image (a plugin cannot pick one), and `create_structured_session`
+        // applies `sandbox.required`.
         sandbox: req.sandbox,
         sandbox_image: None,
         pull_latest_image: false,
@@ -598,7 +666,14 @@ async fn admit_and_create(
         }),
         parent_session_id: None,
         mcp_access: None,
-        acp_mode_id: req.mode_id.clone(),
+        acp_mode_id: session_mode(
+            &req.agent_id,
+            req.mode_id.as_deref(),
+            &registry,
+            &config.session,
+            config.acp.resolved_default_agent(),
+        ),
+        requested_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
         agent_name: None,
         agent_model: req.model_id.clone(),
@@ -611,6 +686,7 @@ async fn admit_and_create(
         fork_workspace: None,
         session_id: None,
         progress: None,
+        requested: None,
         cli: None,
     };
 
@@ -679,6 +755,9 @@ fn map_create_error(e: anyhow::Error) -> DispatchError {
             "create_outcome_unknown",
             e.to_string(),
         );
+    }
+    if let Some(required) = e.downcast_ref() {
+        return sandbox_required_error(required);
     }
     if e.downcast_ref::<crate::server::api::sessions::HooksNeedTrust>()
         .is_some()
@@ -791,6 +870,12 @@ async fn sessions_turn_send(
                     blocked.code(),
                     blocked.to_string(),
                 ));
+            }
+            PromptTouch::Sandbox(refused) => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(sandbox_refusal_error(refused));
             }
             PromptTouch::Ignored => {
                 if marked_pending {
@@ -1061,7 +1146,7 @@ async fn append_transcript(
     let _fence = fence.lock().await;
     // The switch that retires a pane takes this same instance lock before it writes the new
     // runtime, so a row read under it is not changing runtime under this append.
-    let (pane, owner) = {
+    let (pane, owner, handoff_pending) = {
         let instances = deps.session_service.instances.read().await;
         let inst = instances
             .iter()
@@ -1071,6 +1156,7 @@ async fn append_transcript(
             !inst.is_structured(),
             crate::plugin::agent_integration::transcript_provider(inst)
                 .map(|agent| agent.plugin_id().to_string()),
+            inst.terminal_handoff.is_some(),
         )
     };
     if !pane {
@@ -1088,6 +1174,15 @@ async fn append_transcript(
             codes::FORBIDDEN,
             "plugin_not_declaring",
             "only the plugin whose agent integration provides this session's agent may record its transcript",
+        ));
+    }
+    // A worker-to-Terminal handoff still owes deletion of the old structured topic.
+    // Do not acknowledge a provider turn until that cleanup is settled.
+    if handoff_pending {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "handoff_pending",
+            "the terminal handoff is not settled; retry the same turn after it finishes",
         ));
     }
     let events = transcript_events(req);
@@ -1113,6 +1208,7 @@ async fn append_transcript(
     let crate::acp::event_store::TurnAppend::Appended {
         first_seq,
         last_seq,
+        recorded_at,
     } = appended
     else {
         return Ok(TranscriptAppendResponse {
@@ -1134,6 +1230,7 @@ async fn append_transcript(
                 event: std::sync::Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: Some(recorded_at),
             });
     }
     Ok(TranscriptAppendResponse {
@@ -1272,6 +1369,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                         started_at: now,
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: Vec::new(),
                     },
                 });
@@ -1458,6 +1556,7 @@ async fn deliver_structured(
         PromptTouch::RevivalRefused => return Err(map_send_error(SendTurnError::RevivalRefused)),
         PromptTouch::WorkerNotReady => return Err(map_send_error(SendTurnError::WorkerNotReady)),
         PromptTouch::Blocked(blocked) => return Err(blocked_error(blocked)),
+        PromptTouch::Sandbox(refused) => return Err(sandbox_refusal_error(refused)),
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1714,6 +1813,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             "agent_blocked",
             "the agent is showing a dialog of its own; answer it in the terminal and send again",
         ),
+        SendKeysError::FirstRunDialog(blocker) => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            blocker.code().as_str(),
+            blocker.to_string(),
+        ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "plugin.host", %error, "plugin terminal send failed");
             DispatchError::internal("terminal send failed")
@@ -1722,8 +1826,25 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
     }
 }
 
+fn sandbox_required_error(required: &crate::session::config::SandboxRequired) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        "sandbox_required",
+        required.to_string(),
+    )
+}
+
+fn sandbox_refusal_error(refused: crate::server::session_service::SandboxRefusal) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        refused.code().as_str(),
+        refused.to_string(),
+    )
+}
+
 fn map_send_error(e: SendTurnError) -> DispatchError {
     match e {
+        SendTurnError::Sandbox(refused) => sandbox_refusal_error(refused),
         SendTurnError::SessionNotFound => DispatchError::with_kind(
             codes::INVALID_PARAMS,
             "session_not_found",
@@ -1902,6 +2023,8 @@ mod tests {
             "sessions.turn.send",
             "sessions.message.send",
             "sessions.last_turn.get",
+            "sessions.reach.check",
+            "sessions.status.list",
         ] {
             let err = dispatch(&deps, &none, method, &serde_json::json!({}))
                 .await
@@ -1915,6 +2038,116 @@ mod tests {
             .await
             .expect_err("session.prompt must not grant sessions.create");
         assert_eq!(err.code, codes::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reach_check_names_only_what_the_caller_reaches() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let caps = ["runtime.worker", "session.read"];
+        crate::plugin::install_test_plugin("acme.watch", 75, &caps, r#"["node"]"#);
+        crate::plugin::install_test_plugin("acme.old", 74, &caps, r#"["node"]"#);
+        crate::plugin::reload_registry();
+        let rows = [
+            ("me", None, "test"),
+            ("child", Some("me"), "test"),
+            ("stranger", None, "test"),
+            ("away", Some("me"), "other"),
+        ]
+        .map(|(id, parent, profile)| {
+            let mut row = Instance::new(id, "/tmp");
+            row.id = id.into();
+            row.parent_session_id = parent.map(str::to_string);
+            row.source_profile = profile.into();
+            row
+        });
+        let (deps, _state, _dir) = test_deps(rows.into());
+        let check = |plugin: &str, caller: &str, targets: Vec<&str>| {
+            let ctx = ctx_as(plugin, &["session.read"]);
+            let deps = deps.clone();
+            let params = serde_json::json!({"session_id": caller, "target_session_ids": targets});
+            async move { dispatch(&deps, &ctx, "sessions.reach.check", &params).await }
+        };
+        let targets = vec!["child", "stranger", "missing", "away", "me"];
+        for (caller, expected) in [("me", &["child", "me"][..]), ("gone", &[]), ("away", &[])] {
+            let reply = check("acme.watch", caller, targets.clone()).await.unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({ "reachable": expected }),
+                "{caller}"
+            );
+        }
+        for (count, accepted) in [(0, false), (50, true), (51, false)] {
+            let reply = check("acme.watch", "me", vec!["me"; count]).await;
+            assert_eq!(reply.is_ok(), accepted, "{count} targets");
+        }
+        let err = check("acme.old", "me", targets).await.unwrap_err();
+        assert_eq!(err.code, codes::METHOD_NOT_FOUND);
+    }
+
+    fn api_version_registry(api_version: u32) -> crate::plugin::TestRegistryGuard {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(&format!(
+            "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = {api_version}\n"
+        ))
+        .unwrap();
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }])
+    }
+
+    /// Right after a restart the stored status lags the log; the snapshot waits for the boot
+    /// seed and covers only the host's profile.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn status_list_reports_live_statuses_of_the_host_profile() {
+        let _registry = api_version_registry(75);
+        let mut own = structured("own");
+        own.source_profile = "test".to_string();
+        let mut other = structured("other");
+        other.source_profile = "elsewhere".to_string();
+        let (deps, state, _dir) = test_deps(vec![own, other]);
+        let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            prompt_id: None,
+            text: "go".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        state.acp_event_store.record("own", 1, &prompt).unwrap();
+        let _seeding = crate::server::acp_events::seed_acp_statuses(state.clone()).await;
+
+        let ctx = ctx_with(&["session.read"]);
+        let reply = dispatch(&deps, &ctx, "sessions.status.list", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["sessions"],
+            serde_json::json!([{ "session_id": "own", "status": "Running" }])
+        );
+        assert!(serde_json::from_value::<crate::time::Timestamp>(reply["at"].clone()).is_ok());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn status_list_needs_a_manifest_at_the_gate_version() {
+        let _registry = api_version_registry(74);
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let ctx = ctx_with(&["session.read"]);
+        let err = dispatch(&deps, &ctx, "sessions.status.list", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::METHOD_NOT_FOUND);
     }
 
     /// An unattended-classified mode needs the distinct session.unattended
@@ -1938,6 +2171,25 @@ mod tests {
         .expect_err("unattended without the grant must be refused");
         assert_eq!(err.code, codes::POLICY_DENIED);
         assert_eq!(kind(&err), "unattended_grant_required");
+    }
+
+    /// A plugin cannot ask for no sandbox, so `sandbox.required` sandboxes its session: this
+    /// one gets as far as finding no container runtime.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_sandboxes_a_plugin_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let _runtime = crate::session::test_support::unavailable_container_runtime(root.path());
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        crate::session::Storage::new_unwatched("test").unwrap();
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let create = serde_json::json!({"agent_id": "claude", "project_path": "/tmp"});
+        let ctx = ctx_with(&["session.create"]);
+        let err = dispatch(&deps, &ctx, "sessions.create", &create)
+            .await
+            .expect_err("no container runtime");
+        assert!(err.message.contains("runtime is not installed"), "{err:?}");
     }
 
     /// A payload smuggling an unknown field (a would-be bypass flag) is
@@ -2636,6 +2888,12 @@ mod tests {
             (SendKeysError::NotRunning, "session_not_running"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
             (SendKeysError::AgentBlocked, "agent_blocked"),
+            (
+                SendKeysError::FirstRunDialog(
+                    crate::server::session_service::TerminalPromptBlocker::FolderNotTrusted,
+                ),
+                "agent_folder_not_trusted",
+            ),
             (
                 SendKeysError::Transient(Status::Starting),
                 "session_transient",
@@ -3702,6 +3960,105 @@ command = "pane-cli"
         .expect_err("only the declaring plugin may append");
         assert_eq!(kind(&err), "plugin_not_declaring");
         assert_eq!(deps.session_service.acp_event_store.highest_seq("pane"), 0);
+    }
+
+    /// The handoff deletes the old topic before it clears the durable intent. Reuse that
+    /// cleanup and the native commit while holding the same instance lock as the driver.
+    async fn settle_transcript_handoff(state: &Arc<crate::server::AppState>, id: &str) {
+        let _fence = state.instance_lock(id).await.lock_owned().await;
+        let (state, id) = (state.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            crate::server::api::sessions::forget_structured_topic(&state, &id, true).unwrap();
+            let native =
+                crate::server::session_store::NativeSessionStore::open(state, "default", None)
+                    .unwrap();
+            (&native as &dyn crate::session::SessionStore)
+                .update(|rows, _| {
+                    rows.iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .terminal_handoff = None;
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcript_append_waits_until_terminal_handoff_cleanup_settles() {
+        use crate::session::TerminalHandoffStage;
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = declaring_registry();
+        let stages = [
+            ("launch-owed", TerminalHandoffStage::TerminalLaunchOwed),
+            ("cleanup-owed", TerminalHandoffStage::ProjectionCleanupOwed),
+        ];
+        let rows = stages
+            .iter()
+            .map(|(id, stage)| {
+                let mut row = declared_pane(id);
+                let mut intent = crate::session::test_support::launch_owed_handoff(&row);
+                intent.stage = *stage;
+                row.terminal_handoff = Some(Box::new(intent));
+                row
+            })
+            .collect();
+        let (deps, state, _dir) = test_deps_native(rows).await;
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        for (id, _) in stages {
+            state
+                .acp_event_store
+                .record(id, 1, &Event::ThinkingStarted)
+                .unwrap();
+            state.acp_supervisor.observe_stored_seq(id, 1);
+            let mut frames = state.acp_events_tx.subscribe();
+            let params = append_params(
+                id,
+                "same-turn",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            );
+            let refused = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .expect_err("an acknowledged turn would be erased by cleanup");
+            assert_eq!(refused.code, codes::FAILED_PRECONDITION);
+            assert_eq!(kind(&refused), "handoff_pending");
+            assert_eq!(
+                state.acp_event_store.highest_seq(id),
+                1,
+                "the former topic must not gain a turn"
+            );
+            assert!(
+                frames.try_recv().is_err(),
+                "a refused turn must not publish"
+            );
+            settle_transcript_handoff(&state, id).await;
+            assert_eq!(state.acp_event_store.highest_seq(id), 0);
+            let retried = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .unwrap();
+            assert_eq!(retried["appended"], true);
+            assert_eq!(
+                state.acp_event_store.highest_seq(id),
+                retried["last_seq"].as_u64().unwrap()
+            );
+            let published: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
+                .map(|frame| frame.seq)
+                .collect();
+            assert_eq!(
+                published,
+                (1..=retried["last_seq"].as_u64().unwrap()).collect::<Vec<_>>()
+            );
+            let duplicate = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .unwrap();
+            assert_eq!(
+                duplicate,
+                serde_json::json!({"appended": false, "last_seq": 0})
+            );
+            assert!(frames.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

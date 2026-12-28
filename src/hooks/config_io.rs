@@ -128,6 +128,14 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
     existing
 }
 
+/// Whether writes to `a` and `b` land in one file. Case never tells them apart: on a volume
+/// that ignores it, a component that does not exist yet keeps the spelling it was given.
+pub(super) fn same_destination(a: &Path, b: &Path) -> bool {
+    resolved(a)
+        .as_os_str()
+        .eq_ignore_ascii_case(resolved(b).as_os_str())
+}
+
 /// Parses a JSON config, treating malformed content as empty so a torn file
 /// cannot block a launch.
 pub(super) fn parse_json_or_empty(content: Option<String>, path: &Path) -> Value {

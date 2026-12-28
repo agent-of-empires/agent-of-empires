@@ -8,6 +8,7 @@ import { DynamicIcon, iconNames } from "lucide-react/dynamic";
 const AnyIcon = DynamicIcon as ComponentType<LucideProps & { name: string }>;
 
 import type { PluginUiEntry, PluginUiSlot, PluginUiTone } from "./api";
+import { isAllowedHref } from "./pluginHref";
 
 // `DynamicIcon` lazy-loads each icon; unknown names resolve to undefined.
 const VALID = new Set<string>(iconNames);
@@ -40,13 +41,13 @@ export function useAssetFailed(url: string | null | undefined): [boolean, () => 
 export function toneClasses(tone: PluginUiTone | undefined): string {
   switch (tone) {
     case "info":
-      return "bg-status-unread/15 text-status-unread";
+      return "bg-status-unread/15 text-status-unread-text";
     case "success":
       return "bg-status-running/15 text-status-running";
     case "warn":
-      return "bg-status-waiting/15 text-status-waiting";
+      return "bg-status-waiting/15 text-status-waiting-text";
     case "danger":
-      return "bg-status-error/15 text-status-error";
+      return "bg-status-error/15 text-status-error-text";
     default:
       // Text takes the secondary role: the raw idle hue is not contrast-lifted.
       return "bg-status-idle/15 text-text-secondary";
@@ -166,6 +167,45 @@ export function compareSortValues(
   else if (typeof a === "string" && typeof b === "string") cmp = a.localeCompare(b);
   else cmp = typeof a === "number" ? -1 : 1;
   return direction === "desc" ? -cmp : cmp;
+}
+
+export interface SessionRecordLink {
+  key: string;
+  url: string;
+  provider: string;
+  label: string;
+}
+
+/** Links carried by a Session's `row-badge` and `row-column` entries, in snapshot order and deduplicated by href. */
+export function sessionRecordLinks(entries: PluginUiEntry[], sessionId: string | undefined): SessionRecordLink[] {
+  if (!sessionId) return [];
+  const out: SessionRecordLink[] = [];
+  const seen = new Set<string>();
+  const push = (entry: PluginUiEntry, itemKey: string, href: unknown, label: unknown) => {
+    if (typeof href !== "string" || !isAllowedHref(href) || seen.has(href)) return;
+    seen.add(href);
+    const provider = (entry.plugin_name ?? "").trim() || entry.plugin_id;
+    const text = typeof label === "string" ? label.trim() : "";
+    // `itemKey` stays stable when the item's href changes, so a live republish
+    // does not unmount a focused menu link.
+    out.push({ key: `${entry.plugin_id}:${entry.slot}:${entry.id}:${itemKey}`, url: href, provider, label: text });
+  };
+  for (const entry of entries) {
+    if (entry.session_id !== sessionId || (entry.slot !== "row-badge" && entry.slot !== "row-column")) continue;
+    const items = Array.isArray(entry.payload.items) ? entry.payload.items : null;
+    if (items) {
+      items.forEach((raw, index) => {
+        if (!raw || typeof raw !== "object") return;
+        const item = raw as Record<string, unknown>;
+        push(entry, String(index), item.href, item.tooltip ?? item.text);
+      });
+    }
+    // Only fall back to the top-level `href` when there is no `items` array at
+    // all. When `items` is present (including `[]`), it replaces the top-level
+    // fields per the Plugin API contract.
+    if (items === null) push(entry, "top", entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
+  }
+  return out;
 }
 
 export interface PluginSortSpec {

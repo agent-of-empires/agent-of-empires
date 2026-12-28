@@ -558,6 +558,7 @@ last_seen_version = "{}"
             // aoe addresses tmux via `-S <socket>`, so pin it to the harness socket.
             extra_env: vec![
                 ("AOE_TMUX_SOCKET".into(), tmux_socket_env.into()),
+                ("AOE_E2E_FAKE_AGENT".into(), "1".into()),
                 // Discard port: tests that opt in to telemetry must never reach production.
                 (
                     "AOE_TELEMETRY_ENDPOINT".into(),
@@ -666,16 +667,10 @@ last_seen_version = "{}"
         self.extra_path_dirs.push(dir.to_path_buf());
     }
 
-    /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
-    /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
-    /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
-    /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
-    /// shim (the daemon -> runner -> node spawn chain does not reliably
-    /// propagate process env). Also sets the runner-socket timeout high
-    /// so a contended CI box doesn't trip the spawn deadline.
-    /// The generated shim embeds Node's real executable because the isolated
-    /// home cannot initialize user-scoped version-manager shims.
+    /// Install the fake ACP agent as the `fake-agent` tool and its `fake-agent-acp`
+    /// adapter on PATH. The shim bakes in the `FAKE_ACP_*` vars (the daemon to runner
+    /// chain may drop env) and Node's real path (the isolated HOME cannot run
+    /// version-manager shims). Also raises the runner-socket timeout for contended CI.
     pub fn install_acp_shim(&mut self, fake_acp_script: &Path) {
         self.install_acp_shim_inner(fake_acp_script, None);
     }
@@ -717,7 +712,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude", "claude-agent-acp", "aoe-agent"] {
+        for name in ["fake-agent", "fake-agent-acp"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -727,7 +722,7 @@ last_seen_version = "{}"
                     .expect("chmod acp shim");
             }
         }
-        // aoe runs pinned adapters only from its own install or a prebuilt dir.
+        // A prebuilt adapters dir keeps aoe from installing its pinned ones.
         self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         self.extra_path_dirs.push(bin);
         self.set_env("FAKE_ACP_DEBUG_LOG", debug_log.as_os_str());
@@ -749,19 +744,15 @@ last_seen_version = "{}"
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod path command");
         }
-        if agent_of_empires::acp::adapters::is_bundled(name) {
-            self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
-        }
         self.extra_path_dirs.push(bin.clone());
         bin
     }
 
-    /// Install a no-op `claude` and make it the default tool. For tests that
-    /// need an agent allowed in worktrees or sandboxes, which the host-only
-    /// `fake-agent` refuses.
-    pub fn use_claude_agent(&mut self) {
-        self.install_path_command("claude");
-        self.append_config("[session]\ndefault_tool = \"claude\"");
+    /// Make a PATH-stubbed `codex` the default tool. For tests that need a
+    /// non-host-only agent, since `fake-agent` refuses worktrees and sandboxes.
+    pub fn use_codex_agent(&mut self) {
+        self.install_path_command("codex");
+        self.append_config("[session]\ndefault_tool = \"codex\"");
     }
 
     /// Install a PATH stub that records the argv it was invoked with to
@@ -973,6 +964,7 @@ last_seen_version = "{}"
             "AOE_DAEMON_URL",
             "AOE_DAEMON_TOKEN",
             "AOE_SERVE_PORT",
+            "AOE_E2E_FAKE_AGENT",
         ]
         .into_iter()
         .map(|name| {
@@ -997,37 +989,6 @@ last_seen_version = "{}"
     pub fn spawn_peer_tui(&self, name: &str) {
         let binary = self.binary_path.to_str().expect("binary path");
         self.tmux_new_detached(name, &format!("env {} {binary}", self.pane_env_policy()));
-    }
-
-    /// Run `aoe <args>` in its own tmux session until it exits, for a launch that must
-    /// refuse to open. Returns the exit code and stderr.
-    pub fn run_tui_to_exit(&self, args: &[&str]) -> (i32, String) {
-        let dir = self.home_dir.path();
-        let (stderr, code) = (dir.join("tui-exit.stderr"), dir.join("tui-exit.code"));
-        let quote = |path: &Path| shell_words::quote(path.to_str().expect("path")).into_owned();
-        let binary = self.binary_path.to_str().expect("binary path");
-        let args = shell_words::join(args);
-        self.tmux_new_detached(
-            "tui-exit",
-            &format!(
-                "env {} {binary} {args} 2> {}; echo $? > {}",
-                self.pane_env_policy(),
-                quote(&stderr),
-                quote(&code)
-            ),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = std::fs::read_to_string(&code)
-                .ok()
-                .filter(|text| text.ends_with('\n'))
-            {
-                let status = status.trim().parse().expect("exit code");
-                return (status, std::fs::read_to_string(&stderr).unwrap_or_default());
-            }
-            assert!(Instant::now() < deadline, "aoe {args} did not exit");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// Spawn `aoe` in a detached tmux session at the requested dimensions.
@@ -1337,6 +1298,16 @@ last_seen_version = "{}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.synchronize_input();
+    }
+
+    /// Move the pointer to a 1-indexed terminal cell (SGR 1006).
+    pub fn send_mouse_move(&self, col: u16, row: u16) {
+        let seq = format!("\x1b[<35;{col};{row}M");
+        self.tmux_ok(
+            &["send-keys", "-t", &self.session_name, "-l", &seq],
+            "send_mouse_move",
+        );
         self.synchronize_input();
     }
 

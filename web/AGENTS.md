@@ -37,6 +37,10 @@ The Daemon owns persistent state; see "Daemon and Clients" in `../AGENTS.md`.
   section, a draft) and caches of Daemon state. Comment why where the key is
   defined. Do not add preferences to the `aoe-web-settings` blob or the
   `webUiSync.ts` mirror.
+- The one preference that belongs to the device rather than the user is the
+  default surface (`surfacePreference.ts`, ADR 0009): the point of it is one
+  browser on cards while another stays on the terminal for the same Session,
+  which a Daemon setting cannot express.
 - Remove per-Session keys when the Session is gone (`useOrphanSweep`).
 
 ## Tests
@@ -59,5 +63,5 @@ Timer counts do not prove completion; `act` may close the race being exercised.
 
 [When a test is worth having](../AGENTS.md#when-a-test-is-worth-having) applies
 here too. `tests/coverage-matrix.json` has one entry per feature, not per
-change: edit it for a new feature, a new component file, or a spec file that
-moves or goes away.
+change: edit it for a new feature, a new component file, or a spec file or
+listed path (Rust ones too) that moves or goes away.

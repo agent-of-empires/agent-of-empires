@@ -349,6 +349,12 @@ impl DiffView {
                     frame.render_widget(msg, inner);
                     return;
                 }
+                if let Some(text) = &diff.placeholder {
+                    let msg =
+                        Paragraph::new(text.as_str()).style(Style::default().fg(theme.dimmed));
+                    frame.render_widget(msg, inner);
+                    return;
+                }
 
                 // Compute max line number for dynamic width
                 let max_line_num = diff
@@ -821,6 +827,7 @@ mod tests {
                     .collect(),
             }],
             is_binary: false,
+            placeholder: None,
         }
     }
 

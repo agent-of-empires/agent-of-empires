@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 
 import { DashboardUpdateBanner } from "../DashboardUpdateBanner";
-import { useDashboardUpdate } from "../../hooks/useDashboardUpdate";
+import { useAboutWatch } from "../../hooks/useAboutWatch";
 import * as api from "../../lib/api";
 import type { ServerAbout } from "../../lib/api";
 
@@ -47,7 +47,7 @@ afterEach(() => {
 });
 
 function Banner() {
-  const version = useDashboardUpdate();
+  const version = useAboutWatch().dashboardVersion;
   return version !== null ? <DashboardUpdateBanner version={version} /> : null;
 }
 

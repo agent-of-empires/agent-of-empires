@@ -96,7 +96,87 @@ test.describe("Theme bootstrap (#1189)", () => {
       .toBe("#282a36");
     const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme);
     expect(dataTheme).toBe("dracula");
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#282a36");
+    await expect(page.locator("#top-edge")).toHaveCSS("background-color", "rgb(40, 42, 54)");
 
     expect(violations).toEqual([]);
   });
+});
+
+// iOS 26 and later colour the strip behind an installed app's clock from #top-edge. Chromium has no such strip, so this
+// checks what iOS reads: a fixed box across the window, over 10px tall, in the colour of the page under it.
+test("on a phone the browser's bar and the clock's strip match each page, through a theme change", async ({ page }) => {
+  const light = { ...dracula(), name: "latte", appearance: "light" as const };
+  light.web = { cssVars: { ...light.web.cssVars, "--color-surface-900": "#eff1f5", "--color-surface-950": "#dce0e8" } };
+  let current: ResolvedThemePayload = dracula();
+  let signedIn = true;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: current }));
+  await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: true, authenticated: signedIn } }));
+  const edge = page.locator("#top-edge");
+  const expectTop = async (hex: string, rgb: string) => {
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", hex);
+    await expect(edge).toHaveCSS("background-color", rgb);
+  };
+
+  await page.goto("/");
+  await expectTop("#161721", "rgb(22, 23, 33)");
+  expect(await edge.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 12 });
+  const shot = () => page.screenshot({ animations: "disabled", clip: { x: 0, y: 0, width: 390, height: 12 } });
+  const painted = await shot();
+  await edge.evaluate((el) => (el.style.display = "none"));
+  expect((await shot()).equals(painted), "the edge paints nothing").toBe(true);
+  await edge.evaluate((el) => (el.style.display = ""));
+  const hit = await page.evaluate(() => document.elementFromPoint(195, 4)?.id);
+  expect(hit, "a tap goes through the edge").not.toBe("top-edge");
+
+  current = light;
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed")));
+  await expectTop("#dce0e8", "rgb(220, 224, 232)");
+
+  await page.goto("/settings");
+  await expectTop("#eff1f5", "rgb(239, 241, 245)");
+
+  // A dialog dims the page, and the strip with it.
+  await page.evaluate(() => {
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      '<div class="page-dim invisible"></div><div hidden><i class="page-dim"></i></div>',
+    );
+  });
+  await expect(edge, "closed sheets dim nothing").toHaveCSS("background-color", "rgb(239, 241, 245)");
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(edge).toHaveCSS("background-color", /0\.37/);
+
+  signedIn = false;
+  await page.goto("/");
+  await expect(page.locator('input[type="password"]')).toBeVisible();
+  await expectTop("#eff1f5", "rgb(239, 241, 245)");
+});
+
+test("an iPhone app added with the black bar is told once that re-adding it makes the strip follow the theme", async ({
+  page,
+}) => {
+  const light = { ...dracula(), appearance: "light" as const };
+  await page.setViewportSize({ width: 402, height: 812 });
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, "standalone", { get: () => true });
+    Object.defineProperty(Navigator.prototype, "userAgent", { get: () => "Mozilla/5.0 (iPhone)" });
+    Object.defineProperty(Screen.prototype, "width", { get: () => 402 });
+    Object.defineProperty(Screen.prototype, "height", { get: () => 874 });
+  });
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: light }));
+  await page.goto("/");
+  await page.evaluate((t) => {
+    localStorage.clear();
+    localStorage.setItem("aoe-resolved-theme", t);
+  }, JSON.stringify(light));
+
+  await page.reload();
+  const notice = page.getByText("black strip behind the clock");
+  await expect(notice).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(notice).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem("aoe-ios-install"))).toBe("settled");
 });

@@ -113,6 +113,17 @@ describe("useSessions / on-demand trash", () => {
     cursor: { epoch: "boot", revision },
   });
 
+  it("says a list is incomplete until a complete one lands", async () => {
+    vi.spyOn(api, "fetchSessions")
+      .mockResolvedValueOnce({ ...envelope([row("a")], 1n), incomplete: true })
+      .mockResolvedValue(envelope([row("a"), row("b")], 2n));
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.incomplete).toBe(true);
+    await act(() => result.current.refresh());
+    expect(result.current.incomplete).toBe(false);
+  });
+
   it("flags a failed trash read, keeps known rows, and clears the flag when a retry lands", async () => {
     vi.spyOn(api, "fetchSessions").mockResolvedValue(envelope([row("a")], 1n, 1));
     const trashed = vi

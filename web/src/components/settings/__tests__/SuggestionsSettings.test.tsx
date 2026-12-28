@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SuggestionsSettings } from "../SuggestionsSettings";
+import { SettingsFolds } from "../SettingsFolds";
 import type { PresetFocus } from "../SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "../useSuggestionsSnapshot";
 import type { SettingsFieldDescriptor, SuggestionPreset, SuggestionsSnapshot } from "../../../lib/types";
@@ -109,14 +110,16 @@ function Harness({
 }) {
   const { snapshot, failed, reload } = useSuggestionsSnapshot();
   return (
-    <SuggestionsSettings
-      snapshot={snapshot}
-      failed={failed}
-      reload={reload}
-      readOnly={readOnly}
-      onOpenSuggestions={onOpenSuggestions}
-      presetFocus={presetFocus}
-    />
+    <SettingsFolds>
+      <SuggestionsSettings
+        snapshot={snapshot}
+        failed={failed}
+        reload={reload}
+        readOnly={readOnly}
+        onOpenSuggestions={onOpenSuggestions}
+        presetFocus={presetFocus}
+      />
+    </SettingsFolds>
   );
 }
 
@@ -201,6 +204,7 @@ describe("SuggestionsSettings", () => {
     fireEvent.keyDown(screen.getByLabelText("Source GitHub"), { key: "ArrowUp", altKey: true });
     expect(api.updateSuggestionPrefs).not.toHaveBeenCalledWith({ provider_order: ["gh", "lin"] });
 
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     fireEvent.change(screen.getByLabelText("Check for new suggestions every"), { target: { value: "60" } });
     await waitFor(() => expect(api.updateSuggestionPrefs).toHaveBeenCalledWith({ refresh_minutes: 60 }));
     expect(screen.getByText("1 hidden.")).toBeTruthy();
@@ -230,6 +234,7 @@ describe("SuggestionsSettings", () => {
     open({ readOnly: true });
     await screen.findByText("Updated 2 min ago");
     for (const sw of screen.getAllByRole("switch")) expect((sw as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect((screen.getByLabelText("Check for new suggestions every") as HTMLSelectElement).disabled).toBe(true);
   });
 
@@ -514,18 +519,20 @@ describe("provider source settings", () => {
     const { snapshot, failed, reload } = useSuggestionsSnapshot();
     const { settings } = useProfileSettings("main");
     return (
-      <SuggestionsSettings
-        snapshot={snapshot}
-        failed={failed}
-        reload={reload}
-        readOnly={readOnly}
-        pluginSettings={{
-          schema: SCHEMA,
-          settings,
-          onSaveField: (section, f, value) =>
-            saveField("main", section, f, value, () => api.updateSettings({ [section]: { [f]: value } }, "main")),
-        }}
-      />
+      <SettingsFolds>
+        <SuggestionsSettings
+          snapshot={snapshot}
+          failed={failed}
+          reload={reload}
+          readOnly={readOnly}
+          pluginSettings={{
+            schema: SCHEMA,
+            settings,
+            onSaveField: (section, f, value) =>
+              saveField("main", section, f, value, () => api.updateSettings({ [section]: { [f]: value } }, "main")),
+          }}
+        />
+      </SettingsFolds>
     );
   }
 

@@ -6,6 +6,10 @@ A flaky test leaves only its failing run as evidence, and a plain rerun usually 
 
 In the GitHub Actions run, use **Re-run jobs, Enable debug logging**. The test jobs then set `RUST_BACKTRACE=full`, print each Rust failure immediately, record a Playwright trace for every test with `DEBUG=pw:api` logging, run Vitest with the verbose reporter and console traces, and, in the live Playwright job only, keep the server's output (`.github/actions/debug-rerun`). A normal run records no extra data except a mocked Playwright trace on a retry.
 
+## A test that hangs
+
+nextest ends a test after 5 minutes and reports it as `TIMEOUT` (`.config/nextest.toml`). Tests that CI runs with plain `cargo test` have only the job's own limit.
+
 ## Print state when a test fails
 
 A unit test under `src/` that touches processes, ports or timing should hold a `test_diag` guard (`src/test_diag.rs`). Integration tests under `tests/` cannot use it; put their state in the assertion message instead.

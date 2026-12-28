@@ -38,7 +38,7 @@ pub enum WorkerInput {
     },
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl WorkerInput {
     pub fn line(self) -> String {
         match self {

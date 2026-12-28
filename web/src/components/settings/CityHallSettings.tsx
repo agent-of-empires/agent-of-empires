@@ -3,7 +3,8 @@ import { useState } from "react";
 import { fetchCityHallBundle } from "../../lib/api";
 import { BUTTON_GHOST, BUTTON_PRIMARY, CARD } from "../../lib/surfaces";
 import { CODE_BLOCK } from "../../lib/surfaces";
-import { PanelMessage, SectionHeading } from "../panelParts";
+import { PanelMessage } from "../panelParts";
+import { SettingsGroup } from "./SettingsGroup";
 
 /// Exports the CityHall config bundle. Export only: workspaces apply bundles at boot.
 export function CityHallSettings() {
@@ -47,12 +48,10 @@ export function CityHallSettings() {
   }
 
   return (
-    <div>
-      <SectionHeading
-        title="CityHall config bundle"
-        description="One file describing how CityHall should set up every workspace: the settings on this install that differ from the defaults, plus your registered Projects, addressed by git remote so a workspace can clone them. Host-specific paths are left out, and no credentials are included. Paste it into CityHall's workspace configuration."
-      />
-
+    <SettingsGroup
+      title="CityHall config bundle"
+      description="One file describing how CityHall should set up every workspace: the settings on this install that differ from the defaults, plus your registered Projects, addressed by git remote so a workspace can clone them. Host-specific paths are left out, and no credentials are included. Paste it into CityHall's workspace configuration."
+    >
       <div className={`${CARD} py-4 space-y-3`}>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -83,6 +82,6 @@ export function CityHallSettings() {
 
         {bundle && <pre className={`${CODE_BLOCK} max-h-96`}>{bundle}</pre>}
       </div>
-    </div>
+    </SettingsGroup>
   );
 }

@@ -75,7 +75,6 @@ fn structured_success() -> String {
                 "clear_aliases": ["/clear"],
                 "compact_aliases": ["/compact"]
             },
-            "claude_fullscreen": false,
             "workspace_repos": [{
                 "name": "project",
                 "source_path": "/tmp/project",

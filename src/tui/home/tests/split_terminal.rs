@@ -4,7 +4,7 @@
 use super::*;
 
 /// One selected session with split preview and a daemon-observed paired terminal.
-fn split_env(structured: bool, running: bool) -> (TestEnv, String, String) {
+pub(super) fn split_env(structured: bool, running: bool) -> (TestEnv, String, String) {
     let mut inst = Instance::new("splitter", "/tmp/split");
     if structured {
         inst.view = crate::session::View::Structured;

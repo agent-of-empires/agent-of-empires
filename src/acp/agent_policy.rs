@@ -37,8 +37,8 @@ impl AgentPolicy {
     /// Build a policy without touching disk, so a test can exercise an
     /// enforcement point without writing a config file and serializing on the
     /// process-global `HOME`.
-    #[cfg(test)]
-    pub(crate) fn for_test(restrict: bool, allowed: &[&str]) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test(restrict: bool, allowed: &[&str]) -> Self {
         Self {
             restrict,
             allowed: allowed.iter().map(|s| s.to_string()).collect(),

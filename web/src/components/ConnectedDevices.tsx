@@ -1,28 +1,11 @@
 import { useEffect, useState } from "react";
-import { CAPTION } from "../lib/surfaces";
+import { BUTTON_SECONDARY_SM, CARD, NOTE_TEXT } from "../lib/surfaces";
+import { SettingsGroup } from "./settings/SettingsGroup";
 import { CONNECTED_DEVICES_ROW } from "./settings/settingsSearchRows";
 
 import { fetchDevices, revokeDevice, signOutAllDevices, type DeviceSession } from "../lib/api";
-
-/** Parse a raw user-agent string into a short "Browser + OS" label. */
-function parseUserAgent(ua: string): string {
-  let browser = "Unknown";
-  let os = "Unknown";
-
-  if (ua.includes("Firefox/")) browser = "Firefox";
-  else if (ua.includes("Edg/")) browser = "Edge";
-  else if (ua.includes("Chrome/")) browser = "Chrome";
-  else if (ua.includes("Safari/")) browser = "Safari";
-  else if (ua.includes("curl/")) browser = "curl";
-
-  if (ua.includes("iPhone") || ua.includes("iPad")) os = "iOS";
-  else if (ua.includes("Android")) os = "Android";
-  else if (ua.includes("Mac OS X")) os = "macOS";
-  else if (ua.includes("Windows")) os = "Windows";
-  else if (ua.includes("Linux")) os = "Linux";
-
-  return `${browser} · ${os}`;
-}
+import { parseUserAgent } from "../lib/userAgent";
+import { OPEN_ADD_DEVICE_EVENT } from "../lib/appMenu";
 
 /** Format a timestamp as a relative "last seen" string. */
 function relativeTime(iso: string): string {
@@ -48,13 +31,36 @@ function isInactive(iso: string): boolean {
   return Date.now() - new Date(iso).getTime() > 3_600_000;
 }
 
-const Heading = () => (
-  <h3 className={CAPTION} data-settings-anchor={CONNECTED_DEVICES_ROW.id}>
-    {CONNECTED_DEVICES_ROW.label}
-  </h3>
+const AddDeviceRow = () => (
+  <div className="flex items-center justify-between gap-3 py-3 border-b border-surface-700">
+    <div className="min-w-0">
+      <p className="font-body text-[13px] md:text-body font-medium text-text-primary">Add a device</p>
+      <p className={NOTE_TEXT}>Sign in a phone or another computer.</p>
+    </div>
+    <button
+      type="button"
+      aria-label="Add a device"
+      onClick={() => window.dispatchEvent(new Event(OPEN_ADD_DEVICE_EVENT))}
+      className={`${BUTTON_SECONDARY_SM} shrink-0`}
+    >
+      Add
+    </button>
+  </div>
 );
 
-export function ConnectedDevices() {
+/** `canAdd` is false where the Daemon refuses to add one: read-only, and CityHall. */
+export function ConnectedDevices({ canAdd }: { canAdd: boolean }) {
+  return (
+    <SettingsGroup title={CONNECTED_DEVICES_ROW.label} anchor={CONNECTED_DEVICES_ROW.id}>
+      <div className={`${CARD} py-1`}>
+        {canAdd && <AddDeviceRow />}
+        <DeviceList />
+      </div>
+    </SettingsGroup>
+  );
+}
+
+function DeviceList() {
   const [devices, setDevices] = useState<DeviceSession[] | null>(null);
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -109,26 +115,23 @@ export function ConnectedDevices() {
 
   if (error) {
     return (
-      <div>
-        <Heading />
-        <p className="font-body text-[13px] md:text-body text-status-error">Could not load devices</p>
-      </div>
+      <>
+        <p className="py-3 font-body text-[13px] md:text-body text-status-error">Could not load devices</p>
+      </>
     );
   }
 
   if (devices === null) {
     return (
-      <div>
-        <Heading />
-        <p className="font-mono text-[11px] md:text-meta text-text-muted">Loading...</p>
-      </div>
+      <>
+        <p className="py-3 font-mono text-[11px] md:text-meta text-text-muted">Loading...</p>
+      </>
     );
   }
 
   if (devices.length === 0) {
     return (
-      <div>
-        <Heading />
+      <>
         <div className="flex flex-col items-center py-8">
           <svg
             className="w-12 h-12 text-brand-600 mb-3"
@@ -145,16 +148,15 @@ export function ConnectedDevices() {
           </svg>
           <p className="font-body text-[16px] text-text-muted">No signed-in devices</p>
           <p className="font-body text-[13px] md:text-body text-text-muted mt-1">
-            Devices appear here after they sign in with the passphrase
+            Devices appear here after they sign in
           </p>
         </div>
-      </div>
+      </>
     );
   }
 
   return (
-    <div>
-      <Heading />
+    <>
       <div>
         {devices.map((device, i) => (
           <div
@@ -171,7 +173,7 @@ export function ConnectedDevices() {
                       ? "bg-status-running"
                       : isInactive(device.last_seen)
                         ? "bg-status-idle"
-                        : "bg-status-waiting"
+                        : "bg-status-warning"
                   }`}
                 />
                 <span className="font-body text-[13px] md:text-body font-medium text-text-primary">
@@ -205,10 +207,10 @@ export function ConnectedDevices() {
         type="button"
         onClick={onSignOutAll}
         disabled={busy !== null}
-        className="mt-4 font-mono text-[11px] md:text-meta uppercase tracking-wider text-status-error border border-status-error/40 rounded px-3 py-1.5 hover:bg-status-error/10 disabled:opacity-50"
+        className="mt-1 mb-3 font-mono text-[11px] md:text-meta uppercase tracking-wider text-status-error border border-status-error/40 rounded px-3 py-1.5 hover:bg-status-error/10 disabled:opacity-50"
       >
         {busy === "__all__" ? "Signing out..." : "Sign out all devices"}
       </button>
-    </div>
+    </>
   );
 }

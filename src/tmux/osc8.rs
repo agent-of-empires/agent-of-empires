@@ -1,14 +1,14 @@
-//! OSC 8 hyperlinks: [`GridLinks`] keeps them on a vt100 grid's cells, which
+//! OSC 8 hyperlinks: `GridLinks` keeps them on a vt100 grid's cells, which
 //! vt100 itself cannot, and [`row_links`] finds each run a frame's rows carry.
 
 /// One OSC 8 run on a frame row, positioned by `char` offset into the row's
 /// text with escapes removed, so it matches the rendered row cell for cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowLink {
-    pub(crate) row: usize,
-    pub(crate) start: usize,
-    pub(crate) text: String,
-    pub(crate) uri: String,
+pub struct RowLink {
+    pub row: usize,
+    pub start: usize,
+    pub text: String,
+    pub uri: String,
 }
 
 const OSC8_OPEN: &[u8] = b"\x1b]8;";
@@ -33,7 +33,7 @@ enum Seq {
 
 /// The OSC 8 runs in `content`, by row (rows split on `\n`), in order. A run
 /// still open at a row's end carries onto the next row, as on a terminal.
-pub(crate) fn row_links(content: &str) -> Vec<RowLink> {
+pub fn row_links(content: &str) -> Vec<RowLink> {
     let mut out = Vec::new();
     let mut active: Option<String> = None;
     for (row, line) in content.split('\n').enumerate() {
@@ -76,7 +76,7 @@ pub(crate) fn row_links(content: &str) -> Vec<RowLink> {
 }
 
 /// Distinguishes "no hyperlink advertised" from "one did not parse".
-pub(crate) fn has_hyperlink(content: &[u8]) -> bool {
+pub fn has_hyperlink(content: &[u8]) -> bool {
     find(content, OSC8_OPEN).is_some()
 }
 

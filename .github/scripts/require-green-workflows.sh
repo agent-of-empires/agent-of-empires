@@ -33,6 +33,16 @@ latest_run() {
   return 1
 }
 
+# The conclusion of the macOS job in run $1.
+macos_result() {
+  for _ in 1 2 3; do
+    gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs?per_page=100" \
+      --jq '.jobs[] | select(.name == "Cargo Test (macos)") | .conclusion' && return 0
+    sleep 5
+  done
+  return 1
+}
+
 # Sets state, detail and url for $1. Returns 0 green, 1 terminal failure, 2 pending.
 judge() {
   local wf="$1" line
@@ -46,9 +56,19 @@ judge() {
     *) read -r state url <<<"$line"; detail="" ;;
   esac
   case "$state" in
-    success) return 0 ;;
+    success)
+      [ "$wf" = tests.yml ] || return 0
+      # A push run is also green when a newer commit took its macOS turn (macos-turn.cjs).
+      if ! line="$(macos_result "${url##*/}")"; then
+        echo "::error::Could not read the jobs of $url (GitHub API error)."
+        return 1
+      fi
+      [ "$line" = skipped ] || return 0
+      echo "::error::$wf skipped macOS on $SHA ($url), because a newer commit took its place. Run 'gh workflow run $wf --ref <tag or branch at $SHA>', then rerun this job."
+      return 1
+      ;;
     cancelled)
-      echo "::error::$wf was cancelled on $SHA ($url). Push-group concurrency cancels a run when a newer push lands; run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job. For a nightly, main has usually moved past $SHA and no ref names it, so the next nightly is the recovery."
+      echo "::error::$wf was cancelled on $SHA ($url). Run 'gh workflow run $wf --ref <tag or branch at $SHA>' (the workflow file at that ref needs the workflow_dispatch trigger), then rerun this job. For a nightly, main has usually moved past $SHA and no ref names it, so the next nightly is the recovery."
       return 1
       ;;
     running | missing) return 2 ;;

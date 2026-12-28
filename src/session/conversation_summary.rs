@@ -9,7 +9,7 @@ pub const MAX_CONCURRENT: usize = 1;
 /// Hard cap on the transcript text handed to the one-shot.
 // ponytail: argv transport with a 48 KiB cap; switch to piping the prompt via
 // stdin only if a future change needs a materially larger single call.
-pub(crate) const MAX_INPUT_BYTES: usize = 48_000;
+pub const MAX_INPUT_BYTES: usize = 48_000;
 
 /// Per-tool-call cap so a single noisy `args_preview` (a pasted file, a long
 /// shell line) cannot dominate the summary input.
@@ -35,7 +35,7 @@ const MIN_DELTA_TURNS: usize = 8;
 
 /// Resolve the agent for the summary one-shot and gate it, mirroring
 /// `smart_rename::check_eligible_resolved` but without the title / enabled gates.
-pub(crate) fn resolve_summary_agent(
+pub fn resolve_summary_agent(
     structured: bool,
     session_tool: &str,
     summary_setting: &str,
@@ -98,10 +98,7 @@ pub fn extract_transcript_delta(events: &[(u64, Event)], since_seq: u64) -> (Str
 }
 
 /// [`extract_transcript_delta`] without the size cap.
-pub(crate) fn render_transcript_delta(
-    events: &[(u64, Event)],
-    since_seq: u64,
-) -> (String, u64, usize) {
+pub fn render_transcript_delta(events: &[(u64, Event)], since_seq: u64) -> (String, u64, usize) {
     let mut out = String::new();
     let mut snapshot_seq = since_seq;
     let mut new_turns = 0usize;

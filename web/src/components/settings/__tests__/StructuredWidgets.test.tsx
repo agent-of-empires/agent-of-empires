@@ -5,6 +5,7 @@ import { useState } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ListField } from "../FormFields";
 import { SchemaSection } from "../SchemaSection";
+import { SettingsFolds } from "../SettingsFolds";
 import type { SettingsFieldDescriptor, SettingsObjectField } from "../../../lib/types";
 
 const SECTION = "plugin:acme.cron";
@@ -53,7 +54,17 @@ const MULTI_JOBS = jobs(itemField("projects", { kind: "dynamic_multi_select", so
 
 function renderSection(schema: SettingsFieldDescriptor[], values: Record<string, unknown>) {
   const onSave = vi.fn().mockResolvedValue(true);
-  const utils = render(<SchemaSection section={SECTION} schema={schema} values={values} onSaveField={onSave} />);
+  const utils = render(
+    <SchemaSection
+      title="Block"
+      description=""
+      section={SECTION}
+      schema={schema}
+      values={values}
+      onSaveField={onSave}
+    />,
+    { wrapper: SettingsFolds },
+  );
   const lastValue = async () => {
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     return onSave.mock.calls.at(-1)![2];
@@ -98,9 +109,33 @@ describe("object_list", () => {
     const { rerender, onSave } = renderSection(CRON_JOBS, { jobs: [] });
     expect(screen.queryByText("Item 1")).toBeNull();
     rerender(
-      <SchemaSection section={SECTION} schema={CRON_JOBS} values={{ jobs: [job("id-1")] }} onSaveField={onSave} />,
+      <SchemaSection
+        title="Block"
+        description=""
+        section={SECTION}
+        schema={CRON_JOBS}
+        values={{ jobs: [job("id-1")] }}
+        onSaveField={onSave}
+      />,
     );
     expect(await screen.findByText("Item 1")).toBeTruthy();
+  });
+});
+
+describe("dynamic_select", () => {
+  const agent = { kind: "dynamic_select", source: "acp_agents" } as const;
+  it.each([
+    ["top level", [descriptor("agent", agent)], { agent: "codex" }, ""],
+    ["optional item field", jobs(itemField("agent", agent)), { jobs: [job("id-1")] }, [{ ...job("id-1"), agent: "" }]],
+    ["required item field", jobs(itemField("agent", agent, true)), { jobs: [job("id-1")] }, null],
+  ])("a set value goes back to blank unless required: %s", async (_name, schema, values, saved) => {
+    const { lastValue } = renderSection(schema, values);
+    await screen.findByText("Claude Code");
+    const select = screen.getByRole<HTMLSelectElement>("combobox");
+    expect([...select.options].some((o) => o.value === "")).toBe(saved !== null);
+    if (saved === null) return;
+    fireEvent.change(select, { target: { value: "" } });
+    expect(await lastValue()).toEqual(saved);
   });
 });
 

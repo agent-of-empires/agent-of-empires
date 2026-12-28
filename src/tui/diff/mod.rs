@@ -249,22 +249,37 @@ impl DiffView {
     }
 
     pub fn get_current_diff(&mut self) -> Option<&FileDiff> {
-        let file = self.files.get(self.selected_file)?;
-        let path = file.path.clone();
+        let path = self.files.get(self.selected_file)?.path.clone();
 
         if !self.diff_cache.contains_key(&path) {
-            match compute_file_diff(
+            let started = std::time::Instant::now();
+            let result = compute_file_diff(
                 &self.repo_path,
                 &path,
                 &self.base_branch,
                 self.context_lines,
-            ) {
+            );
+            tracing::debug!(
+                target: "tui.diff",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "computed file diff"
+            );
+            match result {
                 Ok(diff) => {
                     self.diff_cache.insert(path.clone(), diff);
                 }
                 Err(e) => {
-                    self.error_message = Some(format!("Failed to compute diff: {}", e));
-                    return None;
+                    let message = format!("Failed to compute diff: {}", e);
+                    let file = self.files[self.selected_file].clone();
+                    self.diff_cache.insert(
+                        path.clone(),
+                        FileDiff {
+                            file,
+                            hunks: Vec::new(),
+                            is_binary: false,
+                            placeholder: Some(message),
+                        },
+                    );
                 }
             }
         }
@@ -276,6 +291,9 @@ impl DiffView {
     pub fn get_current_file_contents(&mut self) -> Option<&FileContents> {
         let file = self.files.get(self.selected_file)?;
         if !Self::is_markdown_path(&file.path) {
+            return None;
+        }
+        if self.selected_diff_is_placeholder() {
             return None;
         }
         let path = file.path.clone();
@@ -293,6 +311,13 @@ impl DiffView {
         }
 
         self.file_contents_cache.get(&path)
+    }
+
+    /// A placeholder diff (oversized or failed) must not be re-read as Markdown.
+    fn selected_diff_is_placeholder(&self) -> bool {
+        self.selected_file()
+            .and_then(|file| self.diff_cache.get(&file.path))
+            .is_some_and(|diff| diff.placeholder.is_some())
     }
 
     pub(crate) fn selected_file_is_markdown(&self) -> bool {
@@ -582,5 +607,54 @@ impl DiffView {
             file_list_inner: ratatui::layout::Rect::default(),
             file_list_scroll_offset: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::diff::FileStatus;
+
+    #[test]
+    fn failed_diff_is_cached_and_not_recomputed() {
+        let mut view = DiffView::test_default();
+        view.repo_path = std::path::PathBuf::from("/nonexistent/aoe-diff-test");
+        view.files.push(DiffFile {
+            path: "a.txt".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+        });
+
+        assert!(view.get_current_diff().unwrap().placeholder.is_some());
+        view.diff_cache
+            .get_mut(std::path::Path::new("a.txt"))
+            .unwrap()
+            .placeholder = Some("cached".into());
+
+        assert_eq!(
+            view.get_current_diff().unwrap().placeholder.as_deref(),
+            Some("cached")
+        );
+    }
+
+    #[test]
+    fn placeholder_diff_skips_markdown_contents() {
+        let mut view = DiffView::test_default();
+        view.repo_path = std::path::PathBuf::from("/nonexistent/aoe-diff-test");
+        view.files.push(DiffFile {
+            path: "a.md".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+        });
+        assert!(view.get_current_diff().unwrap().placeholder.is_some());
+        view.error_message = None;
+
+        assert!(view.get_current_file_contents().is_none());
+        assert!(view.file_contents_cache.is_empty());
+        assert!(view.error_message.is_none());
     }
 }

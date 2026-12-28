@@ -21,7 +21,11 @@ impl HomeView {
     }
 
     /// Auxiliary warmth follows its own observation, independently of agent status.
-    fn target_pane_is_warm(&self, session_id: &str, target: &live_send::LiveSendTarget) -> bool {
+    pub(super) fn target_pane_is_warm(
+        &self,
+        session_id: &str,
+        target: &live_send::LiveSendTarget,
+    ) -> bool {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };
@@ -35,6 +39,7 @@ impl HomeView {
                 inst.auxiliary_presence(&AuxiliaryTarget::Container { index: 0 })
             }
             live_send::LiveSendTarget::Tool(name) => inst.tool_presence(name),
+            live_send::LiveSendTarget::Page(_) => return false,
         };
         presence == PanePresence::Alive
     }
@@ -97,6 +102,7 @@ impl HomeView {
         target: crate::tui::home::live_send::LiveSendTarget,
         lease: crate::tui::session_feed::NativeLease,
         pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        input_pane: Option<crate::session::LegacyToolObservation>,
     ) -> Result<(), ()> {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             return Err(());
@@ -117,6 +123,14 @@ impl HomeView {
                 return Err(());
             }
         }
+        let Some(input_pane) = input_pane else {
+            let message = self.session_feed.version_mismatch().map_or_else(
+                || "Could not confirm the terminal pane. Open live send again.".to_owned(),
+                |m| m.advice(),
+            );
+            self.info_dialog = Some(InfoDialog::new("Live send failed", &message));
+            return Err(());
+        };
         let inst = match self.get_instance(session_id) {
             Some(inst) => inst.clone(),
             None => {
@@ -139,7 +153,56 @@ impl HomeView {
             self.preview_explicit_tail = false;
             self.clear_preview_selection();
         }
-        let tmux_name = tmux_name.to_string();
+        // Show the pane the keys now reach. A no-op on entry, where the target was picked
+        // from the view; it flips the view on a leader `t` swap.
+        if let Some(view_mode) = target.view_mode().filter(|mode| *mode != self.view_mode) {
+            self.view_mode = view_mode;
+            self.preview_scroll_offset = 0;
+        }
+        let state = self.live_state(Some(inst.id.clone()), inst.title, tmux_name, target);
+        self.go_live(state, lease, pinned_pane, input_pane);
+        // Entering live-send means the user is now viewing this session, so
+        // clear any unread marker.
+        self.clear_unread_on_view(&inst.id);
+        // Live mode takes over the pane's size from here, so drop the non-live resize
+        // bookkeeping and let exiting re-assert the preview geometry cleanly.
+        self.clear_preview_pane_sync(session_id);
+        self.stamp_last_accessed(session_id);
+        Ok(())
+    }
+
+    pub(super) fn live_state(
+        &self,
+        session_id: Option<String>,
+        title: String,
+        tmux_name: &str,
+        target: live_send::LiveSendTarget,
+    ) -> live_send::LiveSendState {
+        // The exit and leader applied with the keymap, not a fresh read: the watcher defers
+        // reloads during live mode, and a target switch must not mix the two snapshots.
+        let live_send::LiveSendChords {
+            exit: exit_chords,
+            leader,
+        } = self.live_send_chords.clone();
+        live_send::LiveSendState {
+            session_id,
+            title,
+            tmux_name: tmux_name.to_string(),
+            target,
+            exit_chords,
+            leader,
+        }
+    }
+
+    /// Send keys to `state`'s pane from here on. The caller settled that it may take them.
+    pub(super) fn go_live(
+        &mut self,
+        state: live_send::LiveSendState,
+        lease: crate::tui::session_feed::NativeLease,
+        pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        input_pane: crate::session::LegacyToolObservation,
+    ) {
+        let tmux_name = state.tmux_name.clone();
         let prev_tmux_name = self
             .live_send
             .as_ref()
@@ -161,33 +224,10 @@ impl HomeView {
                 crate::tmux::Session::from_name(&name).reset_size_to_latest_client();
             }
         }
-        // The exit and leader applied with the keymap, not a fresh read: the watcher defers
-        // reloads during live mode, and a target switch must not mix the two snapshots.
-        let live_send::LiveSendChords {
-            exit: exit_chords,
-            leader,
-        } = self.live_send_chords.clone();
-        // Show the pane the keys now reach. A no-op on entry, where the target was picked
-        // from the view; it flips the view on a leader `t` swap.
-        let view_mode = target.view_mode();
-        if self.view_mode != view_mode {
-            self.view_mode = view_mode;
-            self.preview_scroll_offset = 0;
-        }
         // Live mode owns the pane again, so the preview may re-arm the VT pipe.
         self.live_takeover = None;
-        let watch_shell = target == live_send::LiveSendTarget::Agent;
-        self.live_send = Some(live_send::LiveSendState {
-            session_id: inst.id.clone(),
-            title: inst.title.clone(),
-            tmux_name: tmux_name.clone(),
-            target,
-            exit_chords,
-            leader,
-        });
-        // Entering live-send means the user is now viewing this session, so
-        // clear any unread marker.
-        self.clear_unread_on_view(&inst.id);
+        let watch_shell = state.target == live_send::LiveSendTarget::Agent;
+        self.live_send = Some(state);
         // Ensure the long-lived preview capture worker exists so its waker can go to the
         // send worker below. It is not otherwise spawned here (it follows the displayed pane
         // for every view and is retargeted by `sync_preview_capture_worker` on the next
@@ -205,11 +245,12 @@ impl HomeView {
             .as_ref()
             .map(live_send::LiveCaptureWorker::waker);
         // The worker owns both the native lease and any recovery pin.
-        self.live_send_worker = Some(live_send::LiveSendWorker::spawn(
+        self.live_send_worker = Some(live_send::LiveSendWorker::spawn_for_pane(
             tmux_name,
             capture_wake,
             lease,
             pinned_pane,
+            Some(input_pane),
             watch_shell,
         ));
         // Start every live-mode entry (including a switch from another
@@ -220,10 +261,5 @@ impl HomeView {
         // size-owning worker, even when a prior session used the same size.
         self.live_send_last_resize = None;
         self.live_send_resize_retry_at = None;
-        // Live mode takes over the pane's size from here, so drop the non-live resize
-        // bookkeeping and let exiting re-assert the preview geometry cleanly.
-        self.clear_preview_pane_sync(session_id);
-        self.stamp_last_accessed(session_id);
-        Ok(())
     }
 }

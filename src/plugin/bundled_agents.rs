@@ -1,7 +1,10 @@
 //! Offline agent contracts, not installed plugins or implicit capability grants.
 //!
-//! Only an active, approved declaration can supersede these defaults.
-//! Pane parsing stays host-side so disabling/uninstalling a plugin is reversible.
+//! Only an active, approved declaration can supersede these defaults. Launch
+//! stays host-side so disabling a plugin leaves a launchable command; status
+//! does not. Without a declaration, the OMP fallback reads no pane-derived
+//! status, while the Claude and Antigravity fallbacks read pane status through
+//! their native detectors.
 
 use std::sync::LazyLock;
 
@@ -31,6 +34,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&CLAUDE_MANIFEST.agent_integrations[0], false)
         .expect("bundled Claude fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_claude_status;
+    definition.pane_detection = crate::agents::PaneDetection::Manifest;
     definition.fork_strategy = ForkStrategy::ClaudeFork;
     if let Some(hooks) = definition.hook_config.as_mut() {
         hooks.strict = false;
@@ -44,6 +48,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
             backend: SessionCaptureBackend::Claude,
             host: SessionCaptureContext::PaneScoped,
             sandbox: SessionCaptureContext::PaneScoped,
+            preassign: false,
         }),
     });
     definition
@@ -58,22 +63,70 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&OMP_MANIFEST.agent_integrations[0], false)
         .expect("bundled OMP fallback must declare a command");
     definition.display_name = "Oh My Pi";
-    definition.detect_status = crate::tmux::status_detection::detect_omp_status;
+    definition.pane_detection = crate::agents::PaneDetection::HookOnly;
     definition.fork_strategy = ForkStrategy::ValueFlag("--fork");
     definition.fork_host_only = true;
     definition
 });
 
-pub(crate) fn contains(tool: &str) -> bool {
-    [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
-        .iter()
+static ANTIGRAVITY_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> = LazyLock::new(|| {
+    manifest(
+        include_str!("../../assets/agents/antigravity.toml"),
+        "antigravity",
+    )
+});
+static ANTIGRAVITY_DATA: LazyLock<DefinitionData<'static>> =
+    LazyLock::new(|| DefinitionData::new(&ANTIGRAVITY_MANIFEST.agent_integrations[0]));
+static ANTIGRAVITY: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
+    let mut definition = ANTIGRAVITY_DATA
+        .definition(&ANTIGRAVITY_MANIFEST.agent_integrations[0], false)
+        .expect("bundled Antigravity fallback must declare a command");
+    definition.detect_status = crate::tmux::status_detection::detect_antigravity_status;
+    definition.pane_detection = crate::agents::PaneDetection::Manifest;
+    definition
+});
+
+fn manifests() -> [&'static aoe_plugin_api::PluginManifest; 3] {
+    [&CLAUDE_MANIFEST, &OMP_MANIFEST, &ANTIGRAVITY_MANIFEST]
+}
+
+/// First-wave takeovers do not remove the built-in or change non-Terminal routing.
+pub(crate) fn host_terminal_provider(tool: &str) -> Option<&'static str> {
+    match tool {
+        "prime-agent" => Some("agent-of-empires.prime-agent"),
+        _ => None,
+    }
+}
+
+pub fn contains(tool: &str) -> bool {
+    manifests()
+        .into_iter()
         .flat_map(|manifest| &manifest.agent_integrations)
         .any(|entry| entry.tool == tool)
 }
 
+/// The sandbox mounts each fallback declares, with its tool. Registry-free, so
+/// store layout never depends on which plugins are loaded.
+pub(crate) fn sandbox_mounts() -> impl Iterator<
+    Item = (
+        &'static str,
+        &'static aoe_plugin_api::agent_integration::AgentSandboxMount,
+    ),
+> {
+    manifests()
+        .into_iter()
+        .flat_map(|manifest| &manifest.agent_integrations)
+        .flat_map(|entry| {
+            entry
+                .sandbox_mounts
+                .iter()
+                .map(|mount| (entry.tool.as_str(), mount))
+        })
+}
+
 /// Static fallback metadata; callers decide whether an approved declaration takes over.
 pub(crate) fn definitions() -> impl Iterator<Item = &'static AgentDef<'static>> {
-    [&*CLAUDE, &*OMP].into_iter()
+    [&*CLAUDE, &*OMP, &*ANTIGRAVITY].into_iter()
 }
 
 /// The fallback identity for `tool`, even once an approved declaration has
@@ -88,4 +141,25 @@ pub(crate) fn taken_over(registry: &std::sync::Arc<super::PluginRegistry>, tool:
     contains(tool)
         && super::agent_integration::declared_agent(registry.clone(), tool, std::iter::empty())
             .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agents::{DetectionMethod, YoloMode};
+
+    /// With no plugin, `antigravity` launches and reads panes as the old built-in did.
+    #[test]
+    fn antigravity_fallback_keeps_the_built_in_launch_contract() {
+        let agent = super::definition("antigravity").expect("bundled fallback");
+        assert!(matches!(agent.detection, DetectionMethod::Which("agy")));
+        assert!(matches!(
+            agent.yolo,
+            Some(YoloMode::CliFlag("--dangerously-skip-permissions"))
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            agent.detect_status,
+            crate::tmux::status_detection::detect_antigravity_status
+                as fn(&str) -> crate::session::Status
+        ));
+    }
 }

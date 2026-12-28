@@ -1,10 +1,11 @@
 import { useId, useRef, useState, type ReactNode } from "react";
+import { sandboxNoticeRef } from "../hooks/useSandboxImage";
 import { layerCount, type SandboxImageBannerView } from "../hooks/useSandboxImageBanner";
 import { writeClipboard } from "../lib/clipboard";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 const WHY = [
-  "Sandboxed Sessions run in the current image. Newer AoE versions may need this update, or Structured view stops with an adapter error.",
+  "Sandboxed Sessions run in the current image. Newer AoE versions may need this update, or Structured view stops with a connector error.",
   "Existing Sessions keep their image. To move one over after an update, use Recreate container in its menu.",
 ];
 
@@ -155,6 +156,7 @@ function Bar({
       )}
       {onDismiss && (
         <button
+          ref={sandboxNoticeRef}
           type="button"
           onClick={onDismiss}
           aria-label={dismissLabel}

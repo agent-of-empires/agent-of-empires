@@ -687,6 +687,7 @@ mod tests {
             op: crate::session::LifecycleOperation::Capture,
             generation: 7,
             at: crate::time::Timestamp::now(),
+            owner: None,
         });
 
         // Nothing moved under the guard, so the drained values land.
@@ -702,6 +703,7 @@ mod tests {
             op: crate::session::LifecycleOperation::Launch,
             generation: 9,
             at: crate::time::Timestamp::now(),
+            owner: None,
         };
         relaunched.lifecycle_generation = 9;
         relaunched.lifecycle_reservation = Some(reservation.clone());
@@ -717,6 +719,7 @@ mod tests {
     fn a_walk_verdict_is_dropped_when_the_execution_moved_under_it() {
         let execution = |id: &str| {
             Some(crate::session::ActiveExecution {
+                capture_plugin: None,
                 launch_id: id.to_string(),
                 binding: crate::session::ExecutionBinding {
                     agent: "claude".into(),

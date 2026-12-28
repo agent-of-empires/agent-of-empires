@@ -3,11 +3,12 @@
 // prose of the finished turn is spoken.
 
 import { useEffect, useRef, useState } from "react";
-import { Check, Mic, Volume2, X } from "lucide-react";
+import { AudioLines, Check, Volume2, X } from "lucide-react";
 
 import { subscribeQueueDrops, type PromptSendOutcome } from "../../hooks/useAcpSession";
 import type { ActivityRow } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
+import { leaveSoundType } from "../../lib/soundPlayer";
 import { recognitionCtor, type SpeechRecognitionLike } from "../../lib/voiceSupport";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
 import { promptTurn } from "../../lib/voiceScript";
@@ -90,6 +91,7 @@ export function VoiceMode({
   onSend,
   onClose,
 }: Props) {
+  useEffect(leaveSoundType, []);
   const [state, setState] = useState(initialVoiceState);
   const [sent, setSent] = useState<SentCommand | null>(null);
   const [autoSend, toggleAutoSend] = usePersistedFlag(AUTO_SEND_FLAG, true);
@@ -108,6 +110,8 @@ export function VoiceMode({
   const landedLengthRef = useRef(0);
   const errorAtLandingRef = useRef<string | null>(null);
   const sameTurnIdsRef = useRef<Set<string>>(new Set());
+  /** Queue rows removed since the send, which can include this command before its id arrives. */
+  const droppedIdsRef = useRef<Set<string>>(new Set());
   const settledTextRef = useRef("");
   const sessionTextRef = useRef("");
   const chunksRef = useRef<string[]>([]);
@@ -255,14 +259,10 @@ export function VoiceMode({
         // nothing: taking its half-heard words as the phrase would send what the user
         // never finished. The finalized words above still survive for the next command.
         if (!wantListeningRef.current) return;
-        // The session can end before the engine finalizes its last words. Take what is on
-        // screen as the phrase instead of keeping a candidate that is only its prefix.
-        const pending = stateRef.current.heard;
-        if (pending && stateRef.current.phase === "listening" && pending !== stateRef.current.candidate) {
-          applyRef.current({ kind: "heard", text: pending, final: true });
-          armQuietTimer();
-          return;
-        }
+        // The session can end before the engine finalizes its last words. Offer what is on
+        // screen for review instead of keeping a candidate that is only its prefix.
+        const { heard, candidate } = stateRef.current;
+        if (heard && heard !== candidate) applyRef.current({ kind: "unfinished" });
         if (wantListeningRef.current && stateRef.current.phase === "listening") {
           try {
             recognition?.start();
@@ -297,6 +297,7 @@ export function VoiceMode({
         landedLengthRef.current = 0;
         errorAtLandingRef.current = null;
         sameTurnIdsRef.current.clear();
+        droppedIdsRef.current.clear();
         settledTextRef.current = "";
         sessionTextRef.current = "";
         // The id is the only way to tell this command's row from another client's, so the
@@ -475,11 +476,15 @@ export function VoiceMode({
   // The user can remove a confirmed command, or clear the queue, before it drains. Only a
   // confirmed removal is reported: a drain also takes the row away, and its echo follows.
   useEffect(() => {
-    if (state.phase !== "waiting" || !sent) return;
-    return subscribeQueueDrops(sessionId, (droppedIds) => {
-      if (!droppedIds.has(sent.promptId)) return;
-      if (landedRef.current) return;
+    if (state.phase !== "waiting") return;
+    const stopIfRemoved = () => {
+      if (!sent || landedRef.current || !droppedIdsRef.current.has(sent.promptId)) return;
       applyRef.current({ kind: "error", message: COMMAND_REMOVED });
+    };
+    stopIfRemoved();
+    return subscribeQueueDrops(sessionId, (droppedIds) => {
+      for (const id of droppedIds) droppedIdsRef.current.add(id);
+      stopIfRemoved();
     });
   }, [state.phase, sent, sessionId]);
 
@@ -503,7 +508,7 @@ export function VoiceMode({
       className="mx-4 mb-2 rounded-xl border border-surface-700 bg-surface-850 p-4"
     >
       <div className="flex items-center gap-2">
-        <Mic className={`h-4 w-4 ${state.phase === "listening" ? "text-brand-400" : "text-text-dim"}`} />
+        <AudioLines className={`h-4 w-4 ${state.phase === "listening" ? "text-brand-400" : "text-text-dim"}`} />
         <span className="text-sm font-medium text-text-primary">Voice mode</span>
         <button
           type="button"

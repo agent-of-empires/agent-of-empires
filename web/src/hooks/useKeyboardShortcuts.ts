@@ -12,6 +12,7 @@ interface PageKeyDetail {
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  repeat: boolean;
   typing: boolean;
 }
 
@@ -33,6 +34,8 @@ export function useKeyboardShortcuts(getActions: () => ShortcutActions, ready = 
 
       if (matched.preventDefault) e.preventDefault();
       if (matched.stopPropagation) e.stopPropagation();
+      // A held key acts once: its repeats would flip a toggle, and the requests behind it, many times a second.
+      if (e.repeat) return;
       getActions()[matched.shortcut.action]();
     };
 
@@ -41,7 +44,7 @@ export function useKeyboardShortcuts(getActions: () => ShortcutActions, ready = 
       const detail = (event as CustomEvent<PageKeyDetail>).detail;
       if (!detail || typeof detail.key !== "string") return;
       const matched = matchShortcut(detail, { mac: IS_MAC, isInput: detail.typing === true, isSessionInput: false });
-      if (!matched) return;
+      if (!matched || detail.repeat === true) return;
       getActions()[matched.shortcut.action]();
     };
 

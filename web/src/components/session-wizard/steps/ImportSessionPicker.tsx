@@ -12,7 +12,7 @@ const RECENT_ACTIVITY_MS = 10 * 60 * 1000;
 function initialAgent(agents: string[]): string {
   const stored = safeGetItem(IMPORT_AGENT_KEY);
   if (stored && agents.includes(stored)) return stored;
-  return agents.includes("claude") ? "claude" : (agents[0] ?? "claude");
+  return agents[0] ?? "";
 }
 
 function activityWarning(s: ImportableSession): string | null {

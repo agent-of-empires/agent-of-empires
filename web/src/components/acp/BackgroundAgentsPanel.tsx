@@ -475,7 +475,7 @@ function AgentRow({
 function StatusDot({ status }: { status: BackgroundAgentStatus }) {
   const cls =
     status === "running"
-      ? "bg-status-waiting animate-pulse"
+      ? "bg-status-running animate-pulse"
       : status === "requires_action"
         ? "bg-status-waiting"
         : status === "completed"

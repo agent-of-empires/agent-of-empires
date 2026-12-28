@@ -31,6 +31,7 @@ const ICON = "h-3.5 w-3.5";
 /** The text `completion_row` in src/acp/transcript.rs stands in with when a call returned nothing. */
 const COMPLETED_PLACEHOLDER = "completed";
 const META = "hidden md:inline text-[11px] md:text-meta text-text-dim";
+const FETCH_OMIT = ["url"];
 
 /** Fallback chain for a header's key field: real arg, then the ACP title, then the tool name. */
 function primaryArg(tool: ToolCall, args: Record<string, unknown> | null, ...keys: string[]) {
@@ -50,6 +51,10 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
   const command = primaryArg(tool, args, "command", "cmd", "args") ?? "(no command)";
   const description = pickStr(args, "description");
   const output = result?.text ?? "";
+  const unwrapped = unwrapMarkdownFence(output);
+  // Only the adapter's console wrapper is not part of the command output.
+  const consoleWrapped = unwrapped.lang === "console";
+  const outputText = consoleWrapped ? unwrapped.text : output;
   const [open, setOpen] = useToolCardExpansion(status);
 
   return (
@@ -66,9 +71,7 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
         </>
       }
       meta={
-        output && status !== "running" ? (
-          <span className={META}>{unwrapMarkdownFence(output).text.split("\n").length} lines</span>
-        ) : undefined
+        output && status !== "running" ? <span className={META}>{outputText.split("\n").length} lines</span> : undefined
       }
       expanded={open}
       onToggle={() => setOpen((v) => !v)}
@@ -82,7 +85,12 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
           {/* The header truncates; the body shows the full command. */}
           <HighlightedBlock text={command} language="bash" maxLines={6} />
           {output && status !== "err" ? (
-            <HighlightedBlock text={output} language="bash" maxLines={20} />
+            <HighlightedBlock
+              text={outputText}
+              language={consoleWrapped ? "console" : "bash"}
+              maxLines={20}
+              unwrapFence={false}
+            />
           ) : status !== "err" ? (
             <PlaceholderLine>{status === "running" ? "Running…" : "(no output)"}</PlaceholderLine>
           ) : null}
@@ -333,7 +341,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
   const url = primaryArg(tool, args, "url", "uri", "endpoint") ?? "(no url)";
   const output = result?.text ?? "";
   const [open, setOpen] = useToolCardExpansion(status);
-  const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && k !== "url"));
+  const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !FETCH_OMIT.includes(k)));
 
   return (
     <CardChrome
@@ -347,7 +355,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
       onToggle={status === "err" || output || hasInput ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {hasInput && <ToolInputBlock rawText={tool.args_preview} omit="url" />}
+          {hasInput && <ToolInputBlock rawText={tool.args_preview} omit={FETCH_OMIT} />}
           {output && status !== "err" && <ToolOutputBlock text={output} maxLines={16} />}
         </ToolErrorBody>
       }
@@ -368,6 +376,8 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const output = result?.text ?? "";
+  const args = useToolArgs(tool);
+  const hasInput = args ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k)) : Boolean(tool.args_preview);
   return (
     <CardChrome
       status={status}
@@ -377,10 +387,10 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
       label={tool.kind || "tool"}
       primary={tool.name}
       expanded={open}
-      onToggle={status === "err" || tool.args_preview || output ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || hasInput || output ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {tool.args_preview && <ToolInputBlock rawText={tool.args_preview} />}
+          {hasInput && <ToolInputBlock rawText={tool.args_preview} />}
           {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }

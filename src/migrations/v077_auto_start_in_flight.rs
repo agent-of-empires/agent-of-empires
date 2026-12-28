@@ -6,7 +6,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use tracing::info;
 
-pub(crate) const DEFAULT_IN_FLIGHT: i64 = 3;
+pub const DEFAULT_IN_FLIGHT: i64 = 3;
 
 pub fn run() -> Result<()> {
     run_in(&crate::session::get_app_dir()?)

@@ -4,7 +4,15 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { NavigationType } from "react-router-dom";
 import { SettingsView } from "../SettingsView";
-import { fetchSettings } from "../../lib/api";
+import {
+  fetchDevices,
+  fetchPlugins,
+  fetchSettings,
+  fetchThemes,
+  type DeviceSession,
+  type PluginView,
+  type ThemeChoice,
+} from "../../lib/api";
 
 const { SETTINGS } = vi.hoisted(() => ({
   SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
@@ -31,8 +39,10 @@ const SCHEMA = [
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchAgents: vi.fn(() => Promise.resolve(null)),
+  fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSuggestionPresets: vi.fn(() => Promise.resolve(null)),
   fetchSuggestionMappings: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
@@ -94,17 +104,114 @@ describe("SettingsView navigation", () => {
     expect(heading()).toBe("Notifications");
   });
 
-  it("a hand-written row hit opens its page and scrolls to and highlights the row", async () => {
+  it("clears phone-list labels while reloading and after a failed visit, then shows fresh values", async () => {
+    localStorage.setItem("aoe-settings-last-tab", "layout");
+    const device = {
+      session_id: "device",
+      user_agent: "Browser",
+      created_ip: "127.0.0.1",
+      created_at: "",
+      last_seen: "",
+      current: true,
+    } satisfies DeviceSession;
+    const pendingDevices = Promise.withResolvers<DeviceSession[] | null>();
+    const pendingThemes = Promise.withResolvers<ThemeChoice[]>();
+    const staleDevices = Promise.withResolvers<DeviceSession[] | null>();
+    const staleThemes = Promise.withResolvers<ThemeChoice[]>();
+    vi.mocked(fetchDevices)
+      .mockClear()
+      .mockResolvedValueOnce([device])
+      .mockReturnValueOnce(pendingDevices.promise)
+      .mockReturnValueOnce(staleDevices.promise)
+      .mockResolvedValueOnce([]);
+    vi.mocked(fetchThemes)
+      .mockClear()
+      .mockResolvedValueOnce([{ name: "zinc", label: "Zinc" }])
+      .mockReturnValueOnce(pendingThemes.promise)
+      .mockReturnValueOnce(staleThemes.promise)
+      .mockResolvedValueOnce([{ name: "zinc", label: "Fresh theme" }]);
+    const view = (tab: string | null) => (
+      <SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+    );
+    const row = (label: RegExp) =>
+      within(screen.getByTestId("settings-section-list")).getByRole("button", { name: label });
+    const devices = () => row(/^Devices & passkeys/);
+    const theme = () => row(/^Theme/);
+    const { rerender } = render(view(null));
+    await within(devices()).findByText("1");
+    await within(theme()).findByText("Zinc");
+
+    rerender(view("layout"));
+    expect(screen.queryByTestId("settings-section-list")).toBeNull();
+    rerender(view(null));
+    expect(fetchDevices).toHaveBeenCalledTimes(2);
+    expect(fetchThemes).toHaveBeenCalledTimes(2);
+    expect(devices().textContent).toBe("Devices & passkeys");
+    expect(theme().textContent).toBe("Theme");
+    await act(async () => {
+      pendingDevices.resolve(null);
+      pendingThemes.resolve([]);
+    });
+    expect(devices().textContent).toBe("Devices & passkeys");
+    expect(theme().textContent).toBe("Theme");
+
+    rerender(view("layout"));
+    rerender(view(null));
+    expect(fetchDevices).toHaveBeenCalledTimes(3);
+    expect(fetchThemes).toHaveBeenCalledTimes(3);
+    rerender(view("layout"));
+    rerender(view(null));
+    await within(devices()).findByText("0");
+    await within(theme()).findByText("Fresh theme");
+    await act(async () => {
+      staleDevices.resolve([device]);
+      staleThemes.resolve([{ name: "zinc", label: "Stale theme" }]);
+    });
+    expect(within(devices()).getByText("0")).toBeTruthy();
+    expect(within(theme()).getByText("Fresh theme")).toBeTruthy();
+  });
+
+  it.each([
+    ["layout", "tree file", "diff-tree"],
+    ["devices", "sign out", "connected-devices"],
+  ])("a hand-written row hit opens %s and scrolls to and highlights the row", async (tab, query, id) => {
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    const { onSelectTab } = renderView("layout");
+    const { onSelectTab } = renderView(tab);
     // The box is disabled until the schema loads.
-    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "tree file" } });
-    fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-tree"));
-    expect(onSelectTab).toHaveBeenCalledWith("layout");
-    const row = document.querySelector('[data-settings-anchor="diff-tree"]')!;
+    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: query } });
+    fireEvent.click(await screen.findByTestId(`settings-search-hit-row-${id}`));
+    expect(onSelectTab).toHaveBeenCalledWith(tab);
+    const row = await waitFor(() => {
+      const el = document.querySelector(`[data-settings-anchor="${id}"]`);
+      expect(el).not.toBeNull();
+      return el!;
+    });
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
+  });
+
+  it("reads the installed plugins again on return to their page, and not for another page", async () => {
+    const plugin = { id: "acme.kit", name: "Acme Kit", version: "1.0.0", enabled: true, granted: true };
+    vi.mocked(fetchPlugins).mockClear();
+    vi.mocked(fetchPlugins).mockResolvedValueOnce({
+      plugins: [{ ...plugin, capabilities: [], ui_contributions: [] } as unknown as PluginView],
+      load_errors: [],
+    });
+    const view = (tab: string) => (
+      <SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+    );
+    const { rerender } = render(view("plugins"));
+    await screen.findByText("Acme Kit");
+    expect(fetchPlugins).toHaveBeenCalledTimes(1);
+
+    vi.mocked(fetchPlugins).mockResolvedValueOnce({ plugins: [], load_errors: [] });
+    rerender(view("layout"));
+    await act(() => new Promise((resolve) => setTimeout(resolve)));
+    expect(fetchPlugins).toHaveBeenCalledTimes(1);
+    rerender(view("plugins"));
+    await waitFor(() => expect(screen.queryByText("Acme Kit")).toBeNull());
+    expect(fetchPlugins).toHaveBeenCalledTimes(2);
   });
 
   // #6408: a reveal waiting on its row belongs to the jump's entry; Back to an earlier one drops it.

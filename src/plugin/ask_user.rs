@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::plugin::host_api::DispatchError;
 
-pub(crate) trait AskUser: Send + Sync {
+pub trait AskUser: Send + Sync {
     /// Opens a prompt on the worker's open call named in `params` and waits for the answer.
     /// `held` says whether a request id is still one this worker instance received.
     fn confirm<'a>(

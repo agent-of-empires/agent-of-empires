@@ -74,7 +74,7 @@ export function TerminalTypingBar({
             </StrokeIcon>
           </button>
           <span className="flex-1 min-w-0 flex items-center gap-2 text-[13px] md:text-body text-text-secondary">
-            <span aria-hidden="true" className="size-[7px] shrink-0 rounded-full bg-status-waiting" />
+            <span aria-hidden="true" className="size-[7px] shrink-0 rounded-full bg-text-secondary" />
             <span className="truncate">Typing in terminal</span>
           </span>
         </>
@@ -109,7 +109,7 @@ export function TerminalTypingBar({
             <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
           </StrokeIcon>
           <span className={iconOnly.word}>{hasDraft ? "Draft" : "Compose"}</span>
-          {hasDraft && <span aria-hidden="true" className="size-[7px] rounded-full bg-status-waiting" />}
+          {hasDraft && <span aria-hidden="true" className="size-[7px] rounded-full bg-text-secondary" />}
         </button>
       )}
       {joystick}

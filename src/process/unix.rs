@@ -44,6 +44,46 @@ pub(super) fn inherit_file_at_fd(
     }
 }
 
+pub(super) fn close_descriptors_on_exec(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    /// A new descriptor takes the lowest free number, so this covers those opened before the fork.
+    const MARGIN: i32 = 1024;
+    let highest = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .max()
+        .unwrap_or(libc::STDERR_FILENO);
+    let end = highest.saturating_add(MARGIN);
+    // SAFETY: the closure only calls `fcntl`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || mark_close_on_exec(end));
+    }
+}
+
+/// Marks the descriptors from 3 to below `end`, between fork and exec. It closes none, because std
+/// reports a failed exec through one of them.
+pub(super) fn mark_close_on_exec(end: i32) -> std::io::Result<()> {
+    for fd in libc::STDERR_FILENO + 1..end {
+        // SAFETY: fcntl accepts arbitrary descriptor numbers and is async-signal-safe.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(error);
+        }
+        if flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn exec_command(command: &mut Command) -> std::io::Error {
     use std::os::unix::process::CommandExt;
     command.exec()

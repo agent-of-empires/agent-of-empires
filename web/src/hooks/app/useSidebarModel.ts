@@ -26,7 +26,7 @@ import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 import { loadedFocusSessionId } from "../../lib/sessionRoute";
 import { reportInfo, toastBus } from "../../lib/toastBus";
-import { keepUnshown, moveId, orderStartingWith } from "../../lib/sidebarReorder";
+import { keepUnshown, moveId, orderStartingWith, withShown } from "../../lib/sidebarReorder";
 import { workspaceComparator, type PluginSortContext } from "../../lib/sidebarSort";
 import {
   GROUP_BY_FEATURE,
@@ -642,19 +642,21 @@ export function useSidebarModel({
     ],
   );
 
-  /** Moves a row next to `overId`, after it when the drag went down. */
+  /** Moves a row next to its sibling `overId`, after it when the drag went down; no other row moves. `shown` lists the
+   *  unpinned rows on screen in the dragged row's list. */
   const moveWorkspace = useCallback(
-    (activeId: string, overId: string, after: boolean) => {
-      if (refuseWhileSaving()) return;
+    (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => {
+      if (activeId === overId || refuseWhileSaving()) return;
       reportFeatureUse("row_reorder");
       // Moving next to a row the order does not list yet needs it listed.
       if (frozen) {
-        const shown = onScreenOrder();
-        switchToCustom({ ...shown, order: moveId(shown.order, activeId, overId, after) });
+        const onScreen = onScreenOrder();
+        switchToCustom({ ...onScreen, order: moveId(onScreen.order, activeId, overId, after) });
         return;
       }
-      const listed = workspaceOrdering.includes(activeId) && workspaceOrdering.includes(overId);
-      commit({ order: moveId(listed ? workspaceOrdering : onScreenOrder().order, activeId, overId, after) });
+      const saved = withShown(workspaceOrdering, [...new Set(shown ?? [])]);
+      const listed = saved.includes(activeId) && saved.includes(overId);
+      commit({ order: moveId(listed ? saved : onScreenOrder().order, activeId, overId, after) });
     },
     [refuseWhileSaving, frozen, workspaceOrdering, onScreenOrder, switchToCustom, commit],
   );

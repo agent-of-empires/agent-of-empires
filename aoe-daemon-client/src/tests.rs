@@ -160,6 +160,10 @@ fn creation_failure_discloses_only_the_public_contract_remotely() {
         assert!(rendered.contains(stage), "{rendered}");
         assert!(rendered.contains("creation-ref"), "{rendered}");
     }
+    let unavailable = r#"{"error":"agent_unavailable","message":"Agent 'x' needs its plugin. Install it with: aoe plugin install gh:o/x"}"#;
+    assert!(public_creation_failure(unavailable, false).contains("aoe plugin install gh:o/x"));
+    let default = r#"{"error":"default_agent_unresolved","message":"Unknown tool: x\nsession.default_tool names it: change it, or pass --tool <tool>."}"#;
+    assert!(public_creation_failure(default, false).contains("pass --tool <tool>"));
 }
 
 #[cfg(unix)]
@@ -173,7 +177,51 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     assert!(!unix.should_read_error_body(None));
     assert!(!bearer.should_read_error_body(Some(ApiErrorCode::CreateHookFailed)));
     assert!(anonymous.should_read_error_body(None));
+    for code in [
+        ApiErrorCode::AttachProjectRefused,
+        ApiErrorCode::AttachBranchExists,
+    ] {
+        assert!(unix.should_read_error_body(Some(code)));
+        assert!(!bearer.should_read_error_body(Some(code)));
+        assert!(!anonymous.should_read_error_body(Some(code)));
+    }
 }
+#[test]
+fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
+    for (code, guidance) in [
+        (ApiErrorCode::ResumeTargetRefused, "conversation ID"),
+        (ApiErrorCode::ImportRefused, "import mode"),
+        (ApiErrorCode::StaleTarget, "fresh preview"),
+    ] {
+        let remote = daemon_status_message(code.status(), Some(code), "");
+        assert!(remote.contains(guidance), "{remote}");
+        let local = daemon_status_message(
+            code.status(),
+            Some(code),
+            r#"{"message":"Exact local detail"}"#,
+        );
+        assert_eq!(local, "Exact local detail");
+    }
+}
+
+#[test]
+fn unconfirmed_outcome_does_not_claim_a_commit() {
+    let code = ApiErrorCode::OutcomeUnconfirmed;
+    let message = daemon_status_message(code.status(), Some(code), "");
+    assert!(message.contains("unconfirmed"));
+    assert!(!message.contains("committed"));
+}
+
+#[test]
+fn committed_outcome_accepts_missing_revision_but_rejects_stale_epoch() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_ok());
+    assert!(validate_receipt_epoch(&headers, "previous").is_err());
+    headers.append(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_err());
+}
+
 #[test]
 fn mutation_receipt_requires_an_unambiguous_current_cursor() {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -431,7 +479,14 @@ fn pin_wire_rejects_partial_and_mixed_selectors() {
 async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    for operation in ["ensure", "start", "restart", "container-terminal", "tools"] {
+    for operation in [
+        "ensure",
+        "start",
+        "restart",
+        "container-terminal",
+        "tools",
+        "attach-project",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -448,10 +503,16 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
             }
             arrived.send(()).unwrap();
             released.await.unwrap();
-            let body = if operation == "restart" {
-                r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
-            } else {
-                r#"{"tmux_session":"ready","status":"alive","lifecycle_generation":2,"profile":"work"}"#
+            let body = match operation {
+                "restart" => {
+                    r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
+                }
+                "attach-project" => {
+                    r#"{"outcome":{"attached":{"name":"frontend","branch":"feature","branch_created":true,"worktree_path":"/workspace/frontend","moved_to":"/workspace"},"warnings":["fetch warning"],"worker":{"status":"restarted"}}}"#
+                }
+                _ => {
+                    r#"{"tmux_session":"ready","status":"alive","lifecycle_generation":2,"profile":"work"}"#
+                }
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{}: epoch-1\r\n{}: 17\r\n\r\n{body}",
@@ -476,6 +537,30 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                     .restart_session("session", &RestartSessionBody::default(), "epoch-1")
                     .await
                     .map(|receipt| receipt.cursor),
+                "attach-project" => {
+                    let receipt = client
+                        .attach_session_project(
+                            "session",
+                            &AttachProjectBody {
+                                project: "frontend".into(),
+                                attach_existing_branch: false,
+                                expected_profile: Some("work".into()),
+                            },
+                            "epoch-1",
+                        )
+                        .await?;
+                    assert_eq!(
+                        receipt.outcome.attached.worktree_path,
+                        "/workspace/frontend"
+                    );
+                    assert_eq!(receipt.outcome.attached.branch, "feature");
+                    assert_eq!(receipt.outcome.warnings, ["fetch warning"]);
+                    assert!(matches!(
+                        receipt.outcome.worker,
+                        AttachedWorkerOutcome::Restarted
+                    ));
+                    Ok(receipt.cursor)
+                }
                 "container-terminal" => client
                     .ensure_container_terminal("session", 0, &body, "epoch-1")
                     .await
@@ -487,6 +572,7 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                             tool_name: "shell".into(),
                             size: None,
                             adoption: None,
+                            only_if_running: false,
                         },
                         "epoch-1",
                     )
@@ -724,7 +810,7 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
                 response,
                 false,
                 Some(&HeaderValue::from_static("epoch-1")),
-                false,
+                ErrorDetails::Default,
             )
             .await
             .unwrap_err();
@@ -833,6 +919,7 @@ fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
             revision: 3,
         },
         code: ApiErrorCode::LaunchIndeterminate,
+        message: None,
     };
     let committed = committed.to_string();
     assert!(committed.contains("committed"));
@@ -1036,7 +1123,7 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             }
             if committed {
                 assert!(
-                    matches!(error, DaemonClientError::Committed { cursor, code }
+                    matches!(error, DaemonClientError::Committed { cursor, code, message: None }
                     if cursor.revision == 3 && code == ApiErrorCode::ManagedResumeRefused(expected))
                 );
             } else {

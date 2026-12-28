@@ -89,7 +89,7 @@ pub(super) fn record_status(
     Ok(())
 }
 
-pub(crate) fn set_source(
+pub fn set_source(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -132,6 +132,52 @@ pub(super) fn load_items(
     Ok(items)
 }
 
+pub(crate) fn table_has_state(
+    conn: &Connection,
+    table: &str,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {table}
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3)"
+        ),
+        params![profile, provider_id, item_id],
+        |row| row.get(0),
+    )
+}
+
+/// The live occurrence of `id`: its criterion and trigger hash, when the
+/// stored item is still published under the provider's current spec.
+pub fn live_occurrence(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT item_json FROM suggestion_items
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND spec_hash = ?4",
+            params![profile, provider.id, id, spec_hash(&provider.spec)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let Ok(item) = serde_json::from_str::<Suggestion>(&stored) else {
+        return Ok(None);
+    };
+    let overrides = overrides(conn, profile, &provider.id)?;
+    if item.stale || !effective_enabled(&provider.spec, &overrides, &item.criterion) {
+        return Ok(None);
+    }
+    Ok(Some((item.criterion.clone(), trigger_hash(&item))))
+}
+
 pub(crate) fn find_item(
     conn: &Connection,
     profile: &str,
@@ -157,7 +203,7 @@ pub(crate) fn find_item(
 /// Whether `origin` names an active provider's live, non-stale item in the
 /// profile's store: what a session may be recorded as started from, the same
 /// bar `prepare` applies.
-pub(crate) fn is_published(
+pub fn is_published(
     conn: &Connection,
     profile: &str,
     providers: &[Provider],
@@ -174,7 +220,7 @@ pub(crate) fn is_published(
 /// `expected` names an occurrence other than the stored one, so a client that
 /// acted on stale content never hides a newer occurrence. A permanent dismissal
 /// is not weakened by a later trigger-scoped one.
-pub(crate) fn set_dismissed(
+pub fn set_dismissed(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -275,11 +321,7 @@ fn interleave(lists: Vec<Vec<Value>>) -> Vec<Value> {
     }
 }
 
-pub(crate) fn snapshot(
-    conn: &Connection,
-    profile: &str,
-    providers: &[Provider],
-) -> anyhow::Result<Value> {
+pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> anyhow::Result<Value> {
     let dismissals: HashMap<(String, String), String> = conn
         .prepare(LIVE_DISMISSALS_SQL)?
         .query_map([profile], |row| {
@@ -373,7 +415,7 @@ pub(crate) fn snapshot(
 
 /// The primary Session of each linked item, as snapshot JSON keyed by
 /// `(provider_id, id)`, for links whose Session is live. Trashed Sessions do not count.
-pub(crate) fn started_sessions<'a>(
+pub fn started_sessions<'a>(
     links: &[Link],
     instances: impl IntoIterator<Item = &'a Instance>,
 ) -> HashMap<(String, String), Value> {
@@ -403,7 +445,7 @@ pub(crate) fn started_sessions<'a>(
 }
 
 /// Sets `started_session` on the snapshot items that have one.
-pub(crate) fn attach_started(snapshot: &mut Value, started: &HashMap<(String, String), Value>) {
+pub fn attach_started(snapshot: &mut Value, started: &HashMap<(String, String), Value>) {
     let Some(items) = snapshot["items"].as_array_mut() else {
         return;
     };
@@ -430,7 +472,7 @@ pub(super) fn check_mapping_key(key: &str) -> Result<(), String> {
 
 /// A mapping's paths as the registered paths they name, or the first
 /// violation. Run before storing; stored rows may go stale afterwards.
-pub(crate) fn normalize_mapping(
+pub fn normalize_mapping(
     mapping_key: &str,
     paths: &[String],
     registered: &[Project],
@@ -455,7 +497,7 @@ pub(crate) fn normalize_mapping(
     Ok(stored)
 }
 
-pub(crate) fn put_mapping(
+pub fn put_mapping(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -477,7 +519,7 @@ pub(crate) fn put_mapping(
 }
 
 /// `true` when a row existed.
-pub(crate) fn delete_mapping(
+pub fn delete_mapping(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -510,7 +552,7 @@ pub(super) fn get_mapping(
 /// Every stored mapping of the profile, including those of inactive
 /// providers, so orphaned rows stay visible and removable. Paths are returned
 /// as stored, stale or not.
-pub(crate) fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Value> {
+pub fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Value> {
     let rows: Vec<(String, String, String)> = conn
         .prepare(
             "SELECT provider_id, mapping_key, projects_json FROM suggestion_mappings

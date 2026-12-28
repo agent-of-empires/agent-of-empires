@@ -5,11 +5,22 @@ import { render, screen, within } from "@testing-library/react";
 
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import { SchemaSection } from "../SchemaSection";
+import { SettingsFolds } from "../SettingsFolds";
 import { descriptor } from "./fixtures";
 
 function mount(schema: SettingsFieldDescriptor[]) {
   const section = schema[0]!.section;
-  render(<SchemaSection section={section} schema={schema} values={{}} onSaveField={() => Promise.resolve(true)} />);
+  render(
+    <SchemaSection
+      title="Block"
+      description=""
+      section={section}
+      schema={schema}
+      values={{}}
+      onSaveField={() => Promise.resolve(true)}
+    />,
+    { wrapper: SettingsFolds },
+  );
 }
 
 const rowOf = (label: string) =>

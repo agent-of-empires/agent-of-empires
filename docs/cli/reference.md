@@ -37,6 +37,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe session unsnooze`↴](#aoe-session-unsnooze)
 * [`aoe session pin`↴](#aoe-session-pin)
 * [`aoe session unpin`↴](#aoe-session-unpin)
+* [`aoe session hide`↴](#aoe-session-hide)
+* [`aoe session unhide`↴](#aoe-session-unhide)
 * [`aoe session archive`↴](#aoe-session-archive)
 * [`aoe session unarchive`↴](#aoe-session-unarchive)
 * [`aoe session restore`↴](#aoe-session-restore)
@@ -48,6 +50,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe group create`↴](#aoe-group-create)
 * [`aoe group delete`↴](#aoe-group-delete)
 * [`aoe group move`↴](#aoe-group-move)
+* [`aoe group hide`↴](#aoe-group-hide)
+* [`aoe group unhide`↴](#aoe-group-unhide)
 * [`aoe plugin`↴](#aoe-plugin)
 * [`aoe plugin list`↴](#aoe-plugin-list)
 * [`aoe plugin info`↴](#aoe-plugin-info)
@@ -167,7 +171,7 @@ Run without arguments to launch the TUI dashboard.
 * `add` — Add a new session
 * `agents` — List supported agents and their install status
 * `init` — Initialize .agent-of-empires/config.toml in a repository
-* `setup` — Configure the default Structured view in one run: the bundled aoe-agent adapter, structured view as the new-session default, and the Otari steps when no provider key is present. Never overwrites a value you set
+* `setup` — Configure the default Structured view in one run: Pi through the `pi-acp` adapter, structured view as the new-session default. Never overwrites a value you set
 * `list` — List all sessions
 * `ps` — Show a substrate-agnostic runtime view of in-flight sessions (tmux agent panes and ACP structured-view workers), one row each
 * `logs` — View the configured AoE log file with a pretty viewer
@@ -188,7 +192,7 @@ Run without arguments to launch the TUI dashboard.
 * `sounds` — Test the built-in sound effects
 * `theme` — Manage color themes (list, export, customize)
 * `settings` — Inspect resolved settings and their provenance
-* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers)
+* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
 * `telemetry` — Manage anonymous opt-in usage telemetry
 * `mcp` — Inspect the effective MCP server set (provenance, conflicts, drift)
 * `skill` — Query and manage agent skills
@@ -208,7 +212,9 @@ Run without arguments to launch the TUI dashboard.
 * `--daemon-url <DAEMON_URL>` — Select a Daemon endpoint for commands that use the Daemon API, or for the TUI.
 
    Explicit endpoints and `AOE_DAEMON_URL` never fall back to local storage or start a local daemon. Authenticate with `AOE_DAEMON_TOKEN` or `AOE_DAEMON_PASSPHRASE`. An unauthenticated daemon needs neither. See the HTTP API reference for transport and authentication rules.
-* `--no-autostart` — Fail instead of starting a local daemon when none is running
+* `--no-autostart` — Disable local Daemon autostart
+
+   Without a Daemon, Daemon-backed CLI commands fail and the local TUI shows start and reconnect guidance.
 
    Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url` or `AOE_DAEMON_URL`, which never start a daemon.
 
@@ -246,7 +252,7 @@ Add a new session
 * `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
-* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Cannot be combined with --fork-from
+* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Refused while `sandbox.required` is on. Cannot be combined with --fork-from
 * `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
@@ -290,15 +296,15 @@ Initialize .agent-of-empires/config.toml in a repository
 
 ## `aoe setup`
 
-Configure the default Structured view in one run: the bundled aoe-agent adapter, structured view as the new-session default, and the Otari steps when no provider key is present. Never overwrites a value you set
+Configure the default Structured view in one run: Pi through the `pi-acp` adapter, structured view as the new-session default. Never overwrites a value you set
 
 **Usage:** `aoe setup [OPTIONS]`
 
 ###### **Options:**
 
-* `--quick` — Never prompt. With `acp.auto_install_adapters` off, the bundled adapter is installed only with `--install-adapter`; otherwise the command that installs it is printed
-* `--install-adapter` — Consent to installing the bundled `aoe-agent` adapter into the data dir (no global npm install, no sudo)
-* `--agent <AGENT>` — Default to this agent, which must already be on the machine, instead of the bundled one. Reuses the CLI you already have and its login. A rerun without this flag keeps the default it finds; passing it changes that default
+* `--quick` — Never prompt. With `acp.auto_install_adapters` off, the bundled Pi adapter is installed only with `--install-adapter`; otherwise the command that installs it is printed
+* `--install-adapter` — Consent to installing the bundled `pi-acp` adapter into the data dir (no global npm install, no sudo)
+* `--agent <AGENT>` — Default to this agent, which must already be on the machine, instead of Pi. Reuses the CLI you already have and its login. A rerun without this flag keeps the default it finds; passing it changes that default
 
 
 
@@ -502,6 +508,8 @@ Manage session lifecycle (start, stop, attach, etc.)
 * `unsnooze` — Wake a snoozed session immediately
 * `pin` — Pin a session to the top of its header in the session list and the web dashboard, under every sort, with the sessions sharing its worktree. Pinning cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears the pin
 * `unpin` — Unpin a session
+* `hide` — Hide a session: move it to the Hidden section of the session list. It keeps running and taking sends but goes quiet, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+* `unhide` — Unhide a session. One in a hidden group stays hidden until the group is unhidden
 * `archive` — Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
 * `unarchive` — Unarchive a session, returning it to its place in the list
 * `restore` — Restore a trashed session, returning it to its prior bucket with its transcript and metadata intact. See #2489
@@ -796,6 +804,30 @@ Unpin a session
 
 
 
+## `aoe session hide`
+
+Hide a session: move it to the Hidden section of the session list. It keeps running and taking sends but goes quiet, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+
+**Usage:** `aoe session hide <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+
+
+## `aoe session unhide`
+
+Unhide a session. One in a hidden group stays hidden until the group is unhidden
+
+**Usage:** `aoe session unhide <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+
+
 ## `aoe session archive`
 
 Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
@@ -885,6 +917,8 @@ Manage groups for organizing sessions
 * `create` — Create a new group
 * `delete` — Delete a group
 * `move` — Move session to group
+* `hide` — Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running and taking sends but go quiet
+* `unhide` — Unhide a group
 
 
 
@@ -942,6 +976,30 @@ Move session to group
 
 * `<IDENTIFIER>` — Session ID or title
 * `<GROUP>` — Target group
+
+
+
+## `aoe group hide`
+
+Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running and taking sends but go quiet
+
+**Usage:** `aoe group hide <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Group path
+
+
+
+## `aoe group unhide`
+
+Unhide a group
+
+**Usage:** `aoe group unhide <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Group path
 
 
 
@@ -1398,7 +1456,11 @@ Cleanup orphaned worktrees
 
 ###### **Options:**
 
-* `-f`, `--force` — Actually remove worktrees (default is dry-run)
+* `--sessions-only` — Clean up only orphaned Session records through the Daemon; never remove checkouts
+
+   Keeps records with runtime ownership or stored history.
+* `--offset <OFFSET>` — Skip this many orphaned Session records before previewing a batch
+* `-f`, `--force` — Ask for confirmation before removing eligible items (default is dry-run)
 
 
 
@@ -1538,14 +1600,14 @@ Explain where a setting's effective value comes from. KEY is a core `section.fie
 
 ## `aoe cityhall`
 
-Export and apply the CityHall config bundle (settings, projects, MCP servers)
+Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
 
 **Usage:** `aoe cityhall <COMMAND>`
 
 ###### **Subcommands:**
 
 * `export` — Write a bundle describing this install's settings and projects
-* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
+* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install plugins and the git identity)
 
 
 
@@ -1563,7 +1625,7 @@ Write a bundle describing this install's settings and projects
 
 ## `aoe cityhall apply`
 
-Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
+Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install plugins and the git identity)
 
 **Usage:** `aoe cityhall apply <FILE>`
 
@@ -1996,9 +2058,7 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
 * `--core-only` — Serve the private local API without opening TCP or a dashboard
 * `--port <PORT>` — Port to listen on. Falls back to the `AOE_SERVE_PORT` environment variable, then `[serve] port` in config.toml, then 8080 (debug builds default to 8081 so a `cargo run` instance does not collide with an installed release `aoe`)
-* `--host <HOST>` — Host/IP to bind to (use 0.0.0.0 for LAN/VPN access)
-
-  Default value: `127.0.0.1`
+* `--host <HOST>` — Host/IP to bind to (defaults to 127.0.0.1; use 0.0.0.0 for LAN/VPN access)
 * `--auth <AUTH>` — Authentication mode: `token` (default, random URL token), `passphrase` (no token URL, passphrase login wall only), or `none` (no auth at all, requires --behind-proxy or --tailnet). Mutually exclusive with --no-auth (which aliases --auth=none)
 
   Possible values: `token`, `passphrase`, `none`
@@ -2102,11 +2162,11 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 ###### **Subcommands:**
 
 * `doctor` — Verify the structured view can start: Node runtime, configured agents, provider auth (claude auth login)
-* `agents` — List configured agents (claude-code, aoe-agent, etc.)
+* `agents` — List configured agents (claude, pi, etc.)
 * `lint-stream` — Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
 * `stop` — Stop an agent worker and settle its owned native processes. Unlike `aoe serve --stop`, this ends the worker rather than detaching
 * `recover` — Retire unprovable worker ownership after external shutdown confirmation
-* `kill` — SIGKILL the runner, then settle its native workers
+* `kill` — Stop a Worker without a grace period through the selected Daemon
 * `logs` — Tail the runner's log file for an agent session
 * `restart` — Restart a worker, or start a stopped one through `aoe serve`
 * `history` — Print the persisted transcript for an agent session
@@ -2132,18 +2192,15 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 ###### **Options:**
 
 * `--json` — Emit machine-readable JSON instead of a human report
-* `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
-* `--adapter <ADAPTER>` — Adapter to install with --fix (repeatable). Defaults to claude-agent-acp
-
-  Possible values: `claude-agent-acp`, `codex-acp`, `pi-acp`, `aoe-agent`
-
-* `--all-adapters` — Install every pinned adapter with --fix instead of just the default one
+* `--fix` — Install ACP adapters now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs every declared adapter, including each plugin's own; pick others with --adapter
+* `--adapter <ADAPTER>` — Agent id, adapter binary, `@aoe:<binary>` for aoe's pinned copy, or `<plugin_id>:<agent_id>` for one plugin's agent (repeatable). Defaults to every declared adapter
+* `--all-adapters` — Install every pinned adapter aoe bundles with --fix, whether or not an agent uses it, plus every plugin-declared one
 
 
 
 ## `aoe acp agents`
 
-List configured agents (claude-code, aoe-agent, etc.)
+List configured agents (claude, pi, etc.)
 
 **Usage:** `aoe acp agents`
 
@@ -2174,7 +2231,7 @@ Stop an agent worker and settle its owned native processes. Unlike `aoe serve --
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to stop. Mutually exclusive with `--all`
+* `<SESSION>` — Exact Session id. Stops through the Daemon, with no local fallback. Refuses if the Daemon cannot verify and take ownership of the exact worker. The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it. Renaming or deleting the worker's profile waits while the stop settles. A profile request can time out after 15 seconds and still run later on the Daemon. Check its outcome before retrying. Mutually exclusive with `--all`
 
 ###### **Options:**
 
@@ -2204,13 +2261,13 @@ Retire unprovable worker ownership after external shutdown confirmation
 
 ## `aoe acp kill`
 
-SIGKILL the runner, then settle its native workers
+Stop a Worker without a grace period through the selected Daemon
 
 **Usage:** `aoe acp kill <SESSION>`
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to kill
+* `<SESSION>` — Exact Session ID. Marks the Session Stopped and drops prompts still queued in the Worker
 
 
 

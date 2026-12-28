@@ -24,6 +24,44 @@ pub(super) fn read_session_settings(
     Ok(serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok())
 }
 
+/// The native session selector `words` (program first) carry for `agent`.
+pub(super) fn session_selector(
+    agent: &crate::agents::AgentDef,
+    words: &[String],
+) -> Option<String> {
+    let strategy = agent.session_support.as_ref()?.resume;
+    let flag_present = |flag: &str| {
+        words.iter().skip(1).any(|word| {
+            word == flag
+                || word
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    };
+    if let Some(selector) = agent
+        .managed_argv_table()
+        .selector_flags
+        .iter()
+        .find(|selector| flag_present(selector))
+    {
+        return Some(selector.to_string());
+    }
+    match strategy {
+        crate::agents::ResumeStrategy::Flag(flag) => flag_present(flag).then(|| flag.to_string()),
+        crate::agents::ResumeStrategy::FlagPair {
+            existing,
+            new_session,
+        } => [existing, new_session]
+            .into_iter()
+            .find(|flag| flag_present(flag))
+            .map(str::to_string),
+        crate::agents::ResumeStrategy::Subcommand(subcommand) => words
+            .get(1)
+            .is_some_and(|word| word == subcommand)
+            .then(|| subcommand.to_string()),
+    }
+}
+
 impl Instance {
     /// Explicit intents win; default intent keeps a stored id unless its backend rotated.
     /// Returns the id, resume status and whether the native API created a fresh id.
@@ -195,9 +233,38 @@ impl Instance {
                 }
                 None => stored,
             };
+            // A plugin's absence report for the last launch's minted id; commit clears it.
+            // It covers only that launch's store, so an unverifiable destination keeps resume, and
+            // the launch's own declaration must still preassign, else the id resumes with its only flag.
+            let declared_preassigns = execution.and_then(|execution| match &execution.agent {
+                super::execution::NativeAgent::Declared(declared) => {
+                    Some(declared.preassigns_in(execution.inputs.container.is_some()))
+                }
+                super::execution::NativeAgent::Builtin(_) => None,
+            });
+            let preassigns = declared_preassigns == Some(true);
+            let reported_unwritten = preassigns
+                && self
+                    .launch_reported_unwritten(&stored)
+                    .is_some_and(|reported| {
+                        execution.is_some_and(|execution| {
+                            Self::execution_identity_matches(&reported.binding, &execution.binding)
+                        })
+                    });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
-            // a container's store counts only when it is a host directory.
-            let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
+            // a container's store counts only when it is a host directory. The built-in reader also
+            // answers a plugin launch while no plugin is on record as the last one to launch the tool.
+            let recorded_by = if backend
+                == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                && self.launch_declaration.is_none()
+            {
+                crate::plugin::bundled_agents::definition(&self.tool)
+                    .and_then(|agent| agent.session_support?.capture)
+                    .map(|capture| capture.backend)
+            } else {
+                backend
+            };
+            let absent = recorded_by == Some(crate::agents::SessionCaptureBackend::Claude)
                 && execution.map_or_else(
                     || !self.is_sandboxed(),
                     |execution| {
@@ -207,7 +274,7 @@ impl Instance {
                 )
                 && !self.agent_session_binding.as_ref().is_some_and(|binding| {
                     binding.session_id == stored
-                        && binding.is_known()
+                        && (binding.is_known() || declared_preassigns.is_some())
                         && execution.is_some_and(|execution| {
                             binding.execution.as_ref().is_some_and(|bound| {
                                 bound.agent == execution.binding.agent
@@ -216,37 +283,36 @@ impl Instance {
                         })
                 })
                 && match execution {
-                    Some(execution) => execution.binding.stores.first().is_some_and(|root| {
-                        if execution.inputs.container.is_some() {
-                            execution.inputs.cwd.to_str().is_some_and(|cwd| {
-                                crate::session::capture::claude_transcript_confirmed_absent_in(
-                                    root, cwd, &stored,
-                                )
-                            })
-                        } else {
-                            crate::session::capture::claude_host_transcript_confirmed_absent(
-                                execution.inputs.cwd.to_str().unwrap_or(&self.project_path),
-                                &stored,
-                                &[],
-                                Some(root),
-                            )
-                        }
-                    }),
-                    None => crate::session::capture::claude_host_transcript_confirmed_absent(
-                        &self.project_path,
-                        &stored,
-                        &self.resolved_host_environment(),
+                    Some(execution) => execution.binding.stores.first().cloned(),
+                    None => crate::session::capture::claude_home_for_host_environment(
                         self.declared_agent_config_dir_for(&self.tool).as_deref(),
-                    ),
-                };
-            if absent {
+                        &self.resolved_host_environment(),
+                    )
+                    .ok(),
+                }
+                .is_some_and(|store| {
+                    let cwd = match execution {
+                        Some(execution) => execution.inputs.cwd.clone(),
+                        None => crate::session::capture::canonicalize_or_raw(&self.project_path),
+                    };
+                    crate::session::capture::claude_transcript_lookup_in_store(
+                        &store,
+                        &cwd.to_string_lossy(),
+                        &stored,
+                    ) == Some(false)
+                });
+            if absent || reported_unwritten {
                 tracing::info!(
                     target: "session.store",
                     sid = %stored,
-                    "stored Claude sid has no transcript on disk; launching fresh \
-                     with --session-id instead of --resume to avoid a certain \
-                     resume failure"
+                    "stored sid has no conversation on disk; launching fresh \
+                     instead of resuming to avoid a certain resume failure"
                 );
+                if declared_preassigns == Some(false) {
+                    // This declaration lets the agent make its own id.
+                    self.set_agent_conversation(None, None, None);
+                    return (None, false);
+                }
                 return (Some(stored), false);
             }
             return (Some(stored), true);
@@ -289,6 +355,14 @@ impl Instance {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
+            _ if execution.is_some_and(|execution| {
+                execution.agent.capture_spec().is_some_and(|capture| {
+                    capture.preassigns_in(execution.inputs.container.is_some())
+                })
+            }) =>
+            {
+                Some(generate_session_uuid())
+            }
             _ => None,
         }
     }
@@ -506,7 +580,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn finished_execution_identity_is_due(
+    pub fn finished_execution_identity_is_due(
         &self,
         live: &crate::tmux::LiveSessionSnapshot,
         now: std::time::Instant,
@@ -516,7 +590,7 @@ impl Instance {
             && !self.has_live_agent_pane_in(live)
     }
 
-    pub(crate) fn repair_finished_execution_identity(
+    pub fn repair_finished_execution_identity(
         &mut self,
         live: &crate::tmux::LiveSessionSnapshot,
         contended: &HashSet<(String, String)>,
@@ -694,7 +768,7 @@ impl Instance {
 
     /// The cached terminal resume answer, with the profile config resolved by the caller so a
     /// projection resolves once per profile.
-    pub(crate) fn terminal_context_resume_cached_with<'a>(
+    pub fn terminal_context_resume_cached_with<'a>(
         &self,
         profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
     ) -> TerminalContextResume {
@@ -746,7 +820,7 @@ impl Instance {
     /// The native session selector in this row's own command or arguments. An unmanaged
     /// launch then runs it instead of injecting AoE's own (see `apply_session_flags_in`).
     /// A selector fails `validate_managed_arguments`, so such a launch is never managed.
-    pub(crate) fn command_session_selector(&self) -> Option<String> {
+    pub fn command_session_selector(&self) -> Option<String> {
         let mut words = parse_launch_command(&self.get_launch_command())?.words;
         words.extend(shell_words::split(&self.extra_args).ok()?);
         // The same agent an unmanaged launch checks (`build_launch_command_in`).
@@ -760,7 +834,7 @@ impl Instance {
 
     /// Whether every Terminal launch refuses this row (`apply_session_flags_in`): its command or
     /// arguments pick a conversation with the agent's own session flag while AoE holds one.
-    pub(crate) fn command_selector_refuses_launch(&self) -> bool {
+    pub fn command_selector_refuses_launch(&self) -> bool {
         self.conversation_state().resumes() && self.command_session_selector().is_some()
     }
 
@@ -777,7 +851,6 @@ impl Instance {
         agent: Option<&crate::agents::AgentDef>,
     ) -> Option<String> {
         let agent = agent?;
-        let strategy = agent.session_support.as_ref()?.resume;
         if words.first()
             != parse_launch_command(&self.get_tool_command())?
                 .words
@@ -785,47 +858,7 @@ impl Instance {
         {
             return None;
         }
-        let flag_present = |flag: &str| {
-            words.iter().skip(1).any(|word| {
-                word == flag
-                    || word
-                        .strip_prefix(flag)
-                        .is_some_and(|rest| rest.starts_with('='))
-            })
-        };
-        if agent.name == "claude" {
-            if let Some(selector) = [
-                "-c",
-                "--continue",
-                "-r",
-                "--from-pr",
-                "--teleport",
-                "--cloud",
-                "--remote",
-                "--fork-session",
-            ]
-            .into_iter()
-            .find(|selector| flag_present(selector))
-            {
-                return Some(selector.to_string());
-            }
-        }
-        match strategy {
-            crate::agents::ResumeStrategy::Flag(flag) => {
-                flag_present(flag).then(|| flag.to_string())
-            }
-            crate::agents::ResumeStrategy::FlagPair {
-                existing,
-                new_session,
-            } => [existing, new_session]
-                .into_iter()
-                .find(|flag| flag_present(flag))
-                .map(str::to_string),
-            crate::agents::ResumeStrategy::Subcommand(subcommand) => words
-                .get(1)
-                .is_some_and(|word| word == subcommand)
-                .then(|| subcommand.to_string()),
-        }
+        session_selector(agent, words)
     }
 
     /// Splice resume or fork flags into `cmd`; returns whether this launch resumes.
@@ -976,7 +1009,9 @@ impl Instance {
                 anyhow::ensure!(
                     execution.is_some_and(|execution| execution.pi_pinnable)
                         && crate::agents::pi_supports_pinned_fork(),
-                    "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+                    crate::session::ManagedResumeRefused(
+                        crate::session::ManagedResumeCause::PiPinnedForkUnsupported
+                    )
                 );
                 let parent_path = execution
                     .and_then(|execution| execution.pi_transcript_path.as_deref())

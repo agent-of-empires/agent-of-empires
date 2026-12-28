@@ -1,6 +1,7 @@
 //! Existing project text files: versioned reads and confined atomic saves.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,8 +21,8 @@ use crate::server::AppState;
 use crate::session::anchored_fs::{FileExchange, FileExchangeResult, FileExchangeUncertain};
 use crate::session::{AnchoredDir, Instance};
 
-// Serialize dashboard saves even when two Sessions share a Working directory.
-static SAVES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// Serialize dashboard file writes even when two Sessions share a Working directory.
+pub(super) static SAVES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 type FileError = (StatusCode, &'static str);
 const EXCHANGE_UNSUPPORTED: &str = "This filesystem does not support atomic file replacement";
 
@@ -120,7 +121,15 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
     inspected
 }
 
-fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Option<&'static str> {
+/// `new_name` checks a folder as the parent receiving that entry, which may be a
+/// bind mount's own root; nothing may be mounted at the name. Otherwise the path
+/// is changed as a whole, so no other mount may sit inside it.
+pub(super) fn sandbox_reason(
+    instance: &Instance,
+    canonical: &FsPath,
+    cached: bool,
+    new_name: Option<&OsStr>,
+) -> Option<&'static str> {
     if !instance.is_sandboxed() {
         return None;
     }
@@ -135,12 +144,13 @@ fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Opti
     {
         return Some("Cannot verify this Sandbox's shared files");
     }
-    sandbox_mount_reason(&container, canonical)
+    sandbox_mount_reason(&container, canonical, new_name)
 }
 
 fn sandbox_mount_reason(
     container: &InspectedContainer,
     canonical: &FsPath,
+    new_name: Option<&OsStr>,
 ) -> Option<&'static str> {
     let bind = container
         .bind_mounts
@@ -154,7 +164,7 @@ fn sandbox_mount_reason(
     let Some((bind, relative, _)) = bind else {
         return Some("This file is not shared with the Sandbox");
     };
-    if relative.as_os_str().is_empty() {
+    if relative.as_os_str().is_empty() && new_name.is_none() {
         return Some("This file is mounted separately in the Sandbox");
     }
     let container_path = FsPath::new(&bind.container_path).join(relative);
@@ -171,10 +181,39 @@ fn sandbox_mount_reason(
     let shared = mapped
         .and_then(|path| path.canonicalize().ok())
         .is_some_and(|path| path == canonical);
+    let mount_paths = || {
+        container
+            .bind_mounts
+            .iter()
+            .map(|bind| FsPath::new(&bind.container_path))
+            .chain(
+                container
+                    .ordinary_mounts
+                    .iter()
+                    .chain(&container.opaque_mounts)
+                    .map(|mount| mount.container_path.as_path()),
+            )
+    };
+    let below = |path: &FsPath| path != container_path && path.starts_with(&container_path);
+    let nested = || {
+        mount_paths().any(below)
+            || container.bind_mounts.iter().any(|bind| {
+                FsPath::new(&bind.host_path)
+                    .canonicalize()
+                    .is_ok_and(|host| host != canonical && host.starts_with(canonical))
+            })
+    };
     if bind.read_only {
         Some("The Sandbox mounts this folder read-only")
     } else if !shared {
         Some("The Sandbox uses a separate volume for this folder")
+    } else if let Some(name) = new_name {
+        let target = container_path.join(name);
+        mount_paths()
+            .any(|path| path.starts_with(&target))
+            .then_some("The Sandbox mounts something separately at this name")
+    } else if nested() {
+        Some("The Sandbox mounts something separately inside this folder")
     } else {
         None
     }
@@ -281,6 +320,8 @@ fn edit_disabled(
         Some("Only UTF-8 text files can be edited")
     } else if project_file(roots, &confined.canonical).is_err() {
         Some("Files outside the Session's project are read-only")
+    } else if super::file_tree::in_git_data(&confined.root, &confined.canonical) {
+        Some("Git data is read-only in the dashboard")
     } else if permissions_readonly {
         Some("File permissions are read-only")
     } else {
@@ -308,7 +349,7 @@ fn snapshot(
         probe_exchange,
         kind,
         read.metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false, None)),
     );
     let version = kind
         .editable()
@@ -435,7 +476,7 @@ fn poll_snapshot(
         false,
         polled.kind,
         metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true, None)),
     );
     Ok(SessionFileResponse {
         content: String::new(),
@@ -443,7 +484,19 @@ fn poll_snapshot(
         truncated: polled.kind.truncated,
         version: polled.version,
         edit_disabled_reason: disabled.map(String::from),
+        tree_path: tree_path(roots, &confined.canonical),
     })
+}
+
+/// The file's path in the Files tree, which lists the session root: symlinks
+/// resolved, so every spelling of one file gives the same answer.
+fn tree_path(roots: &[PathBuf], canonical: &FsPath) -> Option<String> {
+    let root = roots.first()?.canonicalize().ok()?;
+    canonical
+        .strip_prefix(root)
+        .ok()?
+        .to_str()
+        .map(String::from)
 }
 
 pub(super) fn read_file_snapshot(
@@ -478,6 +531,7 @@ pub(super) fn read_file_snapshot(
         truncated: read.truncated,
         version,
         edit_disabled_reason: disabled.map(String::from),
+        tree_path: tree_path(roots, &confined.canonical),
     })
 }
 
@@ -503,7 +557,7 @@ fn save_file(
     let confined = project_file(roots, path)?;
     // Outside `SAVES`: a runtime probe can take a minute. The caller's instance
     // lock keeps the container from being replaced before publication.
-    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false) {
+    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false, None) {
         return Err((StatusCode::FORBIDDEN, reason).into());
     }
     let _save = SAVES.lock();
@@ -589,6 +643,9 @@ pub async fn save_session_file(
     let Some(instance) = find_instance(&state, &id).await else {
         return crate::server::api::session_not_found();
     };
+    if let Err(blocked) = instance.ensure_startable() {
+        return crate::server::api::start_blocked_response(blocked);
+    }
     match tokio::task::spawn_blocking(move || {
         let _guard = guard;
         save_file(&scope.roots, &instance, request)
@@ -644,6 +701,9 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o6751)).unwrap();
         let original = snapshot(&roots, &instance, "sub/script.sh");
         let before = snapshot(&roots, &instance, "sub/script.sh");
+        std::os::unix::fs::symlink(roots[0].join("sub"), roots[0].join("alias")).unwrap();
+        let aliased = snapshot(&roots, &instance, "alias/script.sh").tree_path;
+        assert_eq!(aliased.as_deref(), Some("sub/script.sh"));
         assert_eq!(
             original.version, before.version,
             "reading must not change the version"
@@ -739,6 +799,25 @@ mod tests {
         assert!(!roots[0].join("missing").exists());
         fs::create_dir(roots[0].join("folder")).unwrap();
         assert!(save_file(&roots, &instance, request("folder", "v", "overwrite")).is_err());
+        // Git data, named or not: the tree routes refuse it, and so does a save.
+        for dir in [".git", "admin"] {
+            fs::create_dir(roots[0].join(dir)).unwrap();
+        }
+        for path in [
+            ".git/config",
+            "admin/HEAD",
+            "admin/commondir",
+            "admin/gitdir",
+        ] {
+            fs::write(roots[0].join(path), "text").unwrap();
+        }
+        for path in [".git/config", "admin/gitdir"] {
+            let opened = snapshot(&roots, &instance, path);
+            assert!(opened.edit_disabled_reason.is_some(), "{path}");
+            let version = opened.version.unwrap();
+            assert!(save_file(&roots, &instance, request(path, &version, "x")).is_err());
+            assert_eq!(fs::read_to_string(roots[0].join(path)).unwrap(), "text");
+        }
         nix::unistd::mkfifo(&roots[0].join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
         assert!(save_file(&roots, &instance, request("pipe", "v", "overwrite")).is_err());
     }
@@ -1208,10 +1287,19 @@ mod tests {
             ordinary_mounts: vec![],
             opaque_mounts: vec![],
         };
-        assert_eq!(sandbox_mount_reason(&container, &path), None);
+        assert_eq!(sandbox_mount_reason(&container, &path, None), None);
+        // The mount root takes new entries but is not itself shared as one.
+        assert_eq!(
+            sandbox_mount_reason(&container, &roots[0], Some(OsStr::new("new"))),
+            None
+        );
+        assert_eq!(
+            sandbox_mount_reason(&container, &roots[0], None),
+            Some("This file is mounted separately in the Sandbox")
+        );
         container.bind_mounts[0].read_only = true;
         assert_eq!(
-            sandbox_mount_reason(&container, &path),
+            sandbox_mount_reason(&container, &path, None),
             Some("The Sandbox mounts this folder read-only")
         );
         container.bind_mounts[0].read_only = false;
@@ -1229,7 +1317,7 @@ mod tests {
                 container.ordinary_mounts.push(mount);
             }
             assert_eq!(
-                sandbox_mount_reason(&container, &path),
+                sandbox_mount_reason(&container, &path, None),
                 Some("The Sandbox uses a separate volume for this folder")
             );
             container.ordinary_mounts.clear();
@@ -1241,9 +1329,45 @@ mod tests {
             read_only: false,
         });
         assert_eq!(
-            sandbox_mount_reason(&container, &path),
+            sandbox_mount_reason(&container, &path, None),
             Some("This file is mounted separately in the Sandbox")
         );
+
+        // Deleting or moving a folder must not reach a mount inside it.
+        const NESTED: Option<&str> =
+            Some("The Sandbox mounts something separately inside this folder");
+        let src = roots[0].join("src");
+        fs::create_dir_all(src.join("private")).unwrap();
+        assert_eq!(sandbox_mount_reason(&container, &src, None), None);
+        container.opaque_mounts.push(InspectedMount {
+            kind: "volume".into(),
+            name: None,
+            source: None,
+            container_path: "/workspace/src/private".into(),
+            read_only: false,
+        });
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
+        assert_eq!(
+            sandbox_mount_reason(&container, &src, Some(OsStr::new("new"))),
+            None
+        );
+        // A new name the volume covers would stay hidden behind it in the Sandbox.
+        assert_eq!(
+            sandbox_mount_reason(&container, &src, Some(OsStr::new("private"))),
+            Some("The Sandbox mounts something separately at this name")
+        );
+        container.opaque_mounts.clear();
+        container.bind_mounts.push(VolumeMount {
+            host_path: src.join("private").to_string_lossy().into_owned(),
+            container_path: "/workspace/src/private".into(),
+            read_only: true,
+        });
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
+        // A bind whose source lies elsewhere on the host still mounts inside the folder.
+        let elsewhere = tempfile::tempdir().unwrap();
+        container.bind_mounts.last_mut().unwrap().host_path =
+            elsewhere.path().to_string_lossy().into_owned();
+        assert_eq!(sandbox_mount_reason(&container, &src, None), NESTED);
     }
 
     #[test]

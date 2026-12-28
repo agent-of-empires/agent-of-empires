@@ -213,12 +213,10 @@ pub struct App {
     last_installed_version_in_session: Option<String>,
 }
 
-/// What the detection worker reports: the terminal tools, and whether the
-/// bundled adapter could start a turn.
+/// What the detection worker reports: the terminal tools.
 #[derive(Debug)]
 struct DetectedTools {
     tools: AvailableTools,
-    detection: crate::acp::quickstart::Detection,
 }
 
 struct ToolDetection {
@@ -478,9 +476,6 @@ impl App {
             return false;
         }
         self.startup_dialogs_pending = false;
-        // The no-agents screen is a dead end for a first run: the wizard can
-        // still deliver the bundled adapter, which needs no terminal agent. Only
-        // fall back to it when the Structured view is off.
         let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
             config.acp.structured_view == crate::session::config::StructuredView::Off
         });
@@ -539,17 +534,10 @@ impl App {
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
         match std::thread::Builder::new()
-            .name("aoe-agent-detection".into())
+            .name("aoe-tool-detection".into())
             .spawn(move || {
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                // The node probe behind this spawns a process and can time out, so it
-                // runs here once and the wizard and dialog read the cached answer.
-                let app_dir = crate::session::get_app_dir().ok();
-                let detection =
-                    crate::acp::quickstart::Detection::detect(app_dir.as_deref(), &|name| {
-                        std::env::var(name).ok()
-                    });
-                let _ = tx.send(DetectedTools { tools, detection });
+                let _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -566,7 +554,7 @@ impl App {
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
-                Ok(DetectedTools { tools, detection }) => {
+                Ok(DetectedTools { tools }) => {
                     if self.home.no_agents_dialog.is_some() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
@@ -575,8 +563,6 @@ impl App {
                         }
                     }
                     self.home.set_available_tools(tools);
-                    self.home.set_bundled_ready(detection.bundled_installed);
-                    self.home.set_detection(detection);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
@@ -666,7 +652,7 @@ impl App {
         draw_result?;
         end_result?;
         self.sync_host_title(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         e2e_report_runtime(self.home.runtime_settled());
         Ok(())
     }
@@ -727,7 +713,7 @@ impl App {
         // Recreated only after raw mode is back, so it isn't born on a cooked tty.
         self.event_stream = Some(EventStream::new());
         crate::tui::clear_terminal(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") {
             let path = std::path::PathBuf::from(path).with_extension("resumed");
             let previous = match std::fs::read_to_string(&path) {
@@ -772,12 +758,20 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub async fn run(
+    pub(super) async fn run(
         &mut self,
         terminal: &mut Terminal<TuiBackend>,
-        prepared: Option<crate::tui::session_feed::Prepared>,
+        startup_runtime: super::StartupRuntime,
     ) -> Result<()> {
-        self.home.connect_runtime_prepared(prepared);
+        match startup_runtime {
+            Ok(prepared) => self.home.connect_runtime_prepared(prepared),
+            Err(error) => {
+                self.home.set_offline_attention(
+                    crate::tui::dialogs::DaemonAttention::Offline,
+                    Some(&error.to_string()),
+                );
+            }
+        }
         // Display snapshots are refreshed off the paint thread. Don't warm the
         // cache here: startup must paint before any tmux deadline.
         crate::tmux::spawn_snapshot_poller();
@@ -786,7 +780,7 @@ impl App {
         self.needs_redraw = false;
         self.sync_mouse_capture(terminal)?;
         self.draw(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         e2e_render_ack(true)?;
 
         self.spawn_tool_detection(false);
@@ -909,7 +903,7 @@ impl App {
                         match event {
                             Some(Ok(Event::Key(key)))
                                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                                #[cfg(feature = "e2e-tests")]
+                                #[cfg(debug_assertions)]
                                 if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
                                     self.draw(terminal)?;
                                     e2e_render_ack(false)?;
@@ -1009,10 +1003,20 @@ impl App {
                                                 match mouse.kind {
                                                     MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
                                                     MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Clicks only select mid-burst:
-                                                    // activation would reattach the
-                                                    // terminal while draining keys.
+                                                    // Mid-burst a click selects and enters or
+                                                    // leaves live mode; opening a structured
+                                                    // view would race the draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
+                                                        let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
+                                                        // As on the normal path, a press on a link is not a focus.
+                                                        if self.home.preview_link_at(mouse.column, mouse.row).is_none() {
+                                                            let _ = self.home.track_pane_press(
+                                                                mouse.kind,
+                                                                mouse.modifiers,
+                                                                mouse.column,
+                                                                mouse.row,
+                                                            );
+                                                        }
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
                                                             || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
@@ -1021,12 +1025,15 @@ impl App {
                                                         {
                                                             let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
-                                                            let action = self.home.handle_click(mouse.column, mouse.row);
-                                                            if action.is_none() {
-                                                                let _ = self.home.handle_empty_list_click(mouse.column, mouse.row);
+                                                            if let Some(action @ Action::EnterLiveSend(_)) =
+                                                                self.home.handle_click(mouse.column, mouse.row)
+                                                            {
+                                                                self.execute_action(action, terminal)?;
                                                             }
                                                         }
                                                     }
+                                                    MouseEventKind::Drag(_) => { let _ = self.home.track_pane_press(mouse.kind, mouse.modifiers, mouse.column, mouse.row); }
+                                                    MouseEventKind::Up(MouseButton::Left) => { self.focus_pressed_pane(mouse.column, mouse.row); }
                                                     MouseEventKind::Down(MouseButton::Right) if hit_list => { self.home.handle_right_click(mouse.column, mouse.row); }
                                                     MouseEventKind::Moved => { self.home.handle_hover(mouse.column, mouse.row); }
                                                     _ => {}
@@ -1068,16 +1075,15 @@ impl App {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
                             }
+                            let ended_hover = matches!(mouse.kind, MouseEventKind::Down(_))
+                                && self.home.press_ends_hover_preview();
+                            if ended_hover {
+                                self.draw(terminal)?;
+                            }
                             // Only the wheel and clicks that enter or leave the
                             // pane are claimed; drags and double-clicks go through
                             // home like terminal previews.
-                                let in_pane = self.home.structured_preview.is_some()
-                                    && self.home.preview_pane_area.contains(
-                                        ratatui::layout::Position::from((
-                                            mouse.column,
-                                            mouse.row,
-                                        )),
-                                    );
+                                let in_pane = self.over_structured_view(mouse.column, mouse.row);
                                 if in_pane
                                     && matches!(
                                         mouse.kind,
@@ -1125,6 +1131,13 @@ impl App {
                                     }
                                     continue;
                                 }
+                            // Not drawn before the press is routed: the Home footer would
+                            // put its buttons under the pointer.
+                            let left_live =
+                                matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                    && self
+                                        .home
+                                        .leave_live_on_click_away(mouse.column, mouse.row);
                             // Footer buttons replay their shortcut. Returns None
                             // while an overlay is open.
                             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -1193,12 +1206,26 @@ impl App {
                             }
                             // Mouse-tracking agents get presses and drags as if
                             // attached; Shift falls through to aoe's selection.
-                            if self.home.forward_mouse_to_preview(
+                            // The click that focuses a pane is not for its program.
+                            let focusing = self.home.track_pane_press(
                                 mouse.kind,
                                 mouse.modifiers,
                                 mouse.column,
                                 mouse.row,
-                            ) {
+                            );
+                            // Pressed on the hovered row's preview, not on the pane drawn since.
+                            if ended_hover {
+                                self.home.forget_pane_press();
+                                self.home.forget_preview_click();
+                            }
+                            if !focusing
+                                && self.home.forward_mouse_to_preview(
+                                    mouse.kind,
+                                    mouse.modifiers,
+                                    mouse.column,
+                                    mouse.row,
+                                )
+                            {
                                 if !self.needs_redraw {
                                     self.draw(terminal)?;
                                 }
@@ -1247,16 +1274,9 @@ impl App {
                                     let action = self
                                         .home
                                         .handle_click(mouse.column, mouse.row);
-                                    // Empty list space opens the new-session dialog, like `n`.
-                                    if action.is_none() {
-                                        let _ = self
-                                            .home
-                                            .handle_empty_list_click(mouse.column, mouse.row);
-                                    }
                                     self.draw(terminal)?;
                                     action
-
-                                } else if self.home.clear_preview_selection() {
+                                } else if self.home.clear_preview_selection() || left_live {
                                     self.draw(terminal)?;
                                     None
                                 } else {
@@ -1278,7 +1298,9 @@ impl App {
                                 MouseEventKind::Up(MouseButton::Left) => {
                                     // Clipboard write waits for the next draw, which
                                     // captures the cell text.
-                                    self.home.handle_drag_end()
+                                    let dragged = self.home.handle_drag_end();
+                                    self.focus_pressed_pane(mouse.column, mouse.row)
+                                        || dragged
                                 }
                                 MouseEventKind::Down(MouseButton::Right) if hit_list => {
                                     self.home.handle_right_click(mouse.column, mouse.row)
@@ -1436,6 +1458,7 @@ impl App {
 
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
+            needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
@@ -1472,7 +1495,7 @@ impl App {
                 match ready.intent {
                     PaneIntent::Preview => self.needs_redraw = true,
                     PaneIntent::Attach => self.attach_native_target(ready, terminal)?,
-                    PaneIntent::LiveSend(target) => {
+                    PaneIntent::LiveSend(target) | PaneIntent::Focus(target) => {
                         // The toast that covered the revive settles with the
                         // receipt, exactly as the blocking path used to.
                         self.update_status = None;
@@ -1482,6 +1505,7 @@ impl App {
                             target,
                             ready.lease,
                             ready.recovery.map(|target| target.identity),
+                            ready.input_pane,
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,
@@ -1501,6 +1525,19 @@ impl App {
                 }
                 needs_full_refresh = true;
             }
+            if let Some(opened) = self.home.take_plugin_page() {
+                use crate::tui::home::plugin_pages::PageOpened;
+                if let PageOpened::Attach {
+                    tmux_name,
+                    input_pane,
+                    lease,
+                } = opened
+                {
+                    self.attach_tmux(&tmux_name, input_pane, lease, None, terminal)?;
+                }
+                needs_full_refresh = true;
+            }
+            self.deliver_held_input(terminal).await?;
             needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
             needs_full_refresh |= self.home.apply_structured_approval_results();
 
@@ -2381,7 +2418,7 @@ fn quit_intent(
 
 /// Writes `ready` or `busy` to `AOE_E2E_RUNTIME_STATE` when it changes, so e2e tests can wait
 /// for an applied receipt without a footer label.
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 fn e2e_report_runtime(settled: bool) {
     use std::sync::atomic::{AtomicU8, Ordering};
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -2396,7 +2433,7 @@ fn e2e_report_runtime(settled: bool) {
     }
 }
 
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
     let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") else {
         return Ok(());
@@ -2420,12 +2457,14 @@ impl App {
         key: KeyEvent,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             self.draw(terminal)?;
             e2e_render_ack(false)?;
             return Ok(());
         }
+        // Some keys never reach Home, which ends it too.
+        self.home.end_hover_preview();
         // Taken before any key is routed, so every key ends the cancel prompt; only the
         // confirming key, reaching the pull below, can still act on it.
         let cancel_armed = self.pull.take_cancel_arm();
@@ -2435,6 +2474,10 @@ impl App {
             _ => None,
         };
         let done_drawn = drawn_pull.as_ref();
+        if self.home.hold_key(key) {
+            self.pull.other_key(done_drawn);
+            return Ok(());
+        }
         let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
         if !ctrl_c
             && (self.home.retained_reader_focused() || self.home.suggestions_pane_focused())
@@ -2737,7 +2780,53 @@ impl App {
                 .push_str(text);
             return;
         }
-        self.home.handle_paste(text);
+        if !self.home.hold_paste(text) {
+            self.home.handle_paste(text);
+        }
+    }
+
+    /// Whether a cell belongs to the mounted structured view. In Terminal and Tool view it is
+    /// behind the pane on screen.
+    fn over_structured_view(&self, col: u16, row: u16) -> bool {
+        let cell = ratatui::layout::Position::from((col, row));
+        self.home.structured_preview.is_some()
+            && self.home.view_mode == crate::tui::home::ViewMode::Structured
+            && self.home.preview_pane_area.contains(cell)
+    }
+
+    /// Finish a click on a pane.
+    fn focus_pressed_pane(&mut self, col: u16, row: u16) -> bool {
+        let focused = self.home.focus_pressed_pane(col, row);
+        if focused {
+            self.release_structured_input();
+        }
+        focused
+    }
+
+    /// A terminal pane takes the input from the row's structured view, active or still
+    /// connecting. A draft stays with the view; a prompt already submitted goes out when the
+    /// view is opened again.
+    fn release_structured_input(&mut self) {
+        self.structured_mount_activate = None;
+        if let Some(view) = self.home.structured_preview.as_mut() {
+            view.deactivate();
+        }
+    }
+
+    /// Type what was held for the pane a click just focused. A key that leaves live mode
+    /// drops the rest, which Home would run as shortcuts.
+    async fn deliver_held_input(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        use crate::tui::home::pane_focus::HeldInput;
+        for input in self.home.take_held_input() {
+            if self.home.live_send.is_none() {
+                break;
+            }
+            match input {
+                HeldInput::Key(key) => self.handle_key(key, terminal).await?,
+                HeldInput::Paste(text) => self.route_pasted_text(&text).await,
+            }
+        }
+        Ok(())
     }
 
     /// The row Enter is still connecting, while it is still the selected one.
@@ -3544,6 +3633,7 @@ impl App {
                 }
             }
             Action::EnterLiveSend(id) => {
+                self.release_structured_input();
                 let target = self.home.take_live_send_target();
                 if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
                     self.set_status(feedback);
@@ -3581,28 +3671,19 @@ impl App {
         session_id: &str,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        if self
+        // The session can be deleted before its creation result lands.
+        let Some(structured) = self
             .home
             .get_instance(session_id)
-            .is_some_and(|inst| inst.is_structured())
-        {
+            .map(|inst| inst.is_structured())
+        else {
+            return Ok(());
+        };
+        if structured {
             self.pending_structured_view_open = Some(session_id.to_string());
             return Ok(());
         }
-        let mode = self.home.new_session_attach_mode(session_id);
-        tracing::debug!(target: "tui.input",
-            session_id = %session_id,
-            mode = ?mode,
-            "new session created; dispatching attach mode"
-        );
-        match mode {
-            Some(crate::session::AttachMode::LiveSend) => {
-                self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
-            }
-            Some(crate::session::AttachMode::Tmux) | None => {
-                self.attach_session(session_id, terminal)
-            }
-        }
+        self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
     }
 
     fn attach_session(
@@ -3788,20 +3869,29 @@ impl App {
         if !ready.lease.is_valid() {
             return Ok(());
         }
-        let target = crate::tmux::Session::from_name(&ready.tmux_name);
-        let lease = ready.lease;
-        self.home.clear_preview_pane_sync(&ready.id);
-        let attach_result = self.with_raw_mode_disabled(
-            terminal,
-            Box::new(move || {
-                anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
-                target.reset_size_to_latest_client();
-                target.attach()
-            }),
-        )?;
+        let id = Some(ready.id.as_str());
+        self.attach_tmux(&ready.tmux_name, None, ready.lease, id, terminal)
+    }
+
+    /// Full-screen attach, then back to `session`'s row if the pane belongs to one. See
+    /// [`hand_over`] for `pane`.
+    fn attach_tmux(
+        &mut self,
+        tmux_name: &str,
+        pane: Option<crate::session::LegacyToolObservation>,
+        lease: crate::tui::session_feed::NativeLease,
+        session: Option<&str>,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        self.home
+            .clear_preview_pane_sync(session.unwrap_or(tmux_name));
+        let attach_result =
+            self.with_raw_mode_disabled(terminal, || hand_over(tmux_name, pane.as_ref(), &lease))?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
-        self.home.select_session_by_id(&ready.id);
+        if let Some(id) = session {
+            self.home.select_session_by_id(id);
+        }
         if let Err(error) = attach_result {
             tracing::warn!(target: "tui.input", %error, "Native tmux attach failed");
             self.set_status(format!("Attach failed: {error}"));
@@ -3881,6 +3971,41 @@ impl App {
 
         Ok(())
     }
+}
+
+/// Give the terminal to `tmux_name`. With `pane`, not to a later session with the same name. The
+/// home terminal also refuses when tmux can't tell, or its shell ended.
+pub(in crate::tui) fn hand_over(
+    tmux_name: &str,
+    pane: Option<&crate::session::LegacyToolObservation>,
+    lease: &crate::tui::session_feed::NativeLease,
+) -> Result<()> {
+    // Whether tmux confirmed the pane. The permission comes last, as it can be revoked while tmux
+    // answers.
+    let check = || -> Result<bool> {
+        let same = match pane {
+            None => None,
+            Some(pane) if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) => {
+                crate::tmux::utils::input_pane(tmux_name).map(|current| current == *pane)
+            }
+            Some(pane) => Some(crate::tmux::utils::is_input_pane(tmux_name, pane)?),
+        };
+        anyhow::ensure!(
+            same != Some(false),
+            "its program ended or was started again"
+        );
+        anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
+        Ok(same.is_some())
+    };
+    let confirmed = check()?;
+    let target: &str = match pane {
+        // No later session on this tmux server gets this ID.
+        Some(pane) if confirmed => &pane.identity.session_id,
+        _ => tmux_name,
+    };
+    let target = crate::tmux::Session::from_name(target);
+    target.reset_size_to_latest_client();
+    target.attach_if(|| check().map(drop))
 }
 
 fn spawn_background_tool(
@@ -4178,6 +4303,28 @@ mod tests {
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
+    /// A click on the row, or a double-click on its pane, goes live without a pane click.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn going_live_ends_the_claim_of_a_connecting_structured_view() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+        assert!(app.structured_mount_activate.is_some());
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let area = ratatui::layout::Rect::new(0, 0, 100, 40);
+        let viewport = ratatui::Viewport::Fixed(area);
+        let options = ratatui::TerminalOptions { viewport };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+        app.execute_action(Action::EnterLiveSend(id), &mut terminal)
+            .unwrap();
+        assert!(app.structured_mount_activate.is_none());
+    }
+
     /// Keys typed while the mount Enter asked for is still connecting belong to
     /// the composer, not to Home: `q` must not quit.
     #[tokio::test]
@@ -4326,6 +4473,104 @@ mod tests {
             .expect("the retained view is still on screen");
         assert_eq!(view.submitted_prompts(), ["first".to_string()]);
         assert_eq!(view.composer_text(), "first\nsecond");
+    }
+
+    /// A click on the row's terminal takes the input from the row's structured view, whenever
+    /// that view connects. What was typed for the view before the click stays there.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clicked_terminal_owns_the_input_whenever_the_structured_view_connects() {
+        use crate::tui::home::tests::pane_focus::{held_text, terminal_receipt};
+        use crate::tui::home::tests::{fixture_snapshot, live_send_state};
+        use crate::tui::session_feed::SessionFeedResult;
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let cases = [
+            "before the press",
+            "while pressed",
+            "before the pane",
+            "after the pane",
+        ];
+        for connects in cases {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            app.home.mutate_instance(&id, |inst| {
+                inst.auxiliary = vec![crate::session::AuxiliaryObservation {
+                    target: crate::session::AuxiliaryTarget::Host { index: 0 },
+                    pane: crate::session::PaneObservation {
+                        state: crate::session::PanePresence::Alive,
+                        tmux_session: Some("aoe_test_term".into()),
+                        legacy_tool: None,
+                    },
+                }];
+            });
+            let session = crate::server::api::sessions::session_response_from_instance(
+                app.home.get_instance(&id).unwrap(),
+            );
+            let publish = |app: &mut App, revision| {
+                let snapshot = fixture_snapshot(vec![session.clone()], "test", "test", revision);
+                let snapshot = SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot));
+                app.home.session_feed.publish_for_test(snapshot);
+                app.home.apply_session_feed();
+            };
+            let mut sent = app.home.session_feed.capture_request_driver_for_test();
+            publish(&mut app, 1);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut tx = Some(tx);
+            app.structured_mount = Some((id.clone(), rx));
+            app.open_structured_view(&id).await.unwrap();
+            app.route_pasted_text("for the view").await;
+            app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+            Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+                .unwrap()
+                .draw(|frame| {
+                    let theme = crate::tui::styles::Theme::default();
+                    app.home.render(frame, frame.area(), &theme, None)
+                })
+                .unwrap();
+            let outer = app.home.preview_outer_area;
+            let (col, row) = (outer.x + outer.width / 2, outer.y + outer.height / 2);
+
+            for now in cases {
+                if now == "while pressed" {
+                    assert!(!app.over_structured_view(col, row), "{connects}");
+                    app.home.view_mode = crate::tui::home::ViewMode::Structured;
+                    let mounted = app.home.structured_preview.is_some();
+                    assert_eq!(app.over_structured_view(col, row), mounted, "{connects}");
+                    app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+                    let press = MouseEventKind::Down(MouseButton::Left);
+                    let tracked = app
+                        .home
+                        .track_pane_press(press, KeyModifiers::NONE, col, row);
+                    assert!(tracked, "{connects}");
+                } else if now == "before the pane" {
+                    assert!(app.focus_pressed_pane(col, row), "{connects}");
+                    app.route_pasted_text("for the terminal").await;
+                } else if now == "after the pane" {
+                    let epoch = "test".into();
+                    let cursor = crate::daemon::RuntimeCursor { epoch, revision: 2 };
+                    let receipt = terminal_receipt(&app.home, &id, 7);
+                    sent().unwrap().prepared(cursor, receipt);
+                    publish(&mut app, 2);
+                    assert!(app.home.take_native_attachment().is_some(), "{connects}");
+                    // Stands in for the worker that live mode starts.
+                    let live = live_send_state(&id, "first", "aoe_test_term");
+                    app.home.live_send = Some(live);
+                }
+                if now == connects {
+                    let view = Ok(EmbeddedView::for_test(&id));
+                    assert!(tx.take().unwrap().send(view).is_ok());
+                    assert!(app.poll_structured_mount(), "{connects}");
+                    app.drain_structured_paste().await;
+                }
+            }
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert!(!view.is_active(), "{connects}: it kept the screen");
+            assert!(app.home.live_send.is_some(), "{connects}");
+            let waiting = app.home.pending_paste_for_structured_view.get(&id);
+            let draft = waiting.map_or_else(|| view.composer_text(), PendingStructuredInput::text);
+            assert_eq!(draft, "for the view", "{connects}");
+            assert_eq!(held_text(&mut app.home), "for the terminal", "{connects}");
+        }
     }
 
     /// Esc while a mount connects gives up the hold without handing the text to
@@ -5217,6 +5462,28 @@ mod tests {
         assert_eq!(dismissed(), Some("1.1.0".into()));
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_key_the_update_bar_takes_ends_the_pointer_preview() {
+        let (mut app, _guard, _) = app_on_two_structured_rows();
+        let (_, mut terminal) = key_app();
+        hold_dismiss_requests(&mut app);
+        app.update_info = Some(app_update());
+        draw(&mut app);
+        let rested = (0..30).any(|row| {
+            app.home.handle_hover(3, row);
+            app.home
+                .tick_hover_preview(std::time::Instant::now() + Duration::from_secs(1))
+        });
+        assert!(rested);
+        let shown = draw(&mut app);
+        assert!(shown.contains("pointer preview"), "{shown}");
+
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_info.is_none(), "the bar took the key");
+        assert!(!draw(&mut app).contains("pointer preview"));
+    }
+
     /// Records each pull request instead of sending it.
     fn record_pull_requests(app: &mut App) -> std::sync::Arc<std::sync::Mutex<Vec<PullRequest>>> {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5839,7 +6106,6 @@ mod tests {
             }
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -5970,7 +6236,6 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(tools),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6023,7 +6288,6 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6047,7 +6311,6 @@ mod tests {
         app.available_tools_rx = Some(rx);
         tx.send(DetectedTools {
             tools: AvailableTools::with_tools(&["claude"]),
-            detection: Default::default(),
         })
         .unwrap();
         assert!(app.poll_tool_detection());
@@ -6075,8 +6338,8 @@ mod tests {
         crate::session::config::SettingNotice {
             key: "session.default_attach_mode".to_string(),
             from: "tmux".to_string(),
-            to: "live_send".to_string(),
-            version: "1.28.0".to_string(),
+            to: "fixed".to_string(),
+            version: "1.31.0".to_string(),
         }
     }
 
@@ -6091,18 +6354,18 @@ mod tests {
             "the changelog opens too"
         );
         let shown = draw_wide(&mut app);
-        assert!(shown.contains("Open a Session with"), "{shown}");
+        assert!(shown.contains("a click outside leaves"), "{shown}");
         app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
         assert!(app.home.changelog_dialog.is_none());
 
         app.home
             .handle_key(KeyEvent::from(KeyCode::Char('.')), None);
-        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(!draw_wide(&mut app).contains("a click outside leaves"));
         assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
 
         let mut relaunched = start_app_with_claude();
         assert!(relaunched.home.changelog_dialog.is_none());
-        assert!(!draw_wide(&mut relaunched).contains("Open a Session with"));
+        assert!(!draw_wide(&mut relaunched).contains("a click outside leaves"));
     }
 
     /// Read a signal's disposition; `sigaction` sets while reading, so restore it.

@@ -54,7 +54,7 @@ fn stage_live_send(env: &mut TestEnv) {
     // Live-send state matters here only for session_id and tmux_name (the drag-start gate
     // and key dismissal); the exit-chord list is unused.
     env.view.live_send = Some(LiveSendState {
-        session_id: "test-session".to_string(),
+        session_id: Some("test-session".to_string()),
         title: "test".to_string(),
         tmux_name: "aoe_test_drag_select".to_string(),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -164,7 +164,7 @@ fn full_render_pipeline_captures_copy_text_after_finalize() {
         .displayed_pane_tmux_name()
         .expect("selected pane target");
     env.view.live_send = Some(LiveSendState {
-        session_id: session_id.clone(),
+        session_id: Some(session_id.clone()),
         title,
         tmux_name: tmux_name.clone(),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,

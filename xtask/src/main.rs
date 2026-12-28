@@ -217,6 +217,9 @@ fn run_dev(args: DevArgs) {
             .watch(Path::new("aoe-daemon-client"), RecursiveMode::Recursive)
             .expect("failed to watch aoe-daemon-client/");
         watcher
+            .watch(Path::new("aoe-core"), RecursiveMode::Recursive)
+            .expect("failed to watch aoe-core/");
+        watcher
             .watch(Path::new("."), RecursiveMode::NonRecursive)
             .expect("failed to watch project root");
         Some(watcher)
@@ -435,7 +438,7 @@ fn generate_runtime_protocol() {
     println!("Generated runtime protocol constant at {}", path.display());
 }
 
-const META_SCHEMA_PATH: &str = "assets/aoe-meta-v3.schema.json";
+const META_SCHEMA_PATH: &str = "assets/aoe-meta-v4.schema.json";
 
 fn generate_meta_schema() {
     fs::write(

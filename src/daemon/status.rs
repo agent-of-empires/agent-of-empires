@@ -3,7 +3,7 @@
 use super::serve_launch::{instance_is_live, launch_file, read_serve_launch, ServeLaunch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DaemonProcessIdentity {
+pub enum DaemonProcessIdentity {
     Verified,
     Foreign,
     Indeterminate,
@@ -54,7 +54,7 @@ fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
     None
 }
 
-pub(crate) fn command_is_aoe_serve(command: &[u8]) -> bool {
+pub fn command_is_aoe_serve(command: &[u8]) -> bool {
     let args = split_argv(command);
     let Some(executable) = args.first() else {
         return false;
@@ -68,7 +68,7 @@ pub(crate) fn command_is_aoe_serve(command: &[u8]) -> bool {
 
 /// Whether `args` is `<any executable> [globals] serve --daemon-child`, the argv
 /// `daemon_child_args` always emits.
-pub(crate) fn renamed_daemon_child_argv(args: &[&[u8]]) -> bool {
+pub fn renamed_daemon_child_argv(args: &[&[u8]]) -> bool {
     serve_subcommand_index(args)
         .is_some_and(|index| args.get(index + 1) == Some(&&b"--daemon-child"[..]))
 }
@@ -76,7 +76,7 @@ pub(crate) fn renamed_daemon_child_argv(args: &[&[u8]]) -> bool {
 /// A renamed release binary (`aoe-darwin-arm64`) has no trustworthy name, so it
 /// is the daemon only when `serve.launch` records this PID with an instance id
 /// the live process carries. Absent or mismatched metadata is not evidence.
-pub(crate) fn renamed_daemon_evidence(
+pub fn renamed_daemon_evidence(
     launch: Option<&ServeLaunch>,
     pid: u32,
     instance_is_live: bool,
@@ -103,7 +103,7 @@ fn classify_renamed_daemon(pid: u32, args: &[&[u8]]) -> Option<DaemonProcessIden
 /// Cross-platform check that `pid` belongs to an `aoe serve` process.
 /// PIDs get recycled, so a successful signal probe alone cannot authorize
 /// process control.
-pub(crate) fn inspect_daemon_process(pid: i32) -> DaemonProcessIdentity {
+pub fn inspect_daemon_process(pid: i32) -> DaemonProcessIdentity {
     // Linux fast path: read /proc directly, no subprocess.
     let proc_path = format!("/proc/{}/cmdline", pid);
     if std::path::Path::new(&proc_path).exists() {
@@ -167,25 +167,25 @@ pub(crate) fn ps_line_may_be_aoe(command: &[u8]) -> bool {
 /// and so throws away the only way to restart a daemon that is still running.
 /// A trailing space is required so a mention in an unrelated argument
 /// (`vim src/aoe.rs`) still classifies as foreign.
-pub(crate) fn command_mentions_aoe_executable(command: &[u8]) -> bool {
+pub fn command_mentions_aoe_executable(command: &[u8]) -> bool {
     command.windows(4).any(|window| window == b"aoe ")
         || command
             .windows(17)
             .any(|window| window == b"agent-of-empires ")
 }
 
-pub(crate) fn parse_positive_pid(raw: &str) -> Option<i32> {
+pub fn parse_positive_pid(raw: &str) -> Option<i32> {
     raw.trim().parse().ok().filter(|pid| *pid > 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DaemonProbeDisposition {
+pub enum DaemonProbeDisposition {
     VerifyIdentity,
     Stale,
     Indeterminate,
 }
 
-pub(crate) fn classify_daemon_probe(
+pub fn classify_daemon_probe(
     result: std::result::Result<(), nix::errno::Errno>,
 ) -> DaemonProbeDisposition {
     match result {
@@ -196,13 +196,13 @@ pub(crate) fn classify_daemon_probe(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DaemonStatus {
+pub enum DaemonStatus {
     Absent,
     Verified(u32),
     Unverified,
 }
 
-pub(crate) fn daemon_status() -> DaemonStatus {
+pub fn daemon_status() -> DaemonStatus {
     daemon_status_with(
         |pid| {
             classify_daemon_probe(nix::sys::signal::kill(
@@ -214,7 +214,7 @@ pub(crate) fn daemon_status() -> DaemonStatus {
     )
 }
 
-pub(crate) fn daemon_status_with(
+pub fn daemon_status_with(
     probe: impl FnOnce(i32) -> DaemonProbeDisposition,
     inspect: impl FnOnce(i32) -> DaemonProcessIdentity,
 ) -> DaemonStatus {

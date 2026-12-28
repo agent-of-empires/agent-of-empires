@@ -166,6 +166,9 @@ export function useAcpConnection(
   const isOnline = useOnline();
 
   useEffect(() => {
+    const onHide = () => {
+      if (hiddenAtRef.current === 0) hiddenAtRef.current = Date.now();
+    };
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
       const hiddenAt = hiddenAtRef.current;
@@ -176,15 +179,17 @@ export function useAcpConnection(
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hiddenAtRef.current = Date.now();
+        onHide();
         return;
       }
       onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(onHide, [window, "pagehide"]);
     const stopPageshow = listen(onResume, [window, "pageshow"]);
     return () => {
       stopVisibility();
+      stopPagehide();
       stopPageshow();
     };
   }, [redial, tryAutoReconnect]);
@@ -503,7 +508,7 @@ export function useAcpConnection(
         if (replay.delivered()) setReplayedWhileDown(true);
         dialingRef.current = false;
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&protocol=${RUNTIME_PROTOCOL_VERSION}`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&handoffs=1&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
         let opened = false;
@@ -560,7 +565,7 @@ export function useAcpConnection(
             return;
           }
           if (!opened) {
-            // A peer that sends anything but a matching hello is a different protocol; the close probes it.
+            // A peer that sends anything but a matching hello is a different protocol.
             if (
               typeof data === "object" &&
               data !== null &&

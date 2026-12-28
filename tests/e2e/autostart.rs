@@ -1,9 +1,12 @@
 //! A CLI command or the TUI that needs the daemon starts one, exactly once under a race,
 //! and `--no-autostart` / `AOE_NO_AUTOSTART` opt out.
 
+use std::fs;
+
+use agent_of_empires::session::Instance;
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, TuiTestHarness};
+use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
 
 const STARTED: &str = "Started aoe daemon (pid ";
 
@@ -39,48 +42,280 @@ fn racing_clients_start_exactly_one_daemon() {
     );
 }
 
-/// With autostart off and no Daemon, the TUI refuses to open and starts nothing; once a
-/// core runs, the TUI reuses it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cold_profiles {
+    use super::*;
+    use crate::harness::{pid_alive, wait_until};
+    use agent_of_empires::session::Status;
+    use fs2::FileExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    fn has_open_lock(pid: i32, path: &Path) -> bool {
+        fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+            fds.flatten()
+                .any(|fd| fs::read_link(fd.path()).as_deref().ok() == Some(path))
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_open_lock(pid: i32, path: &Path) -> bool {
+        std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string(), "--"])
+            .arg(path)
+            .output()
+            .expect("inspect pane descriptors with macOS lsof")
+            .status
+            .success()
+    }
+
+    struct StopPanesFirst<'a>(&'a TuiTestHarness);
+
+    impl Drop for StopPanesFirst<'_> {
+        fn drop(&mut self) {
+            let panes = self
+                .0
+                .tmux()
+                .args(["list-panes", "-a", "-F", "#{pane_pid}"])
+                .output()
+                .ok();
+            let _ = self.0.tmux().arg("kill-server").output();
+            if let Some(panes) = panes {
+                let pids: Vec<i32> = String::from_utf8_lossy(&panes.stdout)
+                    .lines()
+                    .filter_map(|line| line.parse().ok())
+                    .collect();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while pids.iter().copied().any(pid_alive) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    fn wait_for_pane(h: &TuiTestHarness, profile: &str, text: &str) -> String {
+        wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
+            let output = h
+                .tmux()
+                .args(["capture-pane", "-p", "-t", profile])
+                .output()
+                .expect("capture tmux pane");
+            assert!(
+                output.status.success(),
+                "{profile} pane exited: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let screen = String::from_utf8_lossy(&output.stdout);
+            if screen.contains(text) {
+                Ok(screen.into_owned())
+            } else {
+                Err(format!("{profile}: waiting for {text:?}\n{screen}"))
+            }
+        })
+    }
+
+    #[test]
+    #[parallel]
+    fn two_cold_tuis_share_one_local_daemon_across_profiles() {
+        require_tmux!();
+        let mut h = TuiTestHarness::new_in_tmp("two_cold_tuis");
+        h.stop_daemon_on_drop();
+        // Only the panes can autostart, not the harness's cleanup commands.
+        h.set_env("AOE_NO_AUTOSTART", "1");
+        h.append_config("[logging]\nfile_path = \"startup.log\"\nrotation = \"never\"");
+        h.run_cli_ok(&["migrate"]);
+
+        let app = app_dir_in(h.home_path());
+        let profiles = [("default", "Cold Cedar"), ("work", "Cold Maple")];
+        let project = h.project_path();
+        for (profile, title) in profiles {
+            let dir = app.join("profiles").join(profile);
+            fs::create_dir_all(&dir).unwrap();
+            let mut row = Instance::new(title, project.to_str().unwrap());
+            row.tool = "fake-agent".into();
+            row.status = Status::Stopped;
+            fs::write(
+                dir.join("sessions.json"),
+                serde_json::to_vec(&[row]).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let lock_path = fs::canonicalize(app.join("daemon/transaction.lock"))
+            .expect("resolve lifecycle lock created by migrate");
+        let gate = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lifecycle lock");
+        FileExt::try_lock_exclusive(&gate).expect("hold cold-start barrier");
+        // On failure, stop both contenders before releasing the gate or stopping the Daemon.
+        let _panes = StopPanesFirst(&h);
+        let assert_cold = || {
+            for file in ["serve.pid", "daemon/api.sock"] {
+                assert!(!app.join(file).exists(), "not a cold launch: {file}");
+            }
+        };
+        assert_cold();
+
+        let cli = h.cli_command(&[]);
+        let binary = cli.get_program().to_str().unwrap();
+        let pane_pids = profiles.map(|(profile, _)| {
+            let launch = shell_words::join([
+                "env",
+                "-u",
+                "AOE_NO_AUTOSTART",
+                "-u",
+                "AOE_DAEMON_URL",
+                "-u",
+                "AOE_DAEMON_TOKEN",
+                "-u",
+                "AOE_SERVE_PORT",
+                "-u",
+                "AOE_CITYHALL_MODE",
+                "-u",
+                "AOE_CITYHALL_BUNDLE_URL",
+                "-u",
+                "AOE_CITYHALL_BUNDLE_TOKEN",
+                "-u",
+                "NOTIFY_SOCKET",
+                "-u",
+                "XPC_SERVICE_NAME",
+                "AOE_LOG_LEVEL=debug",
+                binary,
+                "--profile",
+                profile,
+            ]);
+            h.tmux_new_detached(profile, &format!("exec {launch}"));
+            let output = h
+                .tmux()
+                .args(["display-message", "-p", "-t", profile, "#{pane_pid}"])
+                .output()
+                .expect("query tmux pane PID");
+            assert!(
+                output.status.success(),
+                "{profile}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<i32>()
+                .expect("parse tmux pane PID")
+        });
+        assert_ne!(pane_pids[0], pane_pids[1], "expected two TUI processes");
+        // On migrated storage, contenders retain the same lock descriptor while waiting.
+        wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
+            for ((profile, _), pid) in profiles.into_iter().zip(pane_pids) {
+                assert!(pid_alive(pid), "{profile} TUI (PID {pid}) exited");
+                if !has_open_lock(pid, &lock_path) {
+                    return Err(format!(
+                        "{profile} TUI (PID {pid}) has not opened {lock_path:?}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+        assert_cold();
+        FileExt::unlock(&gate).expect("release cold-start barrier");
+
+        for ((profile, title), (_, other_title)) in
+            profiles.into_iter().zip(profiles.into_iter().rev())
+        {
+            let screen = wait_for_pane(&h, profile, title);
+            assert!(
+                !screen.contains(other_title),
+                "{profile} leaked another profile:\n{screen}"
+            );
+        }
+        let pid = fs::read_to_string(app.join("serve.pid")).expect("read shared Daemon PID");
+        let pid = pid.trim();
+        let stopped = h.run_cli_ok(&["serve", "--stop"]);
+        assert!(
+            stopped.contains(&format!("Stopped aoe serve daemon (PID {pid})")),
+            "{stopped}"
+        );
+        for (profile, title) in profiles {
+            let screen = wait_for_pane(&h, profile, "[ r Reconnect ]");
+            assert!(
+                !screen.contains(title),
+                "{profile} kept its old row:\n{screen}"
+            );
+        }
+
+        let log = fs::read_to_string(app.join("startup.log")).expect("read startup log");
+        let launches: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("serve.daemon: daemon child spawned"))
+            .collect();
+        assert_eq!(
+            launches.len(),
+            1,
+            "expected one Daemon launch: {launches:?}"
+        );
+        let pid_field = format!("pid={pid}");
+        assert!(
+            launches[0]
+                .split_whitespace()
+                .any(|field| field == pid_field),
+            "{launches:?}"
+        );
+    }
+}
+
 #[test]
 #[parallel]
-fn native_opt_out_refuses_to_open_and_reuses_existing_core() {
-    crate::harness::require_tmux!();
-    for use_env in [false, true] {
-        let mut h = TuiTestHarness::new_in_tmp(if use_env {
-            "native_autostart_env"
-        } else {
-            "native_autostart_flag"
-        });
+fn cold_tui_without_autostart_waits_for_explicit_reconnect() {
+    require_tmux!();
+    for (name, args) in [
+        ("cold_no_autostart_flag", &["--no-autostart"][..]),
+        ("cold_no_autostart_env", &[][..]),
+    ] {
+        let mut h = TuiTestHarness::new_in_tmp(name);
         h.stop_daemon_on_drop();
-        h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
-        let args: &[&str] = if use_env {
+        h.remove_env("AOE_CITYHALL_MODE");
+        if args.is_empty() {
             h.set_env("AOE_NO_AUTOSTART", "1");
-            &[]
-        } else {
-            &["--no-autostart"]
-        };
-        let (status, stderr) = h.run_tui_to_exit(args);
-        assert_ne!(status, 0, "the TUI opened without a Daemon");
-        assert!(stderr.contains("autostart is disabled"), "{stderr}");
+        }
         let app = app_dir_in(h.home_path());
+        let (disk_title, renamed_title) = ("DiskSeed3898", "DaemonRenamed3898");
+        let row = Instance::new(disk_title, h.project_path().to_str().unwrap());
+        fs::write(
+            app.join("profiles/default/sessions.json"),
+            serde_json::to_vec(std::slice::from_ref(&row)).unwrap(),
+        )
+        .unwrap();
+
+        h.spawn(args);
+        h.wait_for("aoe serve --core-only");
+        h.assert_screen_contains("Not responding");
+        h.assert_screen_not_contains(disk_title);
         assert!(!app.join("serve.pid").exists(), "opt-out started a daemon");
         assert!(
             !app.join("daemon/api.sock").exists(),
-            "opt-out created a native listener"
+            "opt-out bound a socket"
         );
 
         h.run_cli_ok(&["serve", "--core-only"]);
-        let original_pid = std::fs::read_to_string(app.join("serve.pid")).unwrap();
-        h.spawn(args);
-        h.wait_for_runtime_ready();
-        assert_eq!(
-            std::fs::read_to_string(app.join("serve.pid")).unwrap(),
-            original_pid,
-            "the TUI replaced the existing owner"
-        );
-        let launch: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
-        assert_eq!(launch["core_only"], true, "the TUI changed exposure");
+        h.run_cli_ok(&[
+            "--no-autostart",
+            "session",
+            "rename",
+            &row.id,
+            "--title",
+            renamed_title,
+        ]);
+        h.send_keys("n"); // Fence a render after the Daemon is ready, without reconnecting.
+        h.assert_screen_contains("[ r Reconnect ]");
+        let rendered = fs::read(h.home_path().join("render.log")).unwrap();
+        let rendered = String::from_utf8_lossy(&rendered);
+        assert!(!rendered.contains(disk_title), "rendered a row from disk");
+        assert!(!rendered.contains(renamed_title), "reconnected without r");
+
+        h.send_keys("r");
+        h.wait_for(renamed_title);
+        h.assert_screen_not_contains(disk_title);
+        h.assert_screen_not_contains("Not responding");
     }
 }
 

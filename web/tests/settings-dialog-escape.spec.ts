@@ -34,14 +34,15 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("Escape dismisses uninstall without uninstalling or leaving Settings", async ({ page }) => {
+  await page.getByTestId("plugin-open-example.plugin").click();
   await page.getByTestId("plugin-uninstall-example.plugin").click();
   const dialog = page.getByRole("dialog", { name: "Uninstall Example", exact: true });
   await expect(dialog).toBeVisible();
 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
-  await expect(page).toHaveURL(/\/settings\/plugins$/);
-  await expect(page.getByTestId("plugin-example.plugin")).toBeVisible();
+  await expect(page).toHaveURL(/\/settings\/plugins\/example\.plugin$/);
+  await expect(page.getByTestId("plugin-page-example.plugin")).toBeVisible();
   expect(await publishedRequests(page, "/api/plugins/example.plugin/uninstall", "POST")).toEqual([]);
 
   await page.keyboard.press("Escape");
@@ -49,6 +50,7 @@ test("Escape dismisses uninstall without uninstalling or leaving Settings", asyn
 });
 
 test("Escape closes the palette before the underlying uninstall confirmation", async ({ page }) => {
+  await page.getByTestId("plugin-open-example.plugin").click();
   await page.getByTestId("plugin-uninstall-example.plugin").click();
   const uninstall = page.getByRole("dialog", { name: "Uninstall Example", exact: true });
   await expect(uninstall).toBeVisible();
@@ -60,12 +62,12 @@ test("Escape closes the palette before the underlying uninstall confirmation", a
   await page.keyboard.press("Escape");
   await expect(palette).toBeHidden();
   await expect(uninstall).toBeVisible();
-  await expect(page).toHaveURL(/\/settings\/plugins$/);
+  await expect(page).toHaveURL(/\/settings\/plugins\/example\.plugin$/);
   expect(await publishedRequests(page, "/api/plugins/example.plugin/uninstall", "POST")).toEqual([]);
 
   await page.keyboard.press("Escape");
   await expect(uninstall).toBeHidden();
-  await expect(page).toHaveURL(/\/settings\/plugins$/);
+  await expect(page).toHaveURL(/\/settings\/plugins\/example\.plugin$/);
   expect(await publishedRequests(page, "/api/plugins/example.plugin/uninstall", "POST")).toEqual([]);
 
   await page.keyboard.press("Escape");

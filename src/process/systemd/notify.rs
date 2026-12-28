@@ -10,7 +10,7 @@ pub(crate) fn requested() -> bool {
     socket().is_some()
 }
 
-pub(crate) async fn send(message: impl AsRef<[u8]> + Send + 'static) -> std::io::Result<()> {
+pub async fn send(message: impl AsRef<[u8]> + Send + 'static) -> std::io::Result<()> {
     let Some(destination) = socket() else {
         return Ok(());
     };

@@ -36,14 +36,8 @@ fn owned<const N: usize>(rows: [(&str, &str); N]) -> Vec<(String, String)> {
         .to_vec()
 }
 
-fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(String, String)>)> {
+fn shortcuts(strict: bool) -> Vec<(&'static str, Vec<(String, String)>)> {
     use crate::tui::home::bindings::{self, HelpSection as Sec};
-
-    let (enter_desc, tab_desc) = if live_on_enter {
-        ("Live mode (send keys to agent)", "Attach to tmux session")
-    } else {
-        ("Attach to tmux session", "Live mode (send keys to agent)")
-    };
 
     // Action rows are generated from the shared keybinding registry, bucketed
     // by section in table order, so the help labels can never drift from the
@@ -74,10 +68,13 @@ fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(Strin
         }
     }
 
-    // The activation keys lead the Actions section and swap descriptions with the attach mode.
+    // The activation keys lead the Actions section.
     let mut actions_rows: Vec<(String, String)> = [
-        (bindings::ActionId::Activate, enter_desc),
-        (bindings::ActionId::ActivateAlt, tab_desc),
+        (
+            bindings::ActionId::Activate,
+            "Live mode (send keys to agent)",
+        ),
+        (bindings::ActionId::ActivateAlt, "Attach to tmux session"),
     ]
     .into_iter()
     .map(|(id, desc)| (bindings::label(id, strict), desc.to_string()))
@@ -127,8 +124,8 @@ struct HelpSection {
     rows: Vec<(String, String)>,
 }
 
-fn build_sections(strict: bool, sort_order: SortOrder, live_on_enter: bool) -> Vec<HelpSection> {
-    let raw = shortcuts(strict, live_on_enter);
+fn build_sections(strict: bool, sort_order: SortOrder) -> Vec<HelpSection> {
+    let raw = shortcuts(strict);
     let sort_label = format!("(current sort: {})", sort_order.label());
     raw.into_iter()
         .map(|(title, keys)| {
@@ -282,7 +279,6 @@ impl HelpOverlay {
         theme: &Theme,
         sort_order: SortOrder,
         strict_hotkeys: bool,
-        live_on_enter: bool,
         scroll: &mut u16,
     ) {
         if area.width == 0 || area.height == 0 {
@@ -291,7 +287,7 @@ impl HelpOverlay {
         let dialog_area = compute_dialog_area(area);
         frame.render_widget(Clear, dialog_area);
 
-        let sections = build_sections(strict_hotkeys, sort_order, live_on_enter);
+        let sections = build_sections(strict_hotkeys, sort_order);
 
         let version = format!(" Agent of Empires v{} ", env!("CARGO_PKG_VERSION"));
         let block = Block::default()
@@ -379,7 +375,7 @@ mod tests {
         // The Attention section bundles snooze/archive/pin so users see them
         // together instead of scattered across Navigation and Actions.
         for strict in [false, true] {
-            let all = shortcuts(strict, false);
+            let all = shortcuts(strict);
             let attention = all
                 .iter()
                 .find(|(name, _)| name.starts_with("Attention"))

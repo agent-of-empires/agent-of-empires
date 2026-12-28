@@ -5,6 +5,7 @@ use super::prompt::{SelectProbe, SELECT_PROBE};
 use super::*;
 use crate::acp::acp_client::commands::PromptInput;
 use crate::acp::acp_client::reset::ResetSessionOutcome;
+use crate::acp::acp_client::AcpClient;
 use crate::acp::acp_client::CancelOutcome;
 use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 use crate::acp::agent_compat::ProxyCompat;
@@ -299,7 +300,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                             "protocolVersion": 1,
                             "agentCapabilities": {},
                             "_meta": {"aoe": {"proxy": {
-                                "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                                "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": []
                             }}},
                         }),
                     },
@@ -307,6 +308,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                         acp_session_id: "native".into(),
                         result: serde_json::json!({}),
                         adapter_frames: 0,
+                        turn_signals_kept: true,
                     },
                     ControlBody::Prompt { request } => {
                         let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();
@@ -561,6 +563,7 @@ async fn spawn_fake_connection_with(
         default_mode,
         config_options,
         None,
+        None,
         on_prompt,
     )
     .await;
@@ -578,6 +581,37 @@ async fn spawn_fake_connection_raw(
     init_extra: &'static str,
     default_mode: Option<&'static str>,
     config_options: Option<&'static str>,
+    session_modes: Option<&'static str>,
+    proxy: Option<ProxySpec>,
+    on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
+) -> (Result<(), AcpError>, FakeConnection) {
+    spawn_fake_connection_for(
+        &crate::acp::agent_profiles::GEMINI,
+        ExpectedAgent::Gemini,
+        session_id,
+        mode,
+        close_after_prompt,
+        init_extra,
+        default_mode,
+        config_options,
+        session_modes,
+        proxy,
+        on_prompt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_fake_connection_for(
+    profile: &'static crate::acp::agent_profiles::AgentProfile,
+    expected_agent: ExpectedAgent,
+    session_id: &'static str,
+    mode: Option<ConnectMode>,
+    close_after_prompt: bool,
+    init_extra: &'static str,
+    default_mode: Option<&'static str>,
+    config_options: Option<&'static str>,
+    session_modes: Option<&'static str>,
     proxy: Option<ProxySpec>,
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> (Result<(), AcpError>, FakeConnection) {
@@ -615,8 +649,8 @@ async fn spawn_fake_connection_raw(
             fork_from: None,
         }),
         ready_tx,
-        profile: &crate::acp::agent_profiles::GEMINI,
-        expected_agent: ExpectedAgent::Gemini,
+        profile,
+        expected_agent,
         adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
         proxy,
         source_profile: None,
@@ -638,6 +672,9 @@ async fn spawn_fake_connection_raw(
     let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cancels_read = cancels.clone();
     let options_json = config_options.unwrap_or("[]");
+    let modes_json = session_modes
+        .map(|modes| format!(r#","modes":{modes}"#))
+        .unwrap_or_default();
     let received = Arc::new(Mutex::new(Vec::new()));
     let received_frames = received.clone();
     let agent = tokio::spawn(async move {
@@ -651,6 +688,11 @@ async fn spawn_fake_connection_raw(
                 Some("initialize") => vec![format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}{init_extra}}}}}"#
                 )],
+                Some("session/new") if new_sessions > 0 && session_id == "s-reset-fails" => {
+                    vec![format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                    )]
+                }
                 Some("session/new") => {
                     let native = if new_sessions == 0 {
                         session_id.to_string()
@@ -659,9 +701,22 @@ async fn spawn_fake_connection_raw(
                     };
                     new_sessions += 1;
                     vec![format!(
-                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{native}","configOptions":{options_json}}}}}"#
+                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{native}","configOptions":{options_json}{modes_json}}}}}"#
                     )]
                 }
+                // "plan" is accepted, "reject" refused, anything else never answered.
+                Some("session/set_mode") => match msg["params"]["modeId"].as_str() {
+                    Some("plan") => vec![format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#)],
+                    Some("reject") => vec![format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                    )],
+                    // The connection closes without a reply.
+                    Some("drop") => {
+                        reply_write.lock().await.shutdown().await.unwrap();
+                        return;
+                    }
+                    _ => continue,
+                },
                 Some("session/set_config_option") => {
                     let value = msg["params"]["value"].as_str().unwrap_or_default();
                     recorded.lock().await.push(value.to_string());
@@ -711,6 +766,52 @@ async fn spawn_fake_connection_raw(
     (ready, fake)
 }
 
+const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"},{"id":"drop","name":"Drop"}]}"#;
+
+/// `set_mode_confirmed` is `Ok` only when the adapter accepts the mode. A
+/// refused or unadvertised mode is `ModeNotApplied`; only silence is
+/// `ModeUnanswered`, which a caller may retry. A connection lost before the
+/// answer is `AgentExited`, never a refusal.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
+    let (ready, fake) = spawn_fake_connection_raw(
+        "s-confirm",
+        None,
+        false,
+        "",
+        None,
+        None,
+        Some(ADVERTISED_MODES),
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("handshake ok");
+    let (client, _events) = AcpClient::fake(
+        crate::acp::state::AcpSessionId("s-confirm".into()),
+        Some(fake.cmd_tx.clone()),
+    );
+    // (mode, expected: Ok, ModeNotApplied, ModeUnanswered or AgentExited)
+    for (mode, want) in [
+        ("plan", "applied"),
+        ("reject", "not applied"),
+        ("yolo", "not applied"),
+        ("slow", "unanswered"),
+        ("drop", "lost"),
+    ] {
+        let got = match client.set_mode_confirmed(mode).await {
+            Ok(()) => "applied",
+            Err(AcpError::ModeNotApplied(_)) => "not applied",
+            Err(AcpError::ModeUnanswered) => "unanswered",
+            Err(AcpError::AgentExited) => "lost",
+            Err(other) => panic!("{mode}: {other:?}"),
+        };
+        assert_eq!(got, want, "{mode}");
+    }
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
 /// A limit that ends an agent-initiated turn must end the connection, or the
 /// drain loop never drops the worker and the reaper skips it as still running
 /// (#4373). The limit is a rejected window, or only the agent's text (#5990).
@@ -723,24 +824,61 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         )
     };
     let limit_text = r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You've hit your 5-hour limit · resets 10pm (America/New_York)"}}"#;
-    // (name, updates, expected RateLimit resets_at and kind)
+    let window = format!(
+        r#""_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}"#
+    );
+    let leased = |ttl_ms: u64, extra: &str| {
+        usage(&format!(
+            r#","_meta":{{{window},"aoe":{{"v":4,"key":"k1","lease":{{"id":"l","kind":"task","op":"acquire","ttl_ms":{ttl_ms}}}{extra}}}}}"#
+        ))
+    };
+    // (name, updates, expected RateLimit resets_at and kind, seconds the park waits at least)
     let cases = [
         (
             "rejected window",
-            vec![usage(&format!(
-                r#","_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}}}"#
-            ))],
+            vec![usage(&format!(r#","_meta":{{{window}}}"#))],
             Some(resets_at),
             "five_hour",
+            0,
+        ),
+        (
+            "past a wakeup lease",
+            vec![leased(
+                600_000,
+                r#","wakeup":{"at":"2099-01-01T00:00:00Z"}"#,
+            )],
+            Some(resets_at),
+            "five_hour",
+            0,
+        ),
+        (
+            "after a task lease",
+            vec![leased(6_000, "")],
+            Some(resets_at),
+            "five_hour",
+            5,
         ),
         (
             "limit text only",
             vec![limit_text.to_string(), usage("")],
             None,
             "rate_limit",
+            0,
+        ),
+        (
+            "limit text over a window with no reset",
+            vec![
+                limit_text.to_string(),
+                usage(
+                    r#","_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected","window":"five_hour"}}}"#,
+                ),
+            ],
+            None,
+            "rate_limit",
+            0,
         ),
     ];
-    for (name, updates, want_reset, want_kind) in cases {
+    for (name, updates, want_reset, want_kind, min_wait) in cases {
         let mut fake = spawn_fake_connection("s-limit", None, false, |_| Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !matches!(
@@ -751,6 +889,7 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         .await
         .expect("session commits");
 
+        let sent = std::time::Instant::now();
         for update in updates {
             write_line(
                 &fake.agent_write,
@@ -770,6 +909,10 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         })
         .await
         .expect("the connection must end after parking, closing the event channel");
+        assert!(
+            sent.elapsed() >= Duration::from_secs(min_wait),
+            "{name}: parked while the lease was live"
+        );
         tokio::time::timeout(Duration::from_secs(10), fake.connection)
             .await
             .expect("connection task ends")
@@ -790,6 +933,69 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         assert!(
             matches!(&seen[limit.unwrap()], Event::RateLimit { info } if info.kind == want_kind),
             "{name}: the event names its window: {seen:?}"
+        );
+        fake.agent.abort();
+        let _ = fake.agent.await;
+    }
+}
+
+/// A rejected window with no reset never expires, so a reset must drop it,
+/// whether or not the new session starts.
+#[tokio::test]
+async fn a_reset_drops_the_rejected_window_of_the_old_conversation() {
+    // (session, the id after the reset, its terminal)
+    for (session, after, terminal) in [
+        ("s-clear", "s-clear-reset-1", "session_reset"),
+        ("s-reset-fails", "s-reset-fails", "session_reset_failed"),
+    ] {
+        let mut fake = spawn_fake_connection(session, None, false, |_| Vec::new()).await;
+        let update = |session_id: &str, fields: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session_id}","update":{{"sessionUpdate":"usage_update","used":10,"size":100,{fields}}}}}}}"#
+            )
+        };
+        // Without a cost it is captured and arms no turn, so the idle tick cannot race the reset.
+        let window = r#""_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected"}}}"#;
+        // Updates sent before the session commits are replayed, which captures nothing.
+        let mut seen = Vec::new();
+        collect_connection_events_until(&mut fake, &mut seen, |e| {
+            matches!(e, Event::AcpSessionAssigned { .. })
+        })
+        .await;
+        write_line(&fake.agent_write, &update(session, window)).await;
+        collect_connection_events_until(&mut fake, &mut seen, |e| {
+            matches!(e, Event::UsageUpdated { .. })
+        })
+        .await;
+
+        let (respond_to, reset) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        fake.cmd_tx
+            .send(ClientCmd::ResetSession {
+                text: "/clear".into(),
+                deadline,
+                respond_to,
+            })
+            .await
+            .unwrap();
+        let reset = reset.await.unwrap();
+        assert_eq!(
+            matches!(reset, ResetSessionOutcome::Reset { .. }),
+            session == "s-clear"
+        );
+        collect_connection_events_until(
+            &mut fake,
+            &mut seen,
+            |e| matches!(e, Event::Stopped { reason, .. } if reason == terminal),
+        )
+        .await;
+
+        let cost = r#""cost":{"amount":0.1,"currency":"USD"}"#;
+        write_line(&fake.agent_write, &update(after, cost)).await;
+        let events = collect_terminal(&mut fake).await;
+        assert!(
+            matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason != "rate_limited"),
+            "{events:?}"
         );
         fake.agent.abort();
         let _ = fake.agent.await;
@@ -919,8 +1125,8 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
 }
 
 /// A prompted turn the adapter ends normally after a rejected window parks like
-/// the error path; a cancelled turn, an already-past reset, or a window extra
-/// usage covers does not.
+/// the error path, also when the silent-orphan watchdog ends it; a cancelled
+/// turn, an already-past reset, or a window extra usage covers does not.
 #[tokio::test]
 async fn prompted_turn_ending_on_a_rejected_window_parks() {
     let now = crate::time::Timestamp::now().as_unix_secs();
@@ -940,17 +1146,22 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             r#","overageStatus":"allowed","isUsingOverage":true"#,
             false,
         ),
+        // No response: the watchdog ends it. Last, since it pauses the clock.
+        ("", now + 3600, "", true),
     ] {
         let update = format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{{"amount":0.1,"currency":"USD"}},"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
         );
+        // The watchdog arms on progress, which must precede the cost marker.
+        let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-prompted","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}"#;
         let mut fake = spawn_fake_connection("s-prompted", None, false, move |id| {
-            vec![
-                update.clone(),
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
-                ),
-            ]
+            let response = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
+            );
+            [chunk.to_string(), update.clone()]
+                .into_iter()
+                .chain((!stop_reason.is_empty()).then_some(response))
+                .collect()
         })
         .await;
         fake.cmd_tx
@@ -959,9 +1170,12 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             ])))
             .await
             .unwrap();
+        if stop_reason.is_empty() {
+            tokio::time::pause();
+        }
 
         let mut seen = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while let Some(event) = fake.event_rx.recv().await {
                 let stopped = matches!(event, Event::Stopped { .. });
                 seen.push(event);
@@ -2082,10 +2296,10 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     let _ = tokio::join!(agent, connection);
 }
 
-const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
-const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":3}}}"#;
+const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
+const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":4,"handles":[]}}}"#;
 
-const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
+const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
 
 fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
     ProxySpec {
@@ -2096,6 +2310,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
         display_name: "P".into(),
         compat,
         adapter: Default::default(),
+        bundled: None,
     }
 }
 
@@ -2104,7 +2319,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
 /// proxy a hello is accepted as announced.
 #[tokio::test]
 async fn launched_proxy_hello_is_held_to_its_spec() {
-    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
+    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
     let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
         agent_names: names.iter().map(|n| n.to_string()).collect(),
         min_version: req.map(|r| r.parse().unwrap()),
@@ -2162,6 +2377,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
             init_extra,
             None,
             None,
+            None,
             proxy,
             |_| vec![],
         )
@@ -2195,9 +2411,18 @@ fn tool_call_frame(id: &str, aoe: &str) -> String {
 /// broken frame ends the integration.
 #[tokio::test]
 async fn proxy_hello_and_primitives_shape_the_event_stream() {
-    let (ready, fake) =
-        spawn_fake_connection_raw("s-h", None, false, BAD_HELLO, None, None, None, |_| vec![])
-            .await;
+    let (ready, fake) = spawn_fake_connection_raw(
+        "s-h",
+        None,
+        false,
+        BAD_HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
     assert!(
         matches!(&ready, Err(AcpError::IncompatibleAgent(e))
             if matches!(e.detail, StartupErrorDetail::InvalidProxyHello { .. })),
@@ -2206,19 +2431,28 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     fake.agent.abort();
     fake.connection.abort();
 
-    let (ready, mut fake) =
-        spawn_fake_connection_raw("s-h", None, false, GOOD_HELLO, None, None, None, |_| vec![])
-            .await;
+    let (ready, mut fake) = spawn_fake_connection_raw(
+        "s-h",
+        None,
+        false,
+        r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["ephemeral"]}}}"#,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
     ready.expect("valid hello accepted");
     let frames = [
         tool_call_frame("t1", ""),
         // Tailer-emitted: waits for adapter frame 3.
-        tool_call_frame("t2", r#"{"v":3,"key":"k2","after_adapter_sequence":3}"#),
-        tool_call_frame("t3", r#"{"v":3,"key":"k3","ephemeral":true}"#),
-        tool_call_frame("t4", r#"{"v":3,"key":"k4"}"#),
-        tool_call_frame("t4-again", r#"{"v":3,"key":"k4"}"#),
+        tool_call_frame("t2", r#"{"v":4,"key":"k2","after_adapter_sequence":3}"#),
+        tool_call_frame("t3", r#"{"v":4,"key":"k3","ephemeral":true}"#),
+        tool_call_frame("t4", r#"{"v":4,"key":"k4"}"#),
+        tool_call_frame("t4-again", r#"{"v":4,"key":"k4"}"#),
         tool_call_frame("t5", ""),
-        tool_call_frame("t6", r#"{"v":3}"#),
+        tool_call_frame("t6", r#"{"v":4}"#),
     ];
     for frame in &frames {
         write_line(&fake.agent_write, frame).await;
@@ -2240,6 +2474,190 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
         lost,
         Some(IntegrationLostReason::ContractViolation { .. })
     ));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// A proxy that claims a primitive owns it: Claude's own parsing of the same
+/// frame adds no second event, and a primitive it left unclaimed keeps core's.
+#[tokio::test]
+async fn claimed_primitives_are_not_parsed_twice() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call","wakeup"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-h",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("claimed hello accepted");
+    let update = |u: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-h","update":{u}}}}}"#
+        )
+    };
+    let wake = r#"{"sessionUpdate":"tool_call","toolCallId":"w1","title":"ScheduleWakeup","rawInput":{"delaySeconds":60},"_meta":{"aoe":{"v":4,"key":"k1","wakeup":{"at":"2099-01-01T00:00:00Z"}}}}"#;
+    let child = r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k2"},"claudeCode":{"parentToolUseId":"w1"}}}"#;
+    let last = r#"{"sessionUpdate":"tool_call","toolCallId":"last","title":"Read"}"#;
+    for frame in [wake, child, last] {
+        write_line(&fake.agent_write, &update(frame)).await;
+    }
+    let (mut started, mut wakes) = (Vec::new(), 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while started.last().is_none_or(|(id, _)| id != "last") {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::ToolCallStarted { tool_call } => {
+                    started.push((tool_call.id, tool_call.parent_tool_call_id))
+                }
+                Event::WakeupScheduled { .. } => wakes += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("frames are delivered");
+    let ids: Vec<_> = started
+        .iter()
+        .map(|(id, parent)| (id.as_str(), parent.as_deref()))
+        .collect();
+    assert_eq!(ids, [("w1", None), ("c1", None), ("last", None)]);
+    assert_eq!(wakes, 1, "only the proxy's wakeup arms");
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// On a proxied stream an approval request for a tool the proxy already started adds no second
+/// start, so the proxy's parent survives, and its arguments arrive as an update.
+#[tokio::test]
+async fn approval_keeps_the_parent_a_proxy_claimed() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-a",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("claimed hello accepted");
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k1","parent_tool_call":"proxy-parent"}}}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-a","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"claude-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-a".into()),
+        crate::acp::state::AgentName("claude".into()),
+        None,
+    );
+    let (mut starts, mut updates) = (0, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let done = matches!(event, Event::ApprovalRequested { .. });
+            starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
+            updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
+            state.apply_event(state.last_seq + 1, event).unwrap();
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    let tool = state.in_flight_tool.expect("tool in flight");
+    assert_eq!(tool.parent_tool_call_id.as_deref(), Some("proxy-parent"));
+    assert!(tool.args_preview.contains("ls"));
+    assert_eq!((starts, updates), (1, 1));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// A parent the proxy does not claim and only the request carries still reaches the tool.
+#[tokio::test]
+async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["wakeup"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-p",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("hello accepted");
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k1"}}}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-p","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"req-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-p".into()),
+        crate::acp::state::AgentName("claude".into()),
+        None,
+    );
+    let (mut starts, mut updates) = (0, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let done = matches!(event, Event::ApprovalRequested { .. });
+            starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
+            updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
+            state.apply_event(state.last_seq + 1, event).unwrap();
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    let tool = state.in_flight_tool.expect("tool in flight");
+    assert_eq!(tool.parent_tool_call_id.as_deref(), Some("req-parent"));
+    assert_eq!((starts, updates), (1, 1));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// Without a proxy the approval still sends its own start, which carries the
+/// request's kind for the reducer to merge.
+#[tokio::test]
+async fn approval_restarts_the_tool_on_an_unproxied_stream() {
+    let mut fake = spawn_fake_connection("s-u", None, false, |_| vec![]).await;
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-u","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Run"}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-u","toolCall":{"toolCallId":"c1","kind":"execute","rawInput":{"command":"ls"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut kinds = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::ToolCallStarted { tool_call } => kinds.push(tool_call.kind),
+                Event::ApprovalRequested { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    assert_eq!(kinds.len(), 2);
+    assert_eq!(kinds[1], "execute");
     fake.agent.abort();
     fake.connection.abort();
 }
@@ -2281,9 +2699,18 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
         ("deliberate close", GOOD_HELLO, true, false, false),
     ];
     for (name, hello, deliberate, proxy_exited, startup_error) in cases {
-        let (ready, fake) =
-            spawn_fake_connection_raw("s-x", None, false, hello, None, None, None, |_| vec![])
-                .await;
+        let (ready, fake) = spawn_fake_connection_raw(
+            "s-x",
+            None,
+            false,
+            hello,
+            None,
+            None,
+            None,
+            None,
+            |_| vec![],
+        )
+        .await;
         ready.expect(name);
         if deliberate {
             fake.shutdown.cancel();
@@ -2739,7 +3166,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
                         "protocolVersion": 1,
                         "agentCapabilities": {},
                         "_meta": {"aoe": {"proxy": {
-                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                            "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": []
                         }}},
                     });
                     control_protocol::write_frame(&mut peer, &ControlBody::Initialized { result })

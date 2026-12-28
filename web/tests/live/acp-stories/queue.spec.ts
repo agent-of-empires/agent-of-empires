@@ -147,7 +147,9 @@ test.describe("collapsed phone queue", () => {
 
     await openStructuredView(page, serve, sessionId);
     const bytes = Buffer.from("The later follow-up's attachment.");
-    await expect(page.getByRole("button", { name: "Attach files" })).toBeEnabled();
+    await page.getByRole("button", { name: "Add to your message" }).click();
+    await expect(page.getByTestId("mobile-add-attach")).toBeEnabled();
+    await page.keyboard.press("Escape");
     await page
       .locator('input[type="file"]')
       .setInputFiles({ name: "later.txt", mimeType: "text/plain", buffer: bytes });

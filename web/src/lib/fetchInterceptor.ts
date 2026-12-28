@@ -1,6 +1,7 @@
-import { isServerDown } from "./connectionState";
+import { isServerDown, noteAuthRejection, setAuthLockout } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { newRandomId } from "./randomId";
+import { isSentOnce, pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "./readRetry";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
@@ -15,6 +16,9 @@ export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 /** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
 
+/** The passphrase was just confirmed, so what asked for it can go on. */
+export const ELEVATION_CONFIRMED_EVENT = "aoe:elevation-confirmed";
+
 /** Classify a 401 body without consuming it. Null for another status, or a body that was cut off. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
   if (res.status !== 401) return null;
@@ -27,11 +31,11 @@ export async function classifyAuthError(res: Response): Promise<"login_required"
   }
   try {
     const data = JSON.parse(body) as { error?: unknown } | null;
-    if (data?.error === "login_required") return "login_required";
+    if (data?.error === "login_required" || data?.error === "unauthorized") return data.error;
   } catch {
-    // Not JSON: unauthorized.
+    // Not JSON: something in between answered, and the token may be fine.
   }
-  return "unauthorized";
+  return null;
 }
 
 /** A 401 from a login attempt means a wrong passphrase, not a stale token, so it must not fire `TOKEN_EXPIRED_EVENT`. */
@@ -44,22 +48,22 @@ export function isLoginAttemptPath(path: string): boolean {
   );
 }
 
-/** GETs whose failure Home, /suggestions and the plugin views show inline; the sidebar group just hides. */
+/** GETs whose failure Home, /suggestions, the plugin views, the server settings banner and Speech show themselves; the
+ *  sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
-const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover"]);
+const SELF_REPORTED = new Set([
+  "/api/sessions",
+  "/api/about",
+  "/api/suggestions",
+  "/api/plugins/discover",
+  "/api/speech/models",
+  "/api/speech/words",
+]);
 
-const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
-
-/** The retryable `worker_not_ready` 503 of a prompt POST to a resuming worker. Reads a clone. */
-async function isTransientWorkerNotReady(res: Response, path: string): Promise<boolean> {
-  if (res.status !== 503 || !ACP_PROMPT_PATH.test(path)) return false;
-  try {
-    const body = await res.clone().text();
-    return body.startsWith("worker_not_ready");
-  } catch {
-    return false;
-  }
-}
+/** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
+ *  that stops the Daemon fails its own request, and the banner shows a refusal. */
+const SELF_REPORTED_ACTIONS =
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|acp\/approvals\/[^/]+|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|speech(\/(transcriptions|words))?)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
@@ -77,7 +81,10 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const login = signIns;
+    const toastFailures =
+      isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
@@ -102,21 +109,61 @@ export function installFetchErrorToasts(): void {
       }
     }
 
+    // One cut connection is not worth a message, so a read goes out once more; a write could act twice. Soon after
+    // the page returns it waits for the network first, and stays quiet as its first failure would have.
+    let quiet = false;
+    const gaveUp = (err: unknown) =>
+      signal?.aborted || (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError"));
+    const send = async () => {
+      try {
+        return await original(input, patchedInit);
+      } catch (err) {
+        if (method !== "GET" || !sameOrigin || !toastFailures || isSentOnce(init)) throw err;
+        if (gaveUp(err) || !mayReachServer()) throw err;
+        quiet = isPageLifecycleNetworkGlitch();
+        if (Date.now() - lastPageLifecycleChangeAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS, signal);
+        if (!mayReachServer()) throw err;
+        return original(input, patchedInit);
+      }
+    };
+
     try {
-      const res = await original(input, patchedInit);
+      const res = await send();
       if (sameOrigin) {
         // The header names the token current when the response was built, so a slow
         // response must not overwrite one saved since.
         const rotated = res.headers.get("x-aoe-token");
         if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
+      if (isApi && res.ok) setAuthLockout(null);
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
-        if (authError === "login_required") {
+        if (authError) noteAuthRejection(signal);
+        // The answer to a read from before a sign-in says nothing about the new login.
+        if (authError === "login_required" && login === signIns) {
           handleLoginRequired();
         } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
+        }
+      }
+      if (res.status === 429 && isApi) {
+        let payload: { error?: unknown; message?: unknown } | null = null;
+        try {
+          payload = (await res.clone().json()) as { error?: unknown; message?: unknown } | null;
+        } catch {
+          // Body not JSON; only a `rate_limited` payload identifies an auth lockout.
+        }
+        const retryHeader = res.headers.get("retry-after");
+        const retryAfterSecs = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader.trim()) : null;
+        if (payload?.error === "rate_limited") {
+          noteAuthRejection(signal);
+          const fallback =
+            retryAfterSecs !== null
+              ? `Too many failed attempts. Try again in ${retryAfterSecs} seconds.`
+              : "Too many failed attempts. Try again later.";
+          const message = typeof payload.message === "string" && payload.message.trim() ? payload.message : fallback;
+          setAuthLockout({ message, retryAfterSecs });
         }
       }
       if (res.status === 403 && isApi) {
@@ -130,25 +177,21 @@ export function installFetchErrorToasts(): void {
         }
       }
       if (toastFailures && res.status >= 500 && !isServerDown()) {
-        // The structured view treats this 503 as "queued, will retry", so don't toast it.
-        if (await isTransientWorkerNotReady(res, path)) {
-          return res;
-        }
         reportError(`Server error ${res.status} from ${path}`);
       }
       return res;
     } catch (err) {
-      if (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) {
-        throw err;
-      }
-      // The DisconnectBanner covers a known-down server and a device with no network.
-      if (toastFailures && !isServerDown() && navigator.onLine !== false && !isPageLifecycleNetworkGlitch()) {
+      if (gaveUp(err)) throw err;
+      if (toastFailures && mayReachServer() && !quiet && !isPageLifecycleNetworkGlitch()) {
         reportError(`Network error contacting ${path}. Check your connection.`);
       }
       throw err;
     }
   };
 }
+
+/** The DisconnectBanner covers a known-down server and a device with no network. */
+const mayReachServer = () => !isServerDown() && navigator.onLine !== false;
 
 // A plain 401 means the session is gone (bound devices auth by cookie), so clear any stale token. Deduped.
 let tokenExpiredDispatched = false;
@@ -186,6 +229,14 @@ function installPageLifecycleTracking(): void {
 function isPageLifecycleNetworkGlitch(): boolean {
   if (document.visibilityState === "hidden") return true;
   return lastPageLifecycleChangeAt > 0 && Date.now() - lastPageLifecycleChangeAt < LIFECYCLE_NETWORK_TOAST_SUPPRESS_MS;
+}
+
+let signIns = 0;
+
+/** A new login session began: a refusal of a read sent before it no longer counts, and the dedupe is re-armed. */
+export function noteSignIn(): void {
+  signIns += 1;
+  resetTokenExpired();
 }
 
 /** Re-arm the dedupe after re-authentication. */

@@ -40,7 +40,7 @@ pub fn suggestions_setup_available(providers_enabled: &[bool]) -> bool {
 }
 
 /// Called only after a creation is committed, never for a restart or a placeholder.
-pub(crate) fn record_session_creations(count: usize) {
+pub fn record_session_creations(count: usize) {
     if count == 0 {
         return;
     }

@@ -153,6 +153,15 @@ describe("SendCommentsDialog", () => {
     await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
   });
 
+  it("a held Cmd+Enter sends once, also when that send failed", async () => {
+    fetchMock.mockResolvedValue(new Response("pane is gone", { status: 500 }));
+    const { container } = setup();
+    fireEvent.keyDown(document, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(container.ownerDocument.body.textContent).toContain("Failed to send (500)"));
+    expect(fireEvent.keyDown(document, { key: "Enter", metaKey: true, repeat: true })).toBe(false);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("while sending, shows Sending..., ignores a second click and Escape", async () => {
     let resolveFetch: (v: { ok: boolean }) => void = () => {};
     fetchMock.mockReturnValue(new Promise((resolve) => (resolveFetch = resolve)));

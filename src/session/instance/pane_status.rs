@@ -144,7 +144,7 @@ pub(super) fn resolve_detected_status(
                 Status::Unknown
             }
         }
-        Status::Idle | Status::Running if is_dead => Status::Error,
+        Status::Idle | Status::Running | Status::Waiting if is_dead => Status::Error,
         Status::Idle | Status::Waiting if is_shell_stale => {
             resolve_shell_stale_status(pane_content, tool)
         }
@@ -162,7 +162,7 @@ fn resolve_shell_stale_status(pane_content: &str, tool: &str) -> Status {
     }
 }
 
-fn pane_looks_like_bare_shell_prompt(raw_content: &str) -> bool {
+pub(super) fn pane_looks_like_bare_shell_prompt(raw_content: &str) -> bool {
     let clean = crate::tmux::utils::strip_ansi(raw_content);
     let Some(last) = clean.lines().rev().find(|l| !l.trim().is_empty()) else {
         return false;
@@ -268,6 +268,7 @@ mod tests {
     #[test]
     fn detected_status_resolves_dead_panes_and_untrusted_shell_commands() {
         const BARE: &str = "Welcome\nuser@host:~$ ";
+        const DIALOG: &str = "Select login method:\n \u{276f} 1. Claude account";
         // (detected, is_dead, is_shell_stale, has_command_override, pane, want)
         let cases: &[(Status, bool, bool, bool, &str, Status)] = &[
             // A stale shell keeps Idle only while the agent UI is still on screen.
@@ -287,6 +288,16 @@ mod tests {
             (Status::Idle, true, true, true, "", Status::Error),
             (Status::Running, true, false, false, "", Status::Error),
             (Status::Running, false, false, false, "", Status::Running),
+            // A dead pane wins over a setup dialog tmux retained; a live one still waits.
+            (Status::Waiting, true, false, false, DIALOG, Status::Error),
+            (
+                Status::Waiting,
+                false,
+                false,
+                false,
+                DIALOG,
+                Status::Waiting,
+            ),
             // A wrapped agent still rendering its TUI keeps Idle so status hooks fire.
             (Status::Idle, false, true, true, "$ ", Status::Unknown),
             (Status::Idle, false, false, true, AGENT_UI, Status::Idle),

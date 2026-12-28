@@ -4,7 +4,7 @@
 /// goes: `sandbox_env`, then the request's `provider_env`, then the adapter's allowlisted
 /// host variables, exactly as the launch claims them. The adapter is the one the supervisor
 /// launches ([`crate::acp::AgentRegistry::launched_row`]); a custom `agent_acp_cmd` has none.
-pub(crate) fn effective_launch_env(
+pub fn effective_launch_env(
     agent: &str,
     session: &crate::session::config::SessionConfig,
     sandbox_env: &[crate::containers::EnvEntry],

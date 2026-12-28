@@ -19,7 +19,7 @@ pub fn container_forwarder() -> String {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::*;
+pub use linux::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -32,7 +32,7 @@ mod linux {
 
     const DIR_NAME: &str = "plugin-mcp";
 
-    pub(crate) fn host_dir() -> anyhow::Result<PathBuf> {
+    pub fn host_dir() -> anyhow::Result<PathBuf> {
         Ok(crate::session::get_app_dir()?.join(DIR_NAME))
     }
 
@@ -42,7 +42,7 @@ mod linux {
     /// redirect them. Returns the handle with the checked real path: only that path may reach
     /// a container runtime, which would resolve a symlink again at mount time. Never removed:
     /// running containers mount it.
-    pub(crate) fn open_dir(dir: &Path) -> std::io::Result<(OwnedFd, PathBuf)> {
+    pub fn open_dir(dir: &Path) -> std::io::Result<(OwnedFd, PathBuf)> {
         let dir = &real_path(dir)?;
         match std::fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {}
@@ -111,7 +111,7 @@ mod linux {
     /// so it can never be a link. Symlinks in the user's own configured path
     /// (`/home -> /var/home`, a linked XDG dir) are no attack surface once the real path is
     /// checked and opened through a handle.
-    pub(crate) fn real_path(dir: &Path) -> std::io::Result<PathBuf> {
+    pub fn real_path(dir: &Path) -> std::io::Result<PathBuf> {
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
             return Err(std::io::Error::other(format!(
                 "{} has no parent directory",
@@ -121,7 +121,7 @@ mod linux {
         Ok(std::fs::canonicalize(parent)?.join(name))
     }
 
-    pub(crate) fn anchored(dir: &OwnedFd, child: &str) -> std::io::Result<PathBuf> {
+    pub fn anchored(dir: &OwnedFd, child: &str) -> std::io::Result<PathBuf> {
         let base = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         if !base.exists() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -132,7 +132,7 @@ mod linux {
     /// The read-only mount every sandbox gets, so a session can use plugin MCP servers no
     /// matter when the daemon starts serving them. Only ensures the directory: any aoe
     /// process builds container configs, and the forwarder belongs to the bound daemon.
-    pub(crate) fn sandbox_volume() -> Option<VolumeMount> {
+    pub fn sandbox_volume() -> Option<VolumeMount> {
         let prepared = host_dir().and_then(|dir| Ok(open_dir(&dir)?.1));
         match prepared {
             Ok(dir) => Some(VolumeMount {

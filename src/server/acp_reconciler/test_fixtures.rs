@@ -162,6 +162,7 @@ pub(super) fn log_rate_limit_park(state: &AppState, id: &str, container_gone: bo
     let container_gone = container_gone.then(|| Event::AgentStartupError {
         message: "This Session's sandbox container is gone.".into(),
         cause: Some(StartupCause::ContainerMissing),
+        scheduled_wake: false,
     });
     let events: Vec<Event> = container_gone
         .into_iter()

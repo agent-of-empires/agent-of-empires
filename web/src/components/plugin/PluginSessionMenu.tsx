@@ -36,6 +36,7 @@ type TriageHandlers =
   | "onSnooze"
   | "onUnreadToggle"
   | "onIgnoreToggle"
+  | "onHideToggle"
   | "onReclaimOwnership";
 
 interface Props extends Omit<RowObservation, "onSessionMutation"> {
@@ -82,6 +83,7 @@ function ScopedMenu({ request, workspaces, readOnly, handlers, observedById, run
         onSnooze: triage.snooze,
         onUnreadToggle: triage.unreadToggle,
         onIgnoreToggle: triage.ignoreToggle,
+        onHideToggle: triage.hideToggle,
         onReclaimOwnership: triage.reclaimOwnership,
       }}
     />

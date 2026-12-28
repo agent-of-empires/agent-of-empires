@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::server::session_service::SessionService;
+use crate::server::session_service::{SessionService, TerminalPromptBlocker};
 
 #[derive(Deserialize)]
 pub struct SendMessageRequest {
@@ -19,6 +19,7 @@ fn default_revive() -> bool {
 }
 
 /// Terminal delivery failures shared by HTTP and plugin callers.
+#[derive(Debug)]
 pub(crate) enum SendKeysError {
     NotFound,
     NotRunning,
@@ -30,6 +31,8 @@ pub(crate) enum SendKeysError {
     InputLineBusy,
     /// The agent is showing a dialog of its own, drawn over that input box.
     AgentBlocked,
+    /// Claude Code is on a first-run question, where Enter exits it.
+    FirstRunDialog(TerminalPromptBlocker),
     Gone,
     Tmux(anyhow::Error),
     Preparation {
@@ -48,9 +51,71 @@ pub(crate) struct TerminalSendError {
 
 /// Which pane a terminal send types into, and how long it waits there for a draft to clear.
 pub(crate) struct SendPane {
-    /// A pane the caller already checked (MCP's dialog check), addressed instead of the live one.
-    pub checked: Option<String>,
+    pub checked: Option<CheckedSendPane>,
     pub draft_wait: std::time::Duration,
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckedSendPane {
+    id: String,
+    created: crate::time::Timestamp,
+    generation: u64,
+    profile: String,
+    profile_identity: Option<(u64, u64)>,
+    physical: crate::session::LegacyToolObservation,
+}
+
+impl CheckedSendPane {
+    pub(crate) fn capture(
+        instance: &Instance,
+        session: &crate::tmux::Session,
+        pane: &str,
+    ) -> anyhow::Result<Self> {
+        let profile_identity = crate::session::Storage::open_reference(&instance.source_profile)
+            .and_then(|storage| storage.bound_profile_identity())
+            .ok();
+        Ok(Self {
+            id: instance.id.clone(),
+            created: instance.created_at,
+            generation: instance.lifecycle_generation,
+            profile: instance.source_profile.clone(),
+            profile_identity,
+            physical: session.observe_input_pane(pane)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pane_id(&self) -> &str {
+        &self.physical.identity.pane_id
+    }
+
+    fn check(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.generation == row.lifecycle_generation,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        self.check_scope(native, row)
+    }
+
+    fn check_scope(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
+        use crate::session::SessionStore;
+        anyhow::ensure!(
+            self.id == row.id
+                && self.created == row.created_at
+                && self.profile == row.source_profile
+                && self.profile_identity == Some(native.storage().bound_profile_identity()?),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(())
+    }
 }
 
 impl SendPane {
@@ -88,6 +153,103 @@ pub(crate) async fn send_terminal_message(
     })
 }
 
+pub(super) struct SendAdmission {
+    row: Instance,
+    profile_identity: (u64, u64),
+    pub(super) pane: Option<crate::session::LegacyToolObservation>,
+    pub(super) live_pane: Option<crate::session::LegacyToolObservation>,
+}
+
+impl SendAdmission {
+    fn capture(row: Instance) -> anyhow::Result<Self> {
+        let storage = crate::session::Storage::open_reference(&row.source_profile)?;
+        let pane = row.capture_revival_target()?;
+        let live_pane = if pane
+            .as_ref()
+            .is_some_and(|target| target.state == crate::tmux::utils::PaneProbe::Alive)
+        {
+            let session = row.tmux_session()?;
+            let target =
+                session.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+            Some(session.observe_input_pane(&target)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            profile_identity: storage.bound_profile_identity()?,
+            pane: pane.map(|target| target.observation().clone()),
+            live_pane,
+            row,
+        })
+    }
+
+    pub(super) fn check(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+    ) -> anyhow::Result<()> {
+        self.check_identity(native, row, self.row.lifecycle_generation)?;
+        anyhow::ensure!(
+            self.row.conversation_state().matches(row),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        self.check_launch_fields(row)
+    }
+
+    fn check_launch_fields(&self, row: &Instance) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.row.tool == row.tool
+                && self.row.detect_as == row.detect_as
+                && self.row.command == row.command
+                && self.row.extra_args == row.extra_args
+                && self.row.agent_provider == row.agent_provider
+                && self.row.project_path == row.project_path
+                && self.row.is_sandboxed() == row.is_sandboxed(),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_after_hooks(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+        generation: u64,
+    ) -> anyhow::Result<()> {
+        self.check_identity(native, row, generation)?;
+        self.check_launch_fields(row)
+    }
+
+    fn check_identity(
+        &self,
+        native: &crate::server::session_store::NativeSessionStore,
+        row: &Instance,
+        generation: u64,
+    ) -> anyhow::Result<()> {
+        use crate::session::SessionStore;
+        anyhow::ensure!(
+            row.id == self.row.id
+                && row.created_at == self.row.created_at
+                && row.source_profile == self.row.source_profile
+                && row.title == self.row.title
+                && row.lifecycle_generation == generation
+                && native.storage().bound_profile_identity()? == self.profile_identity,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        Ok(())
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.row.lifecycle_generation
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedSend {
+    pub(super) generation: u64,
+    pub(super) pane: crate::session::LegacyToolObservation,
+}
+
 /// What a send did before it failed: the revive it committed, and whether tmux took the text.
 #[derive(Default)]
 struct SendProgress {
@@ -117,7 +279,8 @@ async fn send_terminal_message_inner(
             detail: serde_json::json!({"error": "cityhall_mode"}),
         });
     }
-    let before = service
+    let initial_namespace = state.profile_namespace.read().await;
+    let projected = service
         .instances
         .read()
         .await
@@ -125,16 +288,37 @@ async fn send_terminal_message_inner(
         .find(|row| row.id == id)
         .cloned()
         .ok_or(SendKeysError::NotFound)?;
+    let before = if revive {
+        let state = state.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use crate::session::SessionStore;
+            let native = crate::server::session_store::NativeSessionStore::open(
+                state,
+                &projected.source_profile,
+                None,
+            )
+            .map_err(SendKeysError::Tmux)?;
+            native
+                .load()
+                .map_err(SendKeysError::Tmux)?
+                .into_iter()
+                .find(|row| row.id == id)
+                .ok_or(SendKeysError::NotFound)
+        })
+        .await
+        .map_err(|error| SendKeysError::Tmux(error.into()))??
+    } else {
+        projected
+    };
     before.ensure_startable().map_err(SendKeysError::Blocked)?;
-    // Ignore outranks the revive below: a row ignored while its pane was coming up is not
-    // typed into, and the canonical row is what counts, not the snapshot. The check under
-    // the instance lock covers an ignore that lands after this one.
     if refuse_if_ignored
         && (before.is_ignored()
-            || service
-                .is_ignored_on_disk(&before.id)
-                .await
-                .map_err(SendKeysError::Tmux)?)
+            || (!revive
+                && service
+                    .is_ignored_on_disk(&before.id)
+                    .await
+                    .map_err(SendKeysError::Tmux)?))
     {
         return Err(SendKeysError::Ignored);
     }
@@ -144,13 +328,45 @@ async fn send_terminal_message_inner(
     if matches!(before.status, Status::Creating | Status::Deleting) {
         return Err(SendKeysError::Transient(before.status));
     }
+    let before_profile = before.effective_profile();
+    let mut admitted = None;
+    let direct = if revive || target.checked.is_some() {
+        None
+    } else {
+        let initial = before.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                let session = initial.tmux_session()?;
+                let pane = session
+                    .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+                session.observe_input_pane(&pane)
+            })
+            .await
+            .map_err(|error| SendKeysError::Tmux(error.into()))?,
+        )
+    };
     if revive {
-        let response = super::lifecycle::prepare_agent_session(
+        let initial = before.clone();
+        let selection = Arc::new(
+            tokio::task::spawn_blocking(move || SendAdmission::capture(initial))
+                .await
+                .map_err(|error| SendKeysError::Tmux(error.into()))?
+                .map_err(|error| {
+                    if let Some(cause) = error.downcast_ref::<crate::session::LaunchIndeterminateCause>() {
+                        SendKeysError::Preparation {
+                            response: Box::new(super::ensure::indeterminate_launch_response(*cause)),
+                            detail: serde_json::json!({"error": "launch_indeterminate", "cause": cause.as_str(), "message": cause.message()}),
+                        }
+                    } else {
+                        SendKeysError::Tmux(error)
+                    }
+                })?,
+        );
+        drop(initial_namespace);
+        let response = super::lifecycle::prepare_agent_session_for_send(
             state.clone(),
             id.to_owned(),
-            Ok(None),
-            super::lifecycle::AgentPreparation::Ensure,
-            None,
+            selection.clone(),
         )
         .await;
         if !response.status().is_success() {
@@ -167,13 +383,12 @@ async fn send_terminal_message_inner(
                 detail,
             });
         }
-        if service
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.lifecycle_generation != before.lifecycle_generation)
-        {
+        let prepared = response
+            .extensions()
+            .get::<PreparedSend>()
+            .cloned()
+            .ok_or(SendKeysError::NotRunning)?;
+        if prepared.generation != before.lifecycle_generation {
             progress.committed_cursor = response
                 .headers()
                 .get(crate::daemon::RUNTIME_EPOCH_HEADER)
@@ -185,6 +400,9 @@ async fn send_terminal_message_inner(
                         .cloned(),
                 );
         }
+        admitted = Some((selection, prepared));
+    } else {
+        drop(initial_namespace);
     }
     let namespace = state.profile_namespace.clone().read_owned().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -197,15 +415,21 @@ async fn send_terminal_message_inner(
         .await
         .ok_or(SendKeysError::NotFound)?;
     let guard = service.instance_lock(id).await.lock_owned().await;
-    let instance = service
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .cloned()
-        .ok_or(SendKeysError::NotFound)?;
-    let revived = instance.lifecycle_generation != before.lifecycle_generation;
+    let instance = if revive {
+        before.clone()
+    } else {
+        service
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .ok_or(SendKeysError::NotFound)?
+    };
+    let revived = admitted
+        .as_ref()
+        .is_some_and(|(_, prepared)| prepared.generation != before.lifecycle_generation);
     let worker_state = state.clone();
     let typed = Arc::clone(&progress.typed);
     let clear_service = state.session_service.clone();
@@ -221,15 +445,31 @@ async fn send_terminal_message_inner(
         let _namespace = namespace;
         use crate::session::SessionStore;
         let send_state = worker_state.clone();
-        let (instance, ownership) = tokio::task::spawn_blocking(move || {
+        let in_flight = typed.clone();
+        let (instance, ownership, delivery) = tokio::task::spawn_blocking(move || {
             let mut instance = instance;
             let native = crate::server::session_store::NativeSessionStore::open(
                 send_state,
                 &instance.source_profile,
                 None,
             )?;
-            let expected = (instance.lifecycle_generation, instance.title.clone());
             let ownership = instance.acquire_auxiliary_locks_in(&native)?;
+            if let Some((selection, prepared)) = &admitted {
+                if prepared.generation == selection.generation() {
+                    selection.check(&native, &instance)?;
+                } else {
+                    selection.check_identity(&native, &instance, prepared.generation)?;
+                }
+            } else {
+                anyhow::ensure!(
+                    instance.created_at == before.created_at
+                        && (target.checked.is_some()
+                            || instance.lifecycle_generation == before.lifecycle_generation)
+                        && native.storage().profile() == before_profile
+                        && instance.title == before.title,
+                    crate::session::LifecycleReservationError::Superseded
+                );
+            }
             // The snapshot pre-check races a local CLI or another process; the row
             // the send would touch is authoritative.
             if refuse_if_ignored
@@ -240,10 +480,6 @@ async fn send_terminal_message_inner(
             {
                 return Err(anyhow::Error::new(IgnoredSession));
             }
-            anyhow::ensure!(
-                instance.lifecycle_generation == expected.0 && instance.title == expected.1,
-                crate::session::LifecycleReservationError::Superseded
-            );
             instance.ensure_startable()?;
             anyhow::ensure!(
                 !instance.is_structured(),
@@ -255,67 +491,96 @@ async fn send_terminal_message_inner(
             );
             let session = instance.tmux_session()?;
             // Readiness, the draft check and the keys all address this one pane.
-            let pane = match target.checked {
-                Some(pane) => pane,
-                None => session
-                    .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            let receipt = match (admitted, target.checked) {
+                (Some((_, prepared)), checked) => {
+                    if let Some(checked) = checked {
+                        checked.check(&native, &instance)?;
+                        anyhow::ensure!(
+                            checked.physical == prepared.pane,
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                    }
+                    prepared.pane
+                }
+                (None, Some(checked)) => {
+                    checked.check_scope(&native, &instance)?;
+                    // Capture advances the durable generation without retiring the pane.
+                    // A checked direct send keeps its physical proof, never the new default.
+                    if checked.generation != instance.lifecycle_generation {
+                        anyhow::ensure!(
+                            !matches!(
+                                instance.status,
+                                Status::Stopped | Status::Starting | Status::Error
+                            ) && instance.tool == before.tool
+                                && instance.active_execution == before.active_execution,
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                        anyhow::ensure!(
+                            session.observe_input_pane(&checked.physical.identity.pane_id)?
+                                == checked.physical,
+                            crate::tmux::InputTargetChanged
+                        );
+                    }
+                    checked.physical
+                }
+                (None, None) => direct
+                    .ok_or(TerminalNotRunning)?
                     .map_err(|_| TerminalNotRunning)?,
             };
+            let pane = &receipt.identity.pane_id;
             // Readiness says the box is drawn rather than that it takes input, and a declared
-            // dialog can replace the ready caption, so the plugin's blocked markers are checked
-            // during both waits: a refusal must not wait out the readiness budget.
+            // dialog can replace the ready caption, so dialogs are looked for during both waits: a
+            // refusal must not wait out the readiness budget.
             let blocked = instance.blocked_markers();
-            let is_declared = |screen: &str| {
-                crate::server::session_service::TerminalPromptBlocker::declared(&blocked, screen)
-                    .is_some()
+            let dialog = |screen: &str| {
+                // With the input box drawn, a first-run question is only quoted.
+                let boxed = instance.input_line_of(screen) != crate::tmux::InputLine::Unknown;
+                let first_run = (!boxed).then(|| {
+                    TerminalPromptBlocker::detect(&instance.tool, screen, || {
+                        instance.pre_trust_in_effect()
+                    })
+                });
+                (first_run.flatten()).or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
             };
             match session.wait_until_ready_in_unless(
-                &pane,
+                pane,
                 std::time::Duration::from_secs(5),
                 &instance.ready_markers(),
-                is_declared,
+                dialog,
             ) {
-                crate::tmux::ReadyIn::Blocked => {
-                    return Err(anyhow::Error::new(
-                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
-                    ))
-                }
+                crate::tmux::ReadyIn::Blocked(blocker) => return Err(blocker.into()),
                 crate::tmux::ReadyIn::PaneGone => {
                     return Err(anyhow::Error::new(TerminalNotRunning))
                 }
                 crate::tmux::ReadyIn::Ready | crate::tmux::ReadyIn::TimedOut => {}
             }
-            let declarations = (!blocked.is_empty()).then_some(is_declared);
-            let waited = instance.wait_for_input_line_unless(
-                &session,
-                &pane,
-                target.draft_wait,
-                declarations,
-            );
+            let dialogs = (instance.tool == "claude" || !blocked.is_empty()).then_some(dialog);
+            let waited =
+                instance.wait_for_input_line_unless(&session, pane, target.draft_wait, dialogs);
             match waited {
                 crate::tmux::InputLineWait::Cleared => {}
                 crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
-                crate::tmux::InputLineWait::Blocked => {
-                    return Err(anyhow::Error::new(
-                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
-                    ))
-                }
+                crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
                 // The pane went unreadable, so nothing shows it is free of a dialog. Same
                 // refusal the readiness wait gives a pane it cannot reach.
                 crate::tmux::InputLineWait::Unreadable => {
                     return Err(anyhow::Error::new(TerminalNotRunning))
                 }
             }
-            session.send_keys_to_pane(&pane, &message, instance.send_keys_enter_delay())?;
-            typed.store(true, std::sync::atomic::Ordering::SeqCst);
-            anyhow::Ok((instance, ownership))
+            let delivery = crate::tmux::Session::send_keys_to_observed_pane(
+                &receipt,
+                &message,
+                instance.send_keys_enter_delay(),
+                || in_flight.store(true, std::sync::atomic::Ordering::SeqCst),
+            );
+            anyhow::Ok((instance, ownership, delivery))
         })
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result)?;
-        // A newer prompt supersedes an undelivered initial one, as in ACP. Cleared
-        // once tmux accepted the text, even if the recency write below fails.
+        delivery?;
         clear_service.clear_pending_initial_turn(&clear_id).await;
+        typed.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
             let _ownership = ownership;
             let native = crate::server::session_store::NativeSessionStore::open(
@@ -356,11 +621,11 @@ async fn send_terminal_message_inner(
             SendKeysError::NotRunning
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
-        } else if matches!(
-            error.downcast_ref::<crate::server::session_service::TerminalPromptBlocker>(),
-            Some(crate::server::session_service::TerminalPromptBlocker::DeclaredBlock)
-        ) {
-            SendKeysError::AgentBlocked
+        } else if let Some(blocker) = error.downcast_ref::<TerminalPromptBlocker>() {
+            match blocker {
+                TerminalPromptBlocker::DeclaredBlock => SendKeysError::AgentBlocked,
+                first_run => SendKeysError::FirstRunDialog(*first_run),
+            }
         } else if let Some(response) = super::lifecycle::lifecycle_rejection(&state, &error) {
             SendKeysError::Preparation {
                 response: Box::new(response),
@@ -403,6 +668,9 @@ impl IntoResponse for TerminalSendError {
                 crate::daemon::ApiErrorCode::AgentBlocked,
                 "The agent is showing a dialog of its own, so the message was not typed",
             ),
+            SendKeysError::FirstRunDialog(blocker) => {
+                crate::server::api::api_error_with_code_header(blocker.code(), blocker.to_string())
+            }
             SendKeysError::Preparation { response, .. } => *response,
             SendKeysError::Transient(status) => (
                 StatusCode::CONFLICT,
@@ -523,6 +791,14 @@ const MAX_PASTE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const PASTE_IMAGE_DIR: &str = ".aoe-pasted-images";
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PasteImageSurface {
+    Agent,
+    PairedHost,
+    PairedContainer,
+}
+
+#[derive(Deserialize)]
 pub struct PasteImageRequest {
     /// Client-declared MIME. Advisory only: the extension and the
     /// accept/reject decision come from magic-byte sniffing, never this field.
@@ -530,6 +806,7 @@ pub struct PasteImageRequest {
     pub mime_type: String,
     /// Standard-base64 image bytes.
     pub data: String,
+    surface: Option<PasteImageSurface>,
 }
 
 fn paste_image_extension(mime: &str) -> &'static str {
@@ -569,24 +846,24 @@ fn write_paste_image(
     Ok((path, file_name))
 }
 
-/// Map the host paste-image file to the path the tmux pane reads. Non-sandboxed
-/// panes share the host filesystem, so the absolute host path is correct. A
-/// sandboxed pane mounts the worktree under a container path (`/workspace/...`);
-/// reuse `compute_volume_paths` so the pasted path matches that mount.
-fn pane_visible_paste_path(project_path: &str, is_sandboxed: bool, file_name: &str) -> String {
-    if is_sandboxed {
-        if let Ok((_, working_dir)) = crate::session::config::container_config::compute_volume_paths(
+fn pane_visible_paste_path(
+    project_path: &str,
+    is_sandboxed: bool,
+    surface: Option<PasteImageSurface>,
+    file_name: &str,
+) -> anyhow::Result<String> {
+    if is_sandboxed && !matches!(surface, Some(PasteImageSurface::PairedHost)) {
+        let (_, working_dir) = crate::session::config::container_config::compute_volume_paths(
             std::path::Path::new(project_path),
             project_path,
-        ) {
-            return format!("{working_dir}/{PASTE_IMAGE_DIR}/{file_name}");
-        }
+        )?;
+        return Ok(format!("{working_dir}/{PASTE_IMAGE_DIR}/{file_name}"));
     }
-    std::path::Path::new(project_path)
+    Ok(std::path::Path::new(project_path)
         .join(PASTE_IMAGE_DIR)
         .join(file_name)
         .to_string_lossy()
-        .to_string()
+        .into_owned())
 }
 
 /// Save a clipboard image pasted into the live terminal and return the path
@@ -690,7 +967,18 @@ pub async fn paste_image(
             let _ = tokio::fs::remove_file(&host_path).await;
         });
 
-    let pane_path = pane_visible_paste_path(&project_path, is_sandboxed, &file_name);
+    let pane_path = match pane_visible_paste_path(
+        &project_path,
+        is_sandboxed,
+        req.surface,
+        &file_name,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!(target: "http.api.sessions", "paste_image: mount resolution failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({ "path": pane_path })),
@@ -915,23 +1203,32 @@ mod paste_image_tests {
     }
 
     #[test]
-    fn pane_path_is_host_path_or_container_mount() {
+    fn pane_path_matches_the_receiving_terminal() {
         let dir = tempdir().unwrap();
         let project = dir.path().to_string_lossy().to_string();
         let dir_name = dir.path().file_name().unwrap().to_string_lossy();
-
-        assert_eq!(
-            pane_visible_paste_path(&project, false, "aoe-paste-x.png"),
-            dir.path()
-                .join(PASTE_IMAGE_DIR)
-                .join("aoe-paste-x.png")
-                .to_string_lossy()
-        );
-        // A non-git worktree mounts under /workspace/<dir-name>; the pasted
-        // path must be the container-visible path, not the host path.
-        assert_eq!(
-            pane_visible_paste_path(&project, true, "aoe-paste-x.png"),
-            format!("/workspace/{dir_name}/{PASTE_IMAGE_DIR}/aoe-paste-x.png")
-        );
+        let (path, name) = write_paste_image(&project, PNG_1PX, "png").unwrap();
+        let host = path.to_str().unwrap();
+        let container = format!("/workspace/{dir_name}/{PASTE_IMAGE_DIR}/{name}");
+        for (sandboxed, surface, expected) in [
+            (false, None, host),
+            (false, Some("agent"), host),
+            (false, Some("paired-host"), host),
+            (true, None, &container),
+            (true, Some("agent"), &container),
+            (true, Some("paired-container"), &container),
+            (true, Some("paired-host"), host),
+        ] {
+            let mut body = serde_json::json!({"data": "aGk="});
+            if let Some(surface) = surface {
+                body["surface"] = surface.into();
+            }
+            let req: PasteImageRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(
+                pane_visible_paste_path(&project, sandboxed, req.surface, &name).unwrap(),
+                expected,
+                "sandboxed={sandboxed}, surface={surface:?}"
+            );
+        }
     }
 }

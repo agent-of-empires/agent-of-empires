@@ -63,6 +63,7 @@ impl Runner {
                             acp_session_id: "native".into(),
                             result: serde_json::json!({}),
                             adapter_frames: 0,
+                            turn_signals_kept: true,
                         }),
                         ControlBody::Prompt { .. } => {
                             Some(ControlBody::PromptStarted { prompt_req_id: 7 })
@@ -102,6 +103,7 @@ impl Runner {
             None,
             None,
             false,
+            None,
             None,
         )
         .await

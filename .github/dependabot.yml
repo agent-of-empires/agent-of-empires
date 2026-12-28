@@ -31,6 +31,10 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # Matches the unicode-width pin in Cargo.toml; lift both with the ratatui-core release that has ratatui#2892.
+      - dependency-name: "unicode-width"
+        versions: [">=0.2.3"]
 
   # docker
   - package-ecosystem: "docker"
@@ -141,37 +145,6 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "@tailwindcss/*"
         update-types: ["version-update:semver-major"]
-
-  # npm: acp-worker/aoe-agent
-  - package-ecosystem: "npm"
-    directory: "/acp-worker/aoe-agent"
-    schedule:
-      interval: "monthly"
-      time: "06:00"
-      timezone: "Etc/UTC"
-    open-pull-requests-limit: 2
-    labels:
-      - "dependencies"
-      - "javascript"
-      - "area:web"
-    commit-message:
-      prefix: "chore"
-      include: "scope"
-    cooldown:
-      default-days: 7
-      semver-minor-days: 14
-      semver-major-days: 28
-    groups:
-      aoe-agent-minor-patch:
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-      aoe-agent-major:
-        patterns: ["*"]
-        update-types: ["major"]
-      aoe-agent-security:
-        applies-to: security-updates
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
 
   # npm: acp-worker/adapters/* (one pinned ACP adapter per directory).
   # These pins are what `aoe acp doctor --fix` installs, so without

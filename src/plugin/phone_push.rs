@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 
 /// Requests one plugin may make in [`CAP_WINDOW`].
 const CAP: usize = 10;
+const CLEAR_CAP: usize = 10;
 const CAP_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// A push service refuses a payload over 4 KB, and a lock screen shows a few lines.
@@ -22,18 +23,24 @@ const QUEUE: usize = 64;
 
 /// One notification for the user's devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PhonePush {
+pub struct PhonePush {
     pub plugin_id: String,
     pub title: String,
     pub body: String,
     /// Names the plugin, so one plugin's tag never replaces another's or a Session's notification.
     pub tag: String,
     pub target: PushTarget,
+    /// The Session the message is about, whatever a tap opens; a hidden one holds it back.
+    pub session_id: Option<String>,
+    /// Whether aoe's own screens show the message too; only then does their use hold the push back.
+    pub toast: bool,
+    /// Whether this push retracts a previous notification instead of showing one.
+    pub clear: bool,
 }
 
 /// What a tap opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PushTarget {
+pub enum PushTarget {
     /// A dashboard path the host built.
     Page(String),
     /// An id the plugin named; it may not exist.
@@ -42,7 +49,7 @@ pub(crate) enum PushTarget {
 }
 
 impl PhonePush {
-    pub(crate) fn new(
+    pub fn new(
         plugin_id: &str,
         tag: &str,
         title: &str,
@@ -55,12 +62,18 @@ impl PhonePush {
             body: shorten(body.unwrap_or_default(), MAX_BODY_CHARS),
             // A plugin id has no colon, and no other tag starts with `plugin:`.
             tag: format!("plugin:{plugin_id}:{tag}"),
+            session_id: match &target {
+                PushTarget::Session(id) => Some(id.clone()),
+                PushTarget::Page(_) | PushTarget::Dashboard => None,
+            },
             target,
+            toast: true,
+            clear: false,
         }
     }
 
     /// The title a device shows: it names the plugin, so the user knows which one to silence.
-    pub(crate) fn device_title(&self, plugin_name: &str) -> String {
+    pub fn device_title(&self, plugin_name: &str) -> String {
         let name = shorten(plugin_name, MAX_NAME_CHARS);
         shorten(&format!("{name}: {}", self.title.trim()), MAX_TITLE_CHARS)
     }
@@ -86,6 +99,8 @@ struct Recent {
 pub(crate) struct PhonePushes {
     /// By plugin. Outlives a worker, so a restart does not reset the cap.
     recent: Mutex<HashMap<String, Recent>>,
+    /// Separate, smaller cap for retract (clear) pushes.
+    recent_clears: Mutex<HashMap<String, Recent>>,
     queue: broadcast::Sender<PhonePush>,
 }
 
@@ -93,6 +108,7 @@ impl PhonePushes {
     pub(crate) fn new() -> Self {
         Self {
             recent: Mutex::new(HashMap::new()),
+            recent_clears: Mutex::new(HashMap::new()),
             queue: broadcast::channel(QUEUE).0,
         }
     }
@@ -103,12 +119,17 @@ impl PhonePushes {
     }
 
     fn request_at(&self, push: PhonePush, now: Instant) -> bool {
+        let (cap, store) = if push.clear {
+            (CLEAR_CAP, &self.recent_clears)
+        } else {
+            (CAP, &self.recent)
+        };
         let over_cap = {
-            let mut recent = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+            let mut recent = store.lock().unwrap_or_else(|p| p.into_inner());
             let recent = recent.entry(push.plugin_id.clone()).or_default();
             let in_window = |at: &Instant| now.saturating_duration_since(*at) < CAP_WINDOW;
             recent.times.retain(in_window);
-            if recent.times.len() < CAP {
+            if recent.times.len() < cap {
                 recent.times.push_back(now);
                 None
             } else {
@@ -133,7 +154,7 @@ impl PhonePushes {
         true
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PhonePush> {
+    pub fn subscribe(&self) -> broadcast::Receiver<PhonePush> {
         self.queue.subscribe()
     }
 }

@@ -4,6 +4,7 @@
 
 ## Where to look
 
+- `src/core.rs`: modules of the `aoe-core` crate; `server`, `tui` and `cli` stay in the root crate.
 - `src/process/`: OS process handling plus reusable worker supervision.
 - `src/events/`: durable topic event log used by ACP and plugins.
 - `src/migrations/`: versioned migrations for persisted data.
@@ -30,12 +31,14 @@ installed app's namespace and port 8080. `AOE_TMUX_SOCKET` overrides the socket.
 For web commands and tests, read `web/AGENTS.md`.
 
 Stay on one feature set per worktree. Each distinct combination of features is a
-separate build hash, so cargo keeps a full extra copy of the crate in `target/`
+separate build hash, so cargo keeps a full extra copy of the root crate in `target/`
 for every one you run: plain `cargo nextest run` and `cargo nextest run --features web` cost
 roughly twice the disk of either alone. Pick the narrowest set that covers your
 change rather than running several to be thorough. `--all-targets` links all
 twenty-odd test binaries separately; keep it for a pre-push check, not routine
-iteration.
+iteration. To test only core, use the plain command with a test filter, not
+`-p aoe-core`: that resolves other features, links system libraries and compiles
+core again.
 
 Run cargo in the foreground. Do not detach it with `&`, `nohup`, or
 `sh -c '...' &`: if that cargo is killed, its `rustc` children keep running
@@ -59,6 +62,14 @@ under PID 1, each holding several GB of memory with no consumer.
   comments.
 - Keep OS-specific behavior in `src/process/{macos,linux}.rs`.
 - Breaking changes do not need compatibility shims unless explicitly requested.
+- Write an error a user sees in plain words: what happened, what became of their
+  Session or message, and what to do next. For example, "The agent stopped
+  responding. Your conversation is saved. Press Retry to start it again.", not
+  "stdout eof (native; established)".
+- Name only buttons and commands that are there at that moment, and claim only what is
+  known.
+- Keep internal terms, internal ids and the raw cause out of the sentence. Put them in
+  the log, or in a detail below it.
 
 Settings are declared once on their `Config` field with `#[setting(...)]`.
 Read `docs/development/adding-settings.md` before adding one; do not create
@@ -72,6 +83,10 @@ through its API (#2734, terms in `CONTEXT.md`). Build toward that:
 
 - Put a new Session state change or Daemon-read config write behind a Daemon
   endpoint, and have each Client call it.
+- A user-facing feature added to the TUI or the Web dashboard belongs in the
+  other one too. Build both in the same PR, or open an issue for the missing
+  side and link it in the PR. Leave one out only when it makes no sense there
+  (a phone gesture, a tmux key), and say so in the PR.
 - In a Client, tell errors apart by status and `AoE-Error-Code`; when a Client
   needs to name a refusal, add an `ApiErrorCode` on the Daemon.
 - Read ADRs [0003](docs/adr/0003-local-transport-uds-service-and-disk-fallback.md)
@@ -136,7 +151,7 @@ those environments. Test code is more than half of the Rust code, and every
 
 ### E2E tests
 
-Run `cargo test --features e2e-tests --test e2e`; add `web` for dashboard
+Run `cargo test --test e2e`; add `web` for dashboard
 coverage. New e2e tests use `#[parallel]`. Reserve `#[serial]` for tests
 that mutate process-global state. The harness already isolates HOME,
 tmux sockets, and session names. Tests auto-skip unavailable external tools.
@@ -174,7 +189,11 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   architectural or design direction a change touches. Agent support is migrating
   out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
   plugin rather than in core, except the fallbacks the plan keeps there (for
-  example pane detection while a plugin is missing or disabled). A PR that
+  example pane detection, which a plugin's declared rules replace for status only
+  for a Session whose launch declaration matches an enabled declaration, while
+  mode and prompt-box readiness stay core's, per
+  [ADR 0008](docs/adr/0008-agent-integrations-are-plugins.md); OMP's cutover has
+  landed, so its pane read now requires its plugin). A PR that
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 

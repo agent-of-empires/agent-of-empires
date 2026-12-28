@@ -181,7 +181,7 @@ pub(super) async fn resolve_canonical_fork_seed(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
     source_id: &str,
-) -> Result<crate::session::ForkSeed, axum::response::Response> {
+) -> Result<(crate::session::ForkSeed, bool), axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return Err(api_error(
@@ -290,6 +290,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
         )
+        .map(|seed| (seed, source.is_sandboxed()))
         .map_err(|denied| {
             api_error(
                 StatusCode::BAD_REQUEST,
@@ -365,6 +366,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         source.is_structured(),
         std::slice::from_ref(source),
     )
+    .map(|seed| (seed, source.is_sandboxed()))
     .map_err(|(denied, _)| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -607,26 +609,25 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolIdentity {
-    Configured,
-    Bundled,
+pub(super) fn missing_plugin_message(
+    registry: &crate::plugin::PluginRegistry,
+    tool: &str,
+) -> Option<String> {
+    let featured = crate::plugin::featured::FeaturedIndex::load().ok()?;
+    let hint = crate::plugin::agent_integration::agent_availability(registry, &featured, tool)
+        .install_hint()?;
+    Some(format!(
+        "Agent '{tool}' needs its plugin. Install it with: {hint}"
+    ))
 }
 
-/// What `tool` names for a create. A configured agent wins over the bundled one of the
-/// same name, since the agent list offers only the configured row then.
+/// Whether `tool` names a configured, built-in or plugin agent for a create.
 pub(crate) fn session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
-) -> Option<ToolIdentity> {
-    if validate_session_tool_identity(tool, profile, project_path) {
-        Some(ToolIdentity::Configured)
-    } else if tool == crate::acp::quickstart::BUNDLED_AGENT {
-        Some(ToolIdentity::Bundled)
-    } else {
-        None
-    }
+) -> bool {
+    validate_session_tool_identity(tool, profile, project_path)
 }
 
 /// The first free pool account for a structured host session on `tool`, `tool` itself
@@ -1006,6 +1007,7 @@ pub(crate) struct CreateHookPlan {
     pub(crate) hooks: Option<crate::session::config::repo_config::ResolvedHooks>,
     /// Approved hashes to persist before provisioning; absent when no new trust is needed.
     pub(crate) trust_write: Option<(Option<String>, Option<String>)>,
+    mcp_refresh_review: Option<crate::daemon::CreationTrustFingerprint>,
     /// Repo hooks replace global and profile ones per type, so this is per type too.
     pub(crate) on_create_from_repo: bool,
     /// The caller chose to create without setup: no `on_create` hook runs.
@@ -1042,8 +1044,8 @@ pub(crate) fn resolve_create_hook_plan(
     use crate::session::config::repo_config::{self, TrustSurface};
 
     let trust = read_creation_trust(project_path, scratch)?;
-    if expected_review.is_some_and(|expected| *expected != creation_trust_fingerprint(base, &trust))
-    {
+    let review = creation_trust_fingerprint(base, &trust);
+    if expected_review.is_some_and(|expected| *expected != review) {
         return Err(CreationTrustChanged.into());
     }
     if trust_hooks_requested == Some(true) && expected_review.is_none() {
@@ -1100,6 +1102,8 @@ pub(crate) fn resolve_create_hook_plan(
     Ok(CreateHookPlan {
         hooks,
         trust_write,
+        mcp_refresh_review: (!trust.mcp.needs_trust() || trust_hooks_requested == Some(true))
+            .then_some(review),
         on_create_from_repo,
         skip_on_create: false,
     })
@@ -1141,12 +1145,23 @@ pub(crate) fn run_create_hooks(
             )?;
         }
     } else {
-        repo_config::execute_hooks_streamed(
-            plan.on_create(),
-            instance.hook_workdir(plan.on_create_from_repo),
-            progress,
-            &hook_env,
-        )?;
+        let workdir = instance.hook_workdir(plan.on_create_from_repo);
+        let refresh = plan
+            .mcp_refresh_review
+            .as_ref()
+            .filter(|_| plan.on_create_from_repo)
+            .and_then(|review| {
+                repo_config::ProjectMcpRefresh::prepare(workdir, review)
+                    .inspect_err(|error| {
+                        tracing::warn!(path = %workdir.display(), %error, "could not check MCP trust before creation hooks");
+                    })
+                    .ok()
+                    .flatten()
+            });
+        repo_config::execute_hooks_streamed(plan.on_create(), workdir, progress, &hook_env)?;
+        if let Err(error) = refresh.map_or(Ok(()), repo_config::ProjectMcpRefresh::finish) {
+            tracing::warn!(path = %workdir.display(), %error, "could not refresh MCP trust after creation hooks");
+        }
     }
     Ok(())
 }
@@ -1345,6 +1360,7 @@ pub(super) async fn claim_suggestion_link(
             Claim::Session(id) => rows
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
+            Claim::Stale => false,
         };
         Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
@@ -1374,6 +1390,11 @@ pub(super) async fn claim_suggestion_link(
             "This suggestion is already starting",
             holder,
             visible,
+        )),
+        Ok(Ok((Claim::Stale, _, _))) => Err(api_error(
+            StatusCode::CONFLICT,
+            "stale_suggestion",
+            "Suggestion is no longer open; refresh and retry",
         )),
         Ok(Err(error)) => Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1409,7 +1430,7 @@ pub(super) async fn settle_suggestion_link(
             } else {
                 crate::plugin::suggestions::release_link
             };
-            settle(conn, &profile, &origin.provider_id, &origin.id, &session_id)
+            settle(conn, &profile, &origin.provider_id, &session_id)
         })
     })
     .await;
@@ -1522,6 +1543,8 @@ pub(crate) struct CreateOrigin {
     pub(crate) level_check: Option<LevelCheck>,
     /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
     pub(crate) sandbox_omitted: bool,
+    /// When the create was requested; a batch shares one so its creates share one fetch.
+    pub(crate) requested: Option<std::time::Instant>,
 }
 
 pub(crate) type LevelCheck = Box<
@@ -1543,6 +1566,7 @@ impl CreateOrigin {
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
+            requested: None,
         }
     }
 }
@@ -1566,6 +1590,7 @@ pub(crate) async fn create_session_with(
         level_elevated,
         level_check,
         sandbox_omitted,
+        requested,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -1724,6 +1749,18 @@ pub(crate) async fn create_session_with(
         {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::WorkingDirMissing,
+                error.to_string(),
+            );
+        }
+        Err(error) if error.is::<super::cli_create::AgentUnavailable>() => {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentUnavailable,
+                error.to_string(),
+            );
+        }
+        Err(error) if error.is::<super::cli_create::DefaultAgentUnresolved>() => {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::DefaultAgentUnresolved,
                 error.to_string(),
             );
         }
@@ -1984,6 +2021,9 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    if let Some(refused) = crate::server::api::refuse_host_launch(body.sandbox) {
+        return refused;
+    }
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
     // A fork or import keeps the account its conversation was recorded on.
     let derived = body.fork_from.is_some()
@@ -1992,13 +2032,19 @@ pub(crate) async fn create_session_with(
             .fork_session_id
             .as_deref()
             .is_some_and(|id| !id.trim().is_empty());
-    let Some(identity) = session_tool_identity(
+    if !session_tool_identity(
         &body.tool,
         validation_profile,
         std::path::Path::new(&body.path),
-    ) else {
+    ) {
         // A configured custom agent of that name would have resolved above.
         let registry = crate::plugin::registry();
+        if let Some(message) = missing_plugin_message(&registry, &body.tool) {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentUnavailable,
+                message,
+            );
+        }
         // Create takes only a tool name, so match a held agent by tool alone.
         let message = crate::plugin::agent_integration::remote_held_catalog(
             &registry,
@@ -2012,30 +2058,16 @@ pub(crate) async fn create_session_with(
             |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
         );
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
-    };
+    }
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
-    // a fallback-eligible default.
-    let bundled = identity == ToolIdentity::Bundled;
-    let implicit_view = body.view.is_none() && !bundled;
+    let implicit_view = body.view.is_none();
     if body.view.is_none() {
-        body.view = Some(if bundled {
-            crate::session::View::Structured
-        } else {
-            resolve_omitted_view(&body, validation_profile).await
-        });
-    }
-    if bundled && body.view != Some(crate::session::View::Structured) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("{} runs only in Structured view", body.tool),
-        );
+        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
     }
     let account_pinned = body.view == Some(crate::session::View::Structured)
         && pins_account(
@@ -2248,6 +2280,7 @@ pub(crate) async fn create_session_with(
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
     let mut fork_workspace = None;
+    let mut source_sandboxed = false;
     let mut fork_seed = match body
         .fork_from
         .as_deref()
@@ -2302,6 +2335,12 @@ pub(crate) async fn create_session_with(
                     };
                     (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
+                        source_sandboxed = rows
+                            .iter()
+                            .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+                            .map(|row| row.is_sandboxed())
+                            .reduce(|a, b| a && b)
+                            .unwrap_or_default();
                         fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
                         fork_parent(parent_id, false, &parents).map(inherited)
@@ -2345,12 +2384,12 @@ pub(crate) async fn create_session_with(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        fork_seed = Some(
-            match resolve_canonical_fork_seed(&state, &body, source_id).await {
-                Ok(seed) => seed,
-                Err(response) => return response,
-            },
-        );
+        let (seed, sandboxed) = match resolve_canonical_fork_seed(&state, &body, source_id).await {
+            Ok(source) => source,
+            Err(response) => return response,
+        };
+        fork_seed = Some(seed);
+        source_sandboxed = sandboxed;
         (fork_toggles, fork_workspace) = state
             .instances
             .read()
@@ -2359,6 +2398,17 @@ pub(crate) async fn create_session_with(
             .find(|row| row.id == source_id)
             .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
             .unwrap_or_default();
+    }
+
+    if matches!(fork_seed, Some(crate::session::ForkSeed::Structured { .. })) {
+        let refusal = source_sandboxed
+            .then_some(crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK)
+            .or(body
+                .sandbox
+                .then_some(crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK));
+        if let Some(message) = refusal {
+            return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
+        }
     }
 
     let initial_turn = initial_turn.or(body
@@ -2417,6 +2467,7 @@ pub(crate) async fn create_session_with(
         mcp_access: body.mcp_access,
         cli: body.cli,
         acp_mode_id: None,
+        requested_mode_id: None,
         view: body.view.unwrap_or(crate::session::View::Terminal),
         agent_name: body.agent_name,
         agent_model: body.agent_model,
@@ -2429,6 +2480,7 @@ pub(crate) async fn create_session_with(
         fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
+        requested,
     };
 
     // A suggestion has one primary Session: claim its link before provisioning
@@ -2531,6 +2583,9 @@ pub(crate) async fn create_session_with(
                     crate::daemon::ApiErrorCode::CreationCancelled,
                     "The creation was cancelled; nothing was provisioned",
                 );
+            }
+            if let Some(required) = sandbox_refusal(&e) {
+                return crate::server::api::sandbox_required_response(required);
             }
             if e.is::<CreationTrustChanged>() {
                 return crate::server::api::api_error_with_code_header(
@@ -2654,8 +2709,12 @@ pub(super) fn log_create_failure(
     }
 }
 
-/// The response for a failed create; `None` for a trust refusal, which the
-/// caller resubmits with the same key.
+fn sandbox_refusal(e: &anyhow::Error) -> Option<&crate::session::config::SandboxRequired> {
+    e.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// The response for a failed create; `None` for a refusal the caller corrects and
+/// resubmits with the same key.
 pub(super) fn create_failure(
     e: &anyhow::Error,
     stage: crate::server::create_progress::CreateStage,
@@ -2700,6 +2759,7 @@ pub(super) fn create_failure(
     // the same contract, and so is each refusal this branch added.
     if e.downcast_ref::<HooksNeedTrust>().is_some()
         || e.downcast_ref::<CreationTrustChanged>().is_some()
+        || sandbox_refusal(e).is_some()
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()
@@ -2857,6 +2917,18 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
         .find_map(|cause| cause.downcast_ref::<super::cli_create::CliParentRefused>())
     {
         return (refused.code(), refused.to_string());
+    }
+    if let Some(mismatch) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::session::fork::ForkAgentMismatch>())
+    {
+        return ("fork_unsupported", mismatch.to_string());
+    }
+    if let Some(refused) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::session::fork::ForkIntoSandboxUnsupported>())
+    {
+        return ("fork_unsupported", refused.to_string());
     }
     use crate::containers::error::DockerError;
     use crate::session::builder::BuildRefusal;

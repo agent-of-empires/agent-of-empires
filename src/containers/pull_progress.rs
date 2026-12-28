@@ -97,7 +97,7 @@ impl Progress {
         self.phase = self.phase.max(Some(phase));
     }
 
-    pub(crate) fn snapshot(&self) -> ProgressSnapshot {
+    pub fn snapshot(&self) -> ProgressSnapshot {
         let count = |set: &HashSet<String>| {
             (!self.known.is_empty()).then(|| u32::try_from(set.len()).unwrap_or(u32::MAX))
         };

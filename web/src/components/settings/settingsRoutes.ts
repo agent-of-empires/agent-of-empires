@@ -12,8 +12,6 @@ interface RoutePage {
   blurb?: string;
   /** A line under the page's heading, saying what its settings change. */
   intro?: string;
-  /** Says it applies to every Profile in place of the Profile picker, while every field it shows does. */
-  everyProfile?: true;
   /** Other words people search for this page by. */
   keywords?: readonly string[];
   /** Earlier tab ids that now open this page. */
@@ -73,6 +71,21 @@ export const SLEEP_FIELDS: readonly string[] = SHARED_SLEEP_FIELDS;
 /** The `session` fields the Trash page renders, and the only ones CityHall surfaces. */
 export const TRASH_FIELDS: readonly string[] = SHARED_TRASH_FIELDS;
 
+/** The plugin a virtual `plugin:<id>` section belongs to. */
+export function pluginIdOf(section: string): string | undefined {
+  return section.startsWith("plugin:") ? section.slice("plugin:".length) : undefined;
+}
+
+/** A plugin writes one text per setting, its description, which the row shows as its plain line. */
+export function describePluginField(d: SettingsFieldDescriptor): SettingsFieldDescriptor {
+  return pluginIdOf(d.section) && !d.summary && d.description ? { ...d, summary: d.description } : d;
+}
+
+/** A plugin's own page under Settings > Plugins. */
+export function pluginSettingsPath(id: string): string {
+  return `/settings/plugins/${encodeURIComponent(id)}`;
+}
+
 /** Sections without a page are not searchable. */
 function sectionTab(section: string): TabId | undefined {
   return PAGES.find((p) => p.sections?.includes(section))?.id;
@@ -84,7 +97,7 @@ export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "field" | "we
   const fromWebTab = d.web_tab ? pageForTabId(d.web_tab, false) : undefined;
   if (fromWebTab) return fromWebTab;
   if (d.section === "session" && TRASH_FIELDS.includes(d.field)) return "trash";
-  return d.section.startsWith("plugin:") ? "plugins" : sectionTab(d.section);
+  return pluginIdOf(d.section) ? "plugins" : sectionTab(d.section);
 }
 
 /** Pages that render a field a Profile can override, in nav order: Settings shows the Profile picker on each, and a
@@ -99,16 +112,21 @@ export function fieldsOnTab(schema: SettingsFieldDescriptor[], section: string, 
   return schema.filter((d) => d.section === section && tabOf(d) === tab).map((d) => d.field);
 }
 
-/** Whether `tab` shows the Every Profile chip: the page opts in, and no field it shows can differ per Profile. */
+/** The fields `tab` shows. A plugin's show on its own page, not on Plugins. */
+const shownOn = (schema: readonly SettingsFieldDescriptor[], tab: TabId) =>
+  schema.filter((d) => d.web_write.policy !== "local_only" && tabOf(d) === tab && !pluginIdOf(d.section));
+
+/** Whether `tab` shows the "Same for every Profile" chip in place of the Profile picker: it shows fields, and none
+ *  can differ per Profile. */
 export function showsEveryProfile(schema: readonly SettingsFieldDescriptor[], tab: TabId): boolean {
-  if (!("everyProfile" in settingsPage(tab))) return false;
-  const shown = schema.filter((d) => d.web_write.policy !== "local_only" && tabOf(d) === tab);
+  const shown = shownOn(schema, tab);
   return shown.length > 0 && shown.every((d) => !d.profile_overridable);
 }
 
-/** Sections with a field rendered on `tab`, in schema order. */
-export function sectionsOnTab(schema: readonly SettingsFieldDescriptor[], tab: TabId): string[] {
-  return [...new Set(schema.filter((d) => tabOf(d) === tab).map((d) => d.section))];
+/** Whether every field `tab` shows outside its Terminal app section is for the dashboard only. */
+export function allWebOnly(schema: readonly SettingsFieldDescriptor[], tab: TabId): boolean {
+  const shown = shownOn(schema, tab).filter((d) => !d.tui_only);
+  return shown.length > 0 && shown.every((d) => d.web_only);
 }
 
 /** The page an id names: a current one as is, or an earlier tab's id mapped to the page that took it over. */
@@ -119,15 +137,17 @@ export function pageForTabId(id: string, cityhall: boolean): TabId | undefined {
   return PAGES.find((p) => p.replaces?.includes(id))?.id;
 }
 
-/** Where a Settings URL should be: the page to replace it with, or null when it already is right.
+/** Where a Settings URL should be: the path to replace it with, or null when it already is right.
  *  `?field=` wins over the tab, so the page that now holds the key opens; earlier tab ids map forward. The field's
- *  page needs the schema (a `web_tab` can move it), so until it loads only the tab is resolved. */
+ *  page needs the schema (a `web_tab` can move it), so until it loads only the tab is resolved. A plugin's field
+ *  opens that plugin's page; `plugin` is the one the URL names. */
 export function resolveSettingsRoute(
   tab: string | null,
   field: string | null,
   cityhall: boolean,
   schema: readonly SettingsFieldDescriptor[] | null,
-): TabId | null {
+  plugin: string | null = null,
+): string | null {
   const descriptor = field ? schema?.find((d) => `${d.section}.${d.field}` === field) : undefined;
   const fieldTab = descriptor ? tabOf(descriptor) : undefined;
   const target =
@@ -136,5 +156,8 @@ export function resolveSettingsRoute(
       : tab === null
         ? undefined
         : pageForTabId(tab, cityhall);
-  return target !== undefined && target !== tab ? target : null;
+  if (target === undefined) return null;
+  const fieldPlugin = descriptor && target === fieldTab ? pluginIdOf(descriptor.section) : undefined;
+  if (fieldPlugin !== undefined && fieldPlugin !== plugin) return pluginSettingsPath(fieldPlugin);
+  return target !== tab ? `/settings/${target}` : null;
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ pub(crate) trait RestartPrompt {
     fn managed(&self) -> bool;
     fn confirm(&self) -> Result<bool>;
     async fn restart(&self) -> Result<()>;
+    async fn report_refusal(&self);
 }
 
 pub(crate) struct LocalDaemon;
@@ -48,6 +50,44 @@ impl RestartPrompt for LocalDaemon {
             .await
             .map(|_| ())
     }
+
+    async fn report_refusal(&self) {
+        if crate::acp::client::discovery::discover_env().is_some() {
+            return;
+        }
+        if let Ok(socket) = crate::daemon::host_transport::local_socket_path() {
+            send_replaced_binary_report(&socket, REPORT_TIMEOUT).await;
+        }
+    }
+}
+
+const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Best effort: every failure is dropped so the refusal that follows is unchanged.
+pub(crate) async fn send_replaced_binary_report(socket: &Path, timeout: Duration) {
+    use crate::server::api::replaced_binary::ReplacedBinaryReport;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(report) = serde_json::to_value(ReplacedBinaryReport {
+        schema_version: crate::migrations::current_schema_version(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_version: crate::build_info::build_version().to_string(),
+        exe,
+    }) else {
+        return;
+    };
+    let send = async {
+        crate::daemon::local_unix_client(socket)?
+            .report_replaced_binary(&report)
+            .await
+    };
+    match tokio::time::timeout(timeout, send).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%error, "replaced-binary report failed"),
+        Err(_) => tracing::debug!("replaced-binary report timed out"),
+    }
 }
 
 /// Settle a startup migration `outcome`. A blocking daemon is restarted when
@@ -62,10 +102,11 @@ pub(crate) async fn resolve_blocked_migration(
     let Err(error) = outcome else {
         return Ok(());
     };
-    if !error.is::<crate::migrations::DaemonBlocksMigration>()
-        || !offer_allowed(interactive, daemon.managed())
-        || !daemon.confirm()?
-    {
+    let blocked = error.is::<crate::migrations::DaemonBlocksMigration>();
+    if !blocked || !offer_allowed(interactive, daemon.managed()) || !daemon.confirm()? {
+        if blocked {
+            daemon.report_refusal().await;
+        }
         return Err(error);
     }
     daemon.restart().await?;
@@ -283,12 +324,16 @@ pub async fn run(args: &MigrateArgs) -> Result<()> {
 mod tests {
     use super::RestartPrompt;
     use crate::migrations::DaemonBlocksMigration;
+    use serde_json::json;
     use std::cell::Cell;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     struct FakeDaemon {
         confirmed: bool,
         restarts: Cell<u32>,
+        reports: Cell<u32>,
     }
 
     impl FakeDaemon {
@@ -296,6 +341,7 @@ mod tests {
             Self {
                 confirmed,
                 restarts: Cell::new(0),
+                reports: Cell::new(0),
             }
         }
     }
@@ -311,6 +357,9 @@ mod tests {
             self.restarts.set(self.restarts.get() + 1);
             Ok(())
         }
+        async fn report_refusal(&self) {
+            self.reports.set(self.reports.get() + 1);
+        }
     }
 
     fn blocked() -> anyhow::Result<()> {
@@ -322,15 +371,15 @@ mod tests {
     async fn blocked_migration_restarts_then_retries_only_when_offered_and_confirmed() {
         // SAFETY: serialized; no other thread reads this variable meanwhile.
         unsafe { std::env::remove_var("AOE_DAEMON_URL") };
-        // (outcome, interactive, confirmed, restarts, retries, succeeds)
-        let cases: [(anyhow::Result<()>, bool, bool, u32, u32, bool); 5] = [
-            (blocked(), true, true, 1, 1, true),
-            (blocked(), true, false, 0, 0, false),
-            (blocked(), false, true, 0, 0, false),
-            (Err(anyhow::anyhow!("boom")), true, true, 0, 0, false),
-            (Ok(()), true, true, 0, 0, true),
+        // (outcome, interactive, confirmed, restarts, retries, reports, succeeds)
+        let cases: [(anyhow::Result<()>, bool, bool, u32, u32, u32, bool); 5] = [
+            (blocked(), true, true, 1, 1, 0, true),
+            (blocked(), true, false, 0, 0, 1, false),
+            (blocked(), false, true, 0, 0, 1, false),
+            (Err(anyhow::anyhow!("boom")), true, true, 0, 0, 0, false),
+            (Ok(()), true, true, 0, 0, 0, true),
         ];
-        for (outcome, interactive, confirmed, restarts, retries, succeeds) in cases {
+        for (outcome, interactive, confirmed, restarts, retries, reports, succeeds) in cases {
             let daemon = FakeDaemon::new(confirmed);
             let retried = Cell::new(0);
             let result = super::resolve_blocked_migration(outcome, interactive, &daemon, || {
@@ -339,8 +388,96 @@ mod tests {
             })
             .await;
             assert_eq!(result.is_ok(), succeeds);
-            assert_eq!((daemon.restarts.get(), retried.get()), (restarts, retries));
+            assert_eq!(
+                (daemon.restarts.get(), retried.get(), daemon.reports.get()),
+                (restarts, retries, reports)
+            );
         }
+    }
+
+    fn report_listener(
+        socket: &Path,
+        status: Option<axum::http::StatusCode>,
+    ) -> (
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let router = axum::Router::new().route(
+            "/api/daemon/replaced-binary",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    sent.send(body).unwrap();
+                    match status {
+                        Some(status) => status,
+                        None => std::future::pending().await,
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        (server, received)
+    }
+
+    #[tokio::test]
+    async fn the_report_reaches_a_local_daemon_and_never_outlasts_its_bound() {
+        use axum::http::StatusCode;
+        const SHORT: Duration = Duration::from_millis(200);
+        // (a listener is bound, its status (None never answers), the bound)
+        let cases = [
+            (false, None, SHORT),
+            (true, Some(StatusCode::NOT_FOUND), Duration::from_secs(30)),
+            (true, None, SHORT),
+        ];
+        for (listening, status, bound) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("api.sock");
+            let listener = listening.then(|| report_listener(&socket, status));
+            let started = Instant::now();
+            super::send_replaced_binary_report(&socket, bound).await;
+            assert!(started.elapsed() < bound + Duration::from_secs(1));
+            let Some((server, mut received)) = listener else {
+                continue;
+            };
+            server.abort();
+            if status.is_some() {
+                let report = received
+                    .try_recv()
+                    .expect("an answered report was received");
+                assert_eq!(report["exe"], json!(std::env::current_exe().unwrap()));
+                assert_eq!(
+                    report["schema_version"],
+                    crate::migrations::current_schema_version()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_remote_target_gets_no_report_of_the_local_binary() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let (server, mut received) =
+            report_listener(&socket, Some(axum::http::StatusCode::NO_CONTENT));
+        for (remote, reports) in [(true, 0), (false, 1)] {
+            // SAFETY: serialized; no other thread reads this variable meanwhile.
+            unsafe {
+                match remote {
+                    true => std::env::set_var("AOE_DAEMON_URL", "https://remote.example"),
+                    false => std::env::remove_var("AOE_DAEMON_URL"),
+                }
+            }
+            super::LocalDaemon.report_refusal().await;
+            let mut got = 0;
+            while received.try_recv().is_ok() {
+                got += 1;
+            }
+            assert_eq!(got, reports, "remote={remote}");
+        }
+        server.abort();
     }
 
     /// Drives the plain-TUI startup path with a migration the daemon blocks until restarted.
@@ -412,5 +549,69 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("PID 4242") && error.contains("aoe serve --stop"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn explicit_migrate_fails_until_the_running_sandbox_stops() {
+        use crate::migrations::v033_isolate_sandbox_content::{
+            install_test_reconcile_probes, roots_ready,
+        };
+        use crate::session::config::container_config;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
+        instance.tool = "codex".to_owned();
+        instance.sandbox_store_generation = 2;
+        let config = crate::session::Config::default();
+        let roots = container_config::sandbox_content_roots(
+            "codex",
+            None,
+            &config.session,
+            &home,
+            &instance.id,
+        )
+        .unwrap();
+        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
+        fs::write(roots[0].path.join("sessions/original.jsonl"), b"original").unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] = serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "aoe-sandbox-fixture"
+        });
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&[row]).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            app.join(".schema_version"),
+            crate::migrations::current_schema_version().to_string(),
+        )
+        .unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+
+        let probes = install_test_reconcile_probes(|_| Ok(true), |_| Ok(true), |_| Ok(Vec::new()));
+        let args = super::MigrateArgs::default();
+        let result = super::run(&args).await;
+        assert!(!roots_ready(&app, &instance.id, "codex", &roots).unwrap());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&instance.id), "{error}");
+        assert!(error.contains("aoe migrate"), "{error}");
+        drop(probes);
+
+        let _probes =
+            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
+        super::run(&args).await.unwrap();
+        assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
     }
 }

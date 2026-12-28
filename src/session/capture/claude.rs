@@ -2,12 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::canonicalize_or_raw;
 
 /// Claude's per-project directory name: every char other than ASCII alphanumerics and `-` becomes `-`.
-pub(crate) fn encode_claude_project_path(project_path: &str) -> String {
+pub fn encode_claude_project_path(project_path: &str) -> String {
     project_path
         .chars()
         .map(|c| {
@@ -20,74 +20,33 @@ pub(crate) fn encode_claude_project_path(project_path: &str) -> String {
         .collect()
 }
 
-/// The Claude config root the launched pane will read and write.
-///
-/// A declared `session.agent_config_dir` wins outright, matching
-/// [`crate::hooks::declared_trust_path`]: the wrappers that setting exists for
-/// export the variable themselves, after AoE has handed the launch its
-/// environment, so it is absent from `host_env` in exactly that case. Without
-/// one, precedence follows [`crate::hooks::agent_settings_path_in`]: the
-/// session's host environment, then AoE's own env, then `~/.claude`.
-pub(crate) fn claude_home_for_host_environment(
+/// The Claude config root the launched pane will read and write: the declared
+/// `session.agent_config_dir`, which wrappers export after AoE hands the launch
+/// its environment, then `CLAUDE_CONFIG_DIR` from the host environment or AoE's
+/// own, then `~/.claude`, as `crate::hooks::agent_settings_path_in` resolves it.
+pub fn claude_home_for_host_environment(
     declared: Option<&Path>,
     host_env: &[String],
 ) -> Result<PathBuf> {
-    if let Some(dir) = declared {
-        return Ok(dir.to_path_buf());
-    }
-    match crate::hooks::resolve_config_dir_override("CLAUDE_CONFIG_DIR", host_env) {
-        Some(dir) => Ok(PathBuf::from(dir)),
-        None => Ok(dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?
-            .join(".claude")),
-    }
-}
-
-/// The identity a store path is compared by: symlinks resolved, a missing
-/// leaf compared lexically.
-fn claude_store_identity(path: &Path) -> PathBuf {
-    super::canonicalize_allowing_missing_leaf(path).unwrap_or_else(|| path.to_path_buf())
+    let store =
+        super::store::declared_store("claude").context("Claude declares no native store")?;
+    let ambient = crate::hooks::resolve_config_dir_override(&store.config_dir_env, host_env)
+        .map(PathBuf::from);
+    let home = dirs::home_dir();
+    let inputs = super::store::StoreInputs {
+        recorded: None,
+        declared,
+        ambient: ambient.as_deref(),
+        home: home.as_deref(),
+        container: false,
+    };
+    Ok(super::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
 }
 
 /// Whether `store` is Claude's built-in `<home>/.claude` store.
-pub(crate) fn is_default_claude_store(store: &Path, home: &Path) -> bool {
-    claude_store_identity(store) == claude_store_identity(&home.join(".claude"))
-}
-
-/// Whether the default store at `store` was *named* rather than left implicit
-/// (#4127), which is the only case that must keep exporting
-/// `CLAUDE_CONFIG_DIR`: Claude reads `$CLAUDE_CONFIG_DIR/.claude.json`
-/// whenever the variable is set, so an implicit default has to stay unset.
-///
-/// Both ways of naming it count, and the callers differ in which they observe:
-/// a launch routes from the declared `session.agent_config_dir` and the ambient
-/// `CLAUDE_CONFIG_DIR`, while a legacy binding is re-derived at read time from
-/// the same two sources. A declaration naming the built-in store outright
-/// (`<home>/.claude` itself) is not a name of it, only an alias of it is.
-pub(crate) fn is_explicit_claude_store_route(
-    store: &Path,
-    home: &Path,
-    declared: Option<&Path>,
-    ambient: Option<&Path>,
-) -> bool {
-    if !is_default_claude_store(store, home) {
-        return false;
-    }
-    let aliases_default = declared.is_some_and(|declared| {
-        is_default_claude_store(declared, home)
-            && crate::git::template::lexical_normalize(declared)
-                != crate::git::template::lexical_normalize(&home.join(".claude"))
-    });
-    aliases_default
-        || ambient
-            .is_some_and(|ambient| claude_store_identity(ambient) == claude_store_identity(store))
-}
-
-/// Whether the effective route for `pin` exports `CLAUDE_CONFIG_DIR` at `home`.
-pub(crate) fn exports_claude_store(pin: &ClaudeStorePin, home: Option<&Path>) -> bool {
-    !home.is_some_and(|home| {
-        is_default_claude_store(&pin.store, home) && pin.exported_default_store != Some(true)
-    })
+pub fn is_default_claude_store(store: &Path, home: &Path) -> bool {
+    super::store::declared_store("claude")
+        .is_some_and(|declared| super::store::is_default(declared, store, home))
 }
 
 /// The store and export provenance pinned by a conversation binding.
@@ -98,7 +57,24 @@ pub struct ClaudeStorePin {
 }
 
 impl ClaudeStorePin {
-    pub(crate) fn of(execution: &crate::session::ExecutionBinding) -> Option<Self> {
+    /// Whether a launch at `home` exports the pinned store's variable.
+    pub fn exports(
+        &self,
+        store: &aoe_plugin_api::agent_integration::AgentStoreDeclaration,
+        home: Option<&Path>,
+    ) -> bool {
+        let inputs = super::store::StoreInputs {
+            recorded: Some((&self.store, self.exported_default_store)),
+            declared: None,
+            ambient: None,
+            home,
+            container: false,
+        };
+        super::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))
+            .is_ok_and(|route| route.export)
+    }
+
+    pub fn of(execution: &crate::session::ExecutionBinding) -> Option<Self> {
         Some(Self {
             store: execution.stores.first()?.clone(),
             exported_default_store: execution.exported_default_store,
@@ -112,7 +88,7 @@ impl ClaudeStorePin {
 /// [`claude_home_for_host_environment`]); probing the wrong tree would downgrade
 /// real conversations. Existence only, so an idle conversation still counts as
 /// present.
-pub(crate) fn claude_host_transcript_confirmed_absent(
+pub fn claude_host_transcript_confirmed_absent(
     project_path: &str,
     session_id: &str,
     host_env: &[String],
@@ -124,7 +100,7 @@ pub(crate) fn claude_host_transcript_confirmed_absent(
 
 /// [`claude_transcript_lookup_in`] in the store the host launch resolves; `None` when Claude's
 /// home doesn't resolve.
-pub(crate) fn claude_host_transcript_lookup(
+pub fn claude_host_transcript_lookup(
     project_path: &str,
     session_id: &str,
     host_env: &[String],
@@ -135,20 +111,10 @@ pub(crate) fn claude_host_transcript_lookup(
     claude_transcript_lookup_in(&claude_home, &canonical.to_string_lossy(), session_id)
 }
 
-/// [`claude_host_transcript_confirmed_absent`] for a known store and the cwd as the agent sees it,
-/// which for a container is not a host path and so is not canonicalized here.
-pub(crate) fn claude_transcript_confirmed_absent_in(
-    store: &Path,
-    agent_cwd: &str,
-    session_id: &str,
-) -> bool {
-    claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(false)
-}
-
 /// Whether `<store>/projects/<cwd>/<id>.jsonl` is a file. Only a lookup that reports it missing
 /// is `Some(false)`; one that can't tell (permissions, I/O, a link loop) is `None`, so neither a
 /// fresh launch nor a confirmation rests on it.
-pub(crate) fn claude_transcript_lookup_in(
+pub fn claude_transcript_lookup_in(
     store: &Path,
     agent_cwd: &str,
     session_id: &str,
@@ -162,6 +128,47 @@ pub(crate) fn claude_transcript_lookup_in(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
+}
+
+/// [`claude_transcript_lookup_in`] over every project directory: `/cd` moves a transcript to another
+/// one, and `--resume` still finds it there. A directory that denies access counts as missing unless
+/// it is the launch one, or one folder left by `sudo` would fail every session never prompted.
+pub fn claude_transcript_lookup_in_store(
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    if claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(true) {
+        return Some(true);
+    }
+    let projects = match std::fs::read_dir(store.join("projects")) {
+        Ok(projects) => projects,
+        Err(error) => return (error.kind() == NotFound).then_some(false),
+    };
+    let launch_folder = store
+        .join("projects")
+        .join(encode_claude_project_path(agent_cwd));
+    let leaf = format!("{session_id}.jsonl");
+    let mut unreadable = false;
+    for project in projects {
+        let Ok(project) = project else {
+            unreadable = true;
+            continue;
+        };
+        match std::fs::metadata(project.path().join(&leaf)) {
+            Ok(metadata) if metadata.is_file() => return Some(true),
+            Ok(_) => {}
+            Err(error) => {
+                unreadable |= match error.kind() {
+                    NotFound | NotADirectory => false,
+                    PermissionDenied => project.path() == launch_folder,
+                    _ => true,
+                }
+            }
+        }
+    }
+    (!unreadable).then_some(false)
 }
 
 #[cfg(test)]
@@ -209,12 +216,31 @@ mod tests {
                 want,
                 "{case}"
             );
-            assert_eq!(
-                claude_transcript_confirmed_absent_in(store.path(), cwd, sid),
-                want == Some(false),
-                "{case}"
-            );
         }
+
+        let missing = "99999999-2222-4333-8444-555555555555";
+        let in_store = |cwd, sid| claude_transcript_lookup_in_store(store.path(), cwd, sid);
+        assert_eq!(in_store("/moved-from", sid), Some(true));
+        let too_long_for_a_folder = format!("/{}", "long".repeat(80));
+        assert_eq!(in_store(&too_long_for_a_folder, sid), Some(true));
+        assert_eq!(
+            in_store("/missing", missing),
+            None,
+            "the loop could hold it"
+        );
+        std::fs::remove_file(dir("/loop")).unwrap();
+        std::fs::create_dir(dir("/denied")).unwrap();
+        let mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(dir("/denied"), mode).unwrap();
+        };
+        mode(0o000);
+        let elsewhere = in_store("/missing", missing);
+        let launched_there = in_store("/denied", missing);
+        let denies = std::fs::read_dir(dir("/denied")).is_err();
+        mode(0o700);
+        assert_eq!(elsewhere, Some(false));
+        assert_eq!(launched_there, if denies { None } else { Some(false) });
     }
 
     /// Absence is existence-only (an hour-old transcript still counts), and a declared

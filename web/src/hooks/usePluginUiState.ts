@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchPluginUiState, type PluginPage, type PluginUiEntry, type PluginUiNotification } from "../lib/api";
+import { onDaemonChanged } from "../lib/connectionState";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 
 const POLL_INTERVAL = 3000;
@@ -24,10 +25,17 @@ function toast(n: PluginUiNotification): void {
 
 const REFRESH_INDICATOR_DELAY = 250;
 
+// Most polls repeat the last snapshot; keeping the identity spares every context consumer a re-render.
+function keepIfEqual<T>(prev: T, next: T): T {
+  return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+}
+
 export function usePluginUiState() {
   const [entries, setEntries] = useState<PluginUiEntry[]>([]);
   const [revisions, setRevisions] = useState<Record<string, Record<string, number>>>({});
   const [generation, setGeneration] = useState(0);
+  const [registryRevision, setRegistryRevision] = useState(0);
+  const [configRevision, setConfigRevision] = useState(0);
   // `null` until the first snapshot, so a deep link waits instead of reporting an unknown page.
   const [pages, setPages] = useState<PluginPage[] | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -40,7 +48,7 @@ export function usePluginUiState() {
     let slowTimer: ReturnType<typeof setTimeout> | null = null;
     let inFlight = false;
     let boostUntil = 0;
-    let pollFailed = false;
+    let outage = false;
     let lastRevisions: Record<string, Record<string, number>> = {};
 
     const apply = (notifications: PluginUiNotification[]) => {
@@ -74,7 +82,7 @@ export function usePluginUiState() {
         const state = await fetchPluginUiState({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
         if (cancelled) return;
         if (state === null) {
-          pollFailed = true;
+          outage = true;
           return;
         }
         const nextRevisions = state.revisions ?? {};
@@ -82,14 +90,14 @@ export function usePluginUiState() {
         const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
           Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
         );
-        if (pollFailed || wentBack) setGeneration((g) => g + 1);
-        pollFailed = false;
+        if (outage || wentBack) setGeneration((g) => g + 1);
+        outage = false;
         lastRevisions = nextRevisions;
-        setEntries(state.entries);
-        setRevisions(nextRevisions);
-        // Pages rarely change, so keep the identity and spare the TopBar and palette a re-render.
-        const nextPages = state.pages ?? [];
-        setPages((prev) => (JSON.stringify(prev) === JSON.stringify(nextPages) ? prev : nextPages));
+        setEntries((prev) => keepIfEqual(prev, state.entries));
+        setRevisions((prev) => keepIfEqual(prev, nextRevisions));
+        setRegistryRevision(state.registry_revision ?? 0);
+        setConfigRevision(state.config_revision ?? 0);
+        setPages((prev) => keepIfEqual(prev, state.pages ?? []));
         apply(state.notifications);
       } finally {
         if (slowTimer) clearTimeout(slowTimer);
@@ -108,9 +116,16 @@ export function usePluginUiState() {
       void tick();
     };
 
+    // A restart can fall between two polls, or a retried poll can hide it. One this poll already showed loads an
+    // open pane a second time, which is harmless; skipping that could leave the pane stale.
+    const offDaemonChanged = onDaemonChanged((restarted) => {
+      if (restarted) outage = true;
+    });
+
     void tick();
     return () => {
       cancelled = true;
+      offDaemonChanged();
       pokeRef.current = () => {};
       if (timer) clearTimeout(timer);
       if (slowTimer) clearTimeout(slowTimer);
@@ -119,5 +134,5 @@ export function usePluginUiState() {
 
   const poke = useCallback(() => pokeRef.current(), []);
 
-  return { entries, revisions, generation, pages, isRefreshing, poke };
+  return { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke };
 }

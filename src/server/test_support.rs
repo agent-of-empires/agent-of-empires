@@ -15,6 +15,36 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
+#[cfg(test)]
+pub(crate) fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
+    let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        r#"
+id = "acme.blocked"
+name = "Blocked"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+    )
+    .unwrap();
+    crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+        manifest,
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    }])
+}
+
 /// Excludes environment changes; drop owned roots before this guard.
 pub struct RuntimeEnvGuard {
     previous: Option<OsString>,
@@ -243,6 +273,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
     ));
     let supervisor = std::sync::Arc::new(
         customize(crate::acp::supervisor::Supervisor::with_capacity(sink, 1))
+            .without_adapter_installs()
             .with_native_admission(),
     );
     let instances = Arc::new(RwLock::new(prior));
@@ -272,10 +303,13 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         cityhall_mode: false,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(super::reload::CanonicalMetadata {
             default_profile: "test".into(),
             ..Default::default()
@@ -308,6 +342,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         access_requests: Default::default(),
         plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -349,8 +384,10 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
             .expect("MCP login manager"),
         ),
         mcp_callback_base: None,
+        remote_serve_url: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled: false,
         web_config: crate::session::config::WebConfig::default(),
         mcp_config: crate::session::config::McpConfig::default(),
@@ -362,7 +399,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),
@@ -828,9 +865,11 @@ pub(crate) fn workspace_capturing_launcher() -> (
 pub(crate) fn unauthenticated_launcher() -> crate::acp::supervisor::Launcher {
     Arc::new(|_config, _id| {
         Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "ACP connection failed: Authentication required".into(),
-            ))
+            Err::<crate::acp::acp_client::AcpClient, _>(
+                crate::acp::acp_client::AcpError::AuthRequired(
+                    "Agent connection failed: Authentication required".into(),
+                ),
+            )
         })
     })
 }

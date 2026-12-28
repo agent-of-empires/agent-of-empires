@@ -2,6 +2,10 @@
 <!-- Describe your changes and the problem they solve -->
 
 
+## Not done
+
+<!-- Optional: next steps and out-of-scope ideas -->
+
 ## PR Type
 
 - [ ] New Feature

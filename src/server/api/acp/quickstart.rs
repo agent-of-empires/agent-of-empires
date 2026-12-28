@@ -4,7 +4,7 @@
 use serde::Deserialize;
 
 use super::*;
-use crate::acp::quickstart::{self, Applied, GatewayCredential, Plan};
+use crate::acp::quickstart::{self, Applied, Plan};
 
 #[derive(Debug, Deserialize)]
 pub struct QuickstartRequest {
@@ -13,9 +13,6 @@ pub struct QuickstartRequest {
     /// The caller passed `--agent`, which replaces a saved default.
     #[serde(default)]
     explicit: bool,
-    /// The gateway credential the caller detected, which decides the model.
-    #[serde(default)]
-    gateway_credential: Option<GatewayCredential>,
 }
 
 /// Write the settings a setup plan asks for, where they are still at their
@@ -35,7 +32,7 @@ pub async fn apply_quickstart(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    let plan = Plan::requested(&req.agent, req.gateway_credential);
+    let plan = Plan::requested(&req.agent);
     let write = tokio::task::spawn_blocking(move || -> anyhow::Result<Write> {
         crate::session::config::update_config(|config| {
             if !quickstart::agent_allowed(&config.acp, &plan.agent) {
@@ -110,16 +107,12 @@ mod tests {
             }
         };
 
-        let agent = quickstart::BUNDLED_AGENT;
+        let agent = quickstart::DEFAULT_AGENT;
         let (status, applied) = send(serde_json::json!({ "agent": agent })).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(applied.default_agent.as_deref(), Some(agent));
         assert_eq!(applied.previous_default_agent, None);
         assert!(applied.structured_view);
-        assert_eq!(
-            applied.model.as_deref(),
-            Some(quickstart::OTARI_MODEL_EXAMPLE)
-        );
 
         let config = crate::session::Config::load().unwrap();
         assert_eq!(config.acp.default_agent.as_deref(), Some(agent));
@@ -149,9 +142,8 @@ mod tests {
         let response = apply_quickstart(
             State(state),
             Ok(Json(QuickstartRequest {
-                agent: quickstart::BUNDLED_AGENT.to_string(),
+                agent: quickstart::DEFAULT_AGENT.to_string(),
                 explicit: true,
-                gateway_credential: None,
             })),
         )
         .await;

@@ -38,8 +38,19 @@
     if (port) port.postMessage({ aoeBridge: 1, method: method, params: params });
   }
 
+  // WebKit carries a tap over window.postMessage, not over a port, and the dashboard needs it to open the microphone.
+  // Every speech call goes that way, so they keep their order. Only a dashboard that listens for them sends a tapNonce.
+  function sendSpeechByWindow(nonce) {
+    var send = port.postMessage;
+    port.postMessage = function (message) {
+      if (!message || message.aoeBridge !== 1 || !/^speech\./.test(message.method)) return send.apply(port, arguments);
+      realParent.postMessage(Object.assign({}, message, { tapNonce: nonce }), "*");
+    };
+  }
+
   function onPortMessage(e) {
     var message = e.data;
+    if (message && message.tapNonce) return sendSpeechByWindow(message.tapNonce);
     if (!message || message.event !== "blur") return;
     var active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && active.blur) active.blur();

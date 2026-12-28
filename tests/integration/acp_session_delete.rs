@@ -7,7 +7,7 @@
 //! - Adapter advertising `sessionCapabilities.delete: {}` succeeds and
 //!   the shim records the call (matches claude-agent-acp 0.37+).
 //! - Adapter NOT advertising the capability returns `-32601`, surfaced
-//!   as `DeleteSessionOutcome::Unsupported` (matches aoe-agent, codex,
+//!   as `DeleteSessionOutcome::Unsupported` (matches codex,
 //!   opencode, older claude-agent-acp).
 //! - Adapter handler that exceeds the bounded timeout surfaces as
 //!   `TimedOut`; the call does not hang the caller.
@@ -38,6 +38,7 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
             description: "session/delete shim".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -58,8 +59,11 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         generation: 0,
         artifact_dir: None,
         proxy: None,
+        command_override: None,
         degraded: None,
+        execution: None,
         adapter_compat: None,
+        admitted: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,

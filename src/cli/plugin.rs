@@ -232,6 +232,9 @@ fn run_info(id: &str) -> Result<()> {
         println!("  ui:");
         for u in &m.ui {
             println!("    - {} ({})", u.slot.as_str(), u.id);
+            if let Some(command) = crate::plugin::install::terminal_command(u) {
+                println!("      terminal: {command}");
+            }
         }
     }
     if !m.description.is_empty() {
@@ -292,9 +295,15 @@ fn disclose(
     println!("Plugin {id}:");
     for capability in capabilities {
         println!("  capability: {capability}");
+        if let Some(note) = crate::plugin::install::capability_note(capability) {
+            println!("    {note}");
+        }
     }
     for item in ui {
         println!("  UI: {} ({})", item.slot, item.id);
+        if let Some(command) = &item.terminal {
+            println!("  terminal view (runs as your user, unsandboxed, when opened): {command}");
+        }
     }
     for command in build_steps {
         println!("  build (runs now as your user, unsandboxed): {command}");
@@ -308,6 +317,18 @@ fn disclose(
                 .as_deref()
                 .unwrap_or("No launch command declared"),
         );
+        if let Some(line) =
+            crate::plugin::agent_integration::host_terminal_consent_line(id, integration)
+        {
+            println!("{line}");
+        }
+        if let Some(line) = integration
+            .launch
+            .as_ref()
+            .and_then(crate::plugin::agent_integration::launch_env_line)
+        {
+            println!("{line}");
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
@@ -337,7 +358,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
     let consent = client.preview_plugin_install(&preview).await?;
     eprintln!("{}", consent.notice);
     if consent.unverified {
-        println!("This is unverified, un-audited code, not covered by the featured index.");
+        println!("This is unverified, un-audited code from an explicit ref or the default branch.");
         if !yes && !confirm("Continue?")? {
             bail!("install cancelled; the unverified source was not approved");
         }
@@ -406,6 +427,12 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
             }
             if consent.trust_downgrade {
                 println!("  warning: this update is no longer featured");
+            }
+            if !consent.replaced_files.is_empty() {
+                println!(
+                    "  changed on disk, will be replaced from the source: {}",
+                    consent.replaced_files.join(", ")
+                );
             }
             disclose(
                 id,
@@ -843,12 +870,15 @@ mod tests {
             server.abort();
             let _ = server.await;
             let error = result.unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<HttpError>(),
-                Some(HttpError::Daemon(
-                    crate::daemon::DaemonClientError::AuthenticatedDecode
-                ))
-            ));
+            assert!(
+                matches!(
+                    error.downcast_ref::<HttpError>(),
+                    Some(HttpError::Daemon(
+                        crate::daemon::DaemonClientError::AuthenticatedDecode
+                    ))
+                ),
+                "{error:?}"
+            );
             assert_eq!(applies.load(Ordering::SeqCst), 0);
         }
 
@@ -859,7 +889,7 @@ mod tests {
             refusal.chain().next().unwrap().downcast_ref::<HttpError>(),
             Some(HttpError::PluginAlreadyInstalled)
         ));
-        let unknown = submission(Err(HttpError::PluginPreviewFailed))
+        let unknown = submission(Err(HttpError::PluginPreviewFailed(String::new())))
             .err()
             .unwrap();
         assert!(unknown

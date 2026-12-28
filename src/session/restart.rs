@@ -147,6 +147,7 @@ mod tests {
                     op: LifecycleOperation::Launch,
                     generation: 1,
                     at: crate::time::Timestamp::now(),
+                    owner: None,
                 });
             }
             storage

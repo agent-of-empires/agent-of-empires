@@ -19,16 +19,23 @@ export const CLAUDE_PROFILE = makeAgentProfile({
   mcp_title_separator: ": ",
   special_titles: {
     skill_names: ["skill", "claude-skill"],
-    schedule_names: ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"],
-    harness_names: ["ToolSearch", "Monitor", "TaskStop", "SendMessage"],
     workflow_names: ["Workflow"],
   },
   memory_path_regex: "/\\.claude/projects/[^/]+/memory/.*\\.md$",
   mobile_monitor_only: true,
+  use_agent_wording: false,
+  sign_in: { command: "claude auth login", api_key_env: "ANTHROPIC_API_KEY", sandbox_command: null },
+  startup_error_hints: ["native binary failed to launch", "exists but failed to launch"].map((match) => ({
+    match,
+    title: "Claude Code's native binary couldn't launch",
+    body: "Reinstalling the connector won't help. Likely causes: an architecture mismatch, a container image missing the dynamic loader, or host node_modules bind-mounted into a container of a different arch.",
+    docs_url: "https://agent-of-empires.com/docs/structured-view/troubleshooting/#native-binary-launch-failure",
+  })),
 });
 
 export const CODEX_PROFILE = makeAgentProfile({
   key: "codex",
+  sign_in: { command: "codex login", api_key_env: "OPENAI_API_KEY", sandbox_command: "codex login --device-auth" },
   clear_aliases: ["/new"],
   supports_subagents: true,
   card_aliases: {

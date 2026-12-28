@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis, mockSessionShellApis, openPanelsByDefault } from "./helpers/apiMocks";
-import { PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
+import { PLUGIN_IMAGE_PAGE_CSP, PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { installTerminalSpies, mockTerminalApis } from "./helpers/terminal-mocks";
 import { lastResizeCols } from "./helpers/liveTerminal";
@@ -268,6 +268,26 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
   });
 
+  test("many pages leave the Sessions and the footer reachable in a short phone drawer", async ({ page }) => {
+    const pages = Array.from({ length: 8 }, (_, i) => ({ ...PAGE, id: `p${i}`, title: `Page ${i}` }));
+    await mockApis(page, pages);
+    await page.setViewportSize({ width: 390, height: 320 });
+    await page.goto("/session/sess-a");
+    await page.getByTestId("topbar-menu").click();
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const last = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Page 7" });
+    const session = page.getByRole("link", { name: /Ethiopians/ });
+    await expect(settings).toBeInViewport({ ratio: 1 });
+    expect((await last.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    for (const target of [last, session]) {
+      await target.scrollIntoViewIfNeeded();
+      await expect(target).toBeInViewport({ ratio: 1 });
+      // Not covered by the footer: a real click would land on it.
+      await target.click({ trial: true });
+    }
+    await expect(settings).toBeInViewport({ ratio: 1 });
+  });
+
   test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
     page,
   }) => {
@@ -324,6 +344,16 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(sidebarRow).toBeVisible();
     await expect(sidebarRow).toBeFocused();
     await expect(headerStats).toHaveCount(0);
+
+    // The same holds for a page that is not the open one.
+    await page.goto("/session/sess-a");
+    await sidebarRow.focus();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeHidden();
+    await expect(headerStats).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+b");
+    await sidebarRow.click();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
 
     // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
@@ -483,6 +513,24 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/");
   });
 
+  test("Back on a page an installed app reopened goes to the dashboard", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApis(page, [PAGE]);
+    await page.addInitScript(() => {
+      const orig = window.matchMedia.bind(window);
+      window.matchMedia = (query) => (query === "(display-mode: standalone)" ? orig("(min-width: 0px)") : orig(query));
+      // The page's sandboxed frame has no storage.
+      if (window === window.top) localStorage.setItem("aoe-last-session-id", "/plugins/acme.kit/board");
+    });
+    await page.goto("/");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    // The restore replaced the only history entry, so there is nothing to pop.
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page).toHaveURL("/");
+    await expect.poll(() => page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+  });
+
   test("focus on Back follows it across the breakpoint both ways, and stays put on anything else", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await page.goto("/plugins/acme.kit/board");
@@ -543,8 +591,8 @@ test.describe("Plugin pages (#4460)", () => {
       r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
     );
     const lifecycle = await mockLifecycle(page);
-    await page.route("**/api/theme/current", (r) => r.fulfill({ json: theme("day", "light", "#ffffff") }));
-    await page.route("**/api/themes/night", (r) => r.fulfill({ json: theme("night", "dark", "#000000") }));
+    let current = theme("day", "light", "#ffffff");
+    await page.route("**/api/theme/current", (r) => r.fulfill({ json: current }));
     // The worker-shaped rows, not the wider /api/sessions ones.
     const summary = { id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires", status: "Idle" };
     await page.route("**/api/plugins/acme.kit/sessions", (r) => r.fulfill({ json: { sessions: [summary] } }));
@@ -562,7 +610,7 @@ test.describe("Plugin pages (#4460)", () => {
     const latest = (kind: string) => latestReport(page, kind);
     await expect.poll(() => latest("results")).toBeTruthy();
     const results = (await latest("results")) as unknown as Record<string, Record<string, unknown>>;
-    expect(results.ready).toEqual({ aoeBridge: 1, id: 1, result: null });
+    expect(results.ready).toEqual({ aoeBridge: 1, id: 1, result: null, tapNonce: expect.any(String) });
     expect(results.pushes).toEqual([
       {
         aoeBridge: 1,
@@ -570,14 +618,18 @@ test.describe("Plugin pages (#4460)", () => {
         data: {
           readOnly: false,
           cityhall: false,
+          pageUpdated: false,
           pluginId: "acme.kit",
           pageId: "board",
           bridgeVersion: 1,
           link: null,
+          webLinks: false,
+          webImages: false,
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,
           workerRequests: true,
+          speech: false,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
@@ -613,9 +665,8 @@ test.describe("Plugin pages (#4460)", () => {
     expect(answer.result.data.length).toBe(picture.data.length);
     expect(workerCalls).toEqual([{ url: "/api/plugins/acme.kit/provider-calls/picture", body: { id: 7 } }]);
 
-    await page.evaluate(() =>
-      window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "night" } })),
-    );
+    current = theme("night", "dark", "#000000");
+    await page.evaluate(() => window.dispatchEvent(new Event("aoe:theme-picker-changed")));
     await expect
       .poll(() => latest("theme"))
       .toEqual({ kind: "theme", data: { appearance: "dark", cssVars: { "--color-surface-900": "#000000" } } });
@@ -687,6 +738,57 @@ test.describe("Plugin pages (#4460)", () => {
     await page.getByTestId("toast-list").getByRole("button", { name: "Open link" }).click();
     expect((await fallback).url()).toBe("http://example.org/docs");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
+  });
+
+  test("a featured plugin's page loads an https image without naming the dashboard, another page none", async ({
+    page,
+  }) => {
+    await mockApis(page, [PAGE]);
+    const asked: (string | undefined)[] = [];
+    await page.route("https://pictures.example/**", (r) => {
+      asked.push(r.request().headers().referer);
+      return r.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>',
+      });
+    });
+    const body = `<!doctype html><script>
+      const load = (src) => new Promise((resolve) => {
+        const i = new Image();
+        i.onload = () => resolve("loaded");
+        i.onerror = () => resolve("refused");
+        i.src = src;
+      });
+      Promise.all(["https", "http"].map((s) => load(s + "://pictures.example/a.svg")))
+        .then((r) => parent.postMessage({ kind: "images", r }, "*"));
+    </script>`;
+    for (const [csp, https] of [
+      [PLUGIN_IMAGE_PAGE_CSP, "loaded"],
+      [PAGE_CSP, "refused"],
+    ]) {
+      await page.route(`**${PAGE.url}`, (r) =>
+        r.fulfill({ contentType: "text/html", headers: { "content-security-policy": csp! }, body }),
+      );
+      await page.goto("/plugins/acme.kit/board");
+      await expect.poll(() => latestReport(page, "images")).toMatchObject({ r: [https, "refused"] });
+    }
+    expect(asked).toEqual([undefined]);
+  });
+
+  test("a click on the page can write to the clipboard", async ({ page, context }) => {
+    // Headed Chrome grants this by itself; the frame still needs the dashboard's leave.
+    await context.grantPermissions(["clipboard-write"]);
+    await mockApis(page, [PAGE]);
+    const body = `<!doctype html><button style="width:200px;height:40px">copy</button><script>
+      document.querySelector("button").onclick = () => navigator.clipboard.writeText("card").then(() => "ok", (e) => e.name)
+        .then((r) => parent.postMessage({ kind: "copied", r }, "*"));
+    </script>`;
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body }),
+    );
+    await page.goto("/plugins/acme.kit/board");
+    await page.frameLocator("[data-testid=plugin-page-frame]").getByRole("button").click();
+    await expect.poll(() => latestReport(page, "copied")).toMatchObject({ r: "ok" });
   });
 
   test("openSession opens the session below the page, and Close gives the page its full size", async ({ page }) => {
@@ -861,6 +963,26 @@ test.describe("Plugin pages (#4460)", () => {
     }
   });
 
+  test("Reopen leaves the focus on the page view, and Tab goes on from there", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    // The first document replaces itself, which loses the page; the reopened one stays.
+    let served = 0;
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({
+        contentType: "text/html",
+        body: served++ ? "<p>reopened</p>" : "<script>onload = () => setTimeout(() => location.reload())</script>",
+      }),
+    );
+    await page.goto("/plugins/acme.kit/board");
+    await page.getByRole("button", { name: "Reopen" }).press("Enter");
+    const view = page.getByTestId("plugin-page-view");
+    await expect(view).toBeFocused();
+    await expect(page.frameLocator('[data-testid="plugin-page-frame"]').getByText("reopened")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("plugin-page-frame")).toBeFocused();
+    await expect(view).not.toHaveAttribute("tabindex");
+  });
+
   test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {
     await mockApis(page, [PAGE]);
     const trashed = sessionResponse({
@@ -960,7 +1082,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/plugins/acme.kit/board");
     await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
     expect(writes).toEqual([]);
-    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBe("/plugins/acme.kit/board");
   });
 
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {
@@ -1130,7 +1252,45 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     }
   });
 
-  test("a notification toast with a link keeps its tone and opens the page on that item", async ({ page }) => {
+  test("tapping a second notification for the link a window was loaded with opens it again", async ({
+    page,
+    context,
+  }) => {
+    await mockApis(page, [{ ...PAGE, deep_link: true }]);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: LINK_FIXTURE }),
+    );
+    await page.goto("/");
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    const worker = context.serviceWorkers()[0]!;
+    const pushAndTap = (seq: number) =>
+      worker.evaluate(async (seq) => {
+        const sw = self as unknown as ServiceWorkerGlobalScope;
+        const done: Promise<unknown>[] = [];
+        const fire = (type: string, fields: object) =>
+          sw.dispatchEvent(
+            Object.assign(new Event(type), { waitUntil: (p: Promise<unknown>) => done.push(p) }, fields),
+          );
+        // Headless Chromium shows no notifications.
+        let data: unknown;
+        sw.registration.showNotification = async (_title, options) => void (data = options?.data);
+        const url = `${sw.location.origin}/plugins/acme.kit/board?link=ab12`;
+        fire("push", { data: { json: () => ({ title: "Approve?", url, tag: "ab12", seq, toast: false }) } });
+        await Promise.all(done);
+        fire("notificationclick", { notification: { data, close() {} } });
+        // Only a real tap may focus a window, so that part rejects.
+        await Promise.allSettled(done);
+      }, seq);
+
+    await pushAndTap(1);
+    await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
+    // The plugin page moves on by itself, which the dashboard's URL does not show.
+    await page.evaluate(() => ((window as typeof window & { __frameReports: unknown[] }).__frameReports.length = 0));
+    await pushAndTap(2);
+    await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
+  });
+
+  test("a danger notification with a link goes to the error bar and opens the page on that item", async ({ page }) => {
     const seed = { seq: 1, plugin_id: "acme.kit", tone: "info", title: "seed" };
     const alert = {
       seq: 2,
@@ -1155,9 +1315,8 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     );
 
     await page.goto("/session/sess-a");
-    const toast = page.getByRole("alert").filter({ hasText: "Approve?" });
-    await expect(toast).toBeVisible({ timeout: 10_000 });
-    await toast.click();
+    const line = page.getByTestId("error-line").filter({ hasText: "Approve?" });
+    await line.getByRole("button", { name: "Open" }).click({ timeout: 10_000 });
     await expect(page).toHaveURL("/plugins/acme.kit/board?link=ab12");
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
   });

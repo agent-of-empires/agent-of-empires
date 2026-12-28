@@ -14,6 +14,8 @@ pub(crate) struct WorktreeCleanupOptions {
     pub force: bool,
     pub allow_container_removal: bool,
     pub allow_root_cleanup: bool,
+    /// Many large checkouts deleted in a row can stall a Mac.
+    pub in_background: bool,
 }
 
 /// Cap on the number of dirty file entries we list inline in error messages so
@@ -196,18 +198,26 @@ pub fn is_not_a_worktree_error(error: &str) -> bool {
 /// the caller treats this as "no list available" and falls back to the bare
 /// stderr.
 pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
-    let Ok(repo) = open_repo_at(worktree_path) else {
-        return Vec::new();
-    };
+    dirty_files(worktree_path).unwrap_or_default()
+}
+
+/// Whether `worktree_path` has modified, staged or untracked files. A checkout that cannot be read
+/// counts as changed.
+pub fn may_have_uncommitted_changes(worktree_path: &Path) -> bool {
+    dirty_files(worktree_path).map_or(true, |files| !files.is_empty())
+}
+
+fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
+    let repo = open_repo_at(worktree_path)?;
 
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false);
+        .include_ignored(false)
+        // A check must not take `index.lock` from an agent's git.
+        .update_index(false);
 
-    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
-        return Vec::new();
-    };
+    let statuses = repo.statuses(Some(&mut opts))?;
 
     let mut out = Vec::new();
     for entry in statuses.iter() {
@@ -215,7 +225,7 @@ pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
     }
-    out
+    Ok(out)
 }
 
 fn describe_status(status: git2::Status) -> &'static str {
@@ -334,7 +344,7 @@ pub fn is_submodule_blocker(error: &str) -> bool {
 /// The target is resolved against the worktree, since aoe rewrites every
 /// managed worktree's pointer to a relative path in `create_worktree` and git
 /// itself writes one under `worktree.useRelativePaths`.
-pub(crate) fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
+pub fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
     let contents = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
     let raw = contents
         .lines()
@@ -490,6 +500,7 @@ pub(crate) fn remove_managed_worktree(
         force,
         allow_container_removal,
         allow_root_cleanup,
+        in_background,
     } = options;
     let mut errors = Vec::new();
     let has_dot_git = worktree_path.join(".git").exists();
@@ -545,7 +556,12 @@ pub(crate) fn remove_managed_worktree(
             errors.push(format!("Worktree: {}", e));
         }
     } else {
-        match git_wt.remove_worktree(worktree_path, force) {
+        let removed = if in_background {
+            git_wt.remove_worktree_in_background(worktree_path, force)
+        } else {
+            git_wt.remove_worktree(worktree_path, force)
+        };
+        match removed {
             Ok(()) => {
                 worktree_removed = true;
             }
@@ -776,6 +792,7 @@ mod tests {
                     force: false,
                     allow_container_removal: true,
                     allow_root_cleanup,
+                    in_background: false,
                 },
                 &[&CleanupProtection::default()],
             );
@@ -841,6 +858,7 @@ mod tests {
                 force: false,
                 allow_container_removal: false,
                 allow_root_cleanup: true,
+                in_background: false,
             },
             &[&CleanupProtection::default()],
         );
@@ -966,6 +984,7 @@ mod tests {
                 force: true,
                 allow_container_removal: false,
                 allow_root_cleanup: true,
+                in_background: false,
             },
             &[&CleanupProtection::default()],
         );
@@ -990,6 +1009,7 @@ mod tests {
                 force: true,
                 allow_container_removal: false,
                 allow_root_cleanup: true,
+                in_background: false,
             },
             &[&CleanupProtection::default()],
         );

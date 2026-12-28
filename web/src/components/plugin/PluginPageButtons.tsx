@@ -90,9 +90,8 @@ export function PluginPageButton({
   // After the row arms a handoff in this commit. A ref would run too early, before the row's.
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!current || !el) return;
-    if (takeHandoff(path, "header", el) && document.activeElement !== el) onFocusMissed?.(el);
-  }, [current, path]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (el && takeHandoff(path, "header", el) && document.activeElement !== el) onFocusMissed?.(el);
+  }, [path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <button
@@ -202,7 +201,7 @@ function DrawerPageRow({ page }: { page: PluginPage }) {
       type="button"
       // Navigating closes the drawer (App's navigate listener).
       onClick={() => requestNavigate(path)}
-      className={`w-full h-11 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
+      className={`w-full h-11 shrink-0 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
         current ? sessionRowChromeClass(true, false) : "text-text-secondary"
       }`}
       aria-label={name !== page.title ? name : undefined}
@@ -215,13 +214,14 @@ function DrawerPageRow({ page }: { page: PluginPage }) {
   );
 }
 
-/** A phone's drawer lists every plugin page above its footer controls. */
+/** A phone's drawer lists every plugin page above its footer controls. The rows scroll by themselves, so many pages
+ *  leave room for the Sessions. */
 export function PluginPageDrawerRows() {
   const pages = listedPluginPages(usePluginPages());
 
   if (!pages.length) return null;
   return (
-    <nav aria-label="Plugin pages" className="flex w-full flex-col">
+    <nav aria-label="Plugin pages" className="flex max-h-[30dvh] w-full flex-col overflow-y-auto overscroll-contain">
       {pages.map((page) => (
         <DrawerPageRow key={pluginPagePath(page)} page={page} />
       ))}

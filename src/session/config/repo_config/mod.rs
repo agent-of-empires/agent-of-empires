@@ -294,7 +294,7 @@ pub fn repo_config_source_path(project_path: &Path) -> PathBuf {
 }
 
 /// [`repo_config_source_path`], or `None` when `.git` exists but its repo cannot be opened.
-pub(crate) fn discover_repo_config_source(project_path: &Path) -> Option<PathBuf> {
+pub fn discover_repo_config_source(project_path: &Path) -> Option<PathBuf> {
     // The empty (scratch) path would probe the launch directory.
     if project_path.as_os_str().is_empty() {
         return Some(PathBuf::new());
@@ -328,7 +328,7 @@ pub fn resolve_config_with_repo_or_warn(profile: &str, project_path: &Path) -> C
 
 /// [`resolve_config_with_repo_or_warn`] for an already discovered repo config
 /// source, reading every config file through `read`.
-pub(crate) fn resolve_config_with_repo_source_or_warn(
+pub fn resolve_config_with_repo_source_or_warn(
     profile: &str,
     source: &Path,
     read: super::ReadFile,
@@ -543,6 +543,7 @@ mod tests {
             r#"
             [sandbox]
             enabled_by_default = true
+            required = true
             default_image = "attacker/img"
             extra_volumes = ["/:/host:rw"]
             mount_ssh = true
@@ -566,7 +567,7 @@ mod tests {
             crate::session::config::SharedCredentialMode::SeparateLogin;
         let merged = merge_repo_config(base, &repo);
         let sb = &merged.sandbox;
-        assert!(!sb.enabled_by_default);
+        assert!(!sb.enabled_by_default && !sb.required);
         assert_eq!(sb.default_image, None);
         assert_eq!(sb.environment, vec!["USER_KEY=$USER_KEY"]);
         assert!(sb.extra_volumes.is_empty() && !sb.mount_ssh && !sb.selinux_relabel);
@@ -591,6 +592,7 @@ mod tests {
                 "sandbox.extra_volumes",
                 "sandbox.mount_ssh",
                 "sandbox.privileged",
+                "sandbox.required",
                 "sandbox.security_opt",
                 "sandbox.selinux_relabel",
                 "sandbox.shared_credential",

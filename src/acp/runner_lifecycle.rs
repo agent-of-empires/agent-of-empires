@@ -1,7 +1,7 @@
 //! Per-session ownership of a structured-view runner.
 
 use crate::time::Timestamp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -66,7 +66,7 @@ impl RunnerIdentity {
 /// Frozen authority for native processes outside the runner's process group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum PrimeOwnership {
+pub enum PrimeOwnership {
     #[default]
     Unresolved,
     NotPrime,
@@ -159,7 +159,7 @@ pub(crate) struct StopCompletion {
 
 /// Who publishes a stop's closing `Stopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopTerminal {
+pub enum StopTerminal {
     Publish,
     /// A restart carries the pending prompts to its replacement worker, which
     /// ends the turn. A later real stop takes this over.
@@ -183,6 +183,7 @@ struct Construction {
     /// Prompts a restart hands to this launch's session.
     carried_prompts: Mutex<Option<crate::acp::acp_client::CarriedPrompts>>,
     retirement: crate::acp::supervisor::RetirementResources,
+    exact_stop: Mutex<Option<ExactStop>>,
     previous_runner: Mutex<Option<RunnerIdentity>>,
     retire_previous: std::sync::atomic::AtomicBool,
     spawn_attestor:
@@ -214,6 +215,7 @@ impl Default for Construction {
             stop_completion: Mutex::default(),
             carried_prompts: Mutex::default(),
             retirement: crate::acp::supervisor::RetirementResources::default(),
+            exact_stop: Mutex::default(),
             previous_runner: Mutex::default(),
             retire_previous: std::sync::atomic::AtomicBool::new(false),
             spawn_attestor: Mutex::default(),
@@ -223,6 +225,36 @@ impl Default for Construction {
             admissions: std::sync::atomic::AtomicU64::new(0),
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+struct ExactStop {
+    runner: RunnerIdentity,
+    grace: Duration,
+    term_sent_at: Option<tokio::time::Instant>,
+    driver_active: bool,
+}
+
+impl Construction {
+    fn exact_stop(&self) -> std::sync::MutexGuard<'_, Option<ExactStop>> {
+        self.exact_stop.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stop_driver_active(&self) -> bool {
+        self.exact_stop()
+            .as_ref()
+            .is_some_and(|stop| stop.driver_active)
+    }
+}
+
+/// Losing a driver leaves the runner's TERM timing available to the reaper.
+pub(crate) struct StopDriver(Arc<Construction>);
+
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.exact_stop().as_mut() {
+            stop.driver_active = false;
         }
     }
 }
@@ -252,7 +284,7 @@ pub(crate) struct AdapterRetirementRoute {
 }
 
 /// Holds an admission unsettled until its prompt's publication ends.
-pub(crate) struct AdmissionGuard(Arc<Construction>);
+pub struct AdmissionGuard(Arc<Construction>);
 
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
@@ -264,13 +296,13 @@ impl Drop for AdmissionGuard {
 
 impl Lease {
     /// When this epoch was admitted or last became running, in ms since the Unix epoch.
-    pub(crate) fn idle_baseline_ms(&self) -> i64 {
+    pub fn idle_baseline_ms(&self) -> i64 {
         self.construction
             .idle_baseline_ms
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn admissions(&self) -> u64 {
+    pub fn admissions(&self) -> u64 {
         self.construction
             .admissions
             .load(std::sync::atomic::Ordering::Acquire)
@@ -279,23 +311,23 @@ impl Lease {
     /// Whether an admitted prompt is still being published. Read after
     /// [`Self::admissions`]: an admission that count missed fails a stop
     /// observed with it, and one it saw is either settled or reported here.
-    pub(crate) fn has_unsettled_admission(&self) -> bool {
+    pub fn has_unsettled_admission(&self) -> bool {
         self.construction
             .unsettled_admissions
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_backdate_idle_baseline(&self, ms: i64) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_backdate_idle_baseline(&self, ms: i64) {
         self.construction
             .idle_baseline_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The closing `Stopped` reason a stop asked for, published or not.
-    #[cfg(test)]
-    pub(crate) fn test_stop_reason(&self) -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_stop_reason(&self) -> Option<String> {
         self.construction
             .stop_completion
             .lock()
@@ -305,8 +337,8 @@ impl Lease {
     }
 
     /// Whether the stop's closing `Stopped` is owed to the log, finished or not.
-    #[cfg(test)]
-    pub(crate) fn test_stop_publishes(&self) -> Option<bool> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_stop_publishes(&self) -> Option<bool> {
         self.construction
             .stop_completion
             .lock()
@@ -329,7 +361,44 @@ impl Lease {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
+    pub(crate) fn drive_stop(&self, runner: RunnerIdentity, grace: Duration) -> StopDriver {
+        *self.construction.exact_stop() = Some(ExactStop {
+            runner,
+            grace,
+            term_sent_at: None,
+            driver_active: true,
+        });
+        StopDriver(Arc::clone(&self.construction))
+    }
+
+    pub(crate) fn resume_stop_driver(&self) -> Option<StopDriver> {
+        self.construction.exact_stop().as_mut()?.driver_active = true;
+        Some(StopDriver(Arc::clone(&self.construction)))
+    }
+
+    pub(crate) fn stop_term_timing(
+        &self,
+        runner: RunnerIdentity,
+    ) -> Option<(Duration, Option<tokio::time::Instant>)> {
+        self.construction
+            .exact_stop()
+            .as_ref()
+            .filter(|stop| stop.runner == runner)
+            .map(|stop| (stop.grace, stop.term_sent_at))
+    }
+
+    pub(crate) fn note_stop_term_sent(&self, runner: RunnerIdentity) {
+        if let Some(stop) = self
+            .construction
+            .exact_stop()
+            .as_mut()
+            .filter(|stop| stop.runner == runner)
+        {
+            stop.term_sent_at = Some(tokio::time::Instant::now());
+        }
+    }
+
+    pub fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
         &self.construction.retirement
     }
 
@@ -406,7 +475,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn carried_prompts(&self) -> Option<crate::acp::acp_client::CarriedPrompts> {
+    pub fn carried_prompts(&self) -> Option<crate::acp::acp_client::CarriedPrompts> {
         self.construction
             .carried_prompts
             .lock()
@@ -414,7 +483,7 @@ impl Lease {
             .clone()
     }
 
-    pub(crate) fn set_carried_prompts(&self, carried: crate::acp::acp_client::CarriedPrompts) {
+    pub fn set_carried_prompts(&self, carried: crate::acp::acp_client::CarriedPrompts) {
         *self
             .construction
             .carried_prompts
@@ -649,13 +718,13 @@ impl Lease {
         self.construction.id
     }
 
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &CancellationToken {
         &self.construction.cancellation
     }
 
     /// A rate limit rejecting this launch publishes no park and wakes nothing: the caller owns
     /// the outcome. Only this lease's launch is affected, never a newer one of the session.
-    pub(crate) fn defer_rate_limit_rejection(&self) {
+    pub fn defer_rate_limit_rejection(&self) {
         self.construction
             .defers_rate_limit_rejection
             .store(true, std::sync::atomic::Ordering::Release);
@@ -667,7 +736,7 @@ impl Lease {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
+    pub fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
         *self
             .construction
             .admission
@@ -675,7 +744,7 @@ impl Lease {
             .unwrap_or_else(|error| error.into_inner()) = admission;
     }
 
-    pub(crate) fn admission(&self) -> Option<crate::acp::supervisor::LaunchAdmission> {
+    pub fn admission(&self) -> Option<crate::acp::supervisor::LaunchAdmission> {
         self.construction
             .admission
             .lock()
@@ -683,7 +752,7 @@ impl Lease {
             .clone()
     }
 
-    pub(crate) fn record_scope(&self, scope: crate::process::worker_registry::ScopeOwnership) {
+    pub fn record_scope(&self, scope: crate::process::worker_registry::ScopeOwnership) {
         let mut scopes = self
             .construction
             .scopes
@@ -694,7 +763,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn scopes(&self) -> Vec<crate::process::worker_registry::ScopeOwnership> {
+    pub fn scopes(&self) -> Vec<crate::process::worker_registry::ScopeOwnership> {
         self.construction
             .scopes
             .lock()
@@ -712,7 +781,7 @@ impl Lease {
     }
 
     /// Freeze adopted identity; metadata cannot upgrade an existing birth.
-    pub(crate) fn record_runner(&self, identity: RunnerIdentity) -> bool {
+    pub fn record_runner(&self, identity: RunnerIdentity) -> bool {
         let mut runner = self
             .construction
             .runner
@@ -727,7 +796,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn spawned_runner(&self) -> Option<RunnerIdentity> {
+    pub fn spawned_runner(&self) -> Option<RunnerIdentity> {
         let _birth = self.lock_birth();
         *self
             .construction
@@ -747,7 +816,7 @@ impl Lease {
         }
     }
 
-    pub(crate) fn prime(&self) -> PrimeOwnership {
+    pub fn prime(&self) -> PrimeOwnership {
         self.construction
             .prime
             .lock()
@@ -789,7 +858,7 @@ impl Lease {
         true
     }
 
-    pub(crate) fn was_cancelled_before_birth(&self) -> bool {
+    pub fn was_cancelled_before_birth(&self) -> bool {
         self.construction
             .cancelled_before_birth
             .load(std::sync::atomic::Ordering::Acquire)
@@ -884,7 +953,10 @@ pub enum StopDecision {
 /// Runtime process-group signalling and exit proof.
 pub trait ProcessControl: Send + Sync + 'static {
     fn is_alive(&self, identity: RunnerIdentity) -> bool;
-    fn terminate_group(&self, identity: RunnerIdentity);
+    /// Snapshots the runner's descendants before anything can reparent them.
+    fn capture_stop(&self, _identity: RunnerIdentity) {}
+    /// Whether TERM completed without a signalling error.
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool;
     fn kill_group(&self, identity: RunnerIdentity);
     fn forget(&self, identity: RunnerIdentity);
     /// Retire only captured scopes and prove them empty; failure retains the lease.
@@ -902,7 +974,8 @@ pub trait ProcessControl: Send + Sync + 'static {
 
 #[derive(Default)]
 pub struct SystemProcessControl {
-    guards: std::sync::Mutex<HashMap<RunnerIdentity, crate::process::RunnerProcessGuard>>,
+    guards: std::sync::Mutex<HashMap<RunnerIdentity, Arc<crate::process::RunnerProcessGuard>>>,
+    reported_liveness_errors: Mutex<HashSet<RunnerIdentity>>,
 }
 
 impl SystemProcessControl {
@@ -911,17 +984,20 @@ impl SystemProcessControl {
         identity: RunnerIdentity,
         action: impl FnOnce(&crate::process::RunnerProcessGuard) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut guards = self
-            .guards
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runner guard lock poisoned"))?;
-        if let std::collections::hash_map::Entry::Vacant(entry) = guards.entry(identity) {
-            entry.insert(crate::process::RunnerProcessGuard::capture(
-                identity.pid,
-                identity.birth_fingerprint,
-            )?);
-        }
-        action(&guards[&identity])
+        let guard = {
+            let mut guards = self
+                .guards
+                .lock()
+                .map_err(|_| anyhow::anyhow!("runner guard lock poisoned"))?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = guards.entry(identity) {
+                entry.insert(Arc::new(crate::process::RunnerProcessGuard::capture(
+                    identity.pid,
+                    identity.birth_fingerprint,
+                )?));
+            }
+            Arc::clone(&guards[&identity])
+        };
+        action(&guard)
     }
 }
 
@@ -930,18 +1006,50 @@ impl ProcessControl for SystemProcessControl {
         if identity.pid == 0 {
             return false;
         }
-        self.with_guard(identity, |guard| guard.executing())
-            .unwrap_or(true)
+        match self.with_guard(identity, |guard| guard.stop_executing()) {
+            Ok(alive) => alive,
+            Err(error) => {
+                let first = self
+                    .reported_liveness_errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(identity);
+                if first {
+                    tracing::warn!(
+                        target: "acp.supervisor",
+                        pid = identity.pid,
+                        generation = identity.generation,
+                        error = %format_args!("{error:#}"),
+                        "runner liveness probe failed; treating as alive"
+                    );
+                }
+                true
+            }
+        }
     }
 
-    fn terminate_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal(libc::SIGTERM)) {
-            tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
+    fn capture_stop(&self, identity: RunnerIdentity) {
+        if identity.pid == 0 {
+            return;
+        }
+        let _ = self.with_guard(identity, |guard| {
+            guard.capture_stop();
+            Ok(())
+        });
+    }
+
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool {
+        match self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
+                false
+            }
         }
     }
 
     fn kill_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal(libc::SIGKILL)) {
+        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGKILL)) {
             tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
         }
     }
@@ -950,6 +1058,10 @@ impl ProcessControl for SystemProcessControl {
         if let Ok(mut guards) = self.guards.lock() {
             guards.remove(&identity);
         }
+        self.reported_liveness_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&identity);
     }
 
     fn release_scope(
@@ -1042,7 +1154,7 @@ impl LifecycleTable {
                 }
         })
     }
-    pub(crate) fn current_lease(&self, session_id: &str) -> Option<Lease> {
+    pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         self.entries
             .get(session_id)
             .map(|entry| self.lease(session_id, entry.epoch))
@@ -1329,7 +1441,7 @@ impl LifecycleTable {
     /// Cancel an admitted constructor before the caller waits for its request
     /// guards. Keep the phase and retirement ownership intact until the caller
     /// captures and commits the stop.
-    pub(crate) fn request_stop(
+    pub fn request_stop(
         &mut self,
         session_id: &str,
         reason: &str,
@@ -1385,7 +1497,7 @@ impl LifecycleTable {
     }
 
     /// The caller has durably acknowledged this exact completed construction.
-    pub(crate) fn acknowledge_retirement(&mut self, lease: &Lease) -> bool {
+    pub fn acknowledge_retirement(&mut self, lease: &Lease) -> bool {
         match self.entries.get(lease.session_id()) {
             None => return true,
             Some(entry)
@@ -1610,6 +1722,9 @@ impl LifecycleTable {
         orphaned_after: Duration,
     ) -> Option<RetryClaim> {
         let entry = self.entries.get_mut(session_id)?;
+        if entry.construction.stop_driver_active() {
+            return None;
+        }
         let (identity, attempts) = match entry.phase {
             Phase::TeardownRetry { identity, attempts } => (identity, attempts),
             Phase::Stopping { attempts, since } if since.elapsed() >= orphaned_after => {
@@ -1634,10 +1749,13 @@ impl LifecycleTable {
     pub fn retry_ids_after(&self, orphaned_after: Duration) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, e)| match e.phase {
-                Phase::TeardownRetry { .. } => true,
-                Phase::Stopping { since, .. } => since.elapsed() >= orphaned_after,
-                _ => false,
+            .filter(|(_, e)| {
+                let ready = match e.phase {
+                    Phase::TeardownRetry { .. } => true,
+                    Phase::Stopping { since, .. } => since.elapsed() >= orphaned_after,
+                    _ => false,
+                };
+                ready && !e.construction.stop_driver_active()
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -1819,8 +1937,8 @@ impl LifecycleTable {
 }
 
 /// Scripted process control for lifecycle tests.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::{ProcessControl, RunnerIdentity, WorkerPhase};
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -1829,11 +1947,12 @@ pub(crate) mod test_support {
     type ForgetProbe = Box<dyn FnOnce(RunnerIdentity) + Send + Sync>;
 
     #[derive(Default)]
-    pub(crate) struct FakeProcessControl {
+    pub struct FakeProcessControl {
         alive: Mutex<HashSet<u32>>,
         /// Pids that ignore SIGTERM and SIGKILL.
         immortal: Mutex<HashSet<u32>>,
-        signals: Mutex<Vec<(u32, &'static str)>>,
+        failed_term: Mutex<HashSet<u32>>,
+        signals: Mutex<Vec<(u32, &'static str, tokio::time::Instant)>>,
         terminated: tokio::sync::Notify,
         /// Each scope release, with the session's phase at that moment.
         releases: Mutex<Vec<(String, Option<WorkerPhase>)>>,
@@ -1844,32 +1963,53 @@ pub(crate) mod test_support {
     }
 
     impl FakeProcessControl {
-        pub(crate) fn alive(&self, pid: u32) -> &Self {
+        pub fn alive(&self, pid: u32) -> &Self {
             self.alive.lock().unwrap().insert(pid);
             self
         }
 
-        pub(crate) fn immortal(&self, pid: u32) -> &Self {
+        pub fn immortal(&self, pid: u32) -> &Self {
             self.alive(pid);
             self.immortal.lock().unwrap().insert(pid);
             self
         }
 
+        #[cfg(test)]
+        pub(crate) fn fail_next_term(&self, pid: u32) {
+            self.failed_term.lock().unwrap().insert(pid);
+        }
+
         /// Let an immortal process finally exit.
-        pub(crate) fn exit(&self, pid: u32) {
+        pub fn exit(&self, pid: u32) {
             self.alive.lock().unwrap().remove(&pid);
         }
 
-        pub(crate) fn signals(&self) -> Vec<(u32, &'static str)> {
-            self.signals.lock().unwrap().clone()
+        pub fn signals(&self) -> Vec<(u32, &'static str)> {
+            self.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(pid, signal, _)| (pid, signal))
+                .collect()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn signal_times(&self) -> Vec<tokio::time::Instant> {
+            self.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, _, time)| time)
+                .collect()
         }
 
         /// Resolves once a group was sent SIGTERM since the last call.
-        pub(crate) async fn terminated(&self) {
+        pub async fn terminated(&self) {
             self.terminated.notified().await;
         }
 
         /// Record the lifecycle phase each release observes.
+        #[cfg(test)]
         pub(crate) fn probe_phase(
             &self,
             probe: impl Fn(&str) -> WorkerPhase + Send + Sync + 'static,
@@ -1877,6 +2017,7 @@ pub(crate) mod test_support {
             *self.phase_probe.lock().unwrap() = Some(Box::new(probe));
         }
 
+        #[cfg(test)]
         pub(crate) fn probe_forget(
             &self,
             probe: impl FnOnce(RunnerIdentity) + Send + Sync + 'static,
@@ -1884,16 +2025,19 @@ pub(crate) mod test_support {
             *self.forget_probe.lock().unwrap() = Some(Box::new(probe));
         }
 
+        #[cfg(test)]
         pub(crate) fn releases(&self) -> Vec<(String, Option<WorkerPhase>)> {
             self.releases.lock().unwrap().clone()
         }
 
-        pub(crate) fn fail_scope(&self, unit: &str) {
+        pub fn fail_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().insert(unit.to_owned());
         }
-        pub(crate) fn exit_scope(&self, unit: &str) {
+
+        pub fn exit_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().remove(unit);
         }
+        #[cfg(test)]
         pub(crate) fn scope_units(&self) -> Vec<String> {
             self.scope_units.lock().unwrap().clone()
         }
@@ -1904,18 +2048,26 @@ pub(crate) mod test_support {
             self.alive.lock().unwrap().contains(&identity.pid)
         }
 
-        fn terminate_group(&self, identity: RunnerIdentity) {
+        fn terminate_group(&self, identity: RunnerIdentity) -> bool {
             let pid = identity.pid;
-            self.signals.lock().unwrap().push((pid, "TERM"));
-            if !self.immortal.lock().unwrap().contains(&pid) {
+            self.signals
+                .lock()
+                .unwrap()
+                .push((pid, "TERM", tokio::time::Instant::now()));
+            let sent = !self.failed_term.lock().unwrap().remove(&pid);
+            if sent && !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
             }
             self.terminated.notify_one();
+            sent
         }
 
         fn kill_group(&self, identity: RunnerIdentity) {
             let pid = identity.pid;
-            self.signals.lock().unwrap().push((pid, "KILL"));
+            self.signals
+                .lock()
+                .unwrap()
+                .push((pid, "KILL", tokio::time::Instant::now()));
             if !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
             }
@@ -2068,6 +2220,254 @@ mod tests {
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
         RunnerIdentity::unattested(pid, generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unproven_runner_liveness_probe_logs_once_per_identity() {
+        let logs = crate::session::test_support::LogCapture::start();
+        let assert_count = |expected| {
+            let output = logs.contents();
+            assert_eq!(
+                output.matches("runner liveness probe failed").count(),
+                expected,
+                "{output}"
+            );
+        };
+        let control = SystemProcessControl::default();
+        let runner = identity(std::process::id(), 1);
+        // A live but unattested process makes the real guard fail before signalling.
+        for _ in 0..3 {
+            assert!(control.is_alive(runner));
+        }
+        assert_count(1);
+        let output = logs.contents();
+        assert!(
+            output.contains("acp.supervisor: runner liveness probe failed"),
+            "{output}"
+        );
+        assert!(
+            output.contains("runner birth identity is unattested"),
+            "{output}"
+        );
+
+        let replacement = identity(runner.pid, 2);
+        assert!(control.is_alive(replacement));
+        assert!(control.is_alive(replacement));
+        assert_count(2);
+        control.forget(runner);
+        assert!(control.is_alive(runner));
+        assert_count(3);
+    }
+
+    /// A runner shell with a `setsid` child running `setup` then blocking. Kills the child
+    /// on drop only while its birth identity still matches.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct Escapee {
+        runner: std::process::Child,
+        child: u32,
+        birth: crate::process::ProcessBirthIdentity,
+        id: RunnerIdentity,
+    }
+
+    /// Cleans up a half-started `Escapee` when setup panics before `Self` exists.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct SetupGuard {
+        runner: Option<std::process::Child>,
+        child: Option<u32>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for SetupGuard {
+        fn drop(&mut self) {
+            if let Some(runner) = &mut self.runner {
+                let _ = runner.kill();
+                let _ = runner.wait();
+            }
+            if let Some(child) = self.child {
+                unsafe { libc::kill(child as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Escapee {
+        fn spawn(setup: &str) -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::process::CommandExt;
+            use std::process::{Command, Stdio};
+            let mut guard = SetupGuard {
+                runner: None,
+                child: None,
+            };
+            let runner = Command::new("sh")
+                .arg("-c")
+                .arg(r#"perl -MPOSIX -e "$1" & echo $!; read _"#)
+                .arg("sh")
+                .arg(format!(
+                    r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; sleep 600"#
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let runner = guard.runner.insert(runner);
+            let stdout = runner.stdout.take().unwrap();
+            let (sender, lines) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let _ = sender.send(line);
+                }
+            });
+            // The shell prints the child's pid and the child prints `ready`, in either order.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (mut child, mut ready) = (None, false);
+            while child.is_none() || !ready {
+                let line = lines
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("runner output ended or timed out before ready");
+                match line.trim() {
+                    "ready" => ready = true,
+                    pid => {
+                        let pid = pid.parse::<u32>().unwrap();
+                        guard.child = Some(pid);
+                        child = Some(pid);
+                    }
+                }
+            }
+            let child = child.unwrap();
+            let birth = crate::process::process_birth_identity(child)
+                .unwrap()
+                .expect("running child");
+            let runner = guard.runner.take().unwrap();
+            guard.child = None;
+            let runner_birth = crate::process::runner_birth_identity(runner.id())
+                .unwrap()
+                .expect("running runner");
+            let id = RunnerIdentity {
+                birth_fingerprint: Some(crate::process::process_birth_fingerprint(&runner_birth)),
+                ..identity(runner.id(), 1)
+            };
+            Self {
+                runner,
+                child,
+                birth,
+                id,
+            }
+        }
+
+        fn child_up(&self) -> bool {
+            crate::process::process_executing(self.child).unwrap()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for Escapee {
+        fn drop(&mut self) {
+            let _ = self.runner.kill();
+            let _ = self.runner.wait();
+            if crate::process::process_birth_is_live(self.child, &self.birth).unwrap_or(false) {
+                unsafe { libc::kill(self.child as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn supervisor_stop_takes_a_setsid_child_down_with_its_runner() {
+        let mut escapee = Escapee::spawn("");
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        wait_until("the stop to settle", || !control.is_alive(escapee.id));
+        control.kill_group(escapee.id);
+        assert!(!escapee.child_up(), "the setsid child survived the stop");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_setsid_child_that_ignores_term_keeps_the_runner_alive_until_kill() {
+        let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        assert!(control.is_alive(escapee.id));
+        assert!(escapee.child_up());
+        control.kill_group(escapee.id);
+        wait_until("the KILL to land", || !control.is_alive(escapee.id));
+        assert!(!escapee.child_up());
+    }
+
+    /// A runner whose agent child starts a `setsid` child, then the agent dies as when an
+    /// agent CLI exits on `session/close`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_descendant_captured_before_its_parent_exits_still_dies_with_the_stop() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "agent $!"; wait"#)
+            .arg("sh")
+            .arg(r#"perl -MPOSIX -e 'POSIX::setsid(); sleep 600' & echo "esc $!"; wait"#)
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stdout = runner.stdout.take().unwrap();
+        let runner_pid = runner.id();
+        let mut guard = SetupGuard {
+            runner: Some(runner),
+            child: None,
+        };
+        let mut pids = std::collections::HashMap::new();
+        let mut lines = BufReader::new(stdout).lines();
+        while pids.len() < 2 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            pids.insert(name.to_string(), pid.parse::<u32>().unwrap());
+            guard.child = pids.get("esc").copied();
+        }
+        let (agent, esc) = (pids["agent"], pids["esc"]);
+        wait_until("the child to leave the runner group", || {
+            (unsafe { libc::getpgid(esc as i32) }) == esc as i32
+        });
+        let birth = crate::process::runner_birth_identity(runner_pid)
+            .unwrap()
+            .unwrap();
+        let id = RunnerIdentity {
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
+            ..identity(runner_pid, 1)
+        };
+        let control = SystemProcessControl::default();
+        control.capture_stop(id);
+        unsafe { libc::kill(agent as i32, libc::SIGKILL) };
+        wait_until("the agent to exit", || {
+            !crate::process::process_executing(agent).unwrap()
+        });
+        control.terminate_group(id);
+        control.kill_group(id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::process::process_executing(esc).unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survived = crate::process::process_executing(esc).unwrap();
+        assert!(!survived, "the setsid child survived the stop");
     }
 
     #[cfg(unix)]
@@ -2305,7 +2705,12 @@ mod tests {
             table.claim_retry(ID, grace).is_none(),
             "a claimed retry is Stopping until it goes stale"
         );
+        let driver = claim.lease.drive_stop(identity(9, 1), grace);
         table.age_stopping(ID, grace);
+        assert!(table.retry_ids_after(grace).is_empty());
+        assert!(table.claim_retry(ID, grace).is_none());
+        drop(driver);
+        assert_eq!(table.retry_ids_after(grace), [ID]);
         let orphan = table.claim_retry(ID, grace).unwrap();
         assert_eq!(
             orphan.identity, None,

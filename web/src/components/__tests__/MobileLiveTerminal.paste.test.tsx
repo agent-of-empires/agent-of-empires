@@ -72,6 +72,7 @@ describe("MobileLiveTerminal paste", () => {
       " /repo/.aoe-pasted-images/x.png ",
     ],
     ["an escaped path with spaces", "", "/Users/me/Agent of Empires/x.png", " /Users/me/Agent\\ of\\ Empires/x.png "],
+    ["an escaped path with an apostrophe", "", "/repo/nate's/x.png", " /repo/nate\\'s/x.png "],
     ["clipboard text beside the path", "look at", "/repo/x.png", " look at /repo/x.png "],
   ])("pastes %s", async (_n, text, path, pasted) => {
     const upload = vi.fn(async () => path);

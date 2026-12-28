@@ -133,7 +133,7 @@ impl ConversationBinding {
         }
     }
 
-    pub(crate) fn key(&self) -> Option<ConversationKey<'_>> {
+    pub fn key(&self) -> Option<ConversationKey<'_>> {
         let execution = self.execution.as_ref()?;
         Some(ConversationKey {
             session_id: &self.session_id,
@@ -150,20 +150,23 @@ impl ConversationBinding {
 /// The marker records what a worker was actually launched with, so only an
 /// observed launch may write it: a request never persists a guess about the
 /// configuration as it stands, and a marker already written is never
-/// overwritten. The observation must be a single-store host Claude launch
-/// carrying its own marker, and it must name the same store as the target, so
-/// a different agent, filesystem, or store attests nothing. Stores are compared
-/// canonically because two spellings of one directory are one store.
+/// overwritten. The observation must be a single-store host launch of an agent
+/// that declares a store, carrying its own marker, and it must name the same
+/// store as the target, so a different agent, filesystem, or store attests
+/// nothing. Stores are compared canonically because two spellings of one
+/// directory are one store.
 ///
-/// Nothing else about the binding moves — not the session id, the provenance,
-/// the transcript path, the store, the cwd — which is what keeps the
-/// conversation identity stable: `identity()` excludes the marker, so stamping
-/// it cannot reclassify the conversation it describes.
+/// Nothing else about the binding moves (session id, provenance, transcript
+/// path, store, cwd), which keeps the conversation identity stable:
+/// `identity()` excludes the marker, so stamping it cannot reclassify the
+/// conversation it describes.
 pub(crate) fn attest_observed_default_store(
     binding: &mut ConversationBinding,
     observed: Option<&ExecutionBinding>,
 ) -> bool {
-    let Some(observed) = observed.filter(|o| o.agent == "claude" && o.filesystem == "host") else {
+    let Some(observed) = observed.filter(|o| {
+        crate::session::capture::store::declared_store(&o.agent).is_some() && o.filesystem == "host"
+    }) else {
         return false;
     };
     let Some(observed_store) = single_store(&observed.stores) else {
@@ -245,6 +248,8 @@ fn ensure_claude_store_root(
 /// transcript. Existence uses the same probe as the `--resume` arm.
 ///
 /// `container_cwd` is the cwd a sandboxed agent sees, under which it names its project.
+///
+/// Not for a launch whose plugin captures: that plugin answers for its conversations.
 pub(super) fn transcript_confirms_reserved_claude_conversation(
     binding: &ConversationBinding,
     container_cwd: Option<&str>,
@@ -295,14 +300,26 @@ pub(super) struct ReservedClaudeConfirmation {
 
 impl ReservedClaudeConfirmation {
     pub(super) fn for_instance(instance: &Instance) -> Option<Self> {
-        if !matches!(instance.resume_intent, ResumeIntent::Default) {
+        // A plugin that captures confirms its own launches with `session.capture.exists`.
+        let plugin_captures = instance.launch_declaration.is_some()
+            && instance.declared_agent().is_some_and(|agent| {
+                agent
+                    .with_definition(|agent| {
+                        agent
+                            .session_support
+                            .and_then(|support| support.capture)
+                            .is_some()
+                    })
+                    .unwrap_or(false)
+            });
+        if !matches!(instance.resume_intent, ResumeIntent::Default) || plugin_captures {
             return None;
         }
         let active = instance.active_execution.as_ref()?;
         let binding = instance.agent_session_binding.as_ref().filter(|binding| {
             instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
                 && binding.provenance == ConversationProvenance::Preallocated
-                && binding.execution.as_ref() == Some(&active.binding)
+                && Instance::same_execution(binding.execution.as_ref(), Some(&active.binding))
         })?;
         Some(Self {
             binding: binding.clone(),
@@ -381,7 +398,7 @@ fn same_canonical_store(left: &std::path::Path, right: &std::path::Path) -> bool
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ConversationKey<'a> {
+pub struct ConversationKey<'a> {
     session_id: &'a str,
     agent: &'a str,
     stores: &'a [PathBuf],
@@ -389,27 +406,49 @@ pub(crate) struct ConversationKey<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ActiveExecution {
-    pub(crate) launch_id: String,
-    pub(crate) binding: ExecutionBinding,
-    pub(crate) capture: Option<CaptureContext>,
-    pub(crate) container: Option<crate::containers::ContainerExecutionSnapshot>,
+pub struct ActiveExecution {
+    pub launch_id: String,
+    pub binding: ExecutionBinding,
+    pub capture: Option<CaptureContext>,
+    pub container: Option<crate::containers::ContainerExecutionSnapshot>,
     /// The canonical cwd a sandboxed launch ran in, inside its container. Rows recorded
     /// before it was kept have none and fall back to the configured workdir.
     #[serde(default)]
-    pub(crate) container_cwd: Option<String>,
+    pub container_cwd: Option<String>,
+    /// The plugin whose declared capture this launch ran under.
+    #[serde(default)]
+    pub capture_plugin: Option<String>,
+}
+
+/// A plugin's report that the conversation a launch minted was never written, so
+/// the next launch of `launch_id` starts it fresh under the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrittenPin {
+    pub session_id: String,
+    pub launch_id: String,
+}
+
+/// The launch that minted an unconfirmed conversation id, and whether a plugin report has
+/// since confirmed the conversation exists. Only an unconfirmed id from its minting launch
+/// can be reported absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintedLaunch {
+    pub session_id: String,
+    pub launch_id: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
 /// its marker, and the container it ran in, so a restart can stop what it left there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SandboxLaunch {
+pub struct SandboxLaunch {
     pub(crate) launch_id: String,
     pub(crate) container: crate::containers::ContainerExecutionSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum CaptureContext {
+pub enum CaptureContext {
     Hooks(PathBuf),
     Store {
         root: PathBuf,
@@ -444,9 +483,8 @@ thread_local! {
     pub(super) static CODEX_MANAGED_PREFERENCES_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `cfg!` rather than `#[cfg]`, so each build still references both sources.
 fn codex_managed_preferences_present() -> bool {
-    if cfg!(test) {
+    if crate::test_mode::on() {
         CODEX_MANAGED_PREFERENCES_PRESENT.with(std::cell::Cell::get)
     } else {
         crate::process::codex_managed_preferences_present()
@@ -476,27 +514,21 @@ impl NativeAgent {
         }
     }
 
-    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+    pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
-            Self::Builtin(agent) => agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
+            Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
             Self::Declared(agent) => agent
-                .contribution()
-                .launch
-                .as_ref()
-                .and_then(|launch| launch.capture.as_ref())
-                .and_then(|capture| match capture.backend {
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                        Some(crate::agents::SessionCaptureBackend::Omp)
-                    }
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                    }
-                    _ => None,
-                }),
+                .with_definition(|definition| {
+                    definition
+                        .session_support
+                        .and_then(|support| support.capture)
+                })
+                .flatten(),
         }
+    }
+
+    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+        self.capture_spec().map(|capture| capture.backend)
     }
 }
 
@@ -758,7 +790,7 @@ fn host_launch_environment_from(
 
 pub(super) struct NativeLaunchInputs {
     pub(super) launch_id: String,
-    pub(super) environment: std::collections::HashMap<String, String>,
+    pub environment: std::collections::HashMap<String, String>,
     pub(super) raw_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub(super) cwd: PathBuf,
     pub(super) profile: String,
@@ -1538,6 +1570,7 @@ impl Instance {
         profile: &str,
         source: Option<&str>,
         config: &crate::session::config::Config,
+        mounts: &[crate::containers::VolumeMount],
     ) -> Result<crate::session::environment::DockerExecEnv> {
         let sandbox = self
             .sandbox_info
@@ -1574,6 +1607,37 @@ impl Instance {
                 .env
                 .push(("AOE_AGENT_BIN".into(), agent.binary.to_owned()));
         }
+        // `container_env` is set on the container itself, so a shared key is
+        // left to it.
+        let sandbox_workdir = self.container_workdir();
+        for (key, value) in
+            super::launch_command::render_declared_launch_env(agent, |name| match name {
+                "cwd" => Some(sandbox_workdir.clone()),
+                "home" => Some(crate::session::config::container_config::CONTAINER_HOME.to_owned()),
+                "instance_dir" => {
+                    let dir = format!(
+                        "{}/{}",
+                        crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+                        self.id
+                    );
+                    // A container built before the declaration mounted it has no such bind.
+                    mounts
+                        .iter()
+                        .any(|mount| mount.container_path == dir && !mount.read_only)
+                        .then_some(dir)
+                }
+                "instance_id" => Some(self.id.clone()),
+                "launch_id" => source.map(str::to_owned),
+                _ => None,
+            })?
+        {
+            let shared = agent
+                .is_some_and(|agent| agent.container_env.iter().any(|(shared, _)| *shared == key));
+            if !shared {
+                environment.env.retain(|(earlier, _)| *earlier != key);
+                environment.env.push((key, value));
+            }
+        }
         if let Some((key, value)) = agent.and_then(|agent| {
             agent
                 .container_env
@@ -1608,19 +1672,20 @@ impl Instance {
         let profile = self.effective_profile();
         let identity_extension = self.identity_extension_launch();
         if let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) {
-            let docker_env = self.sandbox_launch_environment(
-                Some(agent),
-                identity_extension.as_ref(),
-                &profile,
-                Some(&launch_id),
-                config,
-            )?;
             let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
                 &crate::containers::get_container_runtime(),
             )?;
             let container = crate::containers::ContainerExecutionSnapshot::capture(
                 runtime,
                 &sandbox.container_name,
+            )?;
+            let docker_env = self.sandbox_launch_environment(
+                Some(agent),
+                identity_extension.as_ref(),
+                &profile,
+                Some(&launch_id),
+                config,
+                &container.mounts,
             )?;
             let cwd = container.runtime.canonical_path(
                 &container.id,
@@ -1658,6 +1723,9 @@ impl Instance {
                     environment.insert(key.to_owned(), value.to_owned());
                 }
             }
+            let cwd = crate::session::capture::canonicalize_or_raw(&self.project_path);
+            // The prefix applies the declared env after the user's, so it wins here too.
+            environment.extend(self.render_host_launch_env(Some(agent), &launch_id, &cwd)?);
             let pane_env = crate::session::environment::resolve_host_environment_pairs(&entries)
                 .into_iter()
                 .map(|(key, value)| crate::tmux::PaneEnvMutation::set(key, value))
@@ -1666,7 +1734,7 @@ impl Instance {
                 launch_id,
                 environment,
                 raw_environment,
-                cwd: crate::session::capture::canonicalize_or_raw(&self.project_path),
+                cwd,
                 container: None,
                 docker_env: None,
                 pane_env,
@@ -1900,7 +1968,7 @@ impl Instance {
     /// `Unlaunched` for a fork whose launch has not happened. The row's own
     /// native agent is resolved to decide a fork's capability, so a wrapper
     /// whose identity cannot be resolved fails instead of forking.
-    pub(crate) fn fork_parent_ref(&self) -> Result<Option<ForkParentRef<'_>>> {
+    pub fn fork_parent_ref(&self) -> Result<Option<ForkParentRef<'_>>> {
         let (sid, binding) = match &self.resume_intent {
             ResumeIntent::Fork { .. } => return Ok(Some(ForkParentRef::Unlaunched)),
             ResumeIntent::Use(sid) => (Some(sid), self.resume_binding.as_ref()),
@@ -1943,10 +2011,10 @@ impl Instance {
         if Self::contains_active_shell_syntax(command) {
             return Err(anyhow::anyhow!(
                 "managed conversation requires a direct native command or an explicitly declared wrapper"
-            ).context(ManagedResumeCause::UnsupportedManagedArguments));
+            ).context(ManagedResumeCause::UnsupportedManagedArguments(None)));
         }
         let parsed = super::launch_command::parse_launch_command(command)
-            .context(ManagedResumeCause::UnsupportedManagedArguments)?;
+            .context(ManagedResumeCause::UnsupportedManagedArguments(None))?;
         let program = parsed.words.first().context("empty agent command")?;
         // A declaration for this tool hides the bundled fallback from listings,
         // but a session stored with the fallback's own command still runs it, so
@@ -2033,6 +2101,14 @@ impl Instance {
     }
 
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
+        self.managed_user_argv_from(agent, None)
+    }
+
+    fn managed_user_argv_from(
+        &self,
+        agent: &AgentDef<'_>,
+        selected_command: Option<&str>,
+    ) -> Result<Option<String>> {
         let extra = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {
@@ -2042,16 +2118,24 @@ impl Instance {
             return Err(anyhow::anyhow!(
                 "managed conversation cannot use active shell syntax in arguments"
             )
-            .context(ManagedResumeCause::UnsupportedManagedArguments));
+            .context(ManagedResumeCause::UnsupportedManagedArguments(None)));
         }
-        let mut words = super::launch_command::parse_launch_command(&self.get_tool_command())
-            .context(ManagedResumeCause::UnsupportedManagedArguments)?
-            .words;
+        let mut words =
+            super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
+                .context(ManagedResumeCause::UnsupportedManagedArguments(None))?
+                .words;
         words.extend(
-            shell_words::split(&extra).context(ManagedResumeCause::UnsupportedManagedArguments)?,
+            shell_words::split(&extra)
+                .context(ManagedResumeCause::UnsupportedManagedArguments(None))?,
         );
-        validate_managed_arguments(agent, &words[1..])
-            .context(ManagedResumeCause::UnsupportedManagedArguments)
+        // An outer cause would hide the one that names the selector.
+        validate_managed_arguments(agent, &words[1..]).map_err(|error| {
+            if error.is::<ManagedResumeCause>() {
+                error
+            } else {
+                error.context(ManagedResumeCause::UnsupportedManagedArguments(None))
+            }
+        })
     }
 
     pub(super) fn resolve_native_execution(
@@ -2088,13 +2172,14 @@ impl Instance {
                     || agent.contribution().command.as_deref() == Some(self.command.as_str())
             }) {
                 let identity = NativeAgent::Declared(declared.clone());
+                let selected = declared.contribution().command.as_deref();
                 let resolved = declared.with_definition(|agent| {
                     anyhow::ensure!(
-                        !Self::contains_active_shell_syntax(&self.get_tool_command())
-                            && self.launch_invokes_resolved_agent_directly(agent),
+                        !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
+                            && self.launch_invokes_agent_directly_from(agent, selected),
                         "managed conversation requires the declared direct executable"
                     );
-                    self.resolve_native_execution_for(target, &config, agent, identity)
+                    self.resolve_native_execution_for(target, &config, agent, identity, selected)
                 });
                 // A declaration that records no store cannot answer a binding the
                 // bundled identity launched, so that launch keeps the recorded
@@ -2110,7 +2195,70 @@ impl Instance {
         }
         let agent =
             Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
-        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent))
+        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
+    }
+
+    pub(super) fn resolve_host_terminal_takeover(&self) -> Result<Option<NativeExecution>> {
+        let Some(provider) = crate::plugin::bundled_agents::host_terminal_provider(&self.tool)
+        else {
+            return Ok(None);
+        };
+        let owned = self.host_terminal_takeover_owner.as_deref() == Some(provider);
+        let target = self.conversation_target();
+        if self.is_sandboxed()
+            || self.is_structured()
+            || (self.capture_started_at.is_some() && !owned)
+            || !self.command.is_empty()
+            || !self.detect_as.is_empty()
+            || (target.is_some()
+                && (!owned || !matches!(self.resume_intent, ResumeIntent::Default)))
+            || self.terminal_handoff.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(declared) = crate::plugin::agent_integration::host_terminal_takeover(
+            crate::plugin::registry(),
+            &self.tool,
+        ) else {
+            return Ok(None);
+        };
+        if self.prime_agent_requests_unmanaged_launch() {
+            return Ok(None);
+        }
+        let config = crate::session::config::repo_config::resolve_config_with_repo(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        )?;
+        if [
+            &config.session.agent_command_override,
+            &config.session.custom_agents,
+        ]
+        .into_iter()
+        .any(|commands| {
+            commands
+                .get(&self.tool)
+                .is_some_and(|command| !command.trim().is_empty())
+        }) {
+            return Ok(None);
+        }
+        let selected = declared.contribution().command.as_deref();
+        let execution = declared
+            .with_definition(|agent| {
+                anyhow::ensure!(
+                    self.launch_invokes_agent_directly_from(agent, selected),
+                    "a host Terminal takeover requires its declared direct executable"
+                );
+                self.resolve_native_execution_for(
+                    target,
+                    &config,
+                    agent,
+                    NativeAgent::Declared(declared.clone()),
+                    selected,
+                )
+            })
+            .context("invalid host Terminal takeover declaration")?
+            .context("could not prepare the host Terminal takeover")?;
+        Ok(Some(execution))
     }
 
     fn resolve_native_execution_for(
@@ -2119,14 +2267,16 @@ impl Instance {
         config: &crate::session::config::Config,
         agent: &AgentDef<'_>,
         identity: NativeAgent,
+        selected_command: Option<&str>,
     ) -> Result<NativeExecution> {
-        let session_dir = self.managed_user_argv(agent)?;
-        let direct_capture = self.launch_invokes_resolved_agent_directly(agent);
+        let session_dir = self.managed_user_argv_from(agent, selected_command)?;
+        let direct_capture = self.launch_invokes_agent_directly_from(agent, selected_command);
         let target_session_id = target.map(|(sid, _, _)| sid.to_owned());
         let mut resolved_target_session_id = None;
         let mut inputs = self.native_launch_inputs(agent, config)?;
-        let parsed = super::launch_command::parse_launch_command(&self.get_tool_command())
-            .context("native program is missing")?;
+        let parsed =
+            super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
+                .context("native program is missing")?;
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
@@ -2162,16 +2312,11 @@ impl Instance {
                 inputs.cwd.join(path)
             })
         };
-        // A container routes to an isolated store, so the declaration does not
-        // select its root and is filtered out below. It still names a store
-        // otherwise, though, and the default-store route rule reads the
-        // declaration whether or not a container is in play.
-        let declared_store = config
+        // A container routes to an isolated store, so the declaration does not select its root.
+        let declared = config
             .session
             .agent_config_dir_for(&self.tool, &home)
-            .map(absolute);
-        let declared = declared_store
-            .clone()
+            .map(absolute)
             .filter(|_| inputs.container.is_none());
         let config_home = absolute(
             value("XDG_CONFIG_HOME")
@@ -2198,87 +2343,66 @@ impl Instance {
             .and_then(|support| support.capture)
             .map(|capture| capture.backend);
         let omp_backend = capture_backend == Some(crate::agents::SessionCaptureBackend::Omp);
-        // A declared sidecar has no conversation store of its own: the provider's
-        // extension publishes identity through the hook directory. It therefore
-        // skips the per-agent namespace dispatch, which has no entry for a
-        // plugin-provided tool.
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
-        let mut roots = if omp_backend || sidecar_backend {
+        // The per-agent namespace dispatch below has no entry for a plugin-provided
+        // tool, so a sidecar without a store skips it.
+        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
+        } else if let Some(store) = agent.native_store {
+            let recorded_execution = (inputs.container.is_none())
+                .then(|| {
+                    target
+                        .and_then(|(_, binding, _)| binding)
+                        .filter(|binding| binding.is_known())
+                        .and_then(|binding| binding.execution.as_ref())
+                        .filter(|execution| !execution.stores.is_empty())
+                })
+                .flatten();
+            let recorded = recorded_execution
+                .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
+                .transpose()?;
+            // The routed root is the one recorded on the binding below, so
+            // both name one canonical path. A recorded store that differs from
+            // a new session's is reported, never what decides.
+            let ambient = value(&store.config_dir_env)
+                .filter(|value| !value.is_empty())
+                .map(|value| absolute(PathBuf::from(value)));
+            let route = crate::session::capture::store::resolve(
+                store,
+                &crate::session::capture::store::StoreInputs {
+                    recorded: recorded.as_deref().map(|root| {
+                        (
+                            root,
+                            recorded_execution
+                                .and_then(|execution| execution.exported_default_store),
+                        )
+                    }),
+                    declared: declared.as_deref(),
+                    ambient: ambient.as_deref(),
+                    home: Some(&home),
+                    container: inputs.container.is_some(),
+                },
+                |path| inputs.canonical_path(&absolute(path.to_path_buf())),
+            )
+            .context("the configured native store cannot be resolved")?;
+            if recorded.is_some() {
+                store_override = route
+                    .selected
+                    .filter(|selected| *selected != route.dir)
+                    .map(|selected| (route.dir.clone(), selected, route.source));
+            }
+            exported_default_store = Some(route.export && route.default);
+            let pinned = route
+                .dir
+                .to_str()
+                .context("native store is not UTF-8")?
+                .to_owned();
+            routing.push((store.config_dir_env.clone(), route.export.then_some(pinned)));
+            vec![route.dir]
         } else {
             match agent.name {
-            "claude" => {
-                let recorded_execution = (inputs.container.is_none())
-                    .then(|| {
-                        target
-                            .and_then(|(_, binding, _)| binding)
-                            .filter(|binding| binding.is_known())
-                            .and_then(|binding| binding.execution.as_ref())
-                            .filter(|execution| !execution.stores.is_empty())
-                    })
-                    .flatten();
-                let recorded = recorded_execution.and_then(|execution| execution.stores.first().cloned());
-                // The same root is exported here and recorded on the binding
-                // below, and the binding canonicalizes it either way: resolve
-                // it now so the routed value and the stored one name one path,
-                // as the sibling namespaces already do. A new session takes
-                // that chain without the recorded store, and the difference
-                // between the two is a diagnostic, never what decides.
-                let ambient_raw = value("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty());
-                let declared_spelling = absolute(declared
-                    .clone()
-                    .or_else(|| ambient_raw.clone().map(PathBuf::from))
-                    .unwrap_or_else(|| home.join(".claude")));
-                let resolved = inputs.canonical_path(&declared_spelling);
-                let root = match recorded.as_ref() {
-                    Some(recorded) => {
-                        let root = inputs.canonical_path(&absolute(recorded.clone()))?;
-                        // A selector that cannot be resolved still differs
-                        // from where this launch runs, and that is the one
-                        // case a user can act on, so report the spelling they
-                        // wrote rather than dropping the line.
-                        let new_session = resolved
-                            .as_ref()
-                            .ok()
-                            .cloned()
-                            .unwrap_or_else(|| declared_spelling.clone());
-                        let source = if declared.is_some() {
-                            "agent_config_dir"
-                        } else if ambient_raw.is_some() {
-                            "environment"
-                        } else {
-                            "default"
-                        };
-                        store_override =
-                            (root != new_session).then_some((root.clone(), new_session, source));
-                        root
-                    }
-                    None => resolved
-                        .context("the configured Claude store cannot be resolved")?,
-                };
-                let default = crate::session::capture::is_default_claude_store(&root, &home);
-                let explicit = recorded_execution
-                    .and_then(|execution| execution.exported_default_store)
-                    .unwrap_or_else(|| {
-                        let ambient = value("CLAUDE_CONFIG_DIR")
-                            .filter(|value| !value.is_empty())
-                            .and_then(|value| {
-                                inputs.canonical_path(&absolute(PathBuf::from(value))).ok()
-                            });
-                        crate::session::capture::is_explicit_claude_store_route(
-                            &root,
-                            &home,
-                            declared_store.as_deref(),
-                            ambient.as_deref(),
-                        )
-                    });
-                let export = inputs.container.is_some() || explicit || !default;
-                exported_default_store = Some(export && default);
-                let pinned = root.to_str().context("native store is not UTF-8")?.to_owned();
-                routing.push(("CLAUDE_CONFIG_DIR".into(), export.then_some(pinned)));
-                vec![root]
-            }
             "codex" => {
                 let unverifiable = |reason: String| UnattestedCodexPolicy { reason, store: None, sandbox_store: None };
                 for key in CODEX_ROUTING_ENV_KEYS {
@@ -2460,7 +2584,7 @@ impl Instance {
                     .unwrap_or_else(|| home.join(".prime/agent")));
                 let root = inputs.canonical_path(&root)?;
                 routing.push(("PRIME_AGENT_CODING_AGENT_DIR".into(), Some(root.to_str().context("Prime store is not UTF-8")?.into())));
-                let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home)?;
+                let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home, selected_command)?;
                 configuration.push(root.clone());
                 namespace_arguments.extend([
                     "--cwd".into(), plan.container_cwd.clone(),
@@ -2576,7 +2700,7 @@ impl Instance {
             } else {
                 self.selected_agent_args()
             };
-            let options = super::OmpCliCaptureOptions::parse(&args)?;
+            let options = super::OmpCliCaptureOptions::parse(&args, &self.declared_options())?;
             if let Some(declared) = &declared {
                 let directory = inputs.canonical_path(declared)?;
                 inputs.environment.insert(
@@ -2838,7 +2962,7 @@ impl Instance {
         Ok(execution)
     }
 
-    pub(crate) fn conversation_target(&self) -> Option<(&str, Option<&ConversationBinding>, bool)> {
+    pub fn conversation_target(&self) -> Option<(&str, Option<&ConversationBinding>, bool)> {
         Some(match &self.resume_intent {
             ResumeIntent::Cleared => return None,
             ResumeIntent::Use(sid) => (sid.as_str(), self.resume_binding.as_ref(), true),
@@ -2942,6 +3066,18 @@ impl Instance {
         identity(left) == identity(right)
     }
 
+    /// [`Self::execution_identity_matches`] over optional executions; two absent ones match.
+    pub(crate) fn same_execution(
+        left: Option<&ExecutionBinding>,
+        right: Option<&ExecutionBinding>,
+    ) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => Self::execution_identity_matches(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Whether two executions describe one context.
     pub(super) fn execution_identity_matches(
         left: &ExecutionBinding,
@@ -2960,14 +3096,17 @@ impl Instance {
             && left.cwd_filesystem == right.cwd_filesystem
             && paths_match(&left.cwd, &right.cwd, &left.cwd_filesystem)
             && locations_match(&left.configuration, &right.configuration)
-            && left.stores.len() == right.stores.len()
-            && left
-                .stores
-                .iter()
-                .zip(&right.stores)
-                .all(|(left_store, right_store)| {
-                    paths_match(left_store, right_store, &left.filesystem)
-                })
+            // `left` is the recorded side. A sidecar launch recorded before its store was
+            // routed has none to compare.
+            && (left.stores.is_empty()
+                || (left.stores.len() == right.stores.len()
+                    && left
+                        .stores
+                        .iter()
+                        .zip(&right.stores)
+                        .all(|(left_store, right_store)| {
+                            paths_match(left_store, right_store, &left.filesystem)
+                        })))
     }
 
     pub(super) fn validate_conversation_target(
@@ -3029,7 +3168,7 @@ impl Instance {
     /// masking the configured destination, and the identity match then proves
     /// the conversation's context (cwd, configuration, filesystem) survives
     /// the store relocation.
-    pub(crate) fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
+    pub fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
         let native = self.resolve_native_execution(None)?;
         anyhow::ensure!(
             native.binding.agent == "claude" && native.binding.filesystem == "host",
@@ -3050,68 +3189,19 @@ impl Instance {
     }
 }
 
-/// The native option contract a managed conversation follows.
-///
-/// A declaration answers to the contract its capture backend names, so a
-/// plugin's tool label never selects the policy and never selects an absent one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ManagedArgumentPolicy {
-    Claude,
-    Codex,
-    OpenCode,
-    Omp,
-    Prime,
-    Pi,
-    Generic,
-}
-
-fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
-    use crate::agents::SessionCaptureBackend::{
-        Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi,
-        PrimeAgent,
-    };
-    let backend = agent
-        .session_support
-        .and_then(|support| support.capture)
-        .map(|capture| capture.backend);
-    let backend_policy = match backend {
-        Some(Omp) => Some(ManagedArgumentPolicy::Omp),
-        Some(Pi) => Some(ManagedArgumentPolicy::Pi),
-        Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
-        Some(Codex) => Some(ManagedArgumentPolicy::Codex),
-        Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
-        Some(Claude) => Some(ManagedArgumentPolicy::Claude),
-        Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),
-        // A plugin-declared agent has no core argv table; the tool-name fallback
-        // below still recognizes a tool core knows.
-        Some(ExtensionSidecar) | None => None,
-    };
-    if let Some(policy) = backend_policy {
-        return policy;
-    }
-    match agent.name {
-        "omp" => ManagedArgumentPolicy::Omp,
-        "pi" => ManagedArgumentPolicy::Pi,
-        "prime-agent" => ManagedArgumentPolicy::Prime,
-        "codex" => ManagedArgumentPolicy::Codex,
-        "opencode" => ManagedArgumentPolicy::OpenCode,
-        "claude" => ManagedArgumentPolicy::Claude,
-        _ => ManagedArgumentPolicy::Generic,
-    }
-}
-
-/// Whether a managed agent reads a bare word as a turn, by the same rule
-/// `managed_argument_policy` applies: its declared capture backend first, then its name.
+/// Whether a managed agent reads a bare word as a turn: its argv grammar is OMP's.
 /// Session launch filtering and managed validation share this so a launch is validated under
 /// one grammar and rewritten under the same one.
 pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    managed_argument_policy(agent) == ManagedArgumentPolicy::Omp
+    agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp)
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
-/// declares resume, and the capture backend that identity names.
+/// declares resume, and the capture backend that identity names. `plugin_launch`
+/// says a declaration, not the built-in identity, produced the binding.
 fn resume_contract(
     execution: &ExecutionBinding,
+    plugin_launch: bool,
     own_tool: &str,
     declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
 ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
@@ -3125,155 +3215,51 @@ fn resume_contract(
         )
     };
     let builtin = crate::agents::native_definition(&execution.agent);
-    // A declaration that speaks for this pane's tool is what launched it, so it
-    // names the backend even where a retained built-in identity still answers: a
-    // declared sidecar has no store for the built-in reader to consult. A binding
-    // that has stores launched under the built-in reader, and a store-bearing
-    // declaration answers it only by resolving that same route, so the reader and
-    // its backend stay.
+    // A binding without a store is always a declaration's. One with a store stays with
+    // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
-        if let Some(declared) =
-            declared.filter(|_| builtin.is_none() || execution.stores.is_empty())
+        if let Some(answer) = declared
+            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .filter(|(resumes, _)| {
+                builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
+            })
         {
-            return declared.with_definition(contract).unwrap_or((false, None));
+            return answer;
         }
     }
     builtin.map_or((false, None), contract)
+}
+
+fn name_refused_selector(agent: &AgentDef<'_>, error: anyhow::Error, word: &str) -> anyhow::Error {
+    let resumes_by_subcommand = agent.session_support.as_ref().is_some_and(|support| {
+        matches!(support.resume, crate::agents::ResumeStrategy::Subcommand(_))
+    });
+    let selector = ManagedResumeCause::session_selector(word)
+        .filter(|selector| selector.starts_with('-') || resumes_by_subcommand);
+    error.context(ManagedResumeCause::UnsupportedManagedArguments(selector))
 }
 
 pub(super) fn validate_managed_arguments(
     agent: &AgentDef<'_>,
     words: &[String],
 ) -> Result<Option<String>> {
-    let policy = managed_argument_policy(agent);
+    use crate::agents::SessionCaptureBackend as Backend;
+    let backend = agent.argv_grammar();
+    let argv = agent.managed_argv_table();
     let mut index = 0;
     let mut session_dir = None;
     while index < words.len() {
         let word = &words[index];
         // OMP sends a bare word as a turn and selects no store with it, so a
         // positional startup prompt stays attestable.
-        if policy == ManagedArgumentPolicy::Omp && !word.starts_with('-') {
+        if backend == Some(Backend::Omp) && !word.starts_with('-') {
             index += 1;
             continue;
         }
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
-        let (values, switches): (&[&str], &[&str]) = match policy {
-            ManagedArgumentPolicy::Claude => (
-                &[
-                    "--model",
-                    "--fallback-model",
-                    "--effort",
-                    "--permission-mode",
-                    "--append-system-prompt",
-                    "--system-prompt",
-                ],
-                &[
-                    "--dangerously-skip-permissions",
-                    "--allow-dangerously-skip-permissions",
-                    "--verbose",
-                    "--strict-mcp-config",
-                ],
-            ),
-            ManagedArgumentPolicy::Codex => (
-                &[
-                    "--model",
-                    "-m",
-                    "--sandbox",
-                    "-s",
-                    "--ask-for-approval",
-                    "-a",
-                    "--config",
-                    "-c",
-                ],
-                &[
-                    "--full-auto",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "--yolo",
-                    "--search",
-                    "--no-alt-screen",
-                    "--no-daemon",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::OpenCode => (
-                &["--model", "-m", "--agent", "--prompt"],
-                &[
-                    "--auto",
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::Omp => (
-                &[
-                    "--model",
-                    "--thinking",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                    "--profile",
-                    "--cwd",
-                ],
-                &["--yolo", "--dangerously-skip-permissions", "--verbose"],
-            ),
-            ManagedArgumentPolicy::Prime => (
-                super::prime_capture::PRIME_VALUE_OPTIONS,
-                &[
-                    "--offline",
-                    "--verbose",
-                    "--print",
-                    "-p",
-                    "--autonomous",
-                    "--no-skills",
-                    "-ns",
-                    "--no-prompt-templates",
-                    "-np",
-                    "--no-themes",
-                    "--no-context-files",
-                    "-nc",
-                ],
-            ),
-            ManagedArgumentPolicy::Pi => (
-                &[
-                    "--model",
-                    "--thinking",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::Generic => (
-                &[
-                    "--model",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
-                    "--verbose",
-                ],
-            ),
-        };
-        if policy == ManagedArgumentPolicy::Claude && key == "--mcp-config" {
+        if backend == Some(Backend::Claude) && key == "--mcp-config" {
             anyhow::ensure!(
                 inline.is_none_or(|value| !value.is_empty() && !value.starts_with('-')),
                 "Claude MCP configuration is missing its value"
@@ -3285,13 +3271,13 @@ pub(super) fn validate_managed_arguments(
                 has_value = true;
             }
             anyhow::ensure!(has_value, "Claude MCP configuration is missing its value");
-        } else if values.contains(&key) {
+        } else if argv.value_options.contains(&key) {
             anyhow::ensure!(
-                policy != ManagedArgumentPolicy::Prime || inline.is_none(),
+                backend != Some(Backend::PrimeAgent) || inline.is_none(),
                 "Prime options require a separate value"
             );
             anyhow::ensure!(
-                policy != ManagedArgumentPolicy::Pi || key != "--thinking" || inline.is_none(),
+                backend != Some(Backend::Pi) || key != "--thinking" || inline.is_none(),
                 "pi requires --thinking and its value as separate arguments"
             );
             let value = if let Some(value) = inline {
@@ -3302,7 +3288,7 @@ pub(super) fn validate_managed_arguments(
                     .get(index)
                     .context("managed command option is missing its value")?
             };
-            if policy == ManagedArgumentPolicy::Prime {
+            if backend == Some(Backend::PrimeAgent) {
                 let option_text = matches!(key, "--system-prompt" | "--append-system-prompt");
                 let dash_text = matches!(key, "--goal" | "--autonomous-gate");
                 anyhow::ensure!(
@@ -3323,16 +3309,14 @@ pub(super) fn validate_managed_arguments(
             if key == "--session-dir" {
                 anyhow::ensure!(
                     matches!(
-                        policy,
-                        ManagedArgumentPolicy::Pi
-                            | ManagedArgumentPolicy::Omp
-                            | ManagedArgumentPolicy::Prime
+                        backend,
+                        Some(Backend::Pi | Backend::Omp | Backend::PrimeAgent)
                     ),
                     "this agent does not support a managed session directory"
                 );
                 session_dir = Some(value.to_owned());
             }
-            if policy == ManagedArgumentPolicy::Codex && matches!(key, "--config" | "-c") {
+            if backend == Some(Backend::Codex) && matches!(key, "--config" | "-c") {
                 let (setting, _) = value
                     .split_once('=')
                     .context("Codex config requires key=value")?;
@@ -3349,64 +3333,28 @@ pub(super) fn validate_managed_arguments(
                     "Codex configuration key {setting} is not supported for a managed conversation"
                 );
             }
-        } else if (switches.contains(&key) && inline.is_none())
+        } else if (argv.switches.contains(&key) && inline.is_none())
             || (index == 0 && agent.launch_subcommand == Some(word.as_str()))
         {
         } else if !word.starts_with('-')
             && index + 1 == words.len()
-            && matches!(
-                policy,
-                ManagedArgumentPolicy::Claude | ManagedArgumentPolicy::Codex
-            )
+            && matches!(backend, Some(Backend::Claude | Backend::Codex))
         {
-            let commands: &[&str] = if policy == ManagedArgumentPolicy::Claude {
-                &[
-                    "agents",
-                    "attach",
-                    "auth",
-                    "auto-mode",
-                    "doctor",
-                    "gateway",
-                    "import",
-                    "install",
-                    "logs",
-                    "mcp",
-                    "plugin",
-                    "plugins",
-                    "project",
-                    "respawn",
-                    "rm",
-                    "setup-token",
-                    "stop",
-                    "kill",
-                    "ultrareview",
-                    "update",
-                    "upgrade",
-                ]
-            } else {
-                &[
-                    "resume",
-                    "fork",
-                    "exec",
-                    "cloud",
-                    "app-server",
-                    "login",
-                    "logout",
-                    "mcp",
-                    "mcp-server",
-                    "completion",
-                    "debug",
-                    "apply",
-                    "sandbox",
-                    "review",
-                ]
-            };
-            anyhow::ensure!(
-                !commands.contains(&word.as_str()),
-                "native subcommand {word} is not supported for a managed conversation"
-            );
+            if argv.forbidden_subcommands.contains(&word.as_str()) {
+                return Err(name_refused_selector(
+                    agent,
+                    anyhow::anyhow!(
+                        "native subcommand {word} is not supported for a managed conversation"
+                    ),
+                    word,
+                ));
+            }
         } else {
-            bail!("argument {key} is not supported for a managed {} conversation; remove native selectors and unsupported context overrides", agent.name);
+            return Err(name_refused_selector(
+                agent,
+                anyhow::anyhow!("argument {key} is not supported for a managed {} conversation; remove native selectors and unsupported context overrides", agent.name),
+                key,
+            ));
         }
         index += 1;
     }
@@ -3470,14 +3418,16 @@ impl Instance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ConversationState {
-    pub(crate) tool: String,
-    pub(crate) session_id: Option<String>,
-    pub(crate) binding: Option<ConversationBinding>,
-    pub(crate) intent: ResumeIntent,
-    pub(crate) resume_binding: Option<ConversationBinding>,
-    pub(crate) active: Option<ActiveExecution>,
-    pub(crate) pi_session_path: Option<String>,
+pub struct ConversationState {
+    pub tool: String,
+    pub session_id: Option<String>,
+    pub binding: Option<ConversationBinding>,
+    pub intent: ResumeIntent,
+    pub resume_binding: Option<ConversationBinding>,
+    pub active: Option<ActiveExecution>,
+    pub pi_session_path: Option<String>,
+    #[serde(default)]
+    pub minted_launch: Option<MintedLaunch>,
 }
 
 impl ConversationState {
@@ -3488,15 +3438,42 @@ impl ConversationState {
         matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
     }
 
-    /// Whether a launch spends this intent, so the durable state falls back to
-    /// `Default`.
-    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
-        matches!(self.intent, ResumeIntent::Cleared)
-            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
-            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
+    /// Falls back to `Default` if a launch spends this intent; returns whether it did.
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+        let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
+        let promotes = matches!(self.intent, ResumeIntent::Cleared)
+            || (is_fork && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher);
+        if promotes {
+            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
+            if !is_fork || self.pending_fork_parent().is_none() {
+                self.resume_binding = None;
+            }
+            self.intent = ResumeIntent::Default;
+        }
+        promotes
     }
 
-    pub(crate) fn matches(&self, instance: &Instance) -> bool {
+    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+        let child = self.session_id.as_deref()?;
+        let binding = self.binding.as_ref()?;
+        let execution = binding.execution.as_ref()?;
+        let seeded = binding.session_id == child
+            && self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.session_id == child)
+            && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
+                agent.fork_strategy == crate::agents::ForkStrategy::ClaudeFork
+            })
+            && execution.filesystem == "host"
+            && execution.cwd_filesystem == "host";
+        self.resume_binding
+            .as_ref()
+            .filter(|parent| seeded && parent.session_id != child)
+    }
+
+    pub fn matches(&self, instance: &Instance) -> bool {
         self.intent == instance.resume_intent && self.matches_context(instance)
     }
 
@@ -3528,6 +3505,7 @@ impl ConversationState {
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
+            && self.minted_launch == instance.minted_launch
     }
 
     /// Whether a launch from this state resumes a conversation, as `Instance::conversation_target` decides.
@@ -3548,7 +3526,7 @@ impl ConversationState {
 }
 
 impl Instance {
-    pub(crate) fn conversation_state(&self) -> ConversationState {
+    pub fn conversation_state(&self) -> ConversationState {
         ConversationState {
             tool: self.tool.clone(),
             session_id: self.agent_session_id.clone(),
@@ -3557,10 +3535,11 @@ impl Instance {
             resume_binding: self.resume_binding.clone(),
             active: self.active_execution.clone(),
             pi_session_path: self.pi_session_path.clone(),
+            minted_launch: self.minted_launch.clone(),
         }
     }
 
-    pub(crate) fn set_agent_conversation(
+    pub fn set_agent_conversation(
         &mut self,
         sid: Option<String>,
         binding: Option<ConversationBinding>,
@@ -3652,11 +3631,12 @@ impl Instance {
     fn binding_resume_contract(
         &self,
         execution: &ExecutionBinding,
+        plugin_launch: bool,
     ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
-        resume_contract(execution, &self.tool, self.declared_agent())
+        resume_contract(execution, plugin_launch, &self.tool, self.declared_agent())
     }
 
-    pub(crate) fn asserted_resume_binding(
+    pub fn asserted_resume_binding(
         &self,
         sid: &str,
         store: Option<&std::path::Path>,
@@ -3665,17 +3645,24 @@ impl Instance {
             crate::session::capture::is_valid_session_id(sid),
             "invalid conversation ID"
         );
-        let mut execution = if store.is_none() {
+        anyhow::ensure!(
+            store.is_none() || !self.is_sandboxed(),
+            "sandbox recovery must use its managed mounted store"
+        );
+        let (mut execution, plugin_launch) = if store.is_none() {
             self.active_execution
                 .as_ref()
-                .map(|active| active.binding.clone())
+                .map(|active| (active.binding.clone(), self.launch_declaration.is_some()))
         } else {
             None
         }
         .map(Ok)
         .unwrap_or_else(|| {
             self.resolve_native_execution(None)
-                .map(|execution| execution.binding)
+                .map(|execution| {
+                    let plugin_launch = matches!(execution.agent, NativeAgent::Declared(_));
+                    (execution.binding, plugin_launch)
+                })
                 .map_err(|error| {
                     let context = if error.is::<UnattestedCodexPolicy>() {
                         "aoe session set-session-id cannot bind a Codex conversation in this context; clear it with set-session-id <session> \"\", restart, and run /resume <native-id> in Codex"
@@ -3685,7 +3672,8 @@ impl Instance {
                     error.context(context)
                 })
         })?;
-        let (supports_resume, capture_backend) = self.binding_resume_contract(&execution);
+        let (supports_resume, capture_backend) =
+            self.binding_resume_contract(&execution, plugin_launch);
         anyhow::ensure!(
             supports_resume,
             "agent does not support exact native resume"
@@ -3700,7 +3688,7 @@ impl Instance {
         ) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
-                !self.is_sandboxed() && file.is_absolute(),
+                file.is_absolute(),
                 "recovery requires an absolute host transcript path"
             );
             let file = file.canonicalize().context("transcript is unavailable")?;
@@ -3727,10 +3715,6 @@ impl Instance {
             anyhow::ensure!(
                 capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
                 "--store routing is only supported for Claude; other agents resolve their store from configuration"
-            );
-            anyhow::ensure!(
-                !self.is_sandboxed(),
-                "sandbox recovery must use its managed mounted store"
             );
             let primary = execution
                 .stores
@@ -3760,13 +3744,14 @@ impl Instance {
         })
     }
 
-    pub(crate) fn adopt_conversation_state(&mut self, state: ConversationState) {
+    pub fn adopt_conversation_state(&mut self, state: ConversationState) {
         self.capture_poller
             .settle(Held::new(&self.tool, state.active.as_ref()));
         self.set_agent_conversation(state.session_id, state.binding, state.pi_session_path);
         self.resume_intent = state.intent;
         self.resume_binding = state.resume_binding;
         self.active_execution = state.active;
+        self.minted_launch = state.minted_launch;
     }
 
     /// Take on the execution `src` launched, settling the session-id poller with it.
@@ -3803,6 +3788,30 @@ impl Instance {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_reloaded_conversation_state_restores_the_mint_record() {
+        let mut launched = Instance::new("session", "/tmp/project");
+        launched.agent_session_id = Some("sid".into());
+        launched.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "fresh".into(),
+            confirmed: false,
+        });
+        let reloaded: ConversationState =
+            serde_json::from_str(&serde_json::to_string(&launched.conversation_state()).unwrap())
+                .unwrap();
+
+        let mut recovered = Instance::new("session", "/tmp/project");
+        recovered.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "older".into(),
+            confirmed: true,
+        });
+        recovered.adopt_conversation_state(reloaded);
+
+        assert_eq!(recovered.minted_launch, launched.minted_launch);
+    }
+
     /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
     /// configured value may stand in for it.
     #[test]
@@ -3824,6 +3833,29 @@ mod tests {
             assert_eq!(set, Vec::from_iter(want), "{direct}");
             assert_eq!(environment.get("AOE_AGENT_EXE").map(String::as_str), want);
         }
+    }
+
+    /// Native execution must resolve stores under the env the agent actually gets.
+    #[test]
+    #[serial_test::serial]
+    fn host_native_inputs_carry_declared_launch_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let inst = Instance::new("native-env", temp.path().to_str().unwrap());
+        let agent = AgentDef {
+            launch_env: &[("PI_CODING_AGENT_DIR", "{home}/pi")],
+            ..crate::agents::agent("test", "test", "test")
+        };
+        let inputs = inst
+            .native_launch_inputs(&agent, &crate::session::config::Config::default())
+            .unwrap();
+        let dir = inputs.environment.get("PI_CODING_AGENT_DIR").unwrap();
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            dir,
+            &std::path::Path::new(&home).join("pi").display().to_string()
+        );
     }
 
     #[test]
@@ -4298,8 +4330,10 @@ mod tests {
     /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
     /// A bundled fallback is only replaced from the reserved namespace.
     fn declared_sidecar_fixture(tool: &str) -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
-            r#"
+        declared_fixture(
+            tool,
+            &format!(
+                r#"
 id = "aoe.sidecar"
 name = "Sidecar"
 version = "1.0.0"
@@ -4315,8 +4349,16 @@ backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
-        ))
-        .unwrap();
+            ),
+        )
+    }
+
+    /// The declared agent a manifest contributes for `tool`.
+    fn declared_fixture(
+        tool: &str,
+        manifest: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(manifest).unwrap();
         let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
             crate::plugin::LoadedPlugin {
                 manifest,
@@ -4335,7 +4377,8 @@ sandbox = "pane_scoped"
 
     /// An OMP-backed declaration whose tool label matches no built-in agent.
     fn declared_omp_fixture() -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        declared_fixture(
+            "example-helper",
             r#"
 id = "acme.capture"
 name = "Capture"
@@ -4353,25 +4396,149 @@ host = "pane_scoped"
 sandbox = "unsupported"
 "#,
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        crate::plugin::agent_integration::declared_agent(
-            registry,
+    }
+
+    /// A preassigning declaration whose capture reads from `host` and `sandbox`.
+    fn declared_preassign_fixture(
+        host: &str,
+        sandbox: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        declared_fixture(
             "example-helper",
-            std::iter::empty(),
+            &format!(
+                r#"
+id = "acme.pre"
+name = "Pre"
+version = "1.0.0"
+api_version = 62
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.resume]
+kind = "flag_pair"
+existing = "--resume"
+new_session = "--session-id"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "{host}"
+sandbox = "{sandbox}"
+preassign = true
+"#
+            ),
         )
-        .unwrap()
+    }
+
+    fn host_execution(
+        declared: crate::plugin::agent_integration::DeclaredAgent,
+    ) -> NativeExecution {
+        let cwd = PathBuf::from("/tmp/x");
+        NativeExecution {
+            agent: NativeAgent::Declared(declared),
+            binding: ExecutionBinding {
+                agent: "example-helper".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: cwd.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            },
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs: NativeLaunchInputs {
+                launch_id: "launch".into(),
+                environment: Default::default(),
+                raw_environment: Vec::new(),
+                cwd,
+                profile: "default".into(),
+                container: None,
+                docker_env: None,
+                pane_env: Vec::new(),
+                identity_extension: None,
+            },
+            program: PathBuf::from("example-helper"),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: None,
+            store_override: None,
+        }
+    }
+
+    /// A host launch mints only where the host context is pane scoped, so a sandbox-only
+    /// declaration mints nothing for it.
+    #[test]
+    fn a_host_launch_mints_only_where_its_context_is_pane_scoped() {
+        for (host, sandbox, mints) in [
+            ("pane_scoped", "unsupported", true),
+            ("pane_scoped", "pane_scoped", true),
+            ("unsupported", "pane_scoped", false),
+        ] {
+            let execution = host_execution(declared_preassign_fixture(host, sandbox));
+            let mut inst = Instance::new("pre", "/tmp/x");
+            inst.tool = "example-helper".into();
+            let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+            assert_eq!(
+                (fresh.is_some(), resumes),
+                (mints, false),
+                "{host} {sandbox}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
+        let execution = host_execution(declared_preassign_fixture("pane_scoped", "unsupported"));
+        let mut inst = Instance::new("pre", "/tmp/x");
+        inst.tool = "example-helper".into();
+        let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+        assert!(!resumes);
+        assert!(crate::session::capture::is_valid_session_id(
+            &fresh.expect("a fresh preassigned launch mints an id")
+        ));
+        inst.agent_session_id = Some("stored-id".into());
+        assert_eq!(
+            inst.acquire_session_id_with(Some(&execution), &|_| None),
+            (Some("stored-id".into()), true)
+        );
+
+        // An absence report starts the id fresh only for the launch and store it covered.
+        let mut container = execution.binding.clone();
+        container.filesystem = "container".into();
+        let mut moved = execution.binding.clone();
+        moved.stores = vec!["/tmp/other-store".into()];
+        for (pin, reported, fresh) in [
+            (Some(("stored-id", "last")), &moved, false),
+            (Some(("stored-id", "last")), &execution.binding, true),
+            (Some(("stored-id", "last")), &container, false),
+            (Some(("stored-id", "earlier")), &execution.binding, false),
+            (Some(("other-id", "last")), &execution.binding, false),
+            (None, &execution.binding, false),
+        ] {
+            inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
+                launch_id: "last".into(),
+                binding: reported.clone(),
+                capture: None,
+                container: None,
+                container_cwd: None,
+            });
+            inst.unwritten_pin = pin.map(|(session_id, launch_id)| super::UnwrittenPin {
+                session_id: session_id.into(),
+                launch_id: launch_id.into(),
+            });
+            assert_eq!(
+                inst.acquire_session_id_with(Some(&execution), &|_| None),
+                (Some("stored-id".into()), !fresh),
+                "{pin:?} {}",
+                reported.filesystem
+            );
+        }
     }
 
     #[test]
@@ -4391,6 +4558,7 @@ sandbox = "unsupported"
         assert_eq!(
             resume_contract(
                 &binding("example-helper", store),
+                false,
                 "example-helper",
                 Some(declared)
             ),
@@ -4399,14 +4567,14 @@ sandbox = "unsupported"
         // The bundled identity answers even while a declaration hides it from
         // listings, so recovery does not depend on which plugin provides OMP.
         assert_eq!(
-            resume_contract(&binding("omp", store), "omp", None),
+            resume_contract(&binding("omp", store), false, "omp", None),
             (true, omp)
         );
-        // A sidecar launch records no store, so it answers with the
-        // declaration's backend: there is nothing for the built-in reader.
+        // Without a recorded store there is nothing for the built-in reader.
         assert_eq!(
             resume_contract(
                 &binding("omp", &[]),
+                false,
                 "omp",
                 Some(declared_sidecar_fixture("omp"))
             ),
@@ -4420,15 +4588,30 @@ sandbox = "unsupported"
         assert_eq!(
             resume_contract(
                 &binding("omp", store),
+                false,
                 "omp",
                 Some(declared_sidecar_fixture("omp"))
             ),
             (true, omp)
         );
+        // The same binding from the declaration's own launch answers to the declaration.
+        assert_eq!(
+            resume_contract(
+                &binding("claude", store),
+                true,
+                "claude",
+                Some(declared_sidecar_fixture("claude"))
+            ),
+            (
+                true,
+                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+            )
+        );
         // Another tool's binding never inherits this pane's declaration.
         assert_eq!(
             resume_contract(
                 &binding("other-helper", store),
+                false,
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4437,6 +4620,7 @@ sandbox = "unsupported"
         assert_eq!(
             resume_contract(
                 &binding("claude", store),
+                false,
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4446,7 +4630,7 @@ sandbox = "unsupported"
 
     /// Installs a sidecar-backed declaration for `tool`. A bundled fallback such
     /// as `omp` is only replaced by a reserved-namespace id.
-    fn install_declared_sidecar_plugin(id: &str, tool: &str) {
+    fn install_declared_sidecar_plugin(id: &str, tool: &str, flag: &str) {
         install_declared_manifest(
             id,
             &format!(
@@ -4460,7 +4644,7 @@ tool = "{tool}"
 command = "{tool}"
 [agent_integrations.launch.resume]
 kind = "flag"
-flag = "--continue"
+flag = "{flag}"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
 host = "pane_scoped"
@@ -4489,6 +4673,9 @@ sandbox = "pane_scoped"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4517,7 +4704,7 @@ sandbox = "pane_scoped"
             "example-helper",
             "#!/bin/sh\nexit 0\n",
         );
-        install_declared_sidecar_plugin("acme.sidecar", "example-helper");
+        install_declared_sidecar_plugin("acme.sidecar", "example-helper", "--continue");
 
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -4600,7 +4787,7 @@ sandbox = "pane_scoped"
         )
         .unwrap();
 
-        install_declared_sidecar_plugin("aoe.sidecar", "omp");
+        install_declared_sidecar_plugin("aoe.sidecar", "omp", "--continue");
         assert!(crate::agents::get_agent("omp").is_none());
 
         instance.agent_session_id = Some(sid.into());
@@ -4639,11 +4826,91 @@ sandbox = "pane_scoped"
         instance
             .validate_conversation_target(&fork.binding, Some(sid))
             .expect("the fork validates against the parent binding");
+
+        // A launch on the retained built-in route records no owner; a fresh one records it.
+        instance.resume_intent = ResumeIntent::Default;
+        let retained = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the retained binding launches");
+        assert_eq!(retained.launch_declaration, None);
+        let mut fresh = Instance::new("omp-fresh", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        fresh.command = "omp".into();
+        let fresh = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a fresh launch prepares");
+        assert_eq!(
+            fresh.launch_declaration,
+            Some(crate::session::LaunchDeclaration {
+                plugin: "aoe.sidecar".into(),
+                command: "omp".into()
+            })
+        );
+    }
+
+    /// A blank stored command launches the command of the declaration it records as owner.
+    #[test]
+    #[serial_test::serial]
+    fn a_blank_command_launches_the_declaration_it_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp-next",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_manifest(
+            "aoe.sidecar",
+            r#"
+id = "aoe.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut fresh = Instance::new("omp-blank", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        let prepared = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a blank-command launch prepares");
+        assert!(
+            prepared
+                .command
+                .as_deref()
+                .is_some_and(|c| c.contains("omp-next")),
+            "{:?}",
+            prepared.command
+        );
+        assert_eq!(
+            prepared.launch_declaration.map(|owner| owner.command),
+            Some("omp-next".to_owned())
+        );
+        let execution = prepared.execution.expect("the declared launch pins");
+        assert_eq!(execution.program.file_name().unwrap(), "omp-next");
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
     /// app directory, so the global registry resolves it.
-    fn install_declared_omp_plugin() {
+    fn install_declared_omp_plugin(command: &str) {
         let manifest = r#"
 id = "acme.capture"
 name = "Capture"
@@ -4659,10 +4926,14 @@ flag = "--continue"
 backend = "omp"
 host = "pane_scoped"
 sandbox = "unsupported"
-"#;
+"#
+        .replace(
+            r#"command = "example-helper""#,
+            &format!("command = {command:?}"),
+        );
         let dir = crate::plugin::plugins_dir().unwrap().join("acme.capture");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 "acme.capture".into(),
@@ -4673,6 +4944,9 @@ sandbox = "unsupported"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4705,8 +4979,6 @@ sandbox = "unsupported"
             state.has_acknowledged_agent_hooks = true;
         })
         .unwrap();
-        install_declared_omp_plugin();
-
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let sid = "11111111-2222-4333-8444-555555555555";
@@ -4718,11 +4990,11 @@ sandbox = "unsupported"
 
         let mut instance = Instance::new("declared-recovery", project.to_str().unwrap());
         instance.tool = "example-helper".into();
-        instance.command = "example-helper".into();
-        instance.extra_args = format!(
-            "--session-dir {}",
+        instance.command = format!(
+            "example-helper --session-dir {}",
             crate::session::environment::shell_escape(store.to_str().unwrap())
         );
+        install_declared_omp_plugin(&instance.command);
 
         let binding = instance
             .asserted_resume_binding(sid, Some(&transcript))
@@ -4787,6 +5059,13 @@ sandbox = "unsupported"
         assert!(
             !Instance::execution_identity_matches(&host, &binding(&twin)),
             "a same-named directory elsewhere is a different execution context"
+        );
+
+        let mut other_agent = host.clone();
+        other_agent.agent = "codex".into();
+        assert!(
+            !Instance::execution_identity_matches(&host, &other_agent),
+            "a fork child on another agent is a different execution context"
         );
 
         let mut runtime_cwd = host.clone();
@@ -5243,6 +5522,82 @@ sandbox = "unsupported"
         std::fs::write(&foreign, b"").unwrap();
         std::os::unix::fs::symlink(&foreign, root.path().join("state.db-journal")).unwrap();
         assert!(inputs.resolve_hermes_target(root.path(), "S").is_err());
+    }
+
+    #[test]
+    fn a_refused_session_selector_is_named_without_its_value() {
+        use ManagedResumeCause::UnsupportedManagedArguments;
+        for (tool, command, arguments, selector) in [
+            ("omp", "omp", "--resume secret-token", Some("--resume")),
+            ("omp", "omp", "--resume=secret-token", Some("--resume")),
+            ("omp", "omp", "-r secret-token", Some("-r")),
+            ("omp", "omp", "--restore secret-token", Some("--restore")),
+            (
+                "claude",
+                "claude",
+                "--from-pr secret-token",
+                Some("--from-pr"),
+            ),
+            ("claude", "claude --continue", "", Some("--continue")),
+            ("codex", "codex", "resume", Some("resume")),
+            ("codex", "codex", "resume secret-token", Some("resume")),
+            ("omp", "omp", "--fork secret-token", Some("--fork")),
+            ("codex", "codex", "fork secret-token", Some("fork")),
+            ("claude", "claude", "resume secret-token prompt", None),
+            ("claude", "claude", "--settings secret-token", None),
+            ("codex", "codex", "-c secret-token=1", None),
+            ("claude", "claude", "--model $(secret-token)", None),
+            ("claude", "claude", "--model 'secret-token", None),
+        ] {
+            let row = format!("{command} {arguments}");
+            let mut instance = Instance::new("selector", "/tmp/selector");
+            instance.tool = tool.into();
+            instance.command = command.into();
+            instance.extra_args = arguments.into();
+            let agent = crate::agents::native_definition(tool).unwrap();
+            let error = instance.managed_user_argv(agent).unwrap_err();
+            let cause = *error.downcast_ref::<ManagedResumeCause>().unwrap();
+            assert_eq!(cause, UnsupportedManagedArguments(selector), "{row}");
+            let message = cause.message().replace('\n', " ");
+            assert!(!message.contains("secret-token"), "{row}: {message}");
+            if let Some(selector) = selector {
+                assert!(message.contains(selector), "{row}: {message}");
+                assert!(message.contains("TUI Restart dialog"), "{row}: {message}");
+                assert!(!message.contains("--store"), "{row}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_sidecar_omp_row_without_a_selector_resumes_its_stored_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_sidecar_plugin("aoe.sidecar", "omp", "--resume");
+        let sid = "44444444-5555-4666-8777-888888888888";
+        let mut instance = Instance::new("omp-restart", temp.path().to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding::unknown(sid));
+        let command = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the stored id launches")
+            .command
+            .unwrap();
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
     }
 
     #[test]

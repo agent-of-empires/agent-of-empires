@@ -35,6 +35,15 @@ fn skips_cli_sink(cli: &Cli) -> bool {
             | Some(Commands::ExtractSessionId(_))
             | Some(Commands::Tmux { .. })
             | Some(Commands::Logs(_))
+            | Some(Commands::Worktree {
+                command: cli::worktree::WorktreeCommands::Cleanup {
+                    sessions_only: true,
+                    ..
+                },
+            })
+            | Some(Commands::Acp {
+                command: cli::acp::AcpCommands::Stop { all: false, .. },
+            })
     )
 }
 
@@ -59,6 +68,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 
 fn main() -> Result<()> {
     agent_of_empires::build_info::build_version();
+    agent_of_empires::register_builtins();
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
@@ -67,6 +77,9 @@ fn main() -> Result<()> {
     }
     if helper.as_deref() == Some("__opencode-yolo") {
         return agent_of_empires::process::exec_post_login_opencode_yolo();
+    }
+    if helper.as_deref() == Some(cli::serve::APPLY_SERVE_SETTINGS_HELPER) {
+        return tokio::runtime::Runtime::new()?.block_on(cli::serve::finish_serve_settings());
     }
     let mut a = args;
     if helper.as_deref() == Some("__vt-pipe") {
@@ -121,6 +134,10 @@ fn main() -> Result<()> {
         unsafe { agent_of_empires::acp::client::discovery::export_daemon_url(url) };
     }
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
+    if let Some(Commands::Serve(args)) = &mut cli.command {
+        // SAFETY: no runtime or background work has started.
+        unsafe { args.take_env_secrets() };
+    }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
 }
@@ -410,14 +427,44 @@ async fn run(
                 cli::group::run(cli.profile.as_deref().unwrap_or_default(), command).await,
             );
         }
+        Some(Commands::Worktree {
+            command: command @ cli::worktree::WorktreeCommands::Cleanup { .. },
+        }) => {
+            return exit_zero(
+                cli::worktree::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
         Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
+        Some(Commands::Acp {
+            command:
+                command @ (cli::acp::AcpCommands::Kill { .. }
+                | cli::acp::AcpCommands::Restart { .. }
+                | cli::acp::AcpCommands::Stop { all: false, .. }),
+        }) => return exit_zero(cli::acp::run(command).await),
         Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
                 | cli::session::SessionCommands::SetBase(_)
+                | cli::session::SessionCommands::AddProject(_)
+                | cli::session::SessionCommands::Rename(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
-                | cli::session::SessionCommands::Stop(_)),
+                | cli::session::SessionCommands::Start(_)
+                | cli::session::SessionCommands::Stop(_)
+                | cli::session::SessionCommands::Import(_)
+                | cli::session::SessionCommands::SetSessionId(_)),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
+        }
+        Some(Commands::Session {
+            command:
+                command @ cli::session::SessionCommands::Restart(cli::session::RestartArgs {
+                    tool: None,
+                    to_profile: None,
+                    ..
+                }),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
@@ -439,7 +486,11 @@ async fn run(
     let serve_lock = match &mut cli.command {
         Some(Commands::Serve(args)) => {
             args.take_cli_secrets()?;
-            cli::serve::lock_for_startup(&profile, args, true).await?
+            let startup = cli::serve::lock_for_startup(&profile, args, true).await?;
+            if startup.is_none() {
+                return Ok(0);
+            }
+            startup
         }
         _ => None,
     };

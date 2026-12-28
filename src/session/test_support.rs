@@ -4,6 +4,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
+/// Writes `text` to `path` with its mtime `age_secs` in the past, or in the future when negative,
+/// and runs the config memo's clock past the write's ctime.
+#[cfg(test)]
+pub(crate) fn write_aged(path: &Path, text: &str, age_secs: i64) {
+    crate::session::config::stamp::run_clock_past_racy_window();
+    crate::session::atomic_write(path, text.as_bytes()).unwrap();
+    let offset = std::time::Duration::from_secs(age_secs.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    let mtime = if age_secs >= 0 {
+        now - offset
+    } else {
+        now + offset
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(mtime))
+        .expect("set mtime");
+}
+
+#[cfg(test)]
 pub(crate) fn lock_reporting_contention<'a, T>(
     lock: &'a std::sync::Mutex<T>,
     contended: impl FnOnce(),
@@ -18,6 +39,7 @@ pub(crate) fn lock_reporting_contention<'a, T>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn write_reporting_contention<'a, T>(
     lock: &'a std::sync::RwLock<T>,
     contended: impl FnOnce(),
@@ -36,13 +58,13 @@ pub(crate) fn write_reporting_contention<'a, T>(
 // the prior state on `Drop` (`set_var` when the var was previously set, `remove_var` when it was
 // previously unset).
 #[must_use = "EnvGuard restores env vars on Drop; bind it to `_guard`, not `_`, or the override ends on the same line and the test body runs against the caller's real env"]
-pub(crate) struct EnvGuard {
+pub struct EnvGuard {
     prev: Vec<(&'static str, Option<OsString>)>,
     _lock: Option<MutexGuard<'static, ()>>,
 }
 
 impl EnvGuard {
-    pub(crate) fn set<V: AsRef<OsStr>>(pairs: &[(&'static str, V)]) -> Self {
+    pub fn set<V: AsRef<OsStr>>(pairs: &[(&'static str, V)]) -> Self {
         let mut guard = Self {
             prev: Vec::with_capacity(pairs.len()),
             _lock: acquire_env_lock(|| {}),
@@ -56,7 +78,7 @@ impl EnvGuard {
         guard
     }
 
-    pub(crate) fn unset(keys: &[&'static str]) -> Self {
+    pub fn unset(keys: &[&'static str]) -> Self {
         let mut guard = Self {
             prev: Vec::with_capacity(keys.len()),
             _lock: acquire_env_lock(|| {}),
@@ -70,7 +92,7 @@ impl EnvGuard {
         guard
     }
 
-    pub(crate) fn and_set<V: AsRef<OsStr>>(mut self, key: &'static str, value: V) -> Self {
+    pub fn and_set<V: AsRef<OsStr>>(mut self, key: &'static str, value: V) -> Self {
         self.snapshot(key);
         // SAFETY (staged for Rust 2024 edition migration): same
         // invariant as [`restore_or_remove`] below.
@@ -78,7 +100,17 @@ impl EnvGuard {
         self
     }
 
-    pub(crate) fn read_lock() -> Self {
+    pub(crate) fn and_unset(mut self, keys: &[&'static str]) -> Self {
+        for key in keys {
+            self.snapshot(key);
+            // SAFETY (staged for Rust 2024 edition migration): same
+            // invariant as [`restore_or_remove`] below.
+            std::env::remove_var(key);
+        }
+        self
+    }
+
+    pub fn read_lock() -> Self {
         Self {
             prev: Vec::new(),
             _lock: acquire_env_lock(|| {}),
@@ -99,7 +131,7 @@ impl Drop for EnvGuard {
     }
 }
 
-pub(crate) fn path_prepended(dir: &Path) -> EnvGuard {
+pub fn path_prepended(dir: &Path) -> EnvGuard {
     let guard = EnvGuard::read_lock();
     let inherited = std::env::var_os("PATH").filter(|value| !value.is_empty());
     let path = std::env::join_paths(
@@ -110,7 +142,7 @@ pub(crate) fn path_prepended(dir: &Path) -> EnvGuard {
 }
 
 /// A pin whose runtime is a script that logs its argv to `calls`, prints `stderr` and exits `code`.
-pub(crate) fn fake_sandbox_pin(
+pub fn fake_sandbox_pin(
     dir: &Path,
     container_id: &str,
     code: i32,
@@ -145,6 +177,7 @@ pub(crate) fn fake_sandbox_pin(
 
 /// A sandbox launch record, as a launch AoE prepared without a native
 /// execution leaves it.
+#[cfg(test)]
 pub(crate) fn sandbox_launch_record(
     root: &Path,
     launch_id: &str,
@@ -157,7 +190,7 @@ pub(crate) fn sandbox_launch_record(
 
 /// Writes an executable stub named `name` into `dir`, for a structured create to find
 /// on hosts without the real ACP adapter (CI runners). It speaks no ACP.
-pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
+pub fn write_stub_adapter(dir: &Path, name: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     let stub = dir.join(name);
     std::fs::write(&stub, "#!/bin/sh\n").expect("write stub adapter");
@@ -169,7 +202,7 @@ pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
 /// inherited one, so a structured `claude` create passes the adapter check on a host
 /// without Claude Code. It stays up, so a terminal launch of it is not an early exit.
 /// Call after isolating the app dir; keep the directory alive.
-pub(crate) fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
+pub fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = tempfile::tempdir().expect("stub adapter dir");
     let stub = bin.path().join("claude");
@@ -194,24 +227,30 @@ pub(crate) fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
 /// Puts `docker`, `podman` and `container` on PATH that log every call to the
 /// returned file and fail.
 #[cfg(unix)]
-pub(crate) fn failing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+pub fn failing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(root, "")
 }
 
 /// As [`failing_container_runtime`], except the installed and daemon-running
 /// probes succeed unlogged, so a sandboxed session can be created.
 #[cfg(unix)]
-pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+pub fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         "case \"$*\" in --version|info|'system status') exit 0;; esac\n",
     )
 }
 
+/// A container runtime that fails every call, `--version` included, as an uninstalled one does.
+#[cfg(unix)]
+pub fn unavailable_container_runtime(root: &Path) -> EnvGuard {
+    fake_container_runtime(root, "").0
+}
+
 /// As [`probing_container_runtime`], except inspecting a container or reading its logs is
 /// logged and answered as no such container; any other call is logged and fails.
 #[cfg(unix)]
-pub(crate) fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+pub fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     let calls = root.join("runtime-calls");
     fake_container_runtime(
         root,
@@ -225,7 +264,7 @@ pub(crate) fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
 /// As [`probing_container_runtime`], except every session container already exists, built for
 /// `agent_tool` and `running` or stopped; any other call is logged and fails.
 #[cfg(unix)]
-pub(crate) fn existing_container_runtime(
+pub fn existing_container_runtime(
     root: &Path,
     agent_tool: &str,
     running: bool,
@@ -240,6 +279,7 @@ pub(crate) fn existing_container_runtime(
 
 /// As [`probing_container_runtime`], except an image pull logs itself and then runs for a
 /// minute, as a slow registry would; the image is never present.
+#[cfg(test)]
 #[cfg(unix)]
 pub(crate) fn hanging_pull_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "pull*")
@@ -247,34 +287,40 @@ pub(crate) fn hanging_pull_container_runtime(root: &Path) -> (EnvGuard, PathBuf)
 
 /// As [`hanging_pull_container_runtime`], for the listing of containers (`ps`) that the
 /// stale-helper sweep starts with.
+#[cfg(test)]
 #[cfg(unix)]
 pub(crate) fn hanging_listing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "ps*")
 }
 
-/// As [`hanging_pull_container_runtime`], for inspecting a container.
+/// As `hanging_pull_container_runtime`, for inspecting a container.
 #[cfg(unix)]
-pub(crate) fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+pub fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "'container inspect '*")
 }
 
-/// As [`missing_container_runtime`], except the first inspection finds the container.
+/// The first inspection finds the container; the next waits at a gate and then reports it missing.
 #[cfg(unix)]
-pub(crate) fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
-    let seen = root.join("inspected-once");
-    fake_container_runtime(
+pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf, PathBuf) {
+    let (seen, waiting, release) = (
+        root.join("inspected-once"),
+        root.join("vanished"),
+        root.join("release-inspect"),
+    );
+    let (runtime, _) = fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
-            seen.display()
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen = seen.display(), waiting = waiting.display(), release = release.display(),
         ),
-    )
+    );
+    (runtime, waiting, release)
 }
 
 /// As [`missing_container_runtime`], except an inspection waits about 250ms for a second one, and
 /// leaves a `met.*` file in `root` when it comes.
 #[cfg(unix)]
-pub(crate) fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+pub fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         &format!(
@@ -317,7 +363,7 @@ fn fake_container_runtime(root: &Path, prelude: &str) -> (EnvGuard, PathBuf) {
     (path_prepended(&bin), calls)
 }
 
-pub(crate) fn install_login_shell_path_command(root: &Path, name: &str, script: &str) -> EnvGuard {
+pub fn install_login_shell_path_command(root: &Path, name: &str, script: &str) -> EnvGuard {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).expect("create test bin directory");
     let executable = bin.join(name);
@@ -343,13 +389,13 @@ pub(crate) fn install_login_shell_path_command(root: &Path, name: &str, script: 
 
 // Restores the process-global tied-worktree setting even when a test panics.
 #[must_use = "TieWorkdirToNameGuard restores config on Drop"]
-pub(crate) struct TieWorkdirToNameGuard {
+pub struct TieWorkdirToNameGuard {
     previous: bool,
     _lock: Option<MutexGuard<'static, ()>>,
 }
 
 impl TieWorkdirToNameGuard {
-    pub(crate) fn set(enabled: bool) -> Self {
+    pub fn set(enabled: bool) -> Self {
         let lock = acquire_env_lock(|| {});
         let previous = super::config::load_config()
             .ok()
@@ -386,14 +432,14 @@ impl Drop for TieWorkdirToNameGuard {
 // RAII guard: isolates `HOME`, `XDG_CONFIG_HOME`, and `XDG_DATA_HOME` for one test; restores them
 // on `Drop`.
 #[must_use = "AppDirGuard restores env vars on Drop; bind it to `_tmp` or `_guard`, not `_`, or the isolation ends on the same line and the test body runs against the caller's real env"]
-pub(crate) struct AppDirGuard {
+pub struct AppDirGuard {
     _env: EnvGuard,
     path: PathBuf,
     _temp: Option<TempDir>,
 }
 
 impl AppDirGuard {
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -441,11 +487,23 @@ fn restore_or_remove(key: &str, prev: Option<OsString>) {
 
 /// Unsets every variable that gives a Claude launch an auth route other than the shared
 /// login, so a test of the login gate does not depend on the developer's shell.
-pub(crate) fn unset_claude_auth_routes() -> EnvGuard {
+pub fn unset_claude_auth_routes() -> EnvGuard {
     EnvGuard::unset(crate::session::sandbox_login::claude::OTHER_AUTH_ROUTES)
 }
 
-pub(crate) fn isolate_app_dir() -> AppDirGuard {
+/// Variables that move an agent's config dir away from HOME. The guards that isolate HOME unset them, or a
+/// test writes the developer's real agent settings (#7365).
+pub(crate) const AGENT_CONFIG_DIR_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CURSOR_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "QWEN_CONFIG_DIR",
+    "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+
+pub fn isolate_app_dir() -> AppDirGuard {
     // Private Unix sockets must fit Darwin's sockaddr_un even when TMPDIR is long.
     let temp_home = TempDir::new_in("/tmp").expect("create tempdir for AppDirGuard");
     let path = temp_home.path().to_path_buf();
@@ -473,7 +531,7 @@ pub(crate) fn isolate_app_dir() -> AppDirGuard {
 /// `HOME` runs while the guard is still live), then the guard restores
 /// env vars, then `_temp` deletes the tempdir. Declaring `_temp` before
 /// `_guard` would delete the dir while `HOME` still points at it.
-pub(crate) fn isolate_app_dir_at(path: &Path) -> AppDirGuard {
+pub fn isolate_app_dir_at(path: &Path) -> AppDirGuard {
     install_env_vars(path.to_path_buf(), None)
 }
 
@@ -492,31 +550,32 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
         pairs.push(("XDG_DATA_HOME", path.join(".local/share")));
     }
     AppDirGuard {
-        _env: EnvGuard::set(&pairs),
+        _env: EnvGuard::set(&pairs).and_unset(AGENT_CONFIG_DIR_VARS),
         path,
         _temp: temp,
     }
 }
 
-pub(crate) type HomeGuard = EnvGuard;
+pub type HomeGuard = EnvGuard;
 
-pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {
+pub fn isolate_home(temp: &Path) -> HomeGuard {
     EnvGuard::set(&[
         ("HOME", temp.to_path_buf()),
         ("XDG_CONFIG_HOME", temp.join(".config")),
     ])
+    .and_unset(AGENT_CONFIG_DIR_VARS)
 }
 
 /// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the
 /// project config): a fixed path such as `/tmp/x` reads whatever the host left there (#6628).
-pub(crate) fn project_dir(temp: &Path) -> String {
+pub fn project_dir(temp: &Path) -> String {
     let dir = temp.join("project");
     std::fs::create_dir_all(&dir).unwrap();
     dir.display().to_string()
 }
 
 /// Writes `profile`'s config with these custom agents, each running `<name>-cmd`.
-pub(crate) fn declare_profile_agents(profile: &str, agents: &[&str], default_tool: Option<&str>) {
+pub fn declare_profile_agents(profile: &str, agents: &[&str], default_tool: Option<&str>) {
     let default_tool = default_tool
         .map(|tool| format!("default_tool = \"{tool}\"\n"))
         .unwrap_or_default();
@@ -537,7 +596,7 @@ pub(crate) fn declare_profile_agents(profile: &str, agents: &[&str], default_too
 ///
 /// Scoped on purpose: a process-global capture subscriber serializes every
 /// thread's logging behind one lock, stalling unrelated tests.
-pub(crate) struct LogCapture {
+pub struct LogCapture {
     buf: std::sync::Arc<Mutex<Vec<u8>>>,
     _guard: tracing::subscriber::DefaultGuard,
 }
@@ -560,7 +619,7 @@ impl std::io::Write for LogCaptureWriter {
 }
 
 impl LogCapture {
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         use tracing_subscriber::layer::SubscriberExt;
         let buf = std::sync::Arc::default();
         let writer = LogCaptureWriter(std::sync::Arc::clone(&buf));
@@ -575,14 +634,14 @@ impl LogCapture {
         Self { buf, _guard: guard }
     }
 
-    pub(crate) fn contents(&self) -> String {
+    pub fn contents(&self) -> String {
         String::from_utf8_lossy(&self.buf.lock().unwrap_or_else(PoisonError::into_inner))
             .into_owned()
     }
 }
 
 /// A launch-owed terminal handoff: it blocks lifecycle claims without any reservation.
-pub(crate) fn launch_owed_handoff(
+pub fn launch_owed_handoff(
     row: &crate::session::Instance,
 ) -> crate::session::TerminalHandoffIntent {
     crate::session::TerminalHandoffIntent {
@@ -613,6 +672,7 @@ pub(crate) fn launch_owed_handoff(
 /// Installs an approved API 21 declaration that takes OMP's listing the way a
 /// plugin release supersedes the bundled fallback. Bind an isolated app
 /// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+#[cfg(test)]
 pub(crate) fn install_omp_takeover(command: &str) {
     let manifest = format!(
         r#"
@@ -641,17 +701,21 @@ sandbox = "pane_scoped"
 /// Installs an approved plugin from `manifest`, granting the capabilities it declares; a
 /// reserved-namespace id installs as a local dev plugin, the only unverified way to load one. Bind an isolated app
 /// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
-pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
+pub fn install_agent_plugin(id: &str, manifest: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-    let capabilities: Vec<String> = aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+    let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).ok();
+    let takeover_policy = parsed
+        .as_ref()
+        .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
+    let (capabilities, run_files) = parsed
         .map(|parsed| {
-            parsed
-                .capabilities
-                .iter()
-                .map(|c| c.as_str().to_owned())
-                .collect()
+            let capabilities = parsed.capabilities.iter();
+            (
+                capabilities.map(|c| c.as_str().to_owned()).collect(),
+                crate::plugin::run_files::read(&dir, &parsed).unwrap(),
+            )
         })
         .unwrap_or_default();
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
@@ -667,6 +731,9 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
                     env_policy: None,
+                    run_files,
+                    takeover_policy,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
@@ -681,7 +748,7 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
 /// `zzother` runs `zzgrok-cli`, and active `zzone` and `zztwo` and held `zzdev` all run
 /// `zzshared`. "Held" ones are dev plugins, which need remote exposure to be held. Bind an
 /// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
-pub(crate) fn install_overlapping_agent_plugins() {
+pub fn install_overlapping_agent_plugins() {
     for (id, tool, command) in [
         ("agent-of-empires.zzgrok", "zzgrok-cli", "zzgrok"),
         ("agent-of-empires.zzother", "zzother", "zzgrok-cli"),
@@ -701,7 +768,7 @@ pub(crate) fn install_overlapping_agent_plugins() {
 
 /// Installs the approved plugin `acme.host-only`, declaring tool `hostplug` host-only. Bind an
 /// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
-pub(crate) fn install_host_only_agent_plugin() {
+pub fn install_host_only_agent_plugin() {
     install_agent_plugin(
         "acme.host-only",
         r#"id = "acme.host-only"
@@ -722,6 +789,7 @@ host_only = true
 /// Installs the approved plugin `aoe.zeta`, providing ACP agent `zeta` for tool `zeta`, with
 /// `extra` TOML appended to its manifest. Bind an isolated app directory and
 /// `crate::plugin::ReloadRegistryOnDrop` around the caller.
+#[cfg(test)]
 pub(crate) fn install_zeta_acp_plugin(extra: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join("aoe.zeta");
     std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -735,13 +803,13 @@ pub(crate) fn install_zeta_acp_plugin(extra: &str) {
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 3\n{extra}"
+             protocol_version = 2\nprimitive_schema_version = 4\n{extra}"
         ),
     );
 }
 
 /// The error a launch of `tool` refused for the sandbox login carries.
-pub(crate) fn login_required(tool: &str) -> crate::session::SandboxLoginRequired {
+pub fn login_required(tool: &str) -> crate::session::SandboxLoginRequired {
     crate::session::SandboxLoginRequired {
         tool: tool.to_string(),
         credential: PathBuf::from("/test/sandbox-v2/.credentials.json"),
@@ -751,10 +819,7 @@ pub(crate) fn login_required(tool: &str) -> crate::session::SandboxLoginRequired
 }
 
 /// As [`login_required`], for the shared credential file under `home`.
-pub(crate) fn login_required_under(
-    tool: &str,
-    home: &Path,
-) -> crate::session::SandboxLoginRequired {
+pub fn login_required_under(tool: &str, home: &Path) -> crate::session::SandboxLoginRequired {
     crate::session::SandboxLoginRequired {
         tool: tool.to_string(),
         credential: home.join(".claude/sandbox-v2/.credentials.json"),
@@ -766,7 +831,7 @@ pub(crate) fn login_required_under(
 /// Puts the app under `home` in `separate_login` mode with an empty shared Claude credential and
 /// makes `inst` a sandboxed Claude session, so its launch needs the sandbox login.
 /// Returns the shared credential file.
-pub(crate) fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Instance) -> PathBuf {
+pub fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Instance) -> PathBuf {
     crate::session::config::update_config(|c| {
         c.sandbox.shared_credential = crate::session::config::SharedCredentialMode::SeparateLogin;
     })
@@ -791,8 +856,43 @@ pub(crate) fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Inst
     shared
 }
 
+/// Creates and certifies `inst`'s private sandbox store, as its first launch does.
+pub fn admit_sandbox_store(inst: &crate::session::Instance) {
+    drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(inst).unwrap());
+}
+
+#[cfg(unix)]
+pub struct BlockedFolder(pub PathBuf);
+
+#[cfg(unix)]
+impl Drop for BlockedFolder {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Gives the host a config file to seed and closes `folder`, relative to `home`, to everyone.
+#[cfg(unix)]
+pub fn block_config_folder(
+    home: &Path,
+    inst: &crate::session::Instance,
+    folder: &str,
+) -> BlockedFolder {
+    use std::os::unix::fs::PermissionsExt;
+    admit_sandbox_store(inst);
+    std::fs::create_dir_all(home.join(".claude")).expect("create host config");
+    std::fs::write(home.join(".claude/CLAUDE.md"), "host").expect("write host file");
+    let folder = home.join(folder);
+    std::fs::create_dir_all(&folder).expect("create folder");
+    let folder = folder.canonicalize().expect("canonical folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000))
+        .expect("block folder");
+    BlockedFolder(folder)
+}
+
 /// Writes a fake Claude credential valid for an hour, as a login would.
-pub(crate) fn write_fake_shared_credential(shared: &Path) {
+pub fn write_fake_shared_credential(shared: &Path) {
     let expires_at = crate::time::Timestamp::now().as_millis() + 3_600_000;
     std::fs::write(
         shared,
@@ -804,6 +904,7 @@ pub(crate) fn write_fake_shared_credential(shared: &Path) {
 /// Reduces `value` to a key/type skeleton: sorted keys, primitives named by type, arrays
 /// holding their distinct element skeletons. A null or empty array/object means the sample
 /// does not cover that shape, so it is reported unless `allow_empty` lists its path.
+#[cfg(test)]
 pub(crate) fn shape_skeleton(
     value: &serde_json::Value,
     allow_empty: &[(&str, &str)],
@@ -874,6 +975,7 @@ pub(crate) fn shape_skeleton(
 /// Deserializes `sample` into `T` and serializes it back. Fails when a sample key does not
 /// survive the round trip, which is how a renamed or removed persisted field shows up.
 /// Samples keep integers above the range of any narrower type, so narrowing a field fails too.
+#[cfg(test)]
 pub(crate) fn round_trip_sample<T>(sample: serde_json::Value) -> serde_json::Value
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
@@ -912,6 +1014,7 @@ where
 
 /// Compares `actual` with the checked-in snapshot at `path`; `UPDATE_PERSISTED_SNAPSHOTS=1`
 /// rewrites it.
+#[cfg(test)]
 pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
     let mut rendered = serde_json::to_string_pretty(actual).unwrap();
     rendered.push('\n');
@@ -937,9 +1040,45 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
     }
 }
 
+pub fn sandbox_fixture() -> crate::session::SandboxInfo {
+    serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": "fixture",
+    }))
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolating_home_also_drops_the_parents_agent_config_dirs() {
+        let canary = TempDir::new().unwrap();
+        let _parent = EnvGuard::set(&[
+            ("CLAUDE_CONFIG_DIR", canary.path()),
+            ("CODEX_HOME", canary.path()),
+        ]);
+        let home = TempDir::new().unwrap();
+        let guards: [fn(&Path) -> Box<dyn std::any::Any>; 2] = [
+            |home| Box::new(isolate_home(home)),
+            |home| Box::new(isolate_app_dir_at(home)),
+        ];
+        for guard in guards {
+            let isolated = guard(home.path());
+            for var in AGENT_CONFIG_DIR_VARS {
+                assert_eq!(
+                    crate::hooks::resolve_config_dir_override(var, &[]),
+                    None,
+                    "{var}"
+                );
+            }
+            drop(isolated);
+            assert_eq!(
+                std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+                Some(canary.path().as_os_str())
+            );
+        }
+    }
 
     #[test]
     fn env_lock_orders_readers_and_path_derivation() {

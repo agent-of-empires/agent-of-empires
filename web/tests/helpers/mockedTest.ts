@@ -34,6 +34,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/ui-state", { entries: [], notifications: [] });
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
+  await inert("/api/speech", { connection: null, local_server: null, cloud_providers: [] });
   await inert("/api/plugins/agent-extensions/offer", { offer: null });
   await inert("/api/push/status", { enabled: false });
   // The Daemon answers 404 for a create it has not registered; specs that show progress route it themselves.
@@ -48,6 +49,7 @@ export async function installDefaultMocks(page: Page) {
   );
   await inert("/api/tips", { enabled: false, tips: [] });
   await inert("/api/projects", []);
+  await inert("/api/home-terminal", { running: [] });
   await inert("/api/suggestions/presets", { presets: [] });
   await inert("/api/theme/current", {
     name: "empire",
@@ -110,6 +112,13 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/mcp/toggles", { rows: [], plugins: [], layers_unreadable: false });
   await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
   await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
+  // Both surfaces, so the dashboard draws the session's own view whatever it is. A spec that wants a
+  // document with no feed, or a worker runtime, routes this itself (later routes win).
+  await inert(/^\/api\/sessions\/[^/]+\/surfaces$/, {
+    runtime: "pane",
+    terminal: { keys: true, live_send: "single", attachment: "many" },
+    structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+  });
   await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });
   await page.route(
     (url) => url.pathname === "/api/app-state/web-ui-state",

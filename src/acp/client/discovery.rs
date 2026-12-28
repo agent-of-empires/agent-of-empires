@@ -9,7 +9,7 @@ use crate::daemon::status::daemon_pid;
 use crate::daemon::{DaemonEndpoint, Source};
 
 /// Resolve the local dashboard origin without coupling the transport value to disk.
-pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
+pub fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
     let dashboard_url = crate::daemon::serve_files::read_serve_urls()
         .into_iter()
         .next()
@@ -18,7 +18,7 @@ pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
 }
 
 /// Explicit TCP credentials require HTTPS or a direct loopback transport.
-pub(crate) fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
+pub fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
     if endpoint.unix_path().is_some() || !transport_is_safe_for_passphrase(&endpoint.base_url) {
         return None;
     }

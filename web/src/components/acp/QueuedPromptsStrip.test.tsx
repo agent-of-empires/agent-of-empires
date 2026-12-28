@@ -33,6 +33,7 @@ function renderWithProfile(
     agent?: string;
     blockedReason?: string;
     onEmptiedWithFocus?: () => void;
+    unresolvedRemovals?: string[];
   } = {},
 ) {
   const profile = profileFor(toolKey);
@@ -44,6 +45,7 @@ function renderWithProfile(
         onEdit={opts.onEdit ?? (() => Promise.resolve(true))}
         onClear={opts.onClear ?? (() => {})}
         clearing={clearing}
+        unresolvedRemovals={opts.unresolvedRemovals}
         onSendNow={opts.onSendNow ?? (() => {})}
         canSendNow={opts.canSendNow ?? true}
         onStartAndSend={opts.onStartAndSend}
@@ -95,6 +97,38 @@ describe("QueuedPromptsStrip", () => {
       }
     },
   );
+
+  it("Cancel leaves an edit without changing the prompt", () => {
+    const onEdit = vi.fn(() => Promise.resolve(true));
+    renderWithProfile("claude", [mk("a", "original")], { onEdit });
+    fireEvent.click(screen.getByRole("button", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "half typed" } });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    // A tap must not blur the editor first, since a blur saves.
+    expect(fireEvent.mouseDown(cancel)).toBe(false);
+    // Tab reaches it by blurring the text.
+    fireEvent.blur(screen.getByRole("textbox"), { relatedTarget: cancel });
+    fireEvent.click(cancel);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByRole("button", { name: "original" })).toBeTruthy();
+    expect(onEdit).not.toHaveBeenCalled();
+  });
+
+  it("offers no editor or send action for a row whose removal is unanswered", () => {
+    renderWithProfile("claude", [mk("a", "hello"), mk("b", "later")], { unresolvedRemovals: ["a"] });
+    expect(
+      screen
+        .getAllByTestId("queued-send-now")
+        .map((b) => [b.getAttribute("aria-disabled"), b.getAttribute("aria-label")]),
+    ).toEqual([
+      ["true", "Waiting to hear whether this message was removed"],
+      [null, "Send this queued message now"],
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "hello" }));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "later" }));
+    expect(screen.getByRole("textbox")).toBeTruthy();
+  });
 
   it("identifies a paused row and offers sending only for the other row", () => {
     renderWithProfile("codex", [mk("a", "hello"), { ...mk("b", "later"), pending: true, clearPending: true }]);

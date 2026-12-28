@@ -629,7 +629,7 @@ impl Instance {
         self.tool == tool && self.active_execution.as_ref() == execution
     }
 
-    pub(crate) fn held(&self) -> capture_slot::Held<'_> {
+    pub fn held(&self) -> capture_slot::Held<'_> {
         capture_slot::Held {
             tool: &self.tool,
             execution: self.active_execution.as_ref(),
@@ -640,7 +640,7 @@ impl Instance {
     ///
     /// OMP pollers reload pane metadata on every tick, so a replacement binds
     /// to the durable generation that won any concurrent restart race.
-    pub(crate) fn reconcile_capture_poller(
+    pub fn reconcile_capture_poller(
         &mut self,
         snapshot: &crate::tmux::LiveSessionSnapshot,
     ) -> bool {
@@ -729,7 +729,7 @@ impl Instance {
 
     /// Join the old poller and persist its final capture as a lifecycle
     /// transition.
-    pub(crate) fn stop_and_flush_poller(&mut self) {
+    pub fn stop_and_flush_poller(&mut self) {
         let profile = self.effective_profile();
         let storage = match crate::session::storage::Storage::new(
             &profile,
@@ -1177,6 +1177,7 @@ mod tests {
         std::fs::create_dir_all(peer.sandbox_capture_store_dir().unwrap()).unwrap();
         let bind = |instance: &mut Instance, store: &std::path::Path| {
             instance.active_execution = Some(super::ActiveExecution {
+                capture_plugin: None,
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding: crate::session::ExecutionBinding {
                     agent: "gemini".into(),
@@ -1457,6 +1458,7 @@ mod tests {
     #[test]
     fn a_start_does_not_report_another_execution_poller_as_started() {
         let execution = || super::ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".to_string(),
             binding: crate::session::ExecutionBinding {
                 agent: "claude".into(),
@@ -1486,6 +1488,7 @@ mod tests {
         assert!(stale.lock().unwrap().is_running());
         // The launch that replaced the execution installed none of its own.
         inst.active_execution = Some(super::ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-2".to_string(),
             ..execution()
         });

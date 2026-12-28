@@ -10,6 +10,20 @@ impl HomeView {
         self.active_profile.as_deref()
     }
 
+    pub(super) fn active_profile_missing(&self) -> bool {
+        self.active_profile
+            .as_deref()
+            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+    }
+
+    pub(super) fn pick_profile_if_missing(&mut self) -> bool {
+        if !self.active_profile_missing() {
+            return false;
+        }
+        self.show_profile_picker();
+        true
+    }
+
     /// Switch the active profile filter in-place without destroying the view.
     /// Pass `None` for all-profiles mode, or `Some(name)` to filter to one profile.
     pub fn switch_profile(&mut self, new_profile: Option<String>) -> anyhow::Result<()> {

@@ -65,6 +65,9 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "session.transcript.read",
     "session.transcript.provide",
     "acp.agent.provide",
+    "speech.input",
+    "suggestions.read",
+    "suggestions.write",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

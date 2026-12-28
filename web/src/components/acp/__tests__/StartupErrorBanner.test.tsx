@@ -4,6 +4,10 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
+import type { StartupCause } from "../../../lib/acpTypes";
+import { AgentProfileProvider } from "../../../lib/agentProfileContext";
+import type { AgentProfile } from "../../../lib/agentProfile";
+import { CLAUDE_PROFILE, CODEX_PROFILE, makeAgentProfile } from "../../../lib/__tests__/agentProfileFixtures";
 import { StartupErrorBanner } from "../StartupErrorBanner";
 
 const writeClipboard = vi.fn();
@@ -12,7 +16,7 @@ vi.mock("../../../lib/clipboard", () => ({
 }));
 
 const NATIVE_BINARY_MSG =
-  'agent spawn failed: ACP connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
+  'agent spawn failed: Agent connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
 const SPAWN_MSG =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
@@ -68,7 +72,11 @@ function renderBanner({
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
+  profile = CLAUDE_PROFILE,
+  cause = null,
 }: {
+  profile?: AgentProfile;
+  cause?: StartupCause | null;
   message?: string;
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
@@ -80,17 +88,20 @@ function renderBanner({
   onRetryFailed?: (epoch: number, detail: string) => void;
 } = {}) {
   return render(
-    <StartupErrorBanner
-      sessionId="s-1"
-      message={message}
-      acpWorkerState={acpWorkerState}
-      retriedError={retriedError}
-      restartFailed={restartFailed}
-      restartEpoch={restartEpoch}
-      onRetryStarted={onRetryStarted}
-      onRetryFailed={onRetryFailed}
-      onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
-    />,
+    <AgentProfileProvider profile={profile}>
+      <StartupErrorBanner
+        sessionId="s-1"
+        message={message}
+        acpWorkerState={acpWorkerState}
+        retriedError={retriedError}
+        restartFailed={restartFailed}
+        restartEpoch={restartEpoch}
+        onRetryStarted={onRetryStarted}
+        onRetryFailed={onRetryFailed}
+        cause={cause}
+        onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
+      />
+    </AgentProfileProvider>,
   );
 }
 const buttons = (container: HTMLElement) =>
@@ -106,6 +117,7 @@ describe("StartupErrorBanner layout", () => {
   it.each<{
     label: string;
     info: AgentInstallInfo | null;
+    profile?: AgentProfile;
     message?: string;
     switchable?: boolean;
     headline: string;
@@ -119,7 +131,10 @@ describe("StartupErrorBanner layout", () => {
       info: claude(),
       headline: "Claude couldn't start in Structured view",
       command: CLAUDE_NPM,
-      texts: ["connects AoE to Claude", "Run this where the Daemon runs, then Retry."],
+      texts: [
+        "links AoE to Claude, didn't start:runner closed before Hello",
+        "Run this where the Daemon runs, then Retry.",
+      ],
       absent: ["inside the container"],
       actions: ["Retry", "Use Terminal view"],
     },
@@ -129,8 +144,8 @@ describe("StartupErrorBanner layout", () => {
       message: `Failed to start structured view agent "claude": acp client error: agent spawn failed: entity not found (binary \`claude-agent-acp\` not found on the daemon's PATH or in any known node-manager bin dir)`,
       headline: "Claude couldn't start in Structured view",
       command: CLAUDE_NPM,
-      texts: ["Claude's ACP adapter isn't installed where the Daemon runs."],
-      absent: ["usually missing or out of date"],
+      texts: ["Claude's connector isn't installed where the Daemon runs."],
+      absent: ["links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -141,7 +156,7 @@ describe("StartupErrorBanner layout", () => {
       headline: "Claude was stopped",
       command: null,
       texts: ["was stopped", "Retry"],
-      absent: ["usually missing or out of date", CLAUDE_NPM],
+      absent: ["links AoE to", CLAUDE_NPM],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -189,7 +204,7 @@ describe("StartupErrorBanner layout", () => {
       message: SPAWN_MSG.replace('"claude"', '"codex"'),
       headline: "codex couldn't start in Structured view",
       command: null,
-      texts: ["aoe acp doctor --fix"],
+      texts: ["If the connector is missing or out of date, run aoe acp doctor --fix"],
       absent: [],
       actions: ["Retry", "Use Terminal view"],
     },
@@ -199,18 +214,34 @@ describe("StartupErrorBanner layout", () => {
       message: NATIVE_BINARY_MSG,
       headline: "Claude couldn't start in Structured view",
       command: null,
-      texts: ["Architecture mismatch", "dynamic loader", "bind-mounted into a container"],
-      absent: ["aoe acp doctor --fix", "connects AoE to"],
+      texts: ["architecture mismatch", "dynamic loader", "bind-mounted into a container", "the troubleshooting guide"],
+      absent: ["aoe acp doctor --fix", "links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
       label: "the short native-binary form gets the same remediation",
       info: claude({ install_allowed: true }),
-      message: "ACP connection failed: native binary failed to launch",
+      message: "Agent connection failed: native binary failed to launch",
       headline: "Claude couldn't start in Structured view",
       command: null,
-      texts: ["Architecture mismatch"],
-      absent: ["aoe acp doctor --fix", "connects AoE to"],
+      texts: ["architecture mismatch"],
+      absent: ["aoe acp doctor --fix", "links AoE to"],
+      actions: ["Retry", "Use Terminal view"],
+    },
+    {
+      label: "another agent's own hint matches ignoring case, with no docs link",
+      info: opencode,
+      profile: makeAgentProfile({
+        key: "opencode",
+        startup_error_hints: [
+          { match: "LICENSE EXPIRED", title: "License expired", body: "Renew it.", docs_url: null },
+        ],
+      }),
+      message: "agent spawn failed: license expired",
+      headline: "OpenCode couldn't start in Structured view",
+      command: null,
+      texts: ["License expired Renew it."],
+      absent: ["the troubleshooting guide", "architecture mismatch"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -223,9 +254,9 @@ describe("StartupErrorBanner layout", () => {
       absent: [],
       actions: ["Retry"],
     },
-  ])("$label", async ({ info, message, switchable = true, headline, command, texts, absent, actions }) => {
+  ])("$label", async ({ info, profile, message, switchable = true, headline, command, texts, absent, actions }) => {
     const spy = stubApi({ info: info ? json(info) : json("boom", 500) });
-    const { container, findByText, queryByTestId, getByRole } = renderBanner({ message, switchable });
+    const { container, findByText, queryByTestId, getByRole } = renderBanner({ message, switchable, profile });
     await waitFor(() => expect(calls(spy, "/acp/install-info")).toBe(1));
     await findByText(headline);
     // Only the headline region announces; the actions and Details stay out of it.
@@ -239,10 +270,70 @@ describe("StartupErrorBanner layout", () => {
   });
 });
 
+describe("StartupErrorBanner cause", () => {
+  it.each([
+    { label: "first failure", retriedError: null, shown: "runner closed before Hello" },
+    { label: "same failure after a Retry", retriedError: SPAWN_MSG, shown: "runner closed before Hello" },
+    { label: "new failure, which the changed line names", retriedError: "spawn failed: other", shown: null },
+  ])("shows the Daemon's error once: $label", async ({ retriedError, shown }) => {
+    stubApi({ info: json(claude()) });
+    const { findByTestId, queryByTestId, container } = renderBanner({ retriedError });
+    await findByTestId("startup-error-banner-command");
+    expect(queryByTestId("startup-error-banner-cause")?.textContent ?? null).toBe(shown);
+    expect(container.textContent!.split("runner closed before Hello")).toHaveLength(2);
+  });
+
+  // A plugin adapter may share a bundled binary's name; only the qualified id selects it.
+  const repair = "aoe acp doctor --fix --adapter acme:claude-agent-acp";
+  it.each<StartupCause>([
+    { kind: "adapter_unavailable", adapter: "claude-agent-acp", reason: "auto_install_off", repair },
+    { kind: "adapter_setup_failed", adapter: "claude-agent-acp", repair },
+  ])("names the Daemon's repair line: $kind", (cause) => {
+    stubApi({ info: json(claude()) });
+    const { container } = renderBanner({ cause });
+    expect(container.textContent).toContain(repair);
+  });
+
+  it.each([
+    {
+      label: "with the Daemon's chown line",
+      path: "/home/u/.agent-of-empires/sandbox/s-1/.claude/projects",
+      repair: "sudo chown -R 1000:1000 /home/u/.agent-of-empires/sandbox/s-1/.claude",
+    },
+    { label: "without one", path: "/home/u/.claude/skills", repair: undefined },
+  ])("names an unreadable sandbox config folder, not the connector: $label", async ({ path, repair }) => {
+    stubApi({ info: json(claude({ sandboxed: true, install_allowed: !repair })) });
+    const cause = { kind: "sandbox_config_unreadable", path, repair } satisfies StartupCause;
+    const { container, queryByTestId, findByText } = renderBanner({ cause });
+    await findByText("Claude couldn't start in Structured view");
+    expect(container.textContent).toContain(path);
+    expect(queryByTestId("startup-error-banner-command")?.textContent ?? null).toBe(repair ?? null);
+    expect(container.textContent).not.toMatch(/connector.*didn't start|isn't installed/i);
+    expect(queryByTestId("startup-error-banner-install")).toBeNull();
+    expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
+  });
+
+  it("shows the sign-in steps for a diagnosed missing sign-in whose message says nothing of it", async () => {
+    stubApi({ info: json(claude()) });
+    const { findByText } = renderBanner({ message: "request refused", cause: { kind: "auth_required" } });
+    await findByText("claude auth login");
+  });
+
+  it("doesn't read a container failure that mentions a login as a missing sign-in", () => {
+    stubApi({ info: json(claude({ sandboxed: true })) });
+    const message =
+      "sandbox container ensure failed: ensuring sandbox container: Docker permission denied. Add your user to the docker group and re-login";
+    const { container } = renderBanner({ message });
+    expect(container.textContent).toContain("Docker permission denied");
+    expect(container.textContent).not.toContain("signed in");
+  });
+});
+
 describe("StartupErrorBanner auth remediation", () => {
-  it.each<{ agent: string; info: AgentInstallInfo; present: string[]; absent: string[] }>([
+  it.each<{ agent: string; profile: AgentProfile; info: AgentInstallInfo; present: string[]; absent: string[] }>([
     {
       agent: "claude",
+      profile: CLAUDE_PROFILE,
       info: claude(),
       present: [
         "claude auth login",
@@ -253,12 +344,14 @@ describe("StartupErrorBanner auth remediation", () => {
     },
     {
       agent: "codex",
+      profile: CODEX_PROFILE,
       info: claude({ agent: "codex", display_name: "Codex" }),
       present: ["codex login", "OPENAI_API_KEY"],
       absent: ["claude auth login", "ANTHROPIC_API_KEY", "--device-auth"],
     },
     {
       agent: "codex",
+      profile: CODEX_PROFILE,
       info: claude({ agent: "codex", display_name: "Codex", sandboxed: true }),
       present: [
         "codex login --device-auth",
@@ -269,20 +362,33 @@ describe("StartupErrorBanner auth remediation", () => {
     },
     {
       agent: "opencode",
+      profile: makeAgentProfile({ key: "opencode" }),
       info: opencode,
       present: ["OpenCode isn't signed in", "Sign in to OpenCode"],
       absent: ["claude auth login", "codex login"],
     },
-  ])("names the $agent login step, not another agent's", async ({ agent, info, present, absent }) => {
+  ])("names the $agent login step, not another agent's", async ({ agent, profile, info, present, absent }) => {
     stubApi({ info: json(info) });
     const message = `Failed to start structured view agent "${agent}": authentication required`;
-    const { findByTestId } = renderBanner({ message });
+    const { findByTestId } = renderBanner({ message, profile });
     const banner = await findByTestId("startup-error-banner");
     await waitFor(() => {
       for (const text of present) expect(banner.textContent).toContain(text);
     });
-    expect(banner.textContent).not.toContain("usually missing");
+    expect(banner.textContent).not.toContain("links AoE to");
     for (const text of absent) expect(banner.textContent).not.toContain(text);
+  });
+
+  it('calls an unnamed Agent "the Agent" mid-sentence and "The Agent" at the start', async () => {
+    stubApi({ info: json("not found", 404) });
+    const { findByTestId } = renderBanner({
+      message: "agent spawn failed: authentication required",
+      profile: makeAgentProfile({ key: "opencode" }),
+    });
+    const banner = await findByTestId("startup-error-banner");
+    expect(banner.textContent).toContain("The Agent couldn't start in Structured view");
+    expect(banner.textContent).toContain("but the Agent isn't signed in. Sign in to the Agent,");
+    expect(banner.textContent).not.toContain("the agent");
   });
 });
 

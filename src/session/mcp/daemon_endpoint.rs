@@ -136,7 +136,7 @@ pub fn oauth_route(
     session_route(endpoint, sandbox, endpoint.oauth_local_only)
 }
 
-pub(crate) fn loopback_url(url: &str) -> bool {
+pub fn loopback_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         let host = url.host_str().unwrap_or_default();
         host.eq_ignore_ascii_case("localhost")
@@ -228,22 +228,23 @@ pub fn host_url_for(addr: SocketAddr, allow_plaintext_remote: bool) -> Option<St
     })
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::*;
 
     /// Records an endpoint and clears it on drop. Tests that hold one must be
     /// `#[serial_test::serial]`.
-    pub(crate) struct EndpointGuard;
+    pub struct EndpointGuard;
 
     impl EndpointGuard {
+        #[cfg(test)]
         pub(crate) fn install(endpoint: DaemonEndpoint) -> Self {
             set_daemon_endpoint(Some(endpoint));
             Self
         }
 
         /// For code under test that records the endpoint itself.
-        pub(crate) fn clear_on_drop() -> Self {
+        pub fn clear_on_drop() -> Self {
             Self
         }
     }

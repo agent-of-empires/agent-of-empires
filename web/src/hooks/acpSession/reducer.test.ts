@@ -8,6 +8,7 @@ import {
   type ActivityRow,
   type Approval,
   type Elicitation,
+  type StartupCause,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./reducer";
@@ -237,16 +238,175 @@ describe("a labelled prompt whose row is gone", () => {
     at: "2026-12-16T10:00:00.000Z",
     ...row,
   });
+  const row = (id: string, ...rest: Partial<ActivityRow>[]) => server({ id, ...Object.assign({}, ...rest) });
+  const sent = (...actions: Action[]) =>
+    run({ ...empty(), activity: [server({})] }, { kind: "user_prompt", id: "p1", text: "lost" }, ...actions);
+  const refuse: Action = { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403" };
+  const land: Action = { kind: "transcript_append", row: row("p1", { text: "lost" }) };
+  const label = (outcome: "notSent" | "outcomeUnknown"): Action => ({
+    kind: "transcript_patch",
+    row: row("p1", { text: "lost", promptSeq: 4, [outcome]: true, sendFailure: "worker gone" }),
+  });
+  const labels = (s: AcpState) =>
+    s.optimisticRows
+      .concat(s.activity)
+      .flatMap((r) => (r.notSent ? [[r.id, "notSent"]] : r.outcomeUnknown ? [[r.id, "outcomeUnknown"]] : []));
+  const restore: Action = { kind: "unsent_prompt_restored", id: "p1", message: "Refused" };
+  const unconfirmed: Action = { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost", message: "Not confirmed" };
   it.each([
-    ["is added back after the last row", [server({})], ["p1"]],
-    ["is not added when its server row landed", [server({ id: "p1" })], []],
-    ["is not added when it landed merged into another", [server({ mergedPromptIds: ["p1"] })], []],
-  ] as const)("%s", (_label, activity, ids) => {
-    for (const kind of ["mark_prompt_not_sent", "mark_prompt_unconfirmed"] as const) {
-      const next = reducer({ ...empty(), activity: [...activity] }, { kind, id: "p1", text: "lost" });
-      expect(next.optimisticRows.map((r) => r.id)).toEqual(ids);
-      if (ids.length) expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1" });
-    }
+    ["a refusal before the server row lands", [refuse, land, label("notSent")], "notSent"],
+    ["a refusal after the server row landed", [land, refuse, label("notSent")], "notSent"],
+    ["a refusal after the Daemon's label", [land, label("notSent"), refuse], "notSent"],
+    ["text back in the composer", [land, label("notSent"), restore], "notSent"],
+    ["text back before the Daemon's label", [restore, land, label("notSent")], "notSent"],
+    ["no confirmation before the Daemon's label", [unconfirmed, land, label("outcomeUnknown")], "outcomeUnknown"],
+    ["no confirmation after the Daemon's label", [land, label("outcomeUnknown"), unconfirmed], "outcomeUnknown"],
+  ] as [string, Action[], string][])("%s leaves one label, the Daemon's, and no strip", (_label, actions, want) => {
+    const state = sent(...actions);
+    expect(labels(state)).toEqual([["p1", want]]);
+    expect(state.optimisticRows).toEqual([]);
+    expect(state.interactionError).toBeNull();
+  });
+
+  it("says in the strip why text went back to the composer, and drops its row", () => {
+    const state = sent(restore);
+    expect(state.optimisticRows).toEqual([]);
+    expect(state.interactionError?.message).toBe("Refused");
+    expect(sent(restore, land).interactionError?.message).toBe("Refused");
+  });
+
+  it.each([
+    ["its own id", [], land],
+    ["its own id, already there", [land], null],
+    ["a merged id", [], { kind: "transcript_append", row: row("m1", { mergedPromptIds: ["p1"] }) }],
+  ] as [string, Action[], Action | null][])(
+    "raises an unconfirmed send's message once its server row lands under %s without a label",
+    (_label, before, landing) => {
+      const next = sent(...before, unconfirmed, ...(landing ? [landing] : []));
+      expect(next.optimisticRows).toEqual([]);
+      expect(next.interactionError?.message).toBe("Not confirmed");
+    },
+  );
+
+  it("keeps a landed unconfirmed send's message when a Not sent row lands with it", () => {
+    const refused: Action = { kind: "keep_not_sent_prompt", id: "p2", text: "refused" };
+    const rows = [row("p1", { text: "lost" }), row("p2", { text: "refused", notSent: true })];
+    const next = sent(unconfirmed, refused, { kind: "frames", frames: [], rows });
+    expect(next.optimisticRows).toEqual([]);
+    expect(next.interactionError?.message).toBe("Not confirmed");
+  });
+
+  it("keeps a refusal on a landed row the Daemon says nothing about, until it does or a retry lands", () => {
+    const at = (promptSeq: number): Action => ({
+      kind: "transcript_patch",
+      row: row("p1", { text: "lost", promptSeq }),
+    });
+    const failed = { row_id: "p1", failure: { outcome: "unknown" as const, reason: "worker gone", attempt: 4 } };
+    const frame: AcpFrame = { session_id: "s", seq: 5, event: { PromptHandoffFailed: failed } };
+    const held = sent(refuse, at(4), at(4));
+    expect(labels(held)).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame }))).toEqual([["p1", "outcomeUnknown"]]);
+    expect(labels(run(held, at(7)))).toEqual([]);
+    expect(labels(run(held, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }))).toEqual([]);
+  });
+
+  it("dismisses only the attempt shown when a failed retry lands before the click", () => {
+    const retry: Action = { kind: "transcript_patch", row: row("p1", { text: "lost", promptSeq: 9, notSent: true }) };
+    const state = sent(land, label("notSent"), retry, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
+    expect(labels(state)).toEqual([["p1", "notSent"]]);
+    expect(state.dismissedLabels).toEqual([]);
+  });
+
+  it("remembers the dismissed label's attempt through a reset", () => {
+    const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 };
+    expect(sent(land, label("notSent"), dismiss, { kind: "reset" }).dismissedLabels).toEqual(["p1@4"]);
+    expect(sent(land, dismiss).dismissedLabels).toEqual([]);
+    // Put back takes the attempt's row out of the transcript, labelled or not.
+    expect(sent(land, label("notSent"), { ...dismiss, remove: true }).dismissedLabels).toEqual([
+      "p1@4",
+      "p1@4:put-back",
+    ]);
+    const landed: Action = { kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) };
+    expect(sent(landed, { ...dismiss, remove: true }).dismissedLabels).toEqual(["p1@4:put-back"]);
+    // A row cached before the upgrade has no seq; its browser copy carries the fallback cursor.
+    const cached: Action = {
+      kind: "dismiss_labelled_prompt",
+      id: "p1",
+      attempt: undefined,
+      browserLabel: 7,
+      remove: true,
+    };
+    expect(sent(land, cached).dismissedLabels).toEqual(["p1@undefined:put-back"]);
+  });
+
+  it("labels a held prompt from a raw failure, whose row the replayed page lacks, for its own attempt only", () => {
+    const held = sent({ kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) });
+    const failed = (seq: number, attempt: number): AcpFrame => ({
+      session_id: "s",
+      seq,
+      event: { PromptHandoffFailed: { row_id: "p1", failure: { outcome: "refused", reason: "worker gone", attempt } } },
+    });
+    const later = row("later", { text: "next" });
+    expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [later] }))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame: failed(90, 4) }))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame: failed(90, 3) }))).toEqual([]);
+    const retried = row("p1", { text: "lost", promptSeq: 95 });
+    expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [retried] }))).toEqual([]);
+  });
+
+  it.each([
+    ["an older page", (rows: ActivityRow[]): Action => ({ kind: "prepend", rows, oldestSeq: 1 })],
+    ["a reloaded tail", (rows: ActivityRow[]): Action => ({ kind: "frames", frames: [], rows })],
+  ])("labels a prompt in %s read before its failure was stored, for its own attempt only", (_name, page) => {
+    const failure = { outcome: "refused" as const, reason: "worker gone", attempt: 4 };
+    const event = { PromptHandoffFailed: { row_id: "p1", failure } };
+    const failed = run(emptyAcpState(), { kind: "frame", frame: { session_id: "s", seq: 90, event } });
+    expect(labels(run(failed, page([row("p1", { promptSeq: 4 })])))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(failed, page([row("p1", { promptSeq: 95 })])))).toEqual([]);
+  });
+
+  it("keeps one row for a prompt repeated across pages, so a later retry clears its label", () => {
+    const failedAt = (promptSeq: number) => row("p1", { text: "lost", promptSeq, notSent: true });
+    const paged = run(
+      emptyAcpState(),
+      { kind: "frames", frames: [], rows: [failedAt(40), row("later")], oldestSeq: 30 },
+      { kind: "prepend", rows: [row("first"), failedAt(40)], oldestSeq: 1 },
+    );
+    expect(paged.activity.map((r) => r.id)).toEqual(["first", "p1", "later"]);
+    const retried = run(paged, { kind: "transcript_patch", row: row("p1", { text: "lost", promptSeq: 60 }) });
+    expect(labels(retried)).toEqual([]);
+  });
+
+  describe("a prompt whose attempts arrive out of order", () => {
+    const attempt = (promptSeq: number, rest: Partial<ActivityRow> = {}) => row("p1", { promptSeq }, rest);
+    const failure = { outcome: "refused" as const, reason: "worker gone", attempt: 4 };
+    const failed: Action = {
+      kind: "frame",
+      frame: { session_id: "s", seq: 5, event: { PromptHandoffFailed: { row_id: "p1", failure } } },
+    };
+    const page = (r: ActivityRow): Action => ({ kind: "frames", frames: [], rows: [r] });
+    const older = (r: ActivityRow): Action => ({ kind: "prepend", rows: [r], oldestSeq: 1 });
+    const patch = (r: ActivityRow): Action => ({ kind: "transcript_patch", row: r });
+    const first = attempt(4, { notSent: true });
+    it.each([
+      ["a replayed page read before the live retry", [patch(first), failed, patch(attempt(60)), page(attempt(4))]],
+      ["a replayed page that has the label", [patch(first), failed, patch(attempt(60)), page(first)]],
+      ["an older page that has the retry", [patch(first), failed, older(attempt(60))]],
+      ["a live update older than the page", [page(attempt(60)), failed, patch(first)]],
+    ] as [string, Action[]][])("keeps the later one after %s", (_name, actions) => {
+      const next = run(emptyAcpState(), ...actions);
+      expect(next.activity.map((r) => [r.id, r.promptSeq])).toEqual([["p1", 60]]);
+      expect(labels(next)).toEqual([]);
+    });
+
+    it("holds a failure once, however often it is replayed", () => {
+      expect(run(emptyAcpState(), failed, failed).failedHandoffs).toEqual([{ row_id: "p1", failure }]);
+    });
+  });
+
+  it("is added back after the last row, with its text", () => {
+    const next = sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse);
+    expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1", sendFailure: "403" });
   });
 });
 
@@ -409,6 +569,11 @@ describe("a diagnosed startup cause", () => {
       ["container_missing", "removed", null, false],
     ],
     [
+      "a missing sign-in ending a Retry still compares errors",
+      [failed(1), retry, frame(2, { AgentStartupError: { message: "boom", cause: { kind: "auth_required" } } })],
+      ["auth_required", "boom", "boom", false],
+    ],
+    [
       "Recreate's hand-off to the startup line clears it",
       [gone(1), { ...retry, retriedError: "removed" }],
       [null, null, "removed", true],
@@ -439,6 +604,23 @@ describe("a diagnosed startup cause", () => {
     expect([state.startupCause?.kind ?? null, state.startupError, state.retriedError, state.restartInFlight]).toEqual(
       expected,
     );
+  });
+
+  const unreadable: StartupCause = {
+    kind: "sandbox_config_unreadable",
+    path: "/sandbox/s-1/.claude",
+    repair: "sudo chown -R 1000:1000 /sandbox/s-1/.claude",
+  };
+  const published = (seq: number) => frame(seq, { AgentStartupError: { message: "denied", cause: unreadable } });
+  const answered: Action = { kind: "restart_failed", epoch: 1, message: "Server returned 500." };
+  it.each<[string, Action[]]>([
+    ["event, then the 500", [published(2), answered]],
+    ["500, then the event", [answered, published(2)]],
+    ["two events, then the 500", [published(2), published(3), answered]],
+  ])("keeps a Retry's unreadable config cause, with no sent message stopped: %s", (_label, actions) => {
+    const state = run(empty(), failed(1), retry, ...actions);
+    expect(state.startupCause).toEqual(unreadable);
+    expect(state.restartFailedStart).toBe(false);
   });
 });
 
@@ -479,6 +661,12 @@ describe("a restart of a start in progress", () => {
       false,
     ],
     ["another stop ends it", [restarted, stop(1, "idle_auto_stop"), stop(2)], true, false],
+    [
+      "an Agent switch ends it, ignoring a delayed restart acknowledgement",
+      [stop(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }), restarted, stop(3)],
+      true,
+      false,
+    ],
   ])("%s", (_label, actions, workerStopped, restartInFlight) => {
     const state = run(empty(), ...actions);
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);
@@ -569,6 +757,33 @@ describe("bounded reset rows (#6787)", () => {
           { kind: "transcript_snapshot", rows: snapshotRows },
         );
     expect(texts(next)).toEqual(whole);
+  });
+
+  it("a reset keeps the only copies: pending queue rows, Not sent and Not confirmed rows", () => {
+    const image = { kind: "image" as const, mimeType: "image/png", dataB64: "BYTES", name: "a.png" };
+    const before = run(
+      empty(),
+      { kind: "user_prompt", id: "p1", text: "in flight" },
+      { kind: "user_prompt", id: "p2", text: "refused" },
+      { kind: "mark_prompt_not_sent", id: "p2", text: "refused" },
+      { kind: "user_prompt", id: "p3", text: "unanswered" },
+      { kind: "mark_prompt_unconfirmed", id: "p3", text: "unanswered" },
+      { kind: "enqueue_prompt", id: "q1", text: "pending", attachments: [image] },
+      { kind: "enqueue_prompt", id: "q2", text: "confirmed" },
+      { kind: "confirm_queued_prompt", id: "q2" },
+      { kind: "removal_unresolved", id: "q2", unresolved: true },
+    );
+    const reset = run(before, { kind: "reset" });
+    expect(reset.unresolvedRemovals).toEqual(["q2"]);
+    expect(reset.optimisticRows.map((r) => r.id)).toEqual(["p2", "p3"]);
+    expect(reset.queuedPrompts).toMatchObject([{ id: "q1", pending: true, attachments: [image] }]);
+    expect(reset.turnActive).toBe(false);
+  });
+
+  it("clear_error with a message leaves any other error alone", () => {
+    const failed = run(empty(), { kind: "error", message: "not queued" });
+    expect(run(failed, { kind: "clear_error", message: "other" })).toBe(failed);
+    expect(run(failed, { kind: "clear_error", message: "not queued" }).interactionError).toBeNull();
   });
 
   it("drop_rows clears the rows and their cursor but keeps control state", () => {

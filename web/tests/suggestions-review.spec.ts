@@ -1,6 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
-import { CLAUDE_AGENT, showMoreOptions } from "./helpers/wizard";
+import { MOCK_AGENT, showMoreOptions } from "./helpers/wizard";
 
 const item = {
   id: "issue-1",
@@ -58,7 +58,7 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
         initial_prompt: item.draft.prompt,
         source_ref: item.source_ref,
         project: { name: "aoe", path: "/work/aoe" },
-        tool: "claude",
+        tool: "fake-agent",
         yolo: false,
         sandbox: false,
         worktree: false,
@@ -70,7 +70,7 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
   await page.route("**/api/git/is-repo**", (route) => route.fulfill({ json: { is_git_repo: true } }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (route) => route.fulfill({ json: [CLAUDE_AGENT] }),
+    (route) => route.fulfill({ json: [MOCK_AGENT] }),
   );
   await page.goto("/suggestions");
 
@@ -121,6 +121,30 @@ test("dismissed items move to the dismissed list and can be restored", async ({ 
   await page.getByRole("button", { name: "Restore" }).click();
   await page.getByRole("button", { name: "Dismissed 0" }).click();
   await expect(page.getByText(item.title, { exact: true })).toBeVisible();
+});
+
+test("a refused permanent dismissal gives the keyboard back to its button", async ({ page }) => {
+  await mockTerminalApis(page);
+  await page.route("**/api/sessions", (route) =>
+    route.fulfill({ headers: CURSOR, json: { sessions: [], workspace_ordering: [] } }),
+  );
+  const dismissed = { providers: [provider], items: [{ ...item, dismissed: true }], prefs };
+  await page.route("**/api/suggestions", (route) => route.fulfill({ json: dismissed }));
+  const refusal = Promise.withResolvers<void>();
+  await page.route("**/api/suggestions/dismiss", async (route) => {
+    await refusal.promise;
+    await route.fulfill({ status: 500, json: { message: "nope" } });
+  });
+  await page.goto("/suggestions");
+
+  await page.getByRole("button", { name: "Dismissed 1" }).click();
+  const forever = page.getByRole("button", { name: "Dismiss forever" });
+  await forever.press("Enter");
+  // The browser drops the focus of a button that is disabled.
+  await expect(forever).toBeDisabled();
+  await expect(page.locator("body")).toBeFocused();
+  refusal.resolve();
+  await expect(forever).toBeFocused();
 });
 
 test("a provider error stays visible next to the last items", async ({ page }) => {
@@ -276,7 +300,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
         initial_prompt: item.draft.prompt,
         source_ref: item.source_ref,
         project: { name: "aoe", path: "/work/aoe" },
-        tool: "claude",
+        tool: "fake-agent",
         yolo: false,
         sandbox: false,
         worktree: false,
@@ -288,7 +312,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
   await page.route("**/api/git/is-repo**", (route) => route.fulfill({ json: { is_git_repo: true } }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (route) => route.fulfill({ json: [CLAUDE_AGENT] }),
+    (route) => route.fulfill({ json: [MOCK_AGENT] }),
   );
   await page.goto("/suggestions");
 

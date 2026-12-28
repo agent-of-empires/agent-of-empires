@@ -18,13 +18,13 @@ pub(crate) const RECOVERY: &str = ".aoe-sandbox-recovery";
 pub(crate) const CONTENT_POLICY: u8 = 1;
 pub(super) const VERSION: u32 = 33;
 
-#[cfg(test)]
-pub(super) struct TestReconcileGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct TestReconcileGuard {
     content: Option<TestReconcileProbes>,
     layout: Option<layout::TestReconcileProbes>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for TestReconcileGuard {
     fn drop(&mut self) {
         TEST_RECONCILE_PROBES.set(self.content);
@@ -32,8 +32,8 @@ impl Drop for TestReconcileGuard {
     }
 }
 
-#[cfg(test)]
-pub(super) fn install_test_reconcile_probes(
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_reconcile_probes(
     running: fn(&str) -> Result<bool>,
     reap: fn(&str) -> Result<bool>,
     exposure: fn(&str) -> Result<Vec<PathBuf>>,
@@ -50,8 +50,8 @@ pub(super) fn install_test_reconcile_probes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ContentRoot {
-    pub(crate) path: PathBuf,
+pub struct ContentRoot {
+    pub path: PathBuf,
     pub(crate) host: PathBuf,
     pub(crate) roles: Vec<String>,
 }
@@ -75,7 +75,7 @@ pub(crate) struct SandboxContentReset {
     pub(crate) tool: String,
     pub(crate) agent: String,
     pub(crate) roots: Vec<PathBuf>,
-    pub(crate) recovery: Vec<PathBuf>,
+    pub recovery: Vec<PathBuf>,
     terminal: ResetLane,
     structured: ResetLane,
     /// Pre-retirement candidates; a later isolated context is never cleared
@@ -500,7 +500,16 @@ fn identity(path: &Path) -> Result<Option<Identity>> {
             )
         }
         Ok(_) => {
-            let anchor = AnchoredDir::open(path)?;
+            let anchor = AnchoredDir::open(path).map_err(|error| {
+                if error.downcast_ref() == Some(&nix::errno::Errno::EACCES) {
+                    error.context(crate::session::SandboxConfigUnreadable {
+                        path: path.to_path_buf(),
+                        repair: None,
+                    })
+                } else {
+                    error
+                }
+            })?;
             let (device, inode) = anchor.identity()?;
             // Darwin dev_t is signed; MetadataExt and persisted identities use u64.
             #[cfg(target_os = "macos")]
@@ -759,12 +768,7 @@ fn root_ready(app: &Path, instance: &str, root: &ContentRoot) -> Result<bool> {
     )
 }
 
-pub(crate) fn roots_ready(
-    app: &Path,
-    instance: &str,
-    tool: &str,
-    roots: &[ContentRoot],
-) -> Result<bool> {
+pub fn roots_ready(app: &Path, instance: &str, tool: &str, roots: &[ContentRoot]) -> Result<bool> {
     if pending_receipt(app, instance, tool)? {
         return Ok(false);
     }
@@ -886,20 +890,14 @@ pub(crate) fn retain_legacy_original(source: &Path, host: &Path) -> Result<Retai
 /// behaves the same on a host that has no runtime installed, which is also why
 /// an unset hook means "nothing is mounted".
 fn live_exposure(id: &str) -> Result<Vec<PathBuf>> {
-    #[cfg(test)]
-    {
-        let _ = id;
-        Ok(EXPOSED_SOURCES
+    if crate::test_mode::on() {
+        return Ok(EXPOSED_SOURCES
             .with(|hook| hook.borrow().clone())
-            .unwrap_or_default())
+            .unwrap_or_default());
     }
-    #[cfg(not(test))]
-    {
-        live_bind_sources(id)
-    }
+    live_bind_sources(id)
 }
 
-#[cfg(test)]
 thread_local! {
     pub(crate) static EXPOSED_SOURCES: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
@@ -2149,6 +2147,35 @@ fn migration_targets(app: &Path, roots: &[ContentRoot]) -> Result<Vec<PathBuf>> 
     Ok(targets)
 }
 
+fn report_changed_row(
+    app: &Path,
+    id: &str,
+    row: &Value,
+    home: &Path,
+    config: &crate::session::Config,
+) -> Result<()> {
+    if row
+        .pointer("/sandbox_info/enabled")
+        .and_then(Value::as_bool)
+        != Some(true)
+        || super::v027_isolate_sandbox_stores::row_is_parked(row)
+    {
+        return Ok(());
+    }
+    for tool in row_tools(row) {
+        let mut roots = row_roots(row, &tool, home, config)?;
+        container_config::expand_content_roles(&mut roots, home, &config.session)?;
+        if !roots.is_empty() && !roots_ready(app, id, &tool, &roots)? {
+            progress::sandbox_deferred(
+                id,
+                "session configuration changed during native history isolation",
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_target(
     app: &Path,
     home: &Path,
@@ -2186,6 +2213,7 @@ fn migrate_target(
     let mut locked_roots = row_roots(&row, tool, home, &config)?;
     container_config::expand_content_roles(&mut locked_roots, home, &config.session)?;
     if locked_roots != roots || !row_tools(&row).contains(tool) {
+        report_changed_row(app, id, &row, home, &config)?;
         return Ok(false);
     }
     if row
@@ -2279,25 +2307,7 @@ fn migrate_target(
         || current.get("workspace_info") != receipt.retired_identity.get("workspace_info")
     {
         discard_stage(app, &mut receipt, &path)?;
-        if sandbox_enabled {
-            for pending_tool in row_tools(current) {
-                let mut pending_roots = row_roots(current, &pending_tool, home, &fresh_config)?;
-                container_config::expand_content_roles(
-                    &mut pending_roots,
-                    home,
-                    &fresh_config.session,
-                )?;
-                if !pending_roots.is_empty()
-                    && !roots_ready(app, id, &pending_tool, &pending_roots)?
-                {
-                    progress::sandbox_deferred(
-                        id,
-                        "session configuration changed during native history isolation",
-                    );
-                    break;
-                }
-            }
-        }
+        report_changed_row(app, id, current, home, &fresh_config)?;
         return Ok(false);
     }
     layout::refresh_liveness();
@@ -2439,7 +2449,7 @@ pub fn run() -> Result<()> {
     reconcile_pending(progress::announced())
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy)]
 struct TestReconcileProbes {
     running: fn(&str) -> Result<bool>,
@@ -2456,7 +2466,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
@@ -2471,7 +2481,7 @@ fn reconcile_pending_with_home(move_stores: bool, home: Option<PathBuf>) -> Resu
         return Ok(());
     };
     let app = crate::session::get_app_dir()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(probes) = TEST_RECONCILE_PROBES.get() {
         return reconcile_in(
             &app,
@@ -2769,6 +2779,79 @@ mod tests {
         assert_eq!(receipt.phase, Phase::Planned);
         assert!(identity(&receipt.roots[0].stage).unwrap().is_none());
     }
+    #[test]
+    #[serial_test::serial]
+    fn a_row_that_no_longer_names_the_tool_is_reported_pending_and_then_migrates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
+        instance.tool = "codex".into();
+        let config = crate::session::Config::default();
+        let roots = container_config::sandbox_content_roots(
+            "codex",
+            None,
+            &config.session,
+            &home,
+            &instance.id,
+        )
+        .unwrap();
+        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
+        fs::write(roots[0].path.join("sessions/a.jsonl"), b"PRIVATE_NATIVE").unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] = serde_json::json!({
+            "enabled": true,
+            "image": "img",
+            "container_name": "aoe-sandbox-fixture",
+        });
+        let registry = app.join("sessions.json");
+        let write_row = |archived: bool| {
+            let mut row = row.clone();
+            if archived {
+                row["archived_at"] = "2026-09-05T00:00:00Z".into();
+            }
+            fs::write(&registry, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+        };
+        write_row(false);
+
+        let attempt = |tool: &str| {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event);
+            })));
+            let moved = migrate_target(
+                &app,
+                &home,
+                (registry.as_path(), instance.id.as_str(), tool),
+                &|_| Ok(false),
+                &|_| Ok(true),
+                &|_| Ok(Vec::new()),
+            )
+            .unwrap();
+            let deferred = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, progress::Event::SandboxDeferred { .. }))
+                .count();
+            (moved, deferred)
+        };
+
+        assert_eq!(attempt("gemini"), (false, 1));
+        write_row(true);
+        assert_eq!(
+            attempt("gemini"),
+            (false, 0),
+            "a parked row is not reported"
+        );
+        write_row(false);
+        assert_eq!(attempt("codex"), (true, 0));
+    }
+
     struct SyncFailureGuard;
 
     impl Drop for SyncFailureGuard {
@@ -5053,65 +5136,6 @@ mod tests {
         certify_test_content(&app, &instance.id, root, &[]).unwrap();
         discard_stage(&app, &mut receipt, &path).unwrap();
         assert_eq!(read_receipt(&path).unwrap().unwrap().phase, Phase::Planned);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn explicit_migrate_fails_until_the_running_sandbox_stops() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temporary = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let project = temporary.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
-        instance.tool = "codex".to_owned();
-        instance.sandbox_store_generation = 2;
-        let config = crate::session::Config::default();
-        let roots = container_config::sandbox_content_roots(
-            "codex",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
-        fs::write(roots[0].path.join("sessions/original.jsonl"), b"original").unwrap();
-        let mut row = serde_json::to_value(&instance).unwrap();
-        row["sandbox_info"] = serde_json::json!({
-            "enabled": true, "image": "fixture", "container_name": "aoe-sandbox-fixture"
-        });
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&[row]).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            app.join(".schema_version"),
-            super::super::current_schema_version().to_string(),
-        )
-        .unwrap();
-        crate::session::purge_owners::initialize(&app).unwrap();
-
-        let probes = install_test_reconcile_probes(|_| Ok(true), |_| Ok(true), |_| Ok(Vec::new()));
-        let args = crate::cli::migrate::MigrateArgs::default();
-        let result = crate::cli::migrate::run(&args).await;
-        assert!(!roots_ready(&app, &instance.id, "codex", &roots).unwrap());
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains(&instance.id), "{error}");
-        assert!(error.contains("aoe migrate"), "{error}");
-        drop(probes);
-
-        let _probes =
-            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
-        crate::cli::migrate::run(&args).await.unwrap();
-        assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
     }
 
     /// The window's other sub-state: the retention rename has already moved the

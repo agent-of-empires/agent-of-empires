@@ -16,16 +16,18 @@ use super::passphrase_session::{
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::{
     ApprovalDecisionWire, FilesResponse, PromptRequest, ReplayResponse, ResolveApprovalRequest,
-    SwitchAgentRequest, SwitchAgentResponse, SwitchProviderRequest, SwitchProviderResponse,
+    StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
+    SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// A spawn answers only after sandbox prep, hooks (which have no deadline) and the handshake,
-/// so the client waits like the dashboard Retry and the user aborts with Ctrl-C.
-const SPAWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// The plugins' answer waits for this one, so a slow tmux must not hold it up.
+const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
+const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
     crate::plugin::EXECUTION_BUDGET.saturating_add(std::time::Duration::from_secs(10 * 60));
 
@@ -35,10 +37,12 @@ const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
 /// installed on the TUI's own machine, so its local registry cannot resolve or
 /// execute it. Mirrors the server's `PluginCommandView`; only the execution
 /// fields are kept.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PluginCommandView {
     pub fqid: String,
     pub plugin_id: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub keybinds: Vec<String>,
     #[serde(default)]
@@ -56,7 +60,7 @@ enum ReplayKind {
 }
 
 #[derive(Debug)]
-pub(crate) struct RetainedReplay {
+pub struct RetainedReplay {
     pub transcript: crate::acp::transcript::RetainedTranscript,
     /// The first page's cap, not a later page's maximum.
     pub highest_seq: u64,
@@ -77,7 +81,7 @@ pub struct PromptDispatchWire {
     /// The queue row's id, present only on `queued`.
     #[serde(default)]
     pub queued_id: Option<String>,
-    pub(crate) outcome: Option<PromptReplayOutcome>,
+    pub outcome: Option<PromptReplayOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -92,7 +96,7 @@ pub enum PromptDispositionWire {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PromptReplayOutcome {
+pub enum PromptReplayOutcome {
     Queued,
     Delivered,
     Cleared,
@@ -127,8 +131,24 @@ pub struct HttpClient {
 pub enum HttpError {
     #[error("daemon HTTP request or response failed")]
     Transport,
+    #[error("plugin command not sent")]
+    NotSent,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error(
+        "the selected Daemon does not support safe ACP restart; upgrade and restart it on its host"
+    )]
+    AcpRestartUnsupported,
+    #[error(
+        "the selected Daemon does not support stopping an exact ACP worker; upgrade and restart it on its host"
+    )]
+    AcpWorkerStopUnsupported,
+    #[error(
+        "the selected Daemon does not support Worker-only ACP kill; upgrade and restart it on its host"
+    )]
+    AcpWorkerKillUnsupported,
+    #[error("ACP stop committed; Worker retirement is pending")]
+    AcpWorkerRetirementPending,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -137,18 +157,30 @@ pub enum HttpError {
     ReadOnly,
     #[error("local plugin directories and --dev require a verified local Daemon Unix socket peer; remote endpoints cannot read Client paths")]
     LocalPluginSourceRequired,
-    #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host")]
-    PluginPreviewFailed,
+    #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host{}", cause_suffix(.0))]
+    PluginPreviewFailed(String),
+    #[error("plugin changes are blocked on the Daemon host: aoe could not prove that a plugin command had finished. There, {steps}", steps = crate::plugin::install::RECOVERY_STEPS)]
+    PluginRecoveryRequired,
     #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
     PluginReservedNamespace,
-    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it")]
-    PluginVersionUnpinned,
+    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it{}", cause_suffix(.0))]
+    PluginVersionUnpinned(String),
     #[error("plugin source tree does not match its pinned featured release; the release may have been replaced")]
     PluginTreeHashMismatch,
     #[error("another plugin operation is running; wait for its outcome and inspect the plugin state before submitting again")]
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
+    #[error(
+        "The command did not run: its plugin is not running. Open Manage plugins to check it."
+    )]
+    PluginWorkerNotRunning,
+    #[error("The command did not run: its plugin no longer offers it.")]
+    PluginCommandNotFound,
+    #[error("The command did not run: the session no longer exists.")]
+    PluginCommandSessionNotFound,
+    #[error("The command did not run: plugins are not running on the daemon.")]
+    PluginHostNotRunning,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
     #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
@@ -302,7 +334,7 @@ impl HttpClient {
         limit: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={}&limit={}",
+            "{}/api/sessions/{}/acp/replay?since={}&limit={}&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
             since,
@@ -313,7 +345,7 @@ impl HttpClient {
         decode_replay(res).await
     }
 
-    pub(crate) async fn replay_retained_page(
+    pub async fn replay_retained_page(
         &self,
         session_id: &str,
         since: u64,
@@ -321,7 +353,7 @@ impl HttpClient {
         identity: Option<&str>,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained",
+            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
         );
@@ -422,6 +454,7 @@ impl HttpClient {
             has_more: false,
             rows: None,
             history_identity: None,
+            recorded_at: Default::default(),
         })
     }
 
@@ -446,7 +479,7 @@ impl HttpClient {
     }
 
     /// Fold retained raw events once, preserving reducer state across pages.
-    pub(crate) async fn replay_retained_paged(
+    pub async fn replay_retained_paged(
         &self,
         session_id: &str,
         page_size: u64,
@@ -457,7 +490,7 @@ impl HttpClient {
 
     /// Snapshot of events after `since`, bounded by the first page's high-water
     /// mark. Unlike [`Self::replay_retained_paged`], live appends do not abort it.
-    pub(crate) async fn replay_retained_snapshot_since(
+    pub async fn replay_retained_snapshot_since(
         &self,
         session_id: &str,
         since: u64,
@@ -486,6 +519,7 @@ impl HttpClient {
                     history_identity = page.history_identity.take();
                 }
                 snapshot_highest = cap;
+                let recorded = std::mem::take(&mut page.recorded_at);
                 for frame in page.frames {
                     if frame.seq <= last_seen || frame.seq > cap {
                         continue;
@@ -498,7 +532,11 @@ impl HttpClient {
                         }
                         _ => coverage.push((frame.seq, frame.seq)),
                     }
-                    model.apply_event(frame.seq, &frame.event);
+                    model.apply_recorded_event(
+                        frame.seq,
+                        &frame.event,
+                        recorded.get(&frame.seq).copied(),
+                    );
                 }
             })
             .await?;
@@ -587,6 +625,28 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
+    }
+
+    /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
+    /// predates it.
+    pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
+        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
+        let res = self.execute(request).await?;
+        if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
+        // An older Daemon answers an unknown path with the dashboard's page.
+        let json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if !json {
+            return Ok(None);
+        }
+        let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
+        Ok(Some(TerminalPage::home_terminal(shells.tmux_session)))
     }
 
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached
@@ -904,20 +964,104 @@ impl HttpClient {
             .to_owned())
     }
 
-    /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
-    pub async fn spawn_acp(&self, session_id: &str) -> Result<(), HttpError> {
+    pub async fn stop_acp_worker(
+        &self,
+        session_id: &str,
+        body: StopAcpWorkerBody,
+    ) -> Result<Option<u32>, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/spawn",
+            "{}/api/sessions/{}/acp/stop-worker",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let res = self.execute(self.http.post(url).json(&body)).await?;
+        match res.status() {
+            // Older Daemons deny unknown fields before they can stop anything.
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::UNPROCESSABLE_ENTITY
+                if body.worker_only =>
+            {
+                return Err(HttpError::AcpWorkerKillUnsupported);
+            }
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(HttpError::AcpWorkerStopUnsupported);
+            }
+            StatusCode::OK => {}
+            status if !status.is_success() => {
+                if crate::daemon::ApiErrorCode::from_headers(status, res.headers(), false)
+                    == Some(crate::daemon::ApiErrorCode::AcpWorkerRetirementPending)
+                {
+                    return Err(HttpError::AcpWorkerRetirementPending);
+                }
+                let error = status_error(&res, None, false);
+                return Err(match error {
+                    HttpError::Server { status, body } => {
+                        let text = crate::daemon::decode_text(res).await?;
+                        HttpError::Server {
+                            status,
+                            body: brief_body(status, body, &text),
+                        }
+                    }
+                    error => error,
+                });
+            }
+            _ => return Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into()),
+        }
+        let receipt = crate::daemon::decode_json(res).await?;
+        match receipt {
+            StopAcpWorkerReceipt::Absent { session_id: ack } if ack == session_id => Ok(None),
+            StopAcpWorkerReceipt::Stopped {
+                session_id: ack,
+                pid,
+            } if ack == session_id && pid != 0 => Ok(Some(pid)),
+            _ => Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into()),
+        }
+    }
+
+    /// Restart or start the worker and require the Daemon's running acknowledgment.
+    pub async fn restart_acp(&self, session_id: &str) -> Result<(), HttpError> {
+        #[derive(serde::Deserialize)]
+        struct RestartAck {
+            session_id: String,
+            status: String,
+        }
+
+        let url = format!(
+            "{}/api/sessions/{}/acp/restart",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
         let request = self
             .http
             .post(&url)
-            .json(&serde_json::json!({}))
-            .timeout(SPAWN_TIMEOUT);
+            .header(
+                header::CONTENT_TYPE,
+                crate::acp::protocol::ACP_RESTART_CONTENT_TYPE,
+            )
+            .body("{}")
+            .timeout(ACP_RESTART_TIMEOUT);
         let res = self.execute(request).await?;
-        check_status(res, session_id)?;
+        if res.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            return Err(HttpError::AcpRestartUnsupported);
+        }
+        if res.status() != StatusCode::OK {
+            let error = match status_error(&res, None, false) {
+                HttpError::Server { status, body } => {
+                    let text = crate::daemon::decode_text(res).await?;
+                    HttpError::Server {
+                        status,
+                        body: brief_body(status, body, &text),
+                    }
+                }
+                error => error,
+            };
+            return Err(error);
+        }
+        let ack: RestartAck = crate::daemon::decode_json(res).await?;
+        if ack.session_id != session_id || ack.status != "running" {
+            return Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into());
+        }
         Ok(())
     }
 
@@ -1140,7 +1284,7 @@ impl HttpClient {
             option_id,
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// `POST /api/sessions/{id}/acp/elicitations/{nonce}`. The native TUI
@@ -1160,7 +1304,7 @@ impl HttpClient {
             path_segment(nonce)?
         );
         let res = self.execute(self.http.post(&url).json(resolution)).await?;
-        check_resolve_status(res, session_id)
+        check_resolve_status(res, session_id).await
     }
 
     /// Read sessions with the endpoint's bearer token or passphrase session,
@@ -1179,11 +1323,11 @@ impl HttpClient {
         }
     }
 
-    pub(crate) async fn daemon_client(&self) -> Result<crate::daemon::DaemonClient, HttpError> {
+    pub async fn daemon_client(&self) -> Result<crate::daemon::DaemonClient, HttpError> {
         self.daemon_client_with(false).await
     }
 
-    pub(crate) async fn runtime_mutation_client(
+    pub async fn runtime_mutation_client(
         &self,
     ) -> Result<
         (
@@ -1300,6 +1444,21 @@ impl HttpClient {
             .filter(|pct| (1..=99).contains(pct)))
     }
 
+    /// Whether the daemon shows message times, for the same reason as
+    /// [`Self::compaction_reminder`].
+    pub async fn show_message_times(&self) -> Result<bool, HttpError> {
+        #[derive(serde::Deserialize)]
+        struct MessageTimesAbout {
+            #[serde(default)]
+            acp_show_message_times: bool,
+        }
+        let url = format!("{}/api/about", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<about>")?;
+        let about = crate::daemon::decode_json::<MessageTimesAbout>(response).await?;
+        Ok(about.acp_show_message_times)
+    }
+
     /// The daemon's notice display policy, for the same reason as
     /// [`Self::compaction_reminder`].
     pub async fn notice_policy(&self) -> Result<crate::session::config::NoticePolicy, HttpError> {
@@ -1323,7 +1482,7 @@ impl HttpClient {
         body: &crate::daemon::InstallPreviewBody,
     ) -> Result<crate::plugin::install::InstallConsent, HttpError> {
         let url = format!("{}/api/plugins/install/preview", self.endpoint.base_url);
-        let response = check_global_status(
+        let response = check_preview_status(
             self.execute(
                 self.http
                     .post(url)
@@ -1331,7 +1490,8 @@ impl HttpClient {
                     .timeout(PLUGIN_PREVIEW_TIMEOUT),
             )
             .await?,
-        )?;
+        )
+        .await?;
         Ok(crate::daemon::decode_json(response).await?)
     }
 
@@ -1356,10 +1516,11 @@ impl HttpClient {
             self.endpoint.base_url,
             path_segment(id)?,
         );
-        let response = check_global_status(
+        let response = check_preview_status(
             self.execute(self.http.get(url).timeout(PLUGIN_PREVIEW_TIMEOUT))
                 .await?,
-        )?;
+        )
+        .await?;
         Ok(crate::daemon::decode_json(response).await?)
     }
 
@@ -1640,6 +1801,69 @@ fn brief_body(status: StatusCode, code_body: String, text: &str) -> String {
     }
 }
 
+fn cause_suffix(cause: &str) -> String {
+    if cause.is_empty() {
+        String::new()
+    } else {
+        format!("\nDaemon: {cause}")
+    }
+}
+
+/// [`check_global_status`] for plugin previews: the two preview refusals keep the
+/// Daemon's redacted cause, which names the real fault.
+async fn check_preview_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let error = status_error(&res, None, false);
+    let status = res.status();
+    match error {
+        HttpError::PluginPreviewFailed(_) | HttpError::PluginVersionUnpinned(_) => {
+            let text = bounded_text(res).await;
+            let cause = sanitize_cause(&brief_body(status, String::new(), &text));
+            Err(match error {
+                HttpError::PluginPreviewFailed(_) => HttpError::PluginPreviewFailed(cause),
+                _ => HttpError::PluginVersionUnpinned(cause),
+            })
+        }
+        other => Err(other),
+    }
+}
+
+const CAUSE_LIMIT: usize = 1024;
+
+/// At most `CAUSE_LIMIT` bytes of the body, within one second: a stalled or
+/// oversized body must not hold up the error.
+async fn bounded_text(mut res: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while body.len() < CAUSE_LIMIT {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    let room = CAUSE_LIMIT - body.len();
+                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+                _ => break,
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// The cause is printed to a terminal: drop control and bidi control characters.
+fn sanitize_cause(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
     if res.status().is_success() {
         Ok(res)
@@ -1648,11 +1872,22 @@ fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, Http
     }
 }
 
-fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
+async fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Result<(), HttpError> {
     if res.status().is_success() {
-        Ok(())
-    } else {
-        Err(status_error(&res, Some(session_id), true))
+        return Ok(());
+    }
+    let status = res.status();
+    let headers = res.headers().clone();
+    let text = res.text().await.unwrap_or_default();
+    let code = crate::daemon::ApiErrorCode::from_headers(status, &headers, true);
+    let error = classify_code(status, code, Some(session_id), true);
+    // Keep the Daemon's message when it sent one, so a refused approval names why.
+    match error {
+        HttpError::Server { status, body } => Err(HttpError::Server {
+            status,
+            body: brief_body(status, body, &text),
+        }),
+        other => Err(other),
     }
 }
 
@@ -1687,12 +1922,21 @@ fn classify_code(
         (StatusCode::UNAUTHORIZED, _) => HttpError::Unauthorized,
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
-        (_, Some(ApiErrorCode::PluginPreviewFailed)) => HttpError::PluginPreviewFailed,
+        (_, Some(ApiErrorCode::PluginPreviewFailed)) => {
+            HttpError::PluginPreviewFailed(String::new())
+        }
+        (_, Some(ApiErrorCode::PluginRecoveryRequired)) => HttpError::PluginRecoveryRequired,
         (_, Some(ApiErrorCode::PluginReservedNamespace)) => HttpError::PluginReservedNamespace,
-        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => HttpError::PluginVersionUnpinned,
+        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => {
+            HttpError::PluginVersionUnpinned(String::new())
+        }
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
+        (_, Some(ApiErrorCode::NoWorker)) => HttpError::PluginWorkerNotRunning,
+        (_, Some(ApiErrorCode::UnknownCommand)) => HttpError::PluginCommandNotFound,
+        (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
+        (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
@@ -1716,6 +1960,76 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    #[tokio::test]
+    async fn acp_stop_worker_timeout_does_not_send_another_stop() {
+        use axum::{routing::post, Router};
+        let seen = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let app = Router::new().route(
+            "/api/sessions/test/acp/stop-worker",
+            post({
+                let seen = seen.clone();
+                move || async move {
+                    seen.add_permits(1);
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&url, None)).unwrap();
+        let stop = tokio::spawn(async move {
+            client
+                .stop_acp_worker("test", StopAcpWorkerBody::stop(120))
+                .await
+        });
+        seen.acquire().await.unwrap().forget();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(matches!(
+            stop.await.unwrap(),
+            Err(HttpError::Daemon(crate::daemon::DaemonClientError::Timeout))
+        ));
+        assert_eq!(seen.available_permits(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn acp_restart_waits_past_the_normal_request_deadline() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::oneshot;
+
+        let (arrived, observed) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let exchange = std::sync::Arc::new(std::sync::Mutex::new(Some((arrived, proceed))));
+        let app = Router::new().route(
+            "/api/sessions/test/acp/restart",
+            post(move || {
+                let (arrived, proceed) = exchange.lock().unwrap().take().expect("one restart");
+                async move {
+                    arrived.send(()).unwrap();
+                    proceed.await.unwrap();
+                    Json(serde_json::json!({"session_id": "test", "status": "running"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&url, None)).unwrap();
+        let pending = tokio::spawn(async move { client.restart_acp("test").await });
+        observed.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        pending
+            .await
+            .unwrap()
+            .expect("slow restart is acknowledged");
+        server.abort();
     }
 
     /// A named cancel goes to its own route, never the unconditional one, so a
@@ -1786,404 +2100,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_streams_large_pages_and_individual_tool_rows() {
-        use crate::acp::state::{Event, ToolOutputBlock};
-        use axum::{middleware, response::IntoResponse, routing::get, Router};
-        use futures_util::StreamExt;
-
-        let baseline = crate::session::Instance::new("baseline", "/tmp");
-        let large = crate::session::Instance::new("large", "/tmp");
-        let baseline_id = baseline.id.clone();
-        let large_id = large.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![baseline, large]);
-        let text = format!("{}end-🦀", "x".repeat(384 * 1024));
-        for seq in 1..=64 {
-            state
-                .acp_event_store
-                .record(
-                    &baseline_id,
-                    seq,
-                    &Event::AgentMessageChunk {
-                        text: text.clone(),
-                        message_id: None,
-                    },
-                )
-                .unwrap();
-        }
-        state
-            .acp_event_store
-            .record(
-                &baseline_id,
-                65,
-                &Event::Stopped {
-                    reason: "prompt_complete".into(),
-                    initiator: None,
-                },
-            )
-            .unwrap();
-        let content = format!("{}tool-tail-🦀", "y".repeat(17 * 1024 * 1024));
-        let output = vec![ToolOutputBlock::Text {
-            text: "structured output".into(),
-        }];
-        let completed_at = crate::time::Timestamp::from_unix_secs(1_700_000_000).unwrap();
-        state
-            .acp_event_store
-            .record(
-                &large_id,
-                1,
-                &Event::ToolCallCompleted {
-                    tool_call_id: "tool".into(),
-                    is_error: false,
-                    content: content.clone(),
-                    output: output.clone(),
-                    completed_at,
-                    async_subagent: false,
-                },
-            )
-            .unwrap();
-
-        for chunked in [false, true] {
-            let mut app = Router::new()
-                .route(
-                    "/api/sessions/{id}/acp/replay",
-                    get(crate::server::api::acp_replay),
-                )
-                .with_state(state.clone());
-            if chunked {
-                app = app.layer(middleware::map_response(
-                    |response: axum::response::Response| async {
-                        let (mut parts, body) = response.into_parts();
-                        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-                        let chunks = body.into_data_stream().flat_map(|chunk| {
-                            let chunks: Vec<_> = match chunk {
-                                Ok(bytes) => (0..bytes.len())
-                                    .step_by(16 * 1024)
-                                    .map(|start| {
-                                        Ok(bytes.slice(start..(start + 16 * 1024).min(bytes.len())))
-                                    })
-                                    .collect(),
-                                Err(error) => vec![Err(error)],
-                            };
-                            futures_util::stream::iter(chunks)
-                        });
-                        axum::response::Response::from_parts(
-                            parts,
-                            axum::body::Body::from_stream(chunks),
-                        )
-                        .into_response()
-                    },
-                ));
-            }
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            });
-            let client =
-                HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
-
-            let probe = client.replay(&baseline_id, 0).await.unwrap();
-            assert_eq!(probe.frames.len(), 65);
-            assert_eq!(probe.highest_seq, 65);
-            drop(probe);
-            let replay = client.replay_paged(&baseline_id, 0, 64).await.unwrap();
-            assert!(!replay.lost);
-            assert_eq!(replay.lowest_seq, Some(1));
-            assert_eq!(replay.highest_seq, 65);
-            assert_eq!(replay.frames.len(), 65);
-            for (index, frame) in replay.frames[..64].iter().enumerate() {
-                assert_eq!(frame.session_id, baseline_id);
-                assert_eq!(frame.seq, index as u64 + 1);
-                let Event::AgentMessageChunk { text: actual, .. } = &*frame.event else {
-                    panic!("expected message frame");
-                };
-                assert_eq!(actual, &text);
-            }
-            assert_eq!(replay.frames[64].seq, 65);
-            assert!(
-                matches!(&*replay.frames[64].event, Event::Stopped { reason, .. } if reason == "prompt_complete")
-            );
-            drop(replay);
-            let replay = client.replay_page(&large_id, 0, 1).await.unwrap();
-            assert_eq!(replay.frames.len(), 1);
-            assert_eq!(replay.frames[0].seq, 1);
-            assert_eq!(replay.next_cursor, Some(1));
-            let Event::ToolCallCompleted {
-                tool_call_id,
-                is_error,
-                content: actual,
-                output: actual_output,
-                completed_at: actual_time,
-                async_subagent,
-            } = &*replay.frames[0].event
-            else {
-                panic!("expected completed tool");
-            };
-            assert_eq!(tool_call_id, "tool");
-            assert!(!is_error);
-            assert_eq!(actual, &content);
-            assert_eq!(actual_output, &output);
-            assert_eq!(*actual_time, completed_at);
-            assert!(!async_subagent);
-            drop(replay);
-            let response = client
-                .execute(client.http.get(format!(
-                    "http://{address}/api/sessions/{baseline_id}/acp/replay?since=0&limit=64"
-                )))
-                .await
-                .unwrap();
-            if chunked {
-                assert_eq!(response.content_length(), None);
-            } else {
-                assert!(response.content_length().unwrap() > 16 * 1024 * 1024);
-            }
-            let error = crate::daemon::decode_json::<ReplayResponse>(response)
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                crate::daemon::DaemonClientError::ResponseTooLarge { .. }
-            ));
-            server.abort();
-            let _ = server.await;
-        }
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_posts_an_empty_json_object() {
-        use axum::{routing::post, Router};
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        let _ = tx.send(body);
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_waits_past_the_default_transport_timeout() {
-        use axum::{routing::post, Router};
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(|| async { tokio::time::sleep(Duration::from_secs(16)).await }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn retained_replay_preserves_reducer_state_across_pages() {
-        use crate::acp::{
-            approvals::Nonce,
-            elicitations::Elicitation,
-            state::{Event, ToolCall},
-            transcript::TranscriptRowKind,
-        };
-        use axum::{routing::get, Router};
-        let inst = crate::session::Instance::new("retained state", "/tmp");
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
-        let completed = |tool_call_id: &str| Event::ToolCallCompleted {
-            tool_call_id: tool_call_id.into(),
-            is_error: false,
-            content: String::new(),
-            output: Vec::new(),
-            completed_at: at,
-            async_subagent: false,
-        };
-        let events = [
-            Event::AgentMessageChunk {
-                text: "first".into(),
-                message_id: Some("a".into()),
-            },
-            Event::AgentMessageChunk {
-                text: " continuation".into(),
-                message_id: Some("a".into()),
-            },
-            Event::AgentMessageChunk {
-                text: "second".into(),
-                message_id: Some("b".into()),
-            },
-            Event::ToolCallContent {
-                tool_call_id: "output".into(),
-                content: "retained output".into(),
-            },
-            completed("output"),
-            Event::ToolCallStarted {
-                tool_call: ToolCall {
-                    id: "question".into(),
-                    name: "Ask".into(),
-                    kind: "execute".into(),
-                    args_preview: "{}".into(),
-                    prompt: None,
-                    started_at: at,
-                    parent_tool_call_id: None,
-                    memory_recall: None,
-                    diffs: Vec::new(),
-                },
-            },
-            Event::ElicitationRequested {
-                elicitation: Elicitation {
-                    nonce: Nonce(uuid::Uuid::new_v4().to_string()),
-                    message: "Pick one".into(),
-                    title: None,
-                    description: None,
-                    tool_call_id: Some("question".into()),
-                    kind: crate::acp::elicitations::ElicitationKind::Form {
-                        questions: Vec::new(),
-                    },
-                    requested_at: at,
-                    resolved: None,
-                },
-            },
-            completed("question"),
-            Event::ToolCallContent {
-                tool_call_id: "orphan".into(),
-                content: "old orphan output".into(),
-            },
-            Event::ToolCallContent {
-                tool_call_id: "orphan".into(),
-                content: "latest orphan output".into(),
-            },
-        ];
-        for (index, event) in events.iter().enumerate() {
-            state
-                .acp_event_store
-                .record(&id, index as u64 + 1, event)
-                .unwrap();
-        }
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get(crate::server::api::acp_replay),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = HttpClient::new(endpoint(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            Some("replay-fixture-token"),
-        ))
-        .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for size in [1, 2, 8] {
-            let snapshot = client.replay_retained_paged(&id, size).await.unwrap();
-            let rows = snapshot.transcript.rows;
-            assert!(!snapshot.incomplete);
-            let messages: Vec<_> = rows
-                .iter()
-                .filter(|row| row.kind == TranscriptRowKind::Message)
-                .collect();
-            assert_eq!(
-                messages
-                    .iter()
-                    .map(|row| row.text.as_str())
-                    .collect::<Vec<_>>(),
-                ["first", " continuation", "second"]
-            );
-            assert_eq!(messages[0].group_id, messages[1].group_id);
-            assert_ne!(
-                messages[1].group_id, messages[2].group_id,
-                "page size {size}"
-            );
-            let output = rows
-                .iter()
-                .find(|row| row.kind == TranscriptRowKind::ToolComplete)
-                .unwrap();
-            assert_eq!(output.text, "retained output");
-            assert!(!rows
-                .iter()
-                .any(|row| row.tool_call_id.as_deref() == Some("question")));
-            assert_eq!(
-                snapshot
-                    .transcript
-                    .unfinished_outputs
-                    .iter()
-                    .map(|output| (output.tool_call_id.as_str(), output.text.as_str()))
-                    .collect::<Vec<_>>(),
-                [("orphan", "latest orphan output")]
-            );
-        }
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
-        use crate::acp::state::Event;
-        use axum::{routing::get, Router};
-        let instance = crate::session::Instance::new("stale retained identity", "/tmp");
-        let id = instance.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![instance]);
-        state
-            .acp_event_store
-            .record(&id, 1, &Event::ThinkingStarted)
-            .unwrap();
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get(crate::server::api::acp_replay),
-            )
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/api/sessions/{id}/acp/replay",
-            listener.local_addr().unwrap()
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = reqwest::Client::new();
-        let initial: serde_json::Value = http
-            .get(&url)
-            .query(&[("view", "retained")])
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        state
-            .acp_event_store
-            .record(&id, 2, &Event::ThinkingEnded)
-            .unwrap();
-        let response = http
-            .get(&url)
-            .query(&[
-                ("view", "retained"),
-                (
-                    "history_identity",
-                    initial["history_identity"].as_str().unwrap(),
-                ),
-            ])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
     async fn retained_client_rejects_two_successful_pages_with_distinct_identities() {
         use axum::{routing::get, Router};
         use std::sync::{
@@ -2224,6 +2140,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_command_refusals_explain_why_the_command_did_not_run() {
+        use crate::daemon::ApiErrorCode;
+        use axum::{routing::post, Router};
+
+        for (code, message) in [
+            (
+                ApiErrorCode::NoWorker,
+                "The command did not run: its plugin is not running. Open Manage plugins to check it.",
+            ),
+            (
+                ApiErrorCode::UnknownCommand,
+                "The command did not run: its plugin no longer offers it.",
+            ),
+            (
+                ApiErrorCode::UnknownSession,
+                "The command did not run: the session no longer exists.",
+            ),
+            (
+                ApiErrorCode::NoHost,
+                "The command did not run: plugins are not running on the daemon.",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/api/plugins/commands/{fqid}/invoke",
+                post(move || async move { (code.status(), code.header()) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client
+                .invoke_plugin_command("plugin.acme.gate.status", "s1")
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(error.to_string(), message, "{code:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn plugin_provider_call_error_keeps_the_error_code_and_message() {
         use axum::{http::StatusCode, routing::post, Router};
         let app = Router::new().route(
@@ -2253,234 +2210,6 @@ mod tests {
                     && body == "provider_worker_gone: worker exited"),
             "{error:?}"
         );
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn retained_replay_rejects_content_changes_during_pagination() {
-        use crate::acp::{protocol::ReplayQuery, state::Event};
-        use axum::{
-            extract::{Path, Query, State},
-            routing::get,
-            Router,
-        };
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        let inst = crate::session::Instance::new("concurrent retained output", "/tmp");
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        for seq in 1..=3 {
-            state
-                .acp_event_store
-                .record(
-                    &id,
-                    seq,
-                    &Event::AgentMessageChunk {
-                        text: format!("retained-{seq}\n\n"),
-                        message_id: None,
-                    },
-                )
-                .unwrap();
-        }
-        let appended = Arc::new(AtomicBool::new(false));
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get({
-                    let appended = appended.clone();
-                    move |State(state): State<Arc<crate::server::AppState>>,
-                          Path(id): Path<String>,
-                          Query(q): Query<ReplayQuery>| {
-                        let appended = appended.clone();
-                        async move {
-                            if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
-                                state
-                                    .acp_event_store
-                                    .record(
-                                        &id,
-                                        4,
-                                        &Event::AgentMessageChunk {
-                                            text: "retained-4".into(),
-                                            message_id: None,
-                                        },
-                                    )
-                                    .unwrap();
-                            }
-                            crate::server::api::acp_replay(State(state), Path(id), Query(q)).await
-                        }
-                    }
-                }),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = HttpClient::new(endpoint(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            Some("replay-fixture-token"),
-        ))
-        .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let error = client.replay_retained_paged(&id, 2).await.unwrap_err();
-        assert!(appended.load(Ordering::SeqCst));
-        assert!(
-            matches!(error, HttpError::Server { status, .. } if status == StatusCode::CONFLICT)
-        );
-        let next = client.replay_retained_paged(&id, 2).await.unwrap();
-        assert_eq!(next.highest_seq, 4);
-        assert!(next
-            .transcript
-            .rows
-            .iter()
-            .any(|row| row.text.contains("retained-4")));
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_water_mark() {
-        use crate::acp::{protocol::ReplayQuery, state::Event};
-        use axum::{
-            extract::{Path, Query, State},
-            routing::get,
-            Router,
-        };
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        let inst = crate::session::Instance::new("append tolerant snapshot", "/tmp");
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let chunk = |text: String| Event::AgentMessageChunk {
-            text,
-            message_id: None,
-        };
-        for seq in 1..=3 {
-            state
-                .acp_event_store
-                .record(&id, seq, &chunk(format!("retained-{seq}\n\n")))
-                .unwrap();
-        }
-        let appended = Arc::new(AtomicBool::new(false));
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get({
-                    let appended = appended.clone();
-                    move |State(state): State<Arc<crate::server::AppState>>,
-                          Path(id): Path<String>,
-                          Query(q): Query<ReplayQuery>| {
-                        let appended = appended.clone();
-                        async move {
-                            if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
-                                state
-                                    .acp_event_store
-                                    .record(&id, 4, &chunk("retained-4".into()))
-                                    .unwrap();
-                            }
-                            crate::server::api::acp_replay(State(state), Path(id), Query(q)).await
-                        }
-                    }
-                }),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = HttpClient::new(endpoint(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            Some("replay-fixture-token"),
-        ))
-        .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let snapshot = client
-            .replay_retained_snapshot_since(&id, 0, 2)
-            .await
-            .unwrap();
-        assert!(appended.load(Ordering::SeqCst));
-        assert_eq!(snapshot.highest_seq, 3);
-        assert!(!snapshot.incomplete);
-        let text: String = snapshot
-            .transcript
-            .rows
-            .iter()
-            .map(|row| row.text.as_str())
-            .collect();
-        assert!(text.contains("retained-3"), "{text}");
-        assert!(!text.contains("retained-4"), "{text}");
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn retained_replay_marks_pinned_sequence_gaps() {
-        use crate::acp::{event_store::EventStore, state::Event};
-        use axum::{routing::get, Router};
-        let dir = tempfile::tempdir().unwrap();
-        let store =
-            std::sync::Arc::new(EventStore::open(&dir.path().join("events.db"), 3).unwrap());
-        let inst = crate::session::Instance::new("pinned metadata", "/tmp");
-        let id = inst.id.clone();
-        store
-            .record(
-                &id,
-                1,
-                &Event::AvailableCommandsUpdated {
-                    commands: Vec::new(),
-                },
-            )
-            .unwrap();
-        for seq in 2..=20 {
-            store
-                .record(
-                    &id,
-                    seq,
-                    &Event::AgentMessageChunk {
-                        text: format!("message-{seq}"),
-                        message_id: None,
-                    },
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            store
-                .replay_from(&id, 0)
-                .iter()
-                .map(|(seq, _)| *seq)
-                .collect::<Vec<_>>(),
-            [1, 18, 19, 20]
-        );
-        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
-            vec![inst],
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(store),
-            |_| {},
-            std::convert::identity,
-        );
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get(crate::server::api::acp_replay),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = HttpClient::new(endpoint(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            Some("replay-fixture-token"),
-        ))
-        .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for size in [1, 2, 10] {
-            let replay = client.replay_retained_paged(&id, size).await.unwrap();
-            let rows = replay.transcript.rows;
-            assert!(replay.incomplete, "page size {size}");
-            assert_eq!(
-                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-                ["message-18", "message-19", "message-20"]
-            );
-        }
         server.abort();
         let _ = server.await;
     }
@@ -2601,6 +2330,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
             (502, "preview_failed"),
+            (502, "plugin_recovery_required"),
             (502, "plugin_reserved_namespace"),
             (502, "plugin_version_unpinned"),
             (502, "plugin_tree_hash_mismatch"),
@@ -2643,26 +2373,35 @@ mod tests {
             let _ = server.await;
             let error = error.unwrap();
             match (status, code, &error) {
-                (502, "preview_failed", HttpError::PluginPreviewFailed)
-                | (409, "plugin_job_active", HttpError::PluginJobActive)
+                (502, "preview_failed", HttpError::PluginPreviewFailed(cause)) => {
+                    // The Daemon redacts its cause; a stalled body must not delay it.
+                    assert_eq!(cause, "secret-daemon-credential");
+                }
+                (409, "plugin_job_active", HttpError::PluginJobActive)
                 | (409, "plugin_already_installed", HttpError::PluginAlreadyInstalled) => {}
                 (502, "plugin_already_installed", HttpError::Server { body, .. }) => {
                     assert!(body.is_empty());
                 }
                 // Each refusal keeps its own reason, so the Client never falls
                 // back to the generic "check GitHub access" preview hint.
+                (502, "plugin_recovery_required", HttpError::PluginRecoveryRequired) => {
+                    assert!(error.to_string().contains(".plugin-recovery-required"));
+                }
                 (502, "plugin_reserved_namespace", HttpError::PluginReservedNamespace) => {
                     assert!(error.to_string().contains("reserved namespace"));
                 }
-                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned) => {
+                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned(cause)) => {
                     assert!(error.to_string().contains("not pinned"));
+                    assert_eq!(cause, "secret-daemon-credential");
                 }
                 (502, "plugin_tree_hash_mismatch", HttpError::PluginTreeHashMismatch) => {
                     assert!(error.to_string().contains("does not match its pinned"));
                 }
                 other => panic!("unexpected refusal classification: {other:?}"),
             }
-            assert!(!error.to_string().contains("secret-daemon-credential"));
+            if !matches!(code, "preview_failed" | "plugin_version_unpinned") {
+                assert!(!error.to_string().contains("secret-daemon-credential"));
+            }
         }
     }
 
@@ -2783,97 +2522,6 @@ mod tests {
         ));
     }
 
-    /// Against the real router, a bearer alone is refused on a token-plus-passphrase
-    /// daemon, and the fallback login must itself carry the bearer.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_bearer_falls_back_to_a_passphrase_login_on_a_real_router() {
-        use crate::server::test_support;
-        let mut _env = test_support::RuntimeEnvGuard::read_lock();
-        let dir = tempfile::tempdir().unwrap();
-        _env.bind(dir.path());
-        let phrase = "http client second factor";
-        let token = "b".repeat(64);
-        let _phrase =
-            crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_PASSPHRASE", phrase)]);
-        let mut row = crate::session::Instance::new("Original", "/tmp/isolated-pin");
-        row.source_profile = "main".into();
-        let storage = crate::session::Storage::new_unwatched("main").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(row.clone());
-                Ok(())
-            })
-            .unwrap();
-        let state = test_support::build_test_app_state_with_policy_configured(
-            vec![row],
-            vec!["127.0.0.1".into()],
-            Vec::new(),
-            Some(token.clone()),
-            |state| {
-                state.login_manager =
-                    std::sync::Arc::new(crate::server::login::LoginManager::new(Some(phrase)));
-            },
-        );
-        test_support::refresh_canonical_metadata_for_test(&state).await;
-        storage
-            .update(|rows, _| {
-                rows[0].title = "Renamed on disk".into();
-                Ok(())
-            })
-            .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = test_support::build_router_for_test(state.clone());
-        let shutdown = state.shutdown.clone();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .unwrap();
-        });
-        let client = HttpClient::new(endpoint(&base, Some(&token))).unwrap();
-        // Listing recovers from the refused bearer, then reuses the cached login.
-        client.list_sessions(None).await.unwrap();
-        client.list_sessions(None).await.unwrap();
-        client.health_check().await.unwrap();
-        assert_eq!(
-            state.login_manager.device_snapshot(None).await.len(),
-            1,
-            "one login, then the cached session"
-        );
-        client.passphrase_session.invalidate(&client.endpoint);
-        use crate::daemon::{DaemonClientError, SessionLookupError, UpdatePinBody};
-        let (daemon, _, before) = client.runtime_mutation_client().await.unwrap();
-        let selection = |selector: &str, select_pinned| UpdatePinBody::Scoped {
-            profile: "main".into(),
-            selector: selector.into(),
-            select_pinned,
-        };
-        assert!(matches!(
-            daemon
-                .set_pin_by_selector(&selection("Original", true), &before)
-                .await,
-            Err(DaemonClientError::PinSelection(
-                SessionLookupError::NotFound
-            ))
-        ));
-        for pinned in [true, false, false] {
-            let (_, before) = daemon.runtime_info_with_cursor().await.unwrap();
-            let outcome = daemon
-                .set_pin_by_selector(&selection("Renamed on disk", pinned), &before)
-                .await
-                .unwrap();
-            assert_eq!(outcome.title, "Renamed on disk");
-            assert_eq!(storage.load().unwrap()[0].is_pinned(), pinned);
-        }
-        state.shutdown.cancel();
-        server.await.unwrap();
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn session_list_logs_in_renews_once_and_fails_clearly() {
@@ -2910,140 +2558,5 @@ mod tests {
         assert!(matches!(error, HttpError::Unauthorized), "{error}");
         assert_eq!(wrong.logins(), 1);
         assert!(!error.to_string().contains(PASSPHRASE));
-    }
-
-    /// The three sandbox image calls against the real router, naming the watched image after the
-    /// machine default moved on. A stand-in flight is the pull, so no runtime is run.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn sandbox_image_status_pull_and_cancel_round_trip() {
-        use crate::containers::image_pull::{self, PullState};
-        use crate::server::test_support;
-        const IMAGE: &str = "aoe-test/http-client-pull:latest";
-        const OTHER: &str = "aoe-test/http-client-other:latest";
-        let _app = crate::session::test_support::isolate_app_dir();
-        crate::session::update_config(|c| {
-            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
-            c.sandbox.allow_image_pull = true;
-            c.sandbox.default_image = Some(IMAGE.into());
-        })
-        .unwrap();
-        let serve = |state: std::sync::Arc<crate::server::AppState>| async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let app = test_support::build_router_for_test(state.clone());
-            let shutdown = state.shutdown.clone();
-            let server = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
-                .unwrap();
-            });
-            (HttpClient::new(endpoint(&base, None)).unwrap(), server)
-        };
-
-        let state = test_support::build_test_app_state(Vec::new());
-        let (client, server) = serve(state.clone()).await;
-        let status = client.sandbox_image_status(false, "").await.unwrap();
-        assert_eq!(status.image, IMAGE);
-        assert_eq!(status.pull, PullState::Idle);
-        assert_eq!(status.pull_blocked, None);
-        assert!(
-            status.pull_command.contains(IMAGE),
-            "{}",
-            status.pull_command
-        );
-
-        let runtime = crate::containers::ContainerRuntime::from(
-            crate::session::ContainerRuntimeName::default(),
-        );
-        let key = image_pull::PullKey {
-            runtime: runtime.display_name(),
-            image: IMAGE.into(),
-        };
-        // Ends by itself at the deadline, so a broken cancel fails the test instead of leaving
-        // the router's waiter blocked through the runtime's shutdown.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let flight = image_pull::join_with(key, move |pull| {
-            while !pull.kill.is_cancelled() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(crate::containers::error::DockerError::Cancelled(
-                "pull".into(),
-            ))
-        });
-        let id = flight.flight_id();
-        let started = client.sandbox_image_pull("").await.unwrap();
-        assert_eq!(started.pull, PullState::Running(Default::default()));
-        assert_eq!(
-            started.flight,
-            Some(id),
-            "the reply names the pull it joined"
-        );
-        // The default moves on; a profile still uses the watched image, so it stays configured.
-        crate::session::create_profile("work").unwrap();
-        crate::session::update_profile_config("work", |p| {
-            p.overrides.insert(
-                "sandbox".into(),
-                serde_json::json!({ "default_image": IMAGE }),
-            );
-            Ok(())
-        })
-        .unwrap();
-        crate::session::update_config(|c| c.sandbox.default_image = Some(OTHER.into())).unwrap();
-        assert_eq!(
-            client.sandbox_image_status(false, "").await.unwrap().pull,
-            PullState::Idle,
-            "the default image isn't pulling"
-        );
-        let status = client.sandbox_image_status(false, IMAGE).await.unwrap();
-        assert!(matches!(status.pull, PullState::Running(_)));
-        assert_eq!(status.flight, Some(id));
-        // A cancel naming another flight is refused, and this pull runs on.
-        assert!(matches!(
-            client.sandbox_image_cancel(IMAGE, Some(id + 1)).await,
-            Err(HttpError::Server { status, ref body })
-                if status == reqwest::StatusCode::CONFLICT && body == "pull_replaced"
-        ));
-        assert_eq!(
-            client
-                .sandbox_image_cancel(IMAGE, Some(id))
-                .await
-                .unwrap()
-                .pull,
-            PullState::Cancelled
-        );
-        assert!(matches!(
-            client.sandbox_image_pull("aoe-test/not-configured:latest").await,
-            Err(HttpError::Server { status, ref body })
-                if status == reqwest::StatusCode::BAD_REQUEST && body.contains("unknown_image")
-        ));
-        assert!(flight
-            .wait(&tokio_util::sync::CancellationToken::new())
-            .is_err());
-        state.shutdown.cancel();
-        server.await.unwrap();
-
-        let read_only =
-            test_support::build_test_app_state_configured(Vec::new(), |s| s.read_only = true);
-        let (client, server) = serve(read_only.clone()).await;
-        assert_eq!(
-            client
-                .sandbox_image_status(false, "")
-                .await
-                .unwrap()
-                .pull_blocked
-                .as_deref(),
-            Some("read_only")
-        );
-        assert!(matches!(
-            client.sandbox_image_pull("").await,
-            Err(HttpError::ReadOnly)
-        ));
-        read_only.shutdown.cancel();
-        server.await.unwrap();
     }
 }

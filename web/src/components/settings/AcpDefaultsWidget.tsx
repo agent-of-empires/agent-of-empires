@@ -158,7 +158,7 @@ function AgentDefaultsCard({
         descriptor={modelDesc}
         value={defaults.model}
         onChange={(v) => set({ model: v || undefined })}
-        defaultLabel="Adapter default"
+        defaultLabel="Connector default"
         placeholder="e.g. openai/gpt-5.5"
       />
       <OptionField
@@ -166,7 +166,7 @@ function AgentDefaultsCard({
         descriptor={modeDesc}
         value={defaults.mode}
         onChange={(v) => set({ mode: v || undefined })}
-        defaultLabel="Adapter default"
+        defaultLabel="Connector default"
         placeholder="e.g. plan"
       />
       <OptionField
@@ -174,7 +174,7 @@ function AgentDefaultsCard({
         descriptor={effortDesc}
         value={defaults.effort}
         onChange={(v) => set({ effort: v || undefined })}
-        defaultLabel="Adapter default"
+        defaultLabel="Connector default"
         placeholder="e.g. high"
       />
 
@@ -197,7 +197,7 @@ function AgentDefaultsCard({
                 onChange={(e) => setPerModel(model, e.target.value)}
                 className={ROW_INPUT}
               >
-                {selectOptions(effortDesc, effort, "Adapter default").map((o) => (
+                {selectOptions(effortDesc, effort, "Connector default").map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
                   </option>
@@ -285,7 +285,7 @@ export function AcpDefaultsWidget({ value, save, row }: CustomWidgetProps) {
   return (
     <div {...rowGroupProps(row)} className="space-y-3">
       {acpAgents.length === 0 ? (
-        <PanelMessage>No ACP-capable agents detected.</PanelMessage>
+        <PanelMessage>No Agents with Structured view found.</PanelMessage>
       ) : (
         acpAgents.map((agent) => (
           <AgentDefaultsCard

@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import { setServerDown } from "../../../lib/connectionState";
 import { STOPPED_COPY } from "../sessionState";
 import { useRespawnSession } from "../../../hooks/useRespawnSession";
 import { OfflineCard, StartFailedLine, StoppedCard } from "../StateCard";
 
 afterEach(() => {
   cleanup();
+  setServerDown(false);
   vi.unstubAllGlobals();
 });
 
@@ -49,7 +51,7 @@ describe("StoppedCard", () => {
     ]).toEqual([sentence, canRestart]);
   });
 
-  it("starts the Worker as the stopped banner's Reconnect did, and says the start was asked for", async () => {
+  it("starts the Worker as the stopped banner's Reconnect did, and promises delivery only while the Daemon answers", async () => {
     const fetchSpy = vi.fn(() => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") }));
     vi.stubGlobal("fetch", fetchSpy);
     render(<Stopped sessionId="s 1" agent="Codex" restartFailure={null} canRestart canSend />);
@@ -58,6 +60,9 @@ describe("StoppedCard", () => {
     expect(fetchSpy.mock.calls.map(([url, init]) => [url, (init as RequestInit | undefined)?.method])).toEqual([
       ["/api/sessions/s%201/acp/spawn", "POST"],
     ]);
+    act(() => setServerDown(true));
+    expect(screen.queryByText(/Messages send once/)).toBeNull();
+    screen.getByText("Start requested.");
   });
 
   it("names a refused start", async () => {

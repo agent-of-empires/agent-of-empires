@@ -340,6 +340,7 @@ hotkey = "Alt+t"
         .env("HOME", h.home_path())
         .env("XDG_CONFIG_HOME", h.home_path().join(".config"))
         .env("AOE_TMUX_SOCKET", &harness_sock)
+        .env("AOE_E2E_FAKE_AGENT", "1")
         .env_remove("AGENT_OF_EMPIRES_DEBUG")
         .env_remove("AOE_LOG_LEVEL")
         .output()
@@ -593,6 +594,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -626,6 +628,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -694,6 +697,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )

@@ -16,11 +16,19 @@ jobs:
   verify:
     name: Verify actions lockfile
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-verify-lockfile-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - run: gh extension install github/gh-actions-lock --pin v0.5.1
+      - name: Install gh-actions-lock
+        run: |
+          install() {
+            # What an interrupted try leaves behind counts as installed.
+            rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/gh/extensions/gh-actions-lock"
+            timeout 60 gh extension install github/gh-actions-lock --pin v0.5.1
+          }
+          install || install || install
       - run: gh actions-lock --verify

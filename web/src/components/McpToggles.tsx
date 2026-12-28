@@ -1,8 +1,9 @@
 import type { MouseEvent } from "react";
 import type { McpPluginListStatus, McpToggleLayer, McpToggleList, McpToggleRow } from "../lib/api";
-import { BUTTON_SECONDARY_SM, CARD, ROWS } from "../lib/surfaces";
+import { BUTTON_SECONDARY_SM, CARD, ROWS, SECTION_DESCRIPTION, SECTION_HEADING } from "../lib/surfaces";
 import { useMcpToggles, type McpToggleScope, type McpTogglesState } from "../hooks/useMcpToggles";
 import { PanelMessage, SectionHeading } from "./panelParts";
+import { SettingsGroup } from "./settings/SettingsGroup";
 
 type Choice = "inherit" | "on" | "off";
 
@@ -235,31 +236,45 @@ export function McpUnlistedToggles({
   const rows = list.rows.filter((row) => row.builtin || row.plugin_id !== null || row.unknown);
   if (rows.length === 0 && silentPlugins(list).length === 0) return null;
   return (
-    <div data-testid="mcp-toggles-unlisted">
-      <SectionHeading
-        as="h4"
-        title="Built-in, plugin and unknown servers"
-        description="The aoe server AoE gives each session, servers plugins offer, and saved switches for servers AoE no longer finds."
-      />
+    <SettingsGroup
+      title="Built-in, plugin and unknown servers"
+      description="The aoe server AoE gives each session, servers plugins offer, and saved switches for servers AoE no longer finds."
+      testId="mcp-toggles-unlisted"
+    >
       {rows.length > 0 && (
         <ToggleRows rows={rows} ownRows={own?.rows} layer="global" toggles={toggles} readOnly={readOnly} />
       )}
       <SilentPlugins list={list} />
-    </div>
+    </SettingsGroup>
   );
 }
 
-export function McpToggles({ scope, readOnly = false }: { scope: McpToggleScope; readOnly?: boolean }) {
+const TOGGLES_TITLE = "MCP servers";
+const TOGGLES_DESCRIPTION = "Switch a server on or off here, or inherit the wider setting.";
+
+export function McpToggles({
+  scope,
+  readOnly = false,
+  settingsHeading = false,
+}: {
+  scope: McpToggleScope;
+  readOnly?: boolean;
+  /** A Settings page section's heading in place of the caption the dialogs keep. */
+  settingsHeading?: boolean;
+}) {
   const toggles = useMcpToggles(scope);
   const { list, failed, notice } = toggles;
 
   return (
     <div data-testid={`mcp-toggles-${scope.layer}`}>
-      <SectionHeading
-        as="h4"
-        title="MCP servers"
-        description="Switch a server on or off here, or inherit the wider setting."
-      />
+      {settingsHeading ? (
+        <div className="mb-2.5 space-y-1">
+          <h4 className={SECTION_HEADING}>{TOGGLES_TITLE}</h4>
+          <p className={SECTION_DESCRIPTION}>{TOGGLES_DESCRIPTION}</p>
+        </div>
+      ) : (
+        <SectionHeading as="h4" title={TOGGLES_TITLE} description={TOGGLES_DESCRIPTION} />
+      )}
       {scope.layer === "session" && scope.running && (
         <PanelMessage className="px-1 mb-2">Applies at next agent start.</PanelMessage>
       )}

@@ -2,12 +2,15 @@
 
 use tracing::{trace, warn};
 
-use super::EventStore;
+use std::collections::HashMap;
+
+use super::{EventStore, StoredCheckpoint};
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
+use crate::time::Timestamp;
 
 /// The first event after the last gap in this batch, including a gap after the cursor.
-pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
+pub fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
     let mut gap_end = None;
     for &(seq, _) in rows {
         if seq > previous.saturating_add(1) {
@@ -31,6 +34,8 @@ pub struct ReplayPage {
     pub highest_seq: u64,
     /// Lowest seq still stored, or `None` when empty.
     pub lowest_seq: Option<u64>,
+    /// When each of `events` was recorded, read in the same snapshot.
+    pub recorded_at: HashMap<u64, Timestamp>,
 }
 
 impl ReplayPage {
@@ -41,6 +46,7 @@ impl ReplayPage {
             has_more: false,
             highest_seq: 0,
             lowest_seq: None,
+            recorded_at: HashMap::new(),
         }
     }
 }
@@ -74,6 +80,23 @@ impl std::ops::Deref for ReplaySnapshot {
     }
 }
 
+pub(in crate::acp) struct ControlReplay<'a> {
+    pub session_id: &'a str,
+    pub checkpoint: Option<StoredCheckpoint>,
+    pub head: u64,
+    pub switched_to: Option<String>,
+    pub pruned: bool,
+    store: &'a EventStore,
+    snapshot: &'a rusqlite::Connection,
+}
+
+impl ControlReplay<'_> {
+    pub fn page(&self, since: u64, through: u64) -> rusqlite::Result<Vec<(u64, Event)>> {
+        self.store
+            .try_replay_through_on(Some(self.snapshot), self.session_id, since, through)
+    }
+}
+
 impl EventStore {
     /// All events with `seq < before`, oldest first.
     #[track_caller]
@@ -86,7 +109,7 @@ impl EventStore {
             Order::Asc,
             None,
         );
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
         decode_rows(session_id, rows, None).0
     }
@@ -99,12 +122,7 @@ impl EventStore {
 
     /// Events with `since < seq <= through`, oldest first; none when the read fails.
     #[track_caller]
-    pub(crate) fn replay_through(
-        &self,
-        session_id: &str,
-        since: u64,
-        through: u64,
-    ) -> Vec<(u64, Event)> {
+    pub fn replay_through(&self, session_id: &str, since: u64, through: u64) -> Vec<(u64, Event)> {
         self.try_replay_through(session_id, since, through)
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "replay {session_id} through {through}: {e}");
@@ -114,40 +132,90 @@ impl EventStore {
 
     /// Like `replay_through`, with a failed read as an error.
     #[track_caller]
-    pub(crate) fn try_replay_through(
+    pub fn try_replay_through(
         &self,
         session_id: &str,
         since: u64,
         through: u64,
     ) -> rusqlite::Result<Vec<(u64, Event)>> {
-        #[cfg(test)]
+        self.try_replay_through_on(None, session_id, since, through)
+    }
+
+    #[track_caller]
+    fn try_replay_through_on(
+        &self,
+        snapshot: Option<&rusqlite::Connection>,
+        session_id: &str,
+        since: u64,
+        through: u64,
+    ) -> rusqlite::Result<Vec<(u64, Event)>> {
+        #[cfg(any(test, debug_assertions))]
         if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let rows = events::try_scan(
-            &self.reader(),
-            &self.schema,
-            session_id,
-            SeqBound::AfterThrough(since, through),
-            Order::Asc,
-            None,
-        )?;
-        #[cfg(test)]
+        let scan = |conn: &rusqlite::Connection| {
+            events::try_scan(
+                conn,
+                &self.schema,
+                session_id,
+                SeqBound::AfterThrough(since, through),
+                Order::Asc,
+                None,
+            )
+        };
+        let rows = match snapshot {
+            Some(conn) => scan(conn)?,
+            None => scan(&self.reader())?,
+        };
+        #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
+        #[cfg(test)]
+        self.pause_retained_read(
+            session_id,
+            super::test_support::RetainedReadStage::Through(through),
+        );
         Ok(decode_rows(session_id, rows, None).0)
     }
 
-    /// The highest seq stored and the agent the last decodable
-    /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    /// Keep all pages in one snapshot across retention and session clears.
+    /// On writer fallback, `fold` holds the writer lock and must not reacquire it.
     #[track_caller]
-    pub(crate) fn try_head_and_last_switch(
+    pub(in crate::acp) fn with_control_replay<T>(
         &self,
         session_id: &str,
-        since: u64,
-    ) -> rusqlite::Result<(u64, Option<String>)> {
+        fold: impl FnOnce(ControlReplay<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         let conn = self.reader();
-        let _snapshot = conn.unchecked_transaction()?;
+        let snapshot = conn.unchecked_transaction()?;
+        let checkpoint = Self::try_load_checkpoint(&conn, session_id)?;
+        let since = checkpoint.as_ref().map_or(0, |stored| stored.last_seq);
         let head = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let pruned = since > 0
+            && since < head
+            && events::try_pruned_past(
+                &conn,
+                &self.schema,
+                session_id,
+                since,
+                super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+            )?;
+        fold(ControlReplay {
+            session_id,
+            checkpoint,
+            head,
+            switched_to: self.try_last_switch(&conn, session_id, since)?,
+            pruned,
+            store: self,
+            snapshot: &snapshot,
+        })
+    }
+
+    fn try_last_switch(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        since: u64,
+    ) -> rusqlite::Result<Option<String>> {
         let mut statement = conn.prepare(&format!(
             "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
              AND seq > ?2 ORDER BY seq DESC",
@@ -161,10 +229,10 @@ impl EventStore {
             if let Ok(Event::AgentSwitched { to, .. }) =
                 serde_json::from_str(&row.get::<_, String>(0)?)
             {
-                return Ok((head, Some(to)));
+                return Ok(Some(to));
             }
         }
-        Ok((head, None))
+        Ok(None)
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
@@ -198,7 +266,7 @@ impl EventStore {
             Order::Asc,
             limit,
             |conn| {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if self.floor_fails.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -276,7 +344,7 @@ impl EventStore {
 
     /// Read one coherent retained page; `None` means the expected identity changed.
     #[track_caller]
-    pub(crate) fn retained_page(
+    pub fn retained_page(
         &self,
         session_id: &str,
         since: u64,
@@ -284,7 +352,7 @@ impl EventStore {
         limit: usize,
         expected_identity: Option<&str>,
     ) -> anyhow::Result<Option<(ReplaySnapshot, String)>> {
-        let (rows, highest_seq, lowest_seq, floor, identity) = {
+        let (rows, highest_seq, lowest_seq, floor, identity, recorded_at) = {
             let mut conn = self.read_conn();
             let tx = conn.transaction()?;
             let identity = super::identity::read(&tx, session_id)?;
@@ -332,8 +400,9 @@ impl EventStore {
                 )?;
                 found.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let recorded_at = read_recorded_at(&tx, &self.schema, session_id, &rows)?;
             tx.commit()?;
-            (rows, highest_seq, lowest_seq, floor, identity)
+            (rows, highest_seq, lowest_seq, floor, identity, recorded_at)
         };
         #[cfg(test)]
         self.pause_retained_read(
@@ -352,6 +421,7 @@ impl EventStore {
                     has_more,
                     highest_seq,
                     lowest_seq,
+                    recorded_at,
                 },
                 floor,
             },
@@ -397,9 +467,10 @@ impl EventStore {
         // One probe row past `limit` detects `has_more` without a second query.
         let probe = limit.map(|n| n.saturating_add(1));
         let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
+        let recorded_at = read_recorded_at(&conn, &self.schema, session_id, &rows)?;
         let extra = extra(&conn)?;
         drop(snapshot);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {
@@ -408,9 +479,40 @@ impl EventStore {
             has_more,
             highest_seq,
             lowest_seq,
+            recorded_at,
         };
         Ok((page, extra))
     }
+}
+
+/// When each scanned row was recorded, on the connection that scanned them.
+fn read_recorded_at(
+    conn: &rusqlite::Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    rows: &[(u64, String)],
+) -> rusqlite::Result<HashMap<u64, Timestamp>> {
+    let seqs = rows.iter().map(|(seq, _)| *seq);
+    let (Some(first), Some(last)) = (seqs.clone().min(), seqs.max()) else {
+        return Ok(HashMap::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT seq, created_at FROM {} WHERE session_id = ?1 AND seq BETWEEN ?2 AND ?3",
+        schema.events_table()
+    ))?;
+    let bound = |seq: u64| i64::try_from(seq).unwrap_or(i64::MAX);
+    let times = stmt.query_map(
+        rusqlite::params![session_id, bound(first), bound(last)],
+        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)?)),
+    )?;
+    let mut out = HashMap::new();
+    for time in times {
+        let (seq, ms) = time?;
+        if let Some(at) = Timestamp::from_millis(ms) {
+            out.insert(seq, at);
+        }
+    }
+    Ok(out)
 }
 
 /// Decode up to `limit` rows, logging corrupt ones; returns the events, the
@@ -455,19 +557,119 @@ mod tests {
         (snapshot.floor, snapshot.highest_seq)
     }
 
-    #[tokio::test]
-    async fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
+    #[test]
+    fn cold_replay_keeps_answers_across_a_paired_retention_sweep() {
+        use crate::acp::control_cache::{hydrate, CheckpointGate, CHECKPOINT_INTERVAL};
+        use crate::acp::state::AgentName;
+        use crate::session::Status;
+
+        for (answered, stale) in [(false, false), (true, false), (true, true)] {
+            let store = EventStore::temporary_for_test(2).unwrap();
+            let events = (1..=1023).map(|seq| match seq {
+                1..=996 => Event::AcpSessionAssigned {
+                    acp_session_id: "a".into(),
+                },
+                997 => approval("a"),
+                998 => elicitation("q"),
+                1001 if answered => approval_resolved("a"),
+                1002 if answered => elicitation_resolved("q"),
+                _ => agent_chunk("x"),
+            });
+            record_from(&store, "s", 1, events);
+            let gate = CheckpointGate::default();
+            let read = |agent: &str| {
+                let agent = AgentName(agent.into());
+                let (fold, _) = hydrate(&store, "s", agent, None, None, &gate);
+                let state = fold.state;
+                (
+                    state.sidebar_status(),
+                    state.pending_approvals.len(),
+                    state.pending_elicitations.len(),
+                )
+            };
+            let expected = if answered {
+                (Status::Running, 0, 0)
+            } else {
+                (Status::Waiting, 1, 1)
+            };
+            assert_eq!(read("old"), expected);
+            if !stale {
+                store.delete_checkpoint("s");
+            }
+            let raced = std::thread::scope(|scope| {
+                let (entered, release) = gate_retained_read(
+                    &store,
+                    "s",
+                    RetainedReadStage::Through(CHECKPOINT_INTERVAL),
+                );
+                let reader = scope.spawn(|| read("current"));
+                entered
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let pairs = || seqs(&store.try_replay_through("s", 996, 1002).unwrap());
+                if answered {
+                    assert_eq!(pairs(), [997, 998, 1001, 1002]);
+                }
+                store.record("s", 1024, &agent_chunk("x")).unwrap();
+                assert_eq!(pairs(), if answered { vec![] } else { vec![997, 998] });
+                release.send(()).unwrap();
+                reader.join().unwrap()
+            });
+            assert_eq!(store.load_checkpoint("s").unwrap().last_seq, 1023);
+            let before = store.rows_read();
+            let resumed = read("current");
+            assert_eq!(store.rows_read() - before, 1);
+            assert!(store.largest_read() <= CHECKPOINT_INTERVAL);
+            assert_eq!([raced, resumed], [expected; 2]);
+        }
+    }
+
+    #[test]
+    fn full_history_seed_keeps_the_checkpoint_tail_across_a_session_clear() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let cache = ControlStateCache::new();
+        let seed = || cache.seed(&store, "s", Default::default(), None).unwrap();
+        record_from(&store, "s", 1, [agent_chunk("x"), approval("a")]);
+        assert_eq!(seed().state.pending_approvals.len(), 1);
+        let checkpoint = store.load_checkpoint("s").unwrap().last_seq;
+        let through = checkpoint + CHECKPOINT_INTERVAL;
+        store
+            .record("s", checkpoint + 1, &agent_chunk("y"))
+            .unwrap();
+        store
+            .record("s", through + 1, &approval_resolved("a"))
+            .unwrap();
+
+        let fold = std::thread::scope(|scope| {
+            let (entered, release) =
+                gate_retained_read(&store, "s", RetainedReadStage::Through(through));
+            let reader = scope.spawn(seed);
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            store.delete_session("s");
+            cache.forget("s");
+            assert!(store.replay_from("s", 0).is_empty());
+            release.send(()).unwrap();
+            reader.join().unwrap()
+        });
+        assert!(fold.state.pending_approvals.is_empty());
+        assert_eq!(fold.last_seq, through + 1);
+        assert!(store.load_checkpoint("s").is_none());
+    }
+
+    #[test]
+    fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
         use crate::acp::supervisor::{BroadcastSink, ChannelSink};
-        use axum::{body::Body, http::Request, routing::get, Router};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
-        use tower::ServiceExt;
 
         for stage in [RetainedReadStage::Snapshot, RetainedReadStage::BeforeDecode] {
-            let instance = crate::session::Instance::new("concurrent retained snapshot", "/tmp");
-            let id = instance.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![instance]);
-            let store = Arc::clone(&state.acp_event_store);
+            let id = String::from("concurrent retained snapshot");
+            let (_tmp, store) = open_store(100);
+            let store = Arc::new(store);
             store
                 .record(&id, 1, &user_prompt("original snapshot"))
                 .unwrap();
@@ -535,16 +737,6 @@ mod tests {
                 assert_eq!(seqs(&latest.events), [1, 2]);
                 assert_ne!(latest_identity, identity);
             }
-            let app = Router::new()
-                .route(
-                    "/api/sessions/{id}/acp/replay",
-                    get(crate::server::api::acp_replay),
-                )
-                .with_state(state);
-            let response = app.oneshot(Request::builder()
-                .uri(format!("/api/sessions/{id}/acp/replay?view=retained&history_identity={identity}"))
-                .body(Body::empty()).unwrap()).await.unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
         }
     }
 

@@ -92,6 +92,8 @@ enum CompletionDelivery {
         control_protocol::PromptOutcome,
     ),
     Adopted(control_protocol::PromptOutcome),
+    /// An adopted completion this daemon has no turn for.
+    Dropped,
 }
 
 pub(super) enum PromptCompletion {
@@ -227,7 +229,7 @@ impl DaemonControlClient {
 
     /// A `HandshakeFailed` reconstructs the agent's own error, as direct stdio
     /// would.
-    pub(super) async fn initialize(
+    pub async fn initialize(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {
@@ -271,13 +273,20 @@ impl DaemonControlClient {
         }
     }
 
-    /// Obtain the runner's committed identity without touching agent session state.
-    pub(super) async fn resume_session(&self) -> Result<String, agent_client_protocol::Error> {
+    /// Obtain the runner's committed identity without touching agent session state,
+    /// and whether the runner keeps turn signals for an adopted turn.
+    pub(super) async fn resume_session(
+        &self,
+    ) -> Result<(String, bool), agent_client_protocol::Error> {
         self.send(ControlBody::ResumeSession)
             .await
             .map_err(|e| acp_internal_error(format!("control write failed: {e}")))?;
         match self.handshake_rx.lock().await.recv().await {
-            Some(ControlBody::SessionReady { acp_session_id, .. }) => Ok(acp_session_id),
+            Some(ControlBody::SessionReady {
+                acp_session_id,
+                turn_signals_kept,
+                ..
+            }) => Ok((acp_session_id, turn_signals_kept)),
             Some(ControlBody::HandshakeFailed { error }) => Err(acp_error_from_value(error)),
             _ => Err(acp_internal_error(
                 "control channel closed during resume".into(),
@@ -303,11 +312,13 @@ impl DaemonControlClient {
 
     /// Releases the oldest settled completion when the crate reaches its marker.
     /// A local outcome goes to its waiter; an adopted one is returned only
-    /// while this client still owns the adopted turn.
+    /// while this client still owns the adopted turn. `dropped` runs for one
+    /// the reader discarded, after the kept frames ahead of it.
     pub(super) fn deliver_prompt_completion(
         &self,
         _: PromptCompletedMarker,
         mut delivered: impl FnMut(bool),
+        dropped: impl FnOnce(),
     ) -> Option<control_protocol::PromptOutcome> {
         let completion = self.completion.lock().expect("completion mutex poisoned");
         let settled = self
@@ -328,6 +339,10 @@ impl DaemonControlClient {
             {
                 delivered(true);
                 Some(outcome)
+            }
+            Some(CompletionDelivery::Dropped) => {
+                dropped();
+                None
             }
             _ => None,
         }
@@ -483,6 +498,7 @@ pub(super) async fn connect_runner_control_v3(
     let write_half = Arc::new(Mutex::new(write_half));
 
     let reader_prompt_in_flight = prompt_in_flight.clone();
+    let attached_in_flight = prompt_in_flight.load(AtomicOrdering::Relaxed);
     let (hs_tx, hs_rx) = mpsc::channel::<ControlBody>(8);
     let completion = Arc::new(std::sync::Mutex::new(PromptCompletion::Adopted));
     let reader_completion = completion.clone();
@@ -574,7 +590,7 @@ pub(super) async fn connect_runner_control_v3(
                         },
                         _,
                     ))) => {
-                        let waiter = {
+                        let delivery = {
                             let mut completion =
                                 reader_completion.lock().expect("completion mutex poisoned");
                             match &*completion {
@@ -586,26 +602,31 @@ pub(super) async fn connect_runner_control_v3(
                                         &mut *completion,
                                         PromptCompletion::LocalIdle,
                                     ) {
-                                        PromptCompletion::Pending { tx, .. } => Some(tx),
+                                        PromptCompletion::Pending { tx, .. } => {
+                                            CompletionDelivery::Local(tx, outcome)
+                                        }
                                         _ => unreachable!(),
                                     }
                                 }
                                 PromptCompletion::Adopted => {
-                                    if !reader_prompt_in_flight.load(AtomicOrdering::Relaxed)
-                                        || terminal_claim.claimed()
-                                    {
+                                    if !reader_prompt_in_flight.load(AtomicOrdering::Relaxed) {
+                                        // The adopted turn already closed here; the kept
+                                        // windows may belong to a newer unprompted turn.
+                                        if attached_in_flight {
+                                            continue;
+                                        }
+                                        CompletionDelivery::Dropped
+                                    } else if terminal_claim.claimed() {
+                                        // The claimer already cleared the kept windows.
                                         reader_prompt_in_flight
                                             .store(false, AtomicOrdering::Relaxed);
                                         continue;
+                                    } else {
+                                        CompletionDelivery::Adopted(outcome)
                                     }
-                                    None
                                 }
                                 _ => continue,
                             }
-                        };
-                        let delivery = match waiter {
-                            Some(tx) => CompletionDelivery::Local(tx, outcome),
-                            None => CompletionDelivery::Adopted(outcome),
                         };
                         reader_settled
                             .lock()
@@ -1062,12 +1083,16 @@ mod tests {
 
     impl PromptControlPeer {
         async fn new() -> Self {
+            Self::attached(true).await
+        }
+
+        async fn attached(turn_in_flight: bool) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let (socket, listener) = bind(&tmp);
             let state = Arc::new(super::super::SessionState::default());
             let terminal = state.terminal_claim.clone();
             let (event_tx, events) = mpsc::channel(64);
-            let in_flight = Arc::new(AtomicBool::new(true));
+            let in_flight = Arc::new(AtomicBool::new(turn_in_flight));
             let (client, peer) = tokio::join!(
                 connect_runner_control_v3(
                     &socket,
@@ -1171,7 +1196,16 @@ mod tests {
                 markers += 1;
                 let marker: PromptCompletedMarker =
                     serde_json::from_value(notification["params"].clone()).unwrap();
-                if let Some(outcome) = self.client.deliver_prompt_completion(marker, |_| {}) {
+                let consumer = &self.consumer;
+                let dropped = || {
+                    if let Some(consumer) = consumer {
+                        consumer.drop_kept_captures();
+                    }
+                };
+                if let Some(outcome) =
+                    self.client
+                        .deliver_prompt_completion(marker, |_| {}, dropped)
+                {
                     self.consumer().await.finish(outcome).await;
                 }
             }
@@ -1376,6 +1410,53 @@ mod tests {
         .expect("adopted completion must settle under event backpressure");
     }
 
+    /// Only a daemon that attached with no turn in flight drops, and only the windows
+    /// with no reset that no turn owns. One whose adopted turn closed early keeps all.
+    #[tokio::test]
+    async fn a_dropped_completion_drops_the_kept_windows() {
+        for attached_in_flight in [false, true] {
+            let mut peer = PromptControlPeer::attached(attached_in_flight).await;
+            peer.in_flight.store(false, AtomicOrdering::Relaxed);
+            peer.consumer().await;
+            let captures = peer.state.rate_limit_rejections.clone();
+            captures.lock().unwrap().extend([
+                ("owned".to_string(), None),
+                ("dated".to_string(), Some(4_070_905_200)),
+                ("unowned".to_string(), None),
+            ]);
+            let unowned = peer.state.unowned_windows.clone();
+            unowned
+                .lock()
+                .unwrap()
+                .insert("unowned".into(), i64::MAX / 2);
+            peer.completed(7, "end_turn").await;
+            assert_eq!(peer.drain().await, usize::from(!attached_in_flight));
+            let kept = captures.lock().unwrap();
+            assert_eq!(kept.contains_key("unowned"), attached_in_flight);
+            assert!(kept.contains_key("owned") && kept.contains_key("dated"));
+        }
+    }
+
+    /// An adopted turn that fails on a missing login ends the connection, as a local one does.
+    #[tokio::test]
+    async fn an_adopted_sign_in_failure_ends_the_connection() {
+        let mut peer = PromptControlPeer::new().await;
+        let consumer = peer.take_consumer().await;
+        consumer.queue(PromptOutcome::Error {
+            code: -32000,
+            message: "Authentication required".into(),
+            data: None,
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), consumer.run())
+            .await
+            .expect("the connection ends")
+            .unwrap_err();
+        assert!(crate::acp::acp_client::is_authentication_failure(
+            &error.message
+        ));
+        assert!(!peer.terminal.claimed());
+    }
+
     #[tokio::test]
     async fn an_oversized_local_prompt_is_not_sent_and_the_same_control_accepts_the_next_prompt() {
         let mut peer = PromptControlPeer::new().await;
@@ -1535,6 +1616,7 @@ mod tests {
                             acp_session_id: "sid-stored".into(),
                             result: serde_json::json!({}),
                             adapter_frames: 0,
+                            turn_signals_kept: true,
                         },
                         ControlBody::Prompt { request } => {
                             assert_eq!(request["sessionId"], "sid-stored");
@@ -1576,6 +1658,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    None,
                     None,
                 )
                 .await
@@ -1709,6 +1792,7 @@ mod tests {
                                 acp_session_id: "actual".into(),
                                 result: serde_json::json!({}),
                                 adapter_frames: 0,
+                                turn_signals_kept: true,
                             },
                         )
                         .await
@@ -1756,6 +1840,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
             )
             .await
@@ -1930,6 +2015,7 @@ mod tests {
                                 acp_session_id: "s".into(),
                                 result: serde_json::json!({}),
                                 adapter_frames: 0,
+                                turn_signals_kept: true,
                             },
                             ControlBody::Notify {
                                 method: "session/update".into(),
@@ -1994,7 +2080,7 @@ mod tests {
                                     }
                                     SessionIngressNotification::PromptCompleted(marker) => {
                                         if let Some(outcome) =
-                                            control.deliver_prompt_completion(marker, |_| {})
+                                            control.deliver_prompt_completion(marker, |_| {}, || {})
                                         {
                                             adopted_tx.send(outcome).unwrap();
                                         }

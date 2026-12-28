@@ -54,3 +54,12 @@ it("keeps the last answer when a request fails, and settles only the current req
   expect(on.start).toHaveBeenCalledTimes(2);
   expect(on.settled).toHaveBeenCalledTimes(2);
 });
+
+it("keeps the served Profile through a revalidation, then applies the answer", async () => {
+  const { release, answers, on, requests } = setup();
+  const pending = requests.revalidate();
+  expect(on.start).not.toHaveBeenCalled();
+  release(0, about("new"));
+  await pending;
+  expect(answers).toEqual(["new"]);
+});

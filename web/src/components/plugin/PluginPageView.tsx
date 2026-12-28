@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
 import { mintPluginPageTicket } from "../../lib/api";
@@ -15,8 +15,12 @@ import {
   type BridgeId,
   type PageTabs as PageTabList,
 } from "../../lib/pluginBridge";
+import { ErrorCount } from "../ErrorBar";
 import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
+import { DictationNotices } from "../Dictation";
+import { PageDictation } from "./PageDictation";
+import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
@@ -92,20 +96,39 @@ function loadSplit(side: SplitSide): number {
   return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
 }
 
+const onFullscreen = (changed: () => void) => {
+  document.addEventListener("fullscreenchange", changed);
+  return () => document.removeEventListener("fullscreenchange", changed);
+};
+
 /** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
 function navigateToSession(id: string) {
   requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
 }
 
-/** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
-function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
+const SANDBOX = "allow-scripts allow-downloads";
+
+/** Lets a link the user clicks open a normal tab; the Daemon's page policy repeats both lists. `openUrl` cannot do
+ *  that in WebKit, which does not carry a click over a MessagePort. */
+const LINK_TOKENS = "allow-popups allow-popups-to-escape-sandbox";
+
+interface PageContext {
+  readOnly: boolean;
+  cityhall: boolean;
+  pageUpdated: boolean;
+  pluginId: string;
+  pageId: string;
+  link: string | null;
+  webLinks: boolean;
+  webImages: boolean;
+  speech: boolean;
+}
+
+/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall`, `pageUpdated` or `speech` changes. */
+function contextPush(context: PageContext) {
   return bridgePush("context", {
-    readOnly,
-    cityhall,
-    pluginId,
-    pageId,
+    ...context,
     bridgeVersion: BRIDGE_VERSION,
-    link,
     inputBridge: true,
     headerTabs: true,
     inlineMedia: true,
@@ -117,19 +140,12 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
 function pushChangedModes(
   port: { current: MessagePort | null },
   pushed: { current: string | null },
-  context: {
-    readOnly: boolean;
-    cityhall: boolean;
-    pluginId: string;
-    pageId: string;
-    link: string | null;
-  },
+  context: PageContext,
 ) {
-  const modes = `${context.readOnly}:${context.cityhall}`;
+  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}:${context.speech}`;
   if (!port.current || pushed.current === modes) return;
   pushed.current = modes;
-  const { readOnly, cityhall, pluginId, pageId, link } = context;
-  port.current.postMessage(contextPush(readOnly, cityhall, pluginId, pageId, link));
+  port.current.postMessage(contextPush(context));
 }
 
 function closePort(port: { current: MessagePort | null }) {
@@ -208,6 +224,7 @@ export function PluginPageView({
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
+  const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
   const linkRef = useRef(link);
   const [attempt, setAttempt] = useState(0);
@@ -216,15 +233,23 @@ export function PluginPageView({
   const [minted, setMinted] = useState<{
     url: string;
     attempt: number;
-    ok: boolean;
+    src: string | null;
     nonce: string;
+    /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
+    revision?: string | null;
+    /** Whether its links open by themselves: a sandbox applies only to the next document. */
+    webLinks: boolean;
+    /** Read with the revision: an open document keeps the policy it loaded with. */
+    webImages: boolean;
+    /** Whether the plugin had `speech.input` then: an older document does not gain it. */
+    speech: boolean;
+    refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
-  // Each keyed by attempt, so a retry starts hidden and unexpired.
-  const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
-  const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
-  const loaded = loadedAttempt === attempt;
-  const stalled = stalledAttempt === attempt;
+  // Each keyed by its frame, so the next one starts hidden and unexpired.
+  const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
+  const [stalledNonce, setStalledNonce] = useState<string | null>(null);
+  const viewRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -234,24 +259,57 @@ export function PluginPageView({
   const pushedModes = useRef<string | null>(null);
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
+  // Sent over the open port alone, so a speech call through the window with it comes from the document that has the port, or from one that document gave it to.
+  const tapNonce = useRef<string | null>(null);
 
   const wide = useIsWideViewport();
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
+  const webLinks = ticket?.webLinks ?? false;
+  const loadsImages = page?.web_images ?? false;
+  const webImages = ticket?.webImages ?? false;
+  const mayDictate = page?.capabilities.includes("speech.input") ?? false;
+  // Withdrawn for good from this document: a later grant waits for its reload.
+  if (ticket?.speech && !mayDictate) setMinted({ ...ticket, speech: false });
+  // A withdrawn permission ends with its document; a new one waits for the page's own reload.
+  if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
+  const frameNonce = ticket?.nonce ?? null;
+  const loaded = !!ticket && loadedNonce === frameNonce;
+  const stalled = !!ticket && stalledNonce === frameNonce;
+  const revision = page?.revision;
+  // Without a revision the file could not be read, or the Daemon is an older one.
+  const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
+  const pageUpdated =
+    newFile ||
+    (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages) || (mayDictate && !ticket.speech)));
   // The split lives inside the framed page; an error in its place takes the session pane with it.
-  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
-  const framing = framed && !!ticket?.ok;
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
+  const framing = framed && !!ticket?.src;
   // Whether the page's openSession opens the split instead of leaving the page. The page is full size until it does.
   const splitView = wide && !!page?.split_view && framed;
   const shown = splitView ? selectedSessionId : null;
   const [wantsMaximized, setMaximized] = useState(false);
   const splitOpen = shown !== null;
   const maximized = splitOpen && wantsMaximized;
+  const fullscreen = useSyncExternalStore(onFullscreen, () => !!document.fullscreenElement);
+  const {
+    calls: speechCalls,
+    dictation,
+    offered: speech,
+    row: dictationRow,
+  } = usePageSpeech({
+    enabled: mayDictate && !!ticket?.speech && !readOnly && !cityhall,
+    // In full screen the frame covers the row.
+    hidden: maximized || fullscreen,
+    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
+  });
   const { keyboardHeight } = useMobileKeyboard();
   // A session below the page is where the keyboard opens, and clears it by itself.
   const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;
+  // The hook leaves out the home indicator, which the frame reaches under.
+  const keyboardTop = coveredHeight > 0 ? `calc(${coveredHeight}px + var(--safe-area-bottom))` : undefined;
   const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
@@ -286,8 +344,19 @@ export function PluginPageView({
   }, [splitOpen]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
-    () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
-    [readOnly, cityhall, pluginId, pageId],
+    () =>
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+        webLinks,
+        webImages,
+        speech,
+      }),
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages, speech],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -337,32 +406,64 @@ export function PluginPageView({
     [],
   );
 
-  const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
-    frameRef.current = frame;
-    loads.current = 0;
-    closePort(port);
-    setTabs(null);
-  }, []);
+  const attachFrame = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      frameRef.current = frame;
+      loads.current = 0;
+      closePort(port);
+      speechCalls.drop();
+      setTabs(null);
+      menuResolve.current?.(null);
+      setMenuRequest(null);
+    },
+    [speechCalls],
+  );
 
-  // The frame load authenticates with the ticket this sets, so mint before rendering it.
+  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages, speech: mayDictate });
+  useEffect(() => {
+    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages, speech: mayDictate };
+  }, [revision, opensLinks, loadsImages, mayDictate]);
+  const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
+  useEffect(() => {
+    reloadRef.current = async (channel) => {
+      const src = pageUrl && (await mintPluginPageTicket(pageUrl));
+      if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
+      if (port.current !== channel) return;
+      nonce.current = newNonce();
+      setMinted({
+        url: pageUrl,
+        attempt,
+        src,
+        nonce: nonce.current,
+        revision,
+        webLinks: opensLinks,
+        webImages: loadsImages,
+        speech: mayDictate,
+      });
+    };
+  }, [pageUrl, attempt, revision, opensLinks, loadsImages, mayDictate]);
+  // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
-    void mintPluginPageTicket(pageUrl).then((ok) => {
+    const asked = installed.current;
+    void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, ok, nonce: nonce.current });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, ...asked });
     });
     return () => {
       cancelled = true;
+      // The ticket may work only once, so a plugin that comes back starts over.
+      setMinted(null);
     };
   }, [pageUrl, attempt]);
 
   useEffect(() => {
     if (!framing || loaded) return;
-    const timer = setTimeout(() => setStalledAttempt(attempt), FRAME_LOAD_TIMEOUT_MS);
+    const timer = setTimeout(() => setStalledNonce(frameNonce), FRAME_LOAD_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [framing, loaded, attempt]);
+  }, [framing, loaded, frameNonce]);
 
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
@@ -396,6 +497,9 @@ export function PluginPageView({
         setTabs: (list) => {
           if (port.current === channel) host.setTabs(list);
         },
+        pageUpdated,
+        reload: () => reloadRef.current(channel),
+        speech: speechCalls,
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -412,8 +516,18 @@ export function PluginPageView({
     const onMessage = (event: MessageEvent) => {
       // `event.origin` is "null" for the sandboxed frame; only the window identifies it.
       const frame = frameRef.current?.contentWindow;
-      if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
+      if (!frame || event.source !== frame || loads.current > 1) return;
       const req = parseRequest(event.data);
+      if (port.current) {
+        // The page script's way for a tap to reach getUserMedia, which must run before anything is awaited.
+        if (req?.method.startsWith("speech.") && event.data.tapNonce === tapNonce.current) serve(port.current)(event);
+        return;
+      }
+      // Sent by the Daemon's 401 page, whose status the dashboard cannot read.
+      if (req?.method === "signInFailed") {
+        setMinted((m) => m && { ...m, refused: true });
+        return;
+      }
       const channel = event.ports[0];
       if (
         req?.method !== "ready" ||
@@ -424,16 +538,27 @@ export function PluginPageView({
       )
         return;
       port.current = channel;
+      tapNonce.current = newNonce();
       channel.onmessage = serve(channel);
-      channel.postMessage(bridgeReply(req.id, null));
+      channel.postMessage({ ...bridgeReply(req.id, null), tapNonce: tapNonce.current });
       pushedModes.current = null;
-      pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current });
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+        webLinks,
+        webImages,
+        speech,
+      });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, theme, host]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
 
   useEffect(
     () =>
@@ -446,9 +571,10 @@ export function PluginPageView({
 
   const onFrameLoad = () => {
     loads.current += 1;
-    if (loads.current === 1) setLoadedAttempt(attempt);
+    if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
       closePort(port);
+      speechCalls.drop();
       setTabs(null);
       menuResolve.current?.(null);
       setMenuRequest(null);
@@ -456,7 +582,12 @@ export function PluginPageView({
     }
   };
 
-  const reopen = () => {
+  const reopen = ({ currentTarget }: { currentTarget: HTMLButtonElement }) => {
+    // The button goes away, so the view keeps the keyboard's place. A lasting tabindex would take the focus on any click.
+    if (document.activeElement === currentTarget && viewRef.current) {
+      viewRef.current.tabIndex = -1;
+      viewRef.current.focus({ preventScroll: true });
+    }
     setLost(false);
     setAttempt((a) => a + 1);
   };
@@ -464,11 +595,14 @@ export function PluginPageView({
   let body = null;
   if (pages !== null && !page) {
     body = <Empty title="Page not found" detail={`No active plugin ${pluginId} declares a page ${pageId}.`} />;
-  } else if (page && ticket?.ok === false) {
+  } else if (page && ticket?.src === null) {
     body = <Empty title="This page could not be opened" detail="Reload the dashboard to try again." />;
-  } else if (stalled) {
+  } else if (stalled || ticket?.refused) {
     body = (
-      <Empty title="This page did not load" detail="It took too long to answer.">
+      <Empty
+        title={stalled ? "This page did not load" : "This page could not sign in"}
+        detail={stalled ? "It took too long to answer." : "The server refused its sign-in."}
+      >
         <button onClick={reopen} className={`mt-3 ${BUTTON_SECONDARY}`}>
           Retry
         </button>
@@ -482,34 +616,41 @@ export function PluginPageView({
         </button>
       </Empty>
     );
-  } else if (page && ticket?.ok) {
+  } else if (page && ticket?.src) {
     body = (
       <SplitLayout
         side={side}
         maximized={maximized}
         page={(dragging) => (
           <iframe
-            key={attempt}
+            key={ticket.nonce}
             ref={attachFrame}
             title={page.title}
-            src={`${page.url}#${ticket.nonce}`}
-            sandbox="allow-scripts allow-downloads"
+            src={`${ticket.src}#${ticket.nonce}`}
+            sandbox={webLinks ? `${SANDBOX} ${LINK_TOKENS}` : SANDBOX}
             // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
             allowFullScreen
+            // Only Chromium needs this for `navigator.clipboard.writeText` on a click.
+            allow="clipboard-write"
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
-            // The hook leaves out the home indicator, which the frame reaches under.
-            style={
-              coveredHeight > 0 ? { marginBottom: `calc(${coveredHeight}px + var(--safe-area-bottom))` } : undefined
-            }
+            style={{ marginBottom: keyboardTop }}
             data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
         )}
+        row={
+          <PageDictation
+            {...dictationRow}
+            dictation={dictation}
+            focusFrame={() => frameRef.current?.focus()}
+            keyboardTop={keyboardTop}
+          />
+        }
         session={
           shown && (
             <SessionPane
@@ -528,7 +669,16 @@ export function PluginPageView({
   }
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-surface-900" data-testid="plugin-page-view">
+    <div
+      ref={viewRef}
+      onBlur={({ target, currentTarget }) => {
+        // The window losing the focus blurs it too, but it stays the active element.
+        if (target === currentTarget && document.activeElement !== currentTarget)
+          currentTarget.removeAttribute("tabindex");
+      }}
+      className="flex-1 flex flex-col overflow-hidden bg-surface-900 outline-none"
+      data-testid="plugin-page-view"
+    >
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
@@ -537,6 +687,8 @@ export function PluginPageView({
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
       />
+      {/* The setup form only: the row over the frame shows what went wrong. */}
+      <DictationNotices dictation={{ ...dictation, problem: null }} />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
@@ -587,6 +739,7 @@ function PageHeader({
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
         ref={pageBackRef}
+        data-page-back=""
         type="button"
         onClick={onBack}
         aria-label="Back"
@@ -595,6 +748,9 @@ function PageHeader({
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
       {bar ?? <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>}
+      <div className="ml-auto empty:hidden">
+        <ErrorCount />
+      </div>
     </div>
   );
 }
@@ -605,12 +761,15 @@ function SplitLayout({
   side,
   maximized,
   page,
+  row,
   session,
 }: {
   side: SplitSide;
   /** The session pane takes the whole split; the page stays mounted, hidden. */
   maximized: boolean;
   page: (dragging: boolean) => ReactNode;
+  /** Over the page. */
+  row: ReactNode;
   /** Null leaves the page at full size. */
   session: ReactNode;
 }) {
@@ -681,7 +840,10 @@ function SplitLayout({
 
   return (
     <div ref={ref} className={`flex-1 min-h-0 flex ${side === "below" ? "flex-col" : ""}`}>
-      <div className={maximized ? "hidden" : "flex-1 min-w-0 min-h-0 flex flex-col"}>{page(dragging)}</div>
+      <div className={maximized ? "hidden" : "relative flex-1 min-w-0 min-h-0 flex flex-col"}>
+        {page(dragging)}
+        {row}
+      </div>
       {session && (
         <>
           <div

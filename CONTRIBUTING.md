@@ -60,6 +60,19 @@ release notes. Maintenance types such as `build`, `chore`, `ci`, `docs`,
 `<type>(<scope>)?: <lowercase subject>`. A `!` after the type or scope proposes
 a major release; use it only for breaking changes that warrant one.
 
+### Plugin API version
+
+`API_VERSION` in [aoe-plugin-api](aoe-plugin-api/src/lib.rs) rises at most once
+per release, not once per PR. Raise it by one only while it equals
+`RELEASED_API_VERSION`, the last release's number. Otherwise another PR already
+raised it for the next release: keep `main`'s number and gate your new keys at
+it. A test fails when the two are more than one apart. Do not edit
+`RELEASED_API_VERSION` to make room; the release PR updates it.
+
+A new key's gate has to be above `RELEASED_API_VERSION` when it merges, so check
+again if a release ships while your PR is open. A gate that is no longer above it
+has shipped without your key: take the next number. No test catches this.
+
 ## Pull requests
 
 Open the PR against `main` and complete the template. Include:
@@ -100,7 +113,15 @@ macOS and the queue runs it, unless the PR already passed macOS on that head.
 When adding macOS-specific code or tests outside its covered paths, extend the sensitive-file list in
 [macos-gate.cjs](.github/scripts/macos-gate.cjs). To force a run, add
 `ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
-macOS when its PR already passed it on the same head, label or not.
+macOS when its PR already passed it on the same head, label or not. So does an
+entry whose group must use GitHub's Macs because a fork or Dependabot PR is in
+it, unless its own PR changes `.github/` or has the `ci-macos` label. A fault
+that shows only on macOS, and only together with changes merged or queued since
+that test, is then found on `main`.
+
+On pushes to `main` one commit at a time runs macOS and only the newest waits;
+the commits in between show it as skipped
+([macos-turn.cjs](.github/scripts/macos-turn.cjs)).
 
 On pull requests the `Change gate` job in tests.yml skips jobs a change cannot
 affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). A rename counts
@@ -122,6 +143,13 @@ Maintainer instructions live in
 
 Merge rules and area owners are in [MAINTAINERS.md](MAINTAINERS.md).
 
+## Follow-ups
+
+- Fix a problem your PR creates in that PR, whatever its priority (a problem, not a nit). An issue filed for it ships the bug, and a plugin API field that ships becomes a contract plugins rely on.
+- List next steps and out-of-scope ideas in the PR description under **Not done**.
+- Open a follow-up issue only for behavior already on `main`, with a reproduction or the code path. One exception: the missing TUI or Web side of a new feature (see [AGENTS.md](AGENTS.md)). Several follow-ups from one PR go in one issue as a checklist.
+- Whoever opens a follow-up issue is assigned to it. Maintainers set priority labels.
+
 ## Review rubric
 
 Reviewers tag each requested change with a priority:
@@ -130,7 +158,8 @@ Reviewers tag each requested change with a priority:
 - **P2**: a correctness, test, or maintainability gap this PR should close.
   Blocks merge if it risks security or data loss, mistakes a migration or
   stored data, regresses user-visible behavior, or is one of three or more P2s
-  in the review. Otherwise the reviewer approves and lists it as non-blocking.
+  in the review. A P2 the PR itself creates blocks merge; a P2 in older code is
+  listed as non-blocking, even when it matches a condition above.
 - **P3**: a nit or optional improvement. Never blocks merge and needs no
   follow-up issue; mention it only when useful.
 
@@ -150,7 +179,8 @@ agent-specific code to core where the plan moves that behavior into a plugin
 (#5308, #5289), is a blocking finding even when it is locally correct; name the
 conflicting issue or ADR in the review. Behavior the plan keeps in core, such as
 pane fallback while a plugin can be missing or disabled (#5289), is not blocking
-under this rule.
+under this rule; after a tool's cutover lands, its pane read belongs to the
+plugin.
 
 When the findings are few, none blocks under this rubric, and each fix is small,
 the reviewer may push the fixes to the PR branch instead of waiting on the

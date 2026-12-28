@@ -8,19 +8,19 @@ use serde_json::Value;
 
 use crate::acp::control_cache::ControlStateCache;
 use crate::plugin::ask_user::AskUser;
-use crate::plugin::host_api::{DispatchError, PluginRpcContext};
+use crate::plugin::host_api::{DispatchError, PluginRpcContext, CAP_SESSION_READ};
 
-pub(crate) const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
-pub(crate) const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
-pub(crate) const CAP_SESSION_CREATE: &str = "session.create";
-pub(crate) const CAP_SESSION_PROMPT: &str = "session.prompt";
-pub(crate) const CAP_SESSION_MESSAGE: &str = "session.message";
-pub(crate) const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
-pub(crate) const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+pub const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
+pub const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
+pub const CAP_SESSION_CREATE: &str = "session.create";
+pub const CAP_SESSION_PROMPT: &str = "session.prompt";
+pub const CAP_SESSION_MESSAGE: &str = "session.message";
+pub const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
+pub const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
 
 /// What the plugin host needs from whoever owns the sessions.
-pub(crate) trait SessionRpc: Send + Sync {
-    /// Answers one call for which [`handles`] is true, capability check included.
+pub trait SessionRpc: Send + Sync {
+    /// Answers one call for which `handles` is true, capability check included.
     fn call<'a>(
         self: Arc<Self>,
         ctx: &'a PluginRpcContext,
@@ -49,6 +49,8 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
     match method {
         "acp.capabilities.get" => Some(CAP_ACP_CAPABILITIES_READ),
         "acp.capabilities.probe" => Some(CAP_ACP_CAPABILITIES_PROBE),
+        "sessions.status.list" => Some(CAP_SESSION_READ),
+        "sessions.reach.check" => Some(CAP_SESSION_READ),
         "sessions.create" => Some(CAP_SESSION_CREATE),
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
         "sessions.message.send" => Some(CAP_SESSION_MESSAGE),

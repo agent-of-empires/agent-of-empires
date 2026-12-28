@@ -122,8 +122,8 @@ describe("Idle & sleep", () => {
         "main",
       ),
     );
-    // Off Linux, Sleep's is the page's only Advanced fold.
-    fireEvent.click(screen.getByRole("button", { name: /Advanced/ }));
+    // Off Linux, Sleep has the page's only advanced row.
+    fireEvent.click(screen.getByRole("button", { name: /^Show \d+ more settings?/ }));
     commit(spin("Let the computer sleep after"), "15");
     await waitFor(() =>
       expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
@@ -140,13 +140,14 @@ describe("Idle & sleep", () => {
     await waitFor(() =>
       expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { enabled: false } }, "main"),
     );
-    fireEvent.click(within(section).getByRole("button", { name: /Advanced/ }));
-    const text = (name: string) => within(section).getByRole("textbox", { name }) as HTMLInputElement;
+    fireEvent.click(screen.getByRole("button", { name: /^Show \d+ more settings?/ }));
+    const folded = screen.getByTestId("settings-fold-advanced");
+    const text = (name: string) => within(folded).getByRole("textbox", { name }) as HTMLInputElement;
     for (const [input, value, patch] of [
       [() => text("Slice"), "aoe-{profile}.slice", { slice: "aoe-{profile}.slice" }],
       [() => text("Memory limit per Session"), "4G", { memory_max: "4G" }],
       [
-        () => within(section).getByRole("spinbutton", { name: "Limit processes per Session" }) as HTMLInputElement,
+        () => within(folded).getByRole("spinbutton", { name: "Limit processes per Session" }) as HTMLInputElement,
         "512",
         { tasks_max: 512 },
       ],

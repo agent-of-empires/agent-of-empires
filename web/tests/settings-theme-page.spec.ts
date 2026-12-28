@@ -17,7 +17,7 @@ const SCHEMA = [
     ...base,
     field: "name",
     label: "Theme",
-    summary: "Used by the Web dashboard and the terminal app.",
+    summary: "Used by the terminal app, and by the Web dashboard unless it has its own.",
     widget: { kind: "custom", id: "theme-name" },
   },
   {
@@ -86,7 +86,7 @@ async function mockTheme(page: Page) {
     const name = decodeURIComponent(new URL(r.request().url()).pathname.split("/").pop() ?? "");
     await r.fulfill({ json: resolved(name) });
   });
-  await page.route("**/api/theme/current", (r) => r.fulfill({ json: resolved("zinc") }));
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: resolved(picked) }));
   await page.route(
     (url) => url.pathname === "/api/theme",
     (r) => {

@@ -45,6 +45,22 @@ pub(crate) fn register(state_path: &Path, notice: SettingNotice) -> Result<()> {
     Ok(())
 }
 
+/// Whether a notice for `key` still waits. An unreadable state file has none.
+pub(crate) fn is_registered(state_path: &Path, key: &str) -> bool {
+    std::fs::read_to_string(state_path)
+        .ok()
+        .and_then(|content| content.parse::<toml::Table>().ok())
+        .and_then(|table| {
+            let entries = table.get(KEY)?.as_array()?;
+            Some(
+                entries
+                    .iter()
+                    .any(|entry| entry.get("key").and_then(|found| found.as_str()) == Some(key)),
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn upsert(table: &mut toml::Table, notice: &SettingNotice) -> bool {
     let entries = table
         .entry(KEY)

@@ -1,0 +1,593 @@
+//! The rows of plugin pages with a terminal view.
+
+use super::pane_focus::{held_text, pane_running};
+use super::suggested_group::recorded_opens;
+use super::*;
+use crate::session::{Item, LegacyToolObservation};
+use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
+use crate::tui::home::plugin_pages::{PageIntent, PageKey, PageOpened, PendingPluginPage};
+use crate::tui::session_feed::{NativeLease, NativePreparation, PreparedTerminal};
+use ratatui::layout::Rect;
+
+/// One session below two rows: Desks, with a count, and a plugin that needs approval.
+fn env_with_rows() -> TestEnv {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [{ "plugin_id": "acme.desks", "slot": "page", "id": "desks",
+                      "payload": { "aoe": { "count": 120 } } }],
+        "notifications": [],
+        "terminal_pages": [
+            { "plugin_id": "acme.desks", "id": "desks", "title": "Desks", "state": "ready" },
+            { "plugin_id": "acme.board", "id": "board", "title": "Board", "state": "needs_approval" }
+        ]
+    }))
+    .unwrap();
+    env
+}
+
+#[test]
+#[serial]
+fn rows_lead_the_list_and_leave_the_cursor_on_the_session() {
+    let mut env = env_with_rows();
+    let session = env.view.selected_session.clone();
+    assert!(session.is_some());
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.selected_session, session);
+    let screen = render_home_to_string(&mut env.view, 160, 14);
+    let rows: Vec<&str> = screen.lines().filter(|line| line.contains('⊞')).collect();
+    assert!(
+        rows[0].contains("Board") && rows[0].contains("needs approval"),
+        "{screen}"
+    );
+    assert!(
+        rows[1].contains("Desks") && rows[1].contains("99+"),
+        "{screen}"
+    );
+
+    // At startup the rows can come before the first session does.
+    env.view.flat_items = env.view.plugin_page_rows();
+    env.view.cursor = 0;
+    env.view.update_selected();
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.selected_session, session);
+}
+
+fn select_row(env: &mut TestEnv, title: &str) {
+    let is_row = |item: &Item| matches!(item, Item::PluginPage { page, .. } if page.title == title);
+    env.view.cursor = env.view.flat_items.iter().position(is_row).unwrap();
+    env.view.update_selected();
+}
+
+#[test]
+#[serial]
+fn a_row_opens_in_the_browser_or_leads_to_the_approval() {
+    let mut env = env_with_rows();
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view
+        .set_sidebar_source(crate::tui::session_feed::SidebarSource::Daemon, None);
+    env.view.serve_running = true;
+    env.view.serve_url = Some("http://127.0.0.1:8080/?token=secret".to_owned());
+    env.view.refresh_projection_presentation();
+    select_row(&mut env, "Desks");
+    let opened = recorded_opens(|| env.view.open_plugin_page_in_browser());
+    let url = "http://127.0.0.1:8080/plugins/acme.desks/desks?token=secret";
+    assert_eq!(opened, [url]);
+    select_row(&mut env, "Board");
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.plugin_manager_dialog.is_some());
+}
+
+fn running_program() -> TmuxTestSession {
+    let pane = TmuxTestSession::new("plugin_page");
+    let session = crate::tmux::Session::from_name(pane.name());
+    session.create("/tmp", Some("cat"), "default").unwrap();
+    pane
+}
+
+/// Its row leads the plugins', and opening it types into the shell the Daemon answers with.
+#[tokio::test]
+#[serial]
+async fn the_home_terminal_opens_above_the_plugin_rows() {
+    require_tmux!();
+    let pane = running_program();
+    let answer = serde_json::json!({
+        "tmux_session": pane.name(), "status": "created",
+        "input_pane": crate::tmux::utils::input_pane(pane.name()),
+    });
+    let open = axum::routing::post(|| async move { axum::Json(answer) });
+    let app = axum::Router::new().route("/api/home-terminal", open);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut env = env_with_rows();
+    let client = crate::daemon::DaemonClient::new(&url, None).unwrap();
+    env.view.session_feed.connect_for_test(client);
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    assert!(
+        matches!(&env.view.flat_items[0], Item::PluginPage { page, .. } if page.is_home_terminal())
+    );
+
+    // The first session arrives while the shell opens, then while it takes keys.
+    let first_session_arrives = |view: &mut HomeView| {
+        view.flat_items = view.plugin_page_rows();
+        view.refresh_projection_presentation();
+        assert!(view.flat_items.len() > view.plugin_page_rows().len());
+        assert!(view
+            .plugin_page_at_cursor()
+            .is_some_and(|page| page.is_home_terminal()));
+    };
+    env.view.open_home_terminal();
+    first_session_arrives(&mut env.view);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while env.view.take_plugin_page().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    first_session_arrives(&mut env.view);
+    let live = env.view.live_send.as_ref().unwrap();
+    assert_eq!((&live.session_id, &*live.tmux_name), (&None, pane.name()));
+    server.abort();
+}
+
+/// Enter on Desks, with the Daemon's answer already there.
+fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
+    open_row(env, "Desks", PageIntent::Live, pane);
+}
+
+fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestSession) {
+    select_row(env, title);
+    let (answer, result) = tokio::sync::oneshot::channel();
+    let view = PreparedTerminal {
+        tmux_name: pane.name().to_owned(),
+        recovery: None,
+        input_pane: crate::plugin::page_terminal::input_pane(pane.name()),
+    };
+    assert!(answer.send(Ok(view)).is_ok());
+    env.view.pending_plugin_page = Some(PendingPluginPage {
+        key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
+        title: title.into(),
+        intent,
+        only_if_running: false,
+        preparation: NativePreparation {
+            lease: NativeLease::valid_for_test(),
+            result,
+        },
+    });
+}
+
+#[test]
+#[serial]
+fn a_shell_that_ended_at_once_leaves_a_row_that_says_how_to_start_it() {
+    let mut env = env_with_rows();
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    let never_started = TmuxTestSession::new("plugin_page");
+    open_row(&mut env, "Terminal", PageIntent::Live, &never_started);
+    assert!(env.view.take_plugin_page().is_some());
+    assert!(env.view.info_dialog.is_some());
+    let page = env.view.plugin_page_at_cursor().unwrap();
+    let hint = env.view.plugin_view_hint(page);
+    assert!(hint.starts_with("Not running."), "{hint}");
+}
+
+/// The shell can end after the Daemon's answer, and another Client start the next one, which has
+/// the same tmux name.
+#[test]
+#[serial]
+fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
+    require_tmux!();
+    let mut env = env_with_rows();
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    let pane = running_program();
+    open_row(&mut env, "Terminal", PageIntent::Attach, &pane);
+    let Some(PageOpened::Attach {
+        tmux_name,
+        input_pane,
+        lease,
+    }) = env.view.take_plugin_page()
+    else {
+        panic!("Tab did not attach");
+    };
+
+    let shell = crate::tmux::Session::from_name(&tmux_name);
+    shell.kill().unwrap();
+    crate::tmux::test_helpers::settle_server();
+    shell.create("/tmp", Some("cat"), "default").unwrap();
+    let resize = ["resize-window", "-x", "90", "-y", "20", "-t", &tmux_name];
+    let resized = crate::tmux::tmux_command().args(resize).status().unwrap();
+    assert!(resized.success());
+    let error = crate::tui::app::hand_over(&tmux_name, input_pane.as_ref(), &lease).unwrap_err();
+    assert!(error.to_string().contains("started again"), "{error:#}");
+    let sizing = crate::tmux::test_helpers::pane_field(&tmux_name, "#{window-size}");
+    assert_eq!(sizing, "manual", "the next shell's size was touched");
+}
+
+/// Puts a `tmux` first on `PATH` that handles the commands `arms` match, and runs the others.
+#[cfg(unix)]
+fn tmux_with(arms: &str) -> (tempfile::TempDir, crate::session::test_support::EnvGuard) {
+    let bin = tempfile::tempdir().unwrap();
+    let tmux = bin.path().join("tmux");
+    let script = format!(
+        "#!/bin/sh\nbin=${{0%/*}}\ncase \" $* \" in {arms} esac\nPATH=${{PATH#*:}}\nexec tmux \"$@\"\n"
+    );
+    std::fs::write(&tmux, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&tmux, mode).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", bin.path().display());
+    let guard = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+    (bin, guard)
+}
+
+/// Each change happens while tmux handles the sizing, after the first check.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn tab_attaches_nothing_when_the_permission_or_the_program_goes_meanwhile() {
+    require_tmux!();
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    for (revoke, refusal) in [(true, "permission revoked"), (false, "started again")] {
+        let pane = TmuxTestSession::new(&format!("{}meanwhile", crate::tmux::PAGE_PREFIX));
+        let session = crate::tmux::Session::from_name(pane.name());
+        session.create("/tmp", Some("cat"), "default").unwrap();
+        let opened = crate::tmux::utils::input_pane(pane.name()).unwrap();
+        let (bin, _path) = tmux_with(
+            r#"*' window-size latest '*) echo > "$bin/sizing"; read -r _ < "$bin/changed";;
+            *' attach-session '*|*' switch-client '*) : > "$bin/attached"; exit 1;;"#,
+        );
+        let [sizing, changed] = ["sizing", "changed"].map(|name| bin.path().join(name));
+        for pipe in [&sizing, &changed] {
+            nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        }
+        let lease = NativeLease::valid_for_test();
+        let (held, name) = (lease.clone(), pane.name().to_owned());
+        // Not joined, so that a handoff without the sizing fails instead of hanging.
+        std::thread::spawn(move || {
+            std::fs::read(sizing).unwrap();
+            if revoke {
+                held.cancel_continuation();
+            } else {
+                let respawn = ["respawn-pane", "-k", "-t", &name, "cat"];
+                let status = crate::tmux::tmux_command().args(respawn).status();
+                assert!(status.unwrap().success());
+            }
+            std::fs::write(changed, "\n").unwrap();
+        });
+        let error = crate::tui::app::hand_over(pane.name(), Some(&opened), &lease).unwrap_err();
+        assert!(!bin.path().join("attached").exists(), "{refusal}");
+        assert!(error.to_string().contains(refusal), "{error:#}");
+    }
+}
+
+/// Only the home terminal needs tmux to confirm its pane; another program refuses both.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn tab_opens_a_plugin_page_when_tmux_cannot_tell_its_pane() {
+    require_tmux!();
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let prefixes = [crate::tmux::PAGE_PREFIX, crate::tmux::HOME_TERMINAL_PREFIX];
+    let [page, shell] = prefixes.map(|prefix| {
+        let pane = TmuxTestSession::new(&format!("{prefix}attach"));
+        let session = crate::tmux::Session::from_name(pane.name());
+        session.create("/tmp", Some("cat"), "default").unwrap();
+        let resize = ["resize-window", "-x", "90", "-y", "20", "-t", pane.name()];
+        let resized = crate::tmux::tmux_command().args(resize).status().unwrap();
+        assert!(resized.success());
+        let opened = crate::tmux::utils::input_pane(pane.name()).unwrap();
+        (pane, opened)
+    });
+    // The window's sizing changes only once the check has passed.
+    let sizing_after = |pane: &TmuxTestSession, opened: &LegacyToolObservation| {
+        let lease = NativeLease::valid_for_test();
+        crate::tui::app::hand_over(pane.name(), Some(opened), &lease).unwrap_err();
+        crate::tmux::test_helpers::pane_field(pane.name(), "#{window-size}")
+    };
+    assert_eq!(sizing_after(&page.0, &pane_running(1)), "manual");
+
+    let _tmux = tmux_with("*' list-panes '*|*' attach-session '*|*' switch-client '*) exit 1;;");
+    assert_eq!(sizing_after(&page.0, &page.1), "latest");
+    assert_eq!(sizing_after(&shell.0, &shell.1), "manual");
+}
+
+#[test]
+#[serial]
+fn a_page_takes_keys_only_while_its_row_is_selected() {
+    require_tmux!();
+    let mut env = env_with_rows();
+    env.view.refresh_projection_presentation();
+    let pane = running_program();
+
+    open_desks(&mut env, &pane);
+    select_row(&mut env, "Board");
+    assert!(env.view.take_plugin_page().is_none());
+    assert!(env.view.live_send.is_none(), "a late answer took the keys");
+
+    open_desks(&mut env, &pane);
+    assert!(env.view.leave_live_on_click_away(0, 0));
+    assert!(env.view.take_plugin_page().is_none());
+
+    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    for leave in ["selection", "click on its row", "plugin"] {
+        open_desks(&mut env, &pane);
+        assert!(matches!(
+            env.view.take_plugin_page(),
+            Some(PageOpened::Redraw)
+        ));
+        let live = env.view.live_send.as_ref().unwrap();
+        assert_eq!((&live.session_id, &*live.tmux_name), (&None, pane.name()));
+        env.view.refresh_projection_presentation();
+        assert!(env.view.live_send.is_some(), "a refresh ended live mode");
+        match leave {
+            "selection" => select_row(&mut env, "Board"),
+            "plugin" => {
+                env.view.plugin_ui.snapshot.terminal_pages.clear();
+                env.view.refresh_projection_presentation();
+            }
+            _ => {
+                env.view.handle_click(5, 2);
+                assert!(env.view.info_dialog.is_none(), "the click opened it again");
+            }
+        }
+        assert!(env.view.live_send.is_none(), "{leave}");
+    }
+    // The row is gone, so the session that took its place is selected.
+    assert!(env.view.selected_session.is_some());
+}
+
+/// Without a question, Restart must not end a program that runs by now, and a click must not start
+/// one that ended.
+#[tokio::test]
+#[serial]
+async fn restart_and_a_click_ask_for_no_more_than_they_may() {
+    use crate::daemon::{DaemonClient, PluginPageTerminalBody};
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let open = axum::routing::post(
+        |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
+            sent.send((body.restart, body.only_if_running)).unwrap();
+        },
+    );
+    let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut env = env_with_rows();
+    let client = DaemonClient::new(&url, None).unwrap();
+    env.view.session_feed.connect_for_test(client);
+    env.view.refresh_projection_presentation();
+    select_row(&mut env, "Desks");
+    env.view.restart_plugin_view();
+    assert!(env.view.confirm_dialog.is_none());
+    let wait = std::time::Duration::from_secs(10);
+    let restart = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(restart.unwrap(), Some((false, false)));
+
+    env.view.cancel_native_attachment();
+    assert!(env.view.activate_plugin_page(PageIntent::Focus));
+    let click = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(click.unwrap(), Some((false, true)));
+
+    // Opening the row while the click's answer is out waits for it, then may start the program.
+    assert!(env.view.activate_plugin_page(PageIntent::Live));
+    let opened = tokio::time::timeout(wait, async {
+        loop {
+            env.view.take_plugin_page();
+            if let Ok(request) = requests.try_recv() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    assert_eq!(opened.await.unwrap(), (false, false));
+    server.abort();
+}
+
+/// An opening may start the program again after a click was refused; what was typed for the old
+/// one must not reach the new one.
+#[tokio::test]
+#[serial]
+async fn what_was_typed_after_a_click_reaches_only_the_program_that_ran_then() {
+    require_tmux!();
+    let pane = running_program();
+    let running = crate::plugin::page_terminal::input_pane(pane.name()).unwrap();
+    let cases = [
+        ("refused", None, ""),
+        ("another program", Some(pane_running(1)), ""),
+        ("the same program", Some(running.clone()), "qz"),
+    ];
+    for (name, first, typed) in cases {
+        let mut env = env_with_rows();
+        // Nothing listens there; the test answers instead.
+        let client = crate::daemon::DaemonClient::new("http://127.0.0.1:1", None).unwrap();
+        env.view.session_feed.connect_for_test(client);
+        env.view.refresh_projection_presentation();
+        select_row(&mut env, "Desks");
+        let view = &mut env.view;
+        let answer = |view: &mut HomeView, input_pane: Option<LegacyToolObservation>| {
+            let (answer, result) = tokio::sync::oneshot::channel();
+            let opened = input_pane.map(|input_pane| PreparedTerminal {
+                tmux_name: pane.name().to_owned(),
+                recovery: None,
+                input_pane: Some(input_pane),
+            });
+            assert!(answer.send(opened.ok_or("ended".to_owned())).is_ok());
+            view.pending_plugin_page
+                .as_mut()
+                .unwrap()
+                .preparation
+                .result = result;
+            assert!(view.take_plugin_page().is_some());
+        };
+
+        assert!(view.activate_plugin_page(PageIntent::Focus), "{name}");
+        view.held_input = Some(Default::default());
+        assert!(view.hold_key(key(KeyCode::Char('q'))), "{name}");
+        assert!(view.activate_plugin_page(PageIntent::Live), "{name}");
+        answer(view, first);
+        assert!(view.info_dialog.is_none(), "{name}");
+        assert!(view.hold_key(key(KeyCode::Char('z'))), "{name}");
+        answer(view, Some(running.clone()));
+        assert!(view.live_send.is_some(), "{name}");
+        assert_eq!(held_text(view), typed, "{name}");
+    }
+}
+
+#[test]
+#[serial]
+fn a_pages_takeover_shows_on_its_row_and_its_dead_program_ends_live_mode() {
+    require_tmux!();
+    let mut env = env_with_rows();
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view.refresh_projection_presentation();
+    let pane = running_program();
+
+    open_desks(&mut env, &pane);
+    env.view.take_plugin_page();
+    let worker = env.view.live_send_worker.as_ref().unwrap();
+    worker.force_lock_lost_for_test();
+    assert!(env.view.poll_live_send_takeover());
+    for (row, shown) in [("Desks", true), ("Board", false)] {
+        select_row(&mut env, row);
+        let screen = render_home_to_string(&mut env.view, 120, 24);
+        assert_eq!(screen.contains("took control"), shown, "{row}:\n{screen}");
+    }
+
+    open_desks(&mut env, &pane);
+    env.view.take_plugin_page();
+    assert!(env.view.live_send.is_some());
+    // Without another session the tmux server goes too, and the key path can't confirm the loss.
+    let _other = running_program();
+    drop(pane);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while env.view.live_send.is_some() {
+        assert!(std::time::Instant::now() < deadline, "keys go nowhere");
+        env.view.handle_key(key(KeyCode::Char('x')), None);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(env.view.info_dialog.is_some());
+}
+
+#[test]
+#[serial]
+fn a_selected_pages_pane_gets_the_previews_size() {
+    require_tmux!();
+    let name = format!("{}size_{}", crate::tmux::PAGE_PREFIX, std::process::id());
+    let pane = TmuxTestSession::from_name(name.clone());
+    crate::tmux::Session::from_name(pane.name())
+        .create_with_size("/tmp", Some("cat"), Some((160, 60)), "default")
+        .unwrap();
+    let mut env = env_with_rows();
+    env.view.plugin_ui.snapshot.terminal_pages[0].tmux_session = Some(name.clone());
+    env.view.refresh_projection_presentation();
+    select_row(&mut env, "Desks");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        render_home_to_string(&mut env.view, 100, 24);
+        let area = env.view.preview_pane_area;
+        let size = crate::tmux::test_helpers::pane_field(&name, "#{pane_width}x#{pane_height}");
+        if size == format!("{}x{}", area.width, area.height) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{size}, not {area}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[serial]
+fn a_click_only_selects_an_unapproved_row_and_a_double_click_or_tab_opens_it() {
+    let mut env = env_with_rows();
+    let session = env.view.selected_session.clone().unwrap();
+    env.view.refresh_projection_presentation();
+    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_plugin_row"));
+    let now = std::time::Instant::now();
+
+    assert_eq!(env.view.handle_click_at(now, 5, 1), None);
+    assert!(env.view.plugin_page_at_cursor().is_some());
+    assert!(env.view.live_send.is_none());
+    assert!(env.view.plugin_manager_dialog.is_none());
+
+    assert_eq!(env.view.handle_click_at(now, 5, 1), None);
+    assert!(env.view.plugin_manager_dialog.take().is_some());
+
+    env.view.handle_key(key(KeyCode::Tab), None);
+    assert!(env.view.plugin_manager_dialog.is_some());
+}
+
+#[test]
+#[serial]
+fn a_rows_menu_ends_live_mode_and_goes_when_the_row_does() {
+    let mut env = env_with_rows();
+    let session = env.view.selected_session.clone().unwrap();
+    env.view.refresh_projection_presentation();
+    env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_live"));
+    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    assert!(env.view.handle_right_click(5, 1));
+    assert!(env.view.context_menu.is_some());
+    assert!(env.view.live_send.is_none());
+    // Board is gone; its index now holds Desks.
+    env.view.plugin_ui.snapshot.terminal_pages.pop();
+    env.view.refresh_projection_presentation();
+    assert!(env.view.context_menu.is_none());
+
+    // So does the last row; the menu of the empty list then stays.
+    env.view.instances.clear();
+    assert!(env.view.handle_right_click(5, 1));
+    env.view.plugin_ui.snapshot.terminal_pages.clear();
+    env.view.refresh_projection_presentation();
+    assert!(env.view.flat_items.is_empty() && env.view.context_menu.is_none());
+    assert!(env.view.handle_right_click(5, 1));
+    env.view.refresh_projection_presentation();
+    assert!(env.view.context_menu.is_some());
+}
+
+#[test]
+#[serial]
+fn a_list_of_plugin_rows_alone_keeps_the_cursor_on_its_page() {
+    let mut env = env_with_rows();
+    env.view.instances.clear();
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.flat_items.len(), 2);
+    let screen = render_home_to_string(&mut env.view, 160, 14);
+    assert!(
+        screen.contains("Desks") && screen.contains("No sessions yet"),
+        "{screen}"
+    );
+    env.view.cursor = 1;
+    env.view.update_selected();
+    // Board, above Desks, goes; Zoo, below it, must not get the cursor.
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages[1].id = "zoo".into();
+    pages[1].title = "Zoo".into();
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Desks");
+}
+
+#[test]
+#[serial]
+fn a_double_click_is_two_clicks_on_the_same_page() {
+    let mut env = env_with_rows();
+    let agenda = &mut env.view.plugin_ui.snapshot.terminal_pages[0];
+    agenda.title = "Agenda".into();
+    agenda.state = crate::plugin::ui_state::TerminalPageState::NeedsApproval;
+    env.view.refresh_projection_presentation();
+    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    env.view.handle_click(5, 1);
+    // Agenda goes, so Board takes its place.
+    env.view.plugin_ui.snapshot.terminal_pages.remove(0);
+    env.view.refresh_projection_presentation();
+    env.view.handle_click(5, 1);
+    assert!(env.view.plugin_manager_dialog.is_none());
+    env.view.handle_click(5, 1);
+    assert!(env.view.plugin_manager_dialog.is_some());
+}

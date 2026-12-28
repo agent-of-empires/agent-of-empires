@@ -131,18 +131,17 @@ pub struct SandboxLoginUnsupported;
 impl SandboxLoginUnsupported {
     /// Stable machine-readable code for API error bodies.
     pub const CODE: &'static str = "sandbox_login_unsupported";
+}
 
-    /// The cause a launch error carries to clients that act on it: this one's when `error`
-    /// is the refusal.
-    pub fn cause_of(error: &anyhow::Error) -> Option<crate::acp::state::StartupCause> {
-        error
-            .downcast_ref::<Self>()
-            .map(|_| crate::acp::state::StartupCause::SandboxLoginUnsupported)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the Daemon's user can't open {}", .path.display())]
+pub struct SandboxConfigUnreadable {
+    pub path: std::path::PathBuf,
+    pub repair: Option<String>,
 }
 
 impl Instance {
-    pub(crate) fn launch_is_finalized(&self) -> bool {
+    pub fn launch_is_finalized(&self) -> bool {
         !matches!(self.status, Status::Creating | Status::Deleting)
             && !self.lifecycle_reservation_is_owned(
                 LifecycleOperation::Launch,
@@ -204,7 +203,7 @@ impl Instance {
     }
 
     /// Arm the first-turn claim before the turn can complete.
-    pub(crate) fn arm_first_turn_handoff(&mut self, turn_key: &str) {
+    pub fn arm_first_turn_handoff(&mut self, turn_key: &str) {
         self.first_turn_handoff = Some(FirstTurnHandoff {
             turn_key: turn_key.to_string(),
             delivered: false,
@@ -214,7 +213,7 @@ impl Instance {
     }
 
     /// Record that the armed turn reached the agent.
-    pub(crate) fn mark_first_turn_delivered(&mut self) {
+    pub fn mark_first_turn_delivered(&mut self) {
         if let Some(handoff) = self.first_turn_handoff.as_mut() {
             handoff.delivered = true;
             handoff.delivered_at = Some(std::time::Instant::now());
@@ -222,7 +221,7 @@ impl Instance {
     }
 
     /// Drop the claim for a turn whose delivery failed or was abandoned.
-    pub(crate) fn abandon_first_turn_handoff(&mut self, turn_key: &str) {
+    pub fn abandon_first_turn_handoff(&mut self, turn_key: &str) {
         if self
             .first_turn_handoff
             .as_ref()
@@ -234,7 +233,7 @@ impl Instance {
 
     /// Fold a structured status into the first-turn claim. A completion event after
     /// the turn was published ends the claim.
-    pub(crate) fn note_structured_first_turn_status(&mut self) {
+    pub fn note_structured_first_turn_status(&mut self) {
         let delivered = self
             .first_turn_handoff
             .as_ref()
@@ -260,7 +259,7 @@ impl Instance {
     /// or once the delivery bound expires; an early idle-looking poll before the
     /// turn starts keeps it. Statuses the poll cannot classify expire at the same
     /// bound.
-    pub(crate) fn note_terminal_first_turn_status(&mut self, previous: Status) {
+    pub fn note_terminal_first_turn_status(&mut self, previous: Status) {
         let Some(handoff) = self.first_turn_handoff.as_ref() else {
             return;
         };
@@ -333,7 +332,7 @@ impl Instance {
     }
 
     /// Clear stale live statuses without replacing an explicit stopped state.
-    pub(crate) fn settle_archived_status(&mut self) {
+    pub fn settle_archived_status(&mut self) {
         if matches!(
             self.status,
             Status::Running | Status::Waiting | Status::Starting
@@ -363,7 +362,7 @@ impl Instance {
 
     /// Replace the idle entry, folding the old and the new one into `last_idle_at`, which never
     /// moves back.
-    pub(crate) fn set_idle_entry(&mut self, at: Option<Timestamp>) {
+    pub fn set_idle_entry(&mut self, at: Option<Timestamp>) {
         self.last_idle_at = self.last_idle_at.max(self.idle_entered_at).max(at);
         self.idle_entered_at = at;
     }
@@ -439,7 +438,7 @@ impl Instance {
     /// `sessions.turn.send` sets it before waking a resting session, and the wake that follows
     /// clears those park flags moments later, so a target caught mid-wake by a concurrent
     /// count must not read as unparked-and-thus-uncounted.
-    pub(crate) fn counts_toward_plugin_session_cap(&self) -> bool {
+    pub fn counts_toward_plugin_session_cap(&self) -> bool {
         !self.is_trashed()
             && (self.plugin_revival_pending
                 || (!self.is_archived()
@@ -585,6 +584,18 @@ impl Instance {
                 || (crate::session::unread_enabled() && self.is_unread()))
     }
 
+    /// Whether the row shows the unread dot: a live status outranks it, and a row that was put
+    /// away hides it until it is restored.
+    pub fn shows_unread(&self) -> bool {
+        crate::session::unread_enabled()
+            && self.is_unread()
+            && !self.is_dismissed()
+            && matches!(
+                self.status,
+                crate::session::Status::Idle | crate::session::Status::Unknown
+            )
+    }
+
     /// Combined "don't bother me" sink-state check: trashed, snoozed,
     /// archived, or ignored. Use this instead of the per-flag calls so a row
     /// in any sink state is uniformly excluded.
@@ -608,14 +619,14 @@ impl Instance {
     /// Mark this session pinned: every Client lifts it to the top of its
     /// header under every sort.
     ///
-    /// Mutual exclusion with the sink states: pinning clears `archived_at`,
-    /// `ignored_at`, and `snoozed_until`, since a pinned-yet-sunk row would
-    /// contradict the point of pinning.
+    /// Mutual exclusion with the sink states and the session's own hidden mark, since a
+    /// pinned-yet-sunk row would contradict the point of pinning. A hidden group stays hidden.
     pub fn pin(&mut self) {
         self.pinned_at = Some(Timestamp::now());
         self.archived_at = None;
         self.ignored_at = None;
         self.snoozed_until = None;
+        self.hidden_at = None;
     }
 
     pub fn unpin(&mut self) {
@@ -624,6 +635,24 @@ impl Instance {
 
     pub fn is_pinned(&self) -> bool {
         self.pinned_at.is_some()
+    }
+
+    /// List the session in the Hidden section, where it goes quiet (CONTEXT.md
+    /// **Hidden**). Use does not clear it. Archive and trash outrank it while set and
+    /// keep it; a snoozed session stays in the section.
+    /// Hiding clears a pin, and pinning clears the mark.
+    pub fn hide(&mut self) {
+        self.hidden_at.get_or_insert_with(Timestamp::now);
+        self.pinned_at = None;
+    }
+
+    pub fn unhide(&mut self) {
+        self.hidden_at = None;
+    }
+
+    /// Hidden by its own mark; a hidden group hides it too (`GroupTree::hides_group`).
+    pub fn is_hidden(&self) -> bool {
+        self.hidden_at.is_some()
     }
 
     /// Time elapsed since this session most recently transitioned into

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::state::AppState;
 use crate::server::api;
+use crate::server::api::plugin_files::{is_page_file_path, PAGE_FILE_ROUTE};
 
 /// True when `host` is a wildcard bind ("all interfaces") rather than a
 /// concrete, routable name a browser would send back as `Host`.
@@ -351,6 +352,8 @@ pub(super) async fn access_policy(
         .headers()
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
+        // A sandboxed plugin page has no origin of its own.
+        .filter(|origin| *origin != "null" || !is_page_file_path(request.uri().path()))
         .map(str::to_string);
 
     match evaluate_access(
@@ -392,12 +395,14 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/diff-base"),
     ("POST", "/api/sessions/{id}/diff-base"),
     ("PATCH", "/api/sessions/{id}/group"),
+    ("PATCH", "/api/sessions/{id}/hidden"),
     ("PATCH", "/api/sessions/{id}/ignored"),
     ("POST", "/api/sessions/{id}/reclaim-ownership"),
     ("PATCH", "/api/groups"),
     ("POST", "/api/groups"),
     ("DELETE", "/api/groups"),
     ("PATCH", "/api/groups/collapse"),
+    ("PATCH", "/api/groups/hide"),
     ("POST", "/api/reorder"),
     ("PATCH", "/api/sessions/{id}/notifications"),
     ("PATCH", "/api/sessions/{id}/pin"),
@@ -422,10 +427,12 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/approvals/{nonce}"),
     ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}"),
     // Server-owned prompt queue.
+    ("POST", "/api/sessions/{id}/acp/scheduled-prompts"),
     ("POST", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
     ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
+    ("POST", "/api/sessions/{id}/queue/{promptId}/keep"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
     ("PATCH", "/api/profiles/{name}/settings"),
     ("PATCH", "/api/theme"),
@@ -466,6 +473,14 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
 /// Mutating routes deliberately unavailable in CityHall.
 #[cfg(test)]
 pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
+    // CityHall signs people in itself.
+    ("POST", "/api/login/device-codes"),
+    ("DELETE", "/api/login/device-codes/{id}"),
+    ("POST", "/api/login/device-codes/{id}/allow"),
+    ("POST", "/api/login/device/claim"),
+    ("POST", "/api/login/device/collect"),
+    // A collaborator must not resolve the host's approvals from a lock screen.
+    ("POST", "/api/push/action"),
     // First run never applies in CityHall mode.
     ("PATCH", "/api/setup"),
     ("POST", "/api/acp/quickstart"),
@@ -475,6 +490,15 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sandbox/image-dismiss"),
     ("POST", "/api/sessions/creation-trust"),
     ("POST", "/api/sessions/empty-trash"),
+    ("POST", "/api/sessions/orphan-cleanup/plan"),
+    ("POST", "/api/sessions/orphan-cleanup/apply"),
+    ("POST", "/api/sessions/import/plan"),
+    ("POST", "/api/sessions/import/apply"),
+    ("POST", "/api/sessions/import/launch"),
+    ("POST", "/api/sessions/worktree-cleanup/plan"),
+    ("POST", "/api/sessions/worktree-cleanup/apply"),
+    ("PATCH", "/api/sessions/{id}/resume-target"),
+    ("POST", "/api/sessions/restart-all"),
     ("PATCH", "/api/sessions/{id}/mcp-access"),
     ("POST", "/api/sessions/{id}/access-request"),
     ("POST", "/api/sessions/{id}/plugin-prompts/{prompt_id}"),
@@ -490,10 +514,17 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
+    ("POST", "/api/home-terminal"),
+    ("DELETE", "/api/home-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
+    ("POST", "/api/sessions/{id}/files"),
+    ("DELETE", "/api/sessions/{id}/files"),
+    ("POST", "/api/sessions/{id}/files/move"),
     // Git / project / profile management.
     ("POST", "/api/cityhall/apply"),
+    ("POST", "/api/daemon/replaced-binary"),
+    ("POST", "/api/daemon/restart"),
     ("POST", "/api/projects"),
     // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
     // same reason `POST /api/projects` is.
@@ -533,6 +564,12 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/mcp/auth/complete"),
     ("DELETE", "/api/mcp/auth/{id}"),
     ("DELETE", "/api/mcp/auth/attempts/{attempt_id}"),
+    // Speech input: CityHall would have to supply each user's connection first.
+    ("PUT", "/api/speech"),
+    ("DELETE", "/api/speech"),
+    ("PUT", "/api/speech/words"),
+    ("DELETE", "/api/speech/words"),
+    ("POST", "/api/speech/transcriptions"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -545,6 +582,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/plugins/{id}/action"),
     ("POST", "/api/plugins/{id}/provider-calls/{name}"),
     ("POST", "/api/plugins/{id}/enabled"),
+    ("POST", "/api/plugins/{id}/pages/{page_id}/terminal"),
     ("POST", "/api/plugins/{id}/worker/restart"),
     ("POST", "/api/plugins/{id}/uninstall"),
     ("POST", "/api/plugins/{id}/update/apply"),
@@ -576,21 +614,40 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/mode"),
     ("POST", "/api/sessions/{id}/acp/spawn"),
     ("POST", "/api/sessions/{id}/acp/restart"),
+    ("POST", "/api/sessions/{id}/acp/stop-worker"),
     ("POST", "/api/sessions/{id}/acp/switch-agent"),
     ("POST", "/api/sessions/{id}/acp/switch-provider"),
     // Global settings / ops / shared workspace ordering.
     ("PATCH", "/api/settings"),
+    ("PATCH", "/api/settings/serve"),
     ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model"),
     ("PATCH", "/api/log-level"),
     ("PUT", "/api/workspace-ordering"),
     ("PATCH", "/api/sidebar-view"),
 ];
 
-pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[(
-    "GET",
-    "/api/mcp/auth/callback",
-    "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
-)];
+pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "GET",
+        "/api/mcp/auth/callback",
+        "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
+    ),
+    (
+        "GET",
+        PAGE_FILE_ROUTE,
+        "a sandboxed plugin page loads its files without a cookie; the key in the address is the credential",
+    ),
+    (
+        "POST",
+        "/api/login/device/claim",
+        "a device that is not signed in yet; the one-time code is the credential",
+    ),
+    (
+        "POST",
+        "/api/login/device/collect",
+        "the device that claimed a code waits for Allow; its binding secret is the credential",
+    ),
+];
 
 pub(crate) fn credential_free_route(
     method: &axum::http::Method,
@@ -598,7 +655,10 @@ pub(crate) fn credential_free_route(
 ) -> Option<&'static str> {
     CREDENTIAL_FREE_ROUTES
         .iter()
-        .find(|(m, p, _)| method.as_str() == *m && path == *p)
+        .find(|(m, p, _)| {
+            method.as_str() == *m
+                && (path == *p || (*p == PAGE_FILE_ROUTE && is_page_file_path(path)))
+        })
         .map(|(_, _, why)| *why)
 }
 
@@ -1160,15 +1220,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mcp_login_callback_answers_without_credentials() {
+    fn only_the_listed_routes_answer_without_credentials() {
         use axum::http::Method;
         assert_eq!(
             CREDENTIAL_FREE_ROUTES
                 .iter()
                 .map(|(method, path, _)| (*method, *path))
                 .collect::<Vec<_>>(),
-            vec![("GET", "/api/mcp/auth/callback")]
+            vec![
+                ("GET", "/api/mcp/auth/callback"),
+                ("GET", "/api/plugins/{id}/files/{key}/{*path}"),
+                ("POST", "/api/login/device/claim"),
+                ("POST", "/api/login/device/collect"),
+            ]
         );
+        assert!(credential_free_route(&Method::GET, "/api/plugins/a/files/k/x.js").is_some());
         assert!(credential_free_route(&Method::GET, "/api/mcp/auth/callback").is_some());
         for (method, path) in [
             (Method::POST, "/api/mcp/auth/callback"),
@@ -1177,6 +1243,12 @@ mod tests {
             (Method::GET, "/api/mcp/auth/callbacks"),
             (Method::GET, "/api/mcp/auth"),
             (Method::GET, "/API/mcp/auth/callback"),
+            (Method::POST, "/api/plugins/a/files/k/x.js"),
+            (Method::GET, "/api/plugins/a/pages/files"),
+            (Method::GET, "/api/plugins/files/k/x.js"),
+            (Method::GET, "/api/plugins/a/filesystem/x.js"),
+            (Method::POST, "/api/login/device-codes"),
+            (Method::POST, "/api/login/device/allow"),
         ] {
             assert!(
                 credential_free_route(&method, path).is_none(),
@@ -1831,6 +1903,7 @@ mod tests {
     #[derive(PartialEq)]
     enum Elevation {
         Elevated,
+        LocalOwnerOnly,
         NotElevated,
         Unexercised(&'static str),
     }
@@ -1860,7 +1933,12 @@ mod tests {
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/home-terminal", Elevation::NotElevated, "{}"),
+        // Starts no shell, which would outlive the test.
+        ("POST", "/api/home-terminal", Elevation::NotElevated, r#"{"only_if_running": true}"#),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -1878,8 +1956,14 @@ mod tests {
         ("PATCH", "/api/groups", Elevation::NotElevated, "{}"),
         ("POST", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups/collapse", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/groups/hide", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
         ("POST", "/api/login", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device-codes", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/login/device-codes/{id}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device-codes/{id}/allow", Elevation::Elevated, "{}"),
+        ("POST", "/api/login/device/claim", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device/collect", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/logout-all", Elevation::Elevated, "{}"),
         ("POST", "/api/login/passkey/finish", Elevation::NotElevated, "{}"),
@@ -1911,6 +1995,7 @@ mod tests {
         ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/action", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/enabled", Elevation::Elevated, "{\"enabled\":true}"),
+        ("POST", "/api/plugins/{id}/pages/{page_id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/pages/{page_id}/ticket", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/provider-calls/{name}", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/settings/options/resolve", Elevation::NotElevated, "{}"),
@@ -1927,6 +2012,7 @@ mod tests {
         ("POST", "/api/projects", Elevation::Elevated, "{\"profile\":\"default\",\"scope\":\"global\",\"path\":\"/\",\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
         ("DELETE", "/api/projects/{name}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/projects/{name}", Elevation::Elevated, "{\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
+        ("POST", "/api/push/action", Elevation::NotElevated, "{\"token\":\"token\"}"),
         ("POST", "/api/push/subscribe", Elevation::NotElevated, "{}"),
         ("POST", "/api/push/test", Elevation::NotElevated, "{}"),
         ("POST", "/api/push/unsubscribe", Elevation::NotElevated, "{}"),
@@ -1934,6 +2020,11 @@ mod tests {
         ("POST", "/api/sandbox/image-dismiss", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull/cancel", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/speech", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/speech", Elevation::Elevated, "{}"),
+        ("PUT", "/api/speech/words", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/speech/words", Elevation::NotElevated, "{}"),
+        ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),
@@ -1946,6 +2037,15 @@ mod tests {
         ),
         ("POST", "/api/sessions/creation-trust", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/empty-trash", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/orphan-cleanup/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/orphan-cleanup/apply", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/import/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/import/apply", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/import/launch", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/worktree-cleanup/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/worktree-cleanup/apply", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/resume-target", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/restart-all", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/access", Elevation::NotElevated, "{}"),
@@ -1963,6 +2063,13 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/restart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/stop-worker", Elevation::NotElevated, r#"{"timeout_secs":0}"#),
+        (
+            "POST",
+            "/api/sessions/{id}/acp/scheduled-prompts",
+            Elevation::NotElevated,
+            r#"{"action":"create","id":"00000000-0000-4000-8000-000000000001","text":"Test prompt","due_at":null}"#,
+        ),
         ("POST", "/api/sessions/{id}/acp/spawn", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/subagents/{child_id}/cancel", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/switch-agent", Elevation::NotElevated, "{}"),
@@ -1975,7 +2082,11 @@ mod tests {
         ("POST", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/ensure", Elevation::NotElevated, "{}"),
         ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/files/move", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/hidden", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/mcp-access", Elevation::Elevated, "{}"),
         (
@@ -2000,6 +2111,12 @@ mod tests {
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            Elevation::NotElevated,
+            r#"{"removals":["t"]}"#,
+        ),
         ("POST", "/api/sessions/{id}/reclaim-ownership", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/recreate-container", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/restart", Elevation::NotElevated, "{}"),
@@ -2018,6 +2135,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/unread", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/worktree-name", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/settings", Elevation::Elevated, "{\"session\":{\"sidebar_position\":\"right\"}}"),
+        ("PATCH", "/api/settings/serve", Elevation::LocalOwnerOnly, r#"{"port":8090}"#),
         ("PATCH", "/api/setup", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sidebar-view", Elevation::NotElevated, "{}"),
         ("POST", "/api/skills", Elevation::Elevated, "{}"),
@@ -2164,27 +2282,27 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("{method} {path} did not answer"))
             .unwrap();
+            let refusal = match class {
+                Elevation::LocalOwnerOnly => "local_owner_required",
+                _ => "elevation_required",
+            };
             let header_refused = response.status() == axum::http::StatusCode::FORBIDDEN
                 && response.headers().get(crate::daemon::ERROR_CODE_HEADER)
-                    == Some(&axum::http::HeaderValue::from_static("elevation_required"));
+                    == Some(&axum::http::HeaderValue::from_static(refusal));
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();
             let refused_in_body = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .is_ok_and(|json| json["error"] == "elevation_required");
+                .is_ok_and(|json| json["error"] == refusal);
             match class {
-                Elevation::Elevated => {
-                    // The settings PATCHes answer through `reject_response`, which sets no
-                    // `AoE-Error-Code` header, so only their body carries the code.
-                    let header_expected = !(*method == "PATCH"
-                        && matches!(*path, "/api/settings" | "/api/profiles/{name}/settings"));
+                Elevation::Elevated | Elevation::LocalOwnerOnly => {
                     if status != axum::http::StatusCode::FORBIDDEN
                         || !refused_in_body
-                        || header_refused != header_expected
+                        || !header_refused
                     {
                         failures.push(format!(
-                            "{method} {path} answered {status}, not elevation_required: {}",
+                            "{method} {path} answered {status}, not {refusal}: {}",
                             String::from_utf8_lossy(&bytes)
                         ));
                     }

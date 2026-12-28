@@ -3,7 +3,7 @@
 use super::{Instance, LifecycleOperation, LifecycleReservationError};
 use crate::time::Timestamp;
 
-pub(crate) fn purge_restored_row_must_be_kept(targeted_trashed: bool, still_trashed: bool) -> bool {
+pub fn purge_restored_row_must_be_kept(targeted_trashed: bool, still_trashed: bool) -> bool {
     targeted_trashed && !still_trashed
 }
 
@@ -39,13 +39,13 @@ pub(crate) fn decide_purge_claim(
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum RestoreClaimDecision {
+pub enum RestoreClaimDecision {
     Claimed(u64),
     Busy(LifecycleOperation),
     AlreadyGone,
 }
 
-pub(crate) fn decide_restore_claim(
+pub fn decide_restore_claim(
     all: &mut [Instance],
     id: &str,
     now: Timestamp,
@@ -65,13 +65,13 @@ pub(crate) fn decide_restore_claim(
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum RestoreCommit {
+pub enum RestoreCommit {
     Committed,
     Superseded,
     AlreadyGone,
 }
 
-pub(crate) fn finalize_restore_commit(
+pub fn finalize_restore_commit(
     all: &mut [Instance],
     id: &str,
     generation: u64,
@@ -93,13 +93,13 @@ pub(crate) fn finalize_restore_commit(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum RelocationCommit {
+pub enum RelocationCommit {
     Persisted,
     Superseded,
     AlreadyGone,
 }
 
-pub(crate) fn commit_trash_relocation(
+pub fn commit_trash_relocation(
     all: &mut [Instance],
     id: &str,
     generation: u64,

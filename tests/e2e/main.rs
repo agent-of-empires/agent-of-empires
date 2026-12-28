@@ -8,8 +8,8 @@
 //! # Running
 //!
 //! ```sh
-//! cargo test --features e2e-tests --test e2e              # run all e2e tests
-//! cargo test --features e2e-tests --test e2e -- --nocapture  # with screen dumps on failure
+//! cargo test --test e2e              # run all e2e tests
+//! cargo test --test e2e -- --nocapture  # with screen dumps on failure
 //! ```
 //!
 //! TUI tests require tmux and are skipped automatically if it is not installed.
@@ -22,7 +22,6 @@ mod add_project_cli;
 mod archive_restore;
 mod archive_structured;
 mod autostart;
-mod claude_shared_project_correlation_e2e;
 mod cli;
 mod cli_session_id_capture;
 mod custom_order_tui;
@@ -31,10 +30,12 @@ mod errors;
 mod filewatch_config_malformed;
 mod filewatch_tui_reload;
 mod force_remove_tmux_teardown_e2e;
-mod fork_cli;
+mod fork_neutral;
+mod fork_refusals;
 mod fork_structured_e2e;
 mod ignore_direct_input;
 mod kiro_launch;
+mod live_clicks;
 mod live_send_paste_e2e;
 mod live_send_unknown_status_e2e;
 mod live_takeover;
@@ -48,8 +49,8 @@ mod opencode_preassign_no_runtime_panic;
 mod opencode_store_fork;
 mod permission_response_e2e;
 mod pi_fork_e2e;
-mod pinned_session_id_e2e;
 mod plugin_command_executor_e2e;
+mod plugin_command_palette_e2e;
 mod plugins;
 mod preview_hyperlink_e2e;
 mod profile_lazy_creation;
@@ -60,7 +61,6 @@ mod remote_home_e2e;
 #[cfg(target_os = "linux")]
 mod remove_structured_runner;
 mod restart_structured;
-mod resume_fallback;
 mod sandbox;
 mod send_structured_e2e;
 mod serve;
@@ -71,4 +71,7 @@ mod stop_confirm;
 #[cfg(target_os = "linux")]
 mod systemd_scope;
 mod tool_sessions;
+mod tui_cityhall_reconnect;
+#[cfg(unix)]
+mod tui_mutation_reconnect;
 mod welcome;

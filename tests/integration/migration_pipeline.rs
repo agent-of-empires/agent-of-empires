@@ -245,8 +245,8 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
         json!([{
             "key": "session.default_attach_mode",
             "from": "tmux",
-            "to": "live_send",
-            "version": "1.28.0"
+            "to": "fixed",
+            "version": "1.31.0"
         }])
     );
 
@@ -257,7 +257,15 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     assert_eq!(config["sound"]["enabled"], true);
     assert_eq!(upgraded["work_config"]["session"]["default_tool"], "claude");
     let raw = fs::read_to_string(app.join("config.toml"))?;
-    for retired in ["favorites_first", "restart_wake_message", "on_start"] {
+    for retired in [
+        "favorites_first",
+        "restart_wake_message",
+        "on_start",
+        "default_attach_mode",
+        "new_session_mode",
+        "click_action",
+        "live_send_on_view_switch",
+    ] {
         assert!(!raw.contains(retired), "{retired}");
     }
 
@@ -316,14 +324,7 @@ fn missing_schema_marker_replays_safely_over_a_current_dir() -> Result<()> {
     fs::remove_file(app.join(".schema_version"))?;
     agent_of_empires::migrations::run_migrations()?;
 
-    let mut after = load_app_dir(&app)?;
-    // v008 cannot tell a lost marker from a pre-v008 install, so it pins the empty
-    // `default_profile` to `default`. Here both resolve to the same profile.
-    for config in ["config", "work_config"] {
-        assert_eq!(current[config]["default_profile"], "");
-        assert_eq!(after[config]["default_profile"], "default");
-        after[config]["default_profile"] = current[config]["default_profile"].clone();
-    }
+    let after = load_app_dir(&app)?;
     assert_eq!(after, current);
     assert_eq!(
         fs::read_to_string(app.join(".schema_version"))?

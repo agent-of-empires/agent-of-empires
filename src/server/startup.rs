@@ -180,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -399,6 +404,9 @@ pub(crate) struct ServerConfig<'a> {
     /// Operator-supplied `--allowed-origin` entries (normalized to the browser
     /// `Origin` form), for reverse proxies on nonstandard ports. See #2735.
     pub extra_allowed_origins: Vec<String>,
+    /// Plugin sources from the startup CityHall bundle, provisioned as a tracked plugin job
+    /// after readiness so a slow first install does not block startup.
+    pub cityhall_plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
 }
 
 /// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
@@ -589,6 +597,7 @@ pub(crate) async fn start_server(
         open_browser,
         extra_allowed_hosts,
         extra_allowed_origins,
+        cityhall_plugins,
     } = config;
 
     // Before anything can create a session scope.
@@ -667,13 +676,8 @@ pub(crate) async fn start_server(
         );
     }
 
-    let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote || tailnet {
-            Duration::from_secs(4 * 60 * 60) // 4 hours
-        } else {
-            Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
-        }
-    });
+    let token_lifetime =
+        test_token_lifetime_override().unwrap_or_else(|| dashboard_token_lifetime(remote, tailnet));
     let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
 
     let token_manager = Arc::new(TokenManager::with_grace(
@@ -1187,10 +1191,13 @@ pub(crate) async fn start_server(
         cityhall_mode,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
@@ -1221,6 +1228,10 @@ pub(crate) async fn start_server(
         access_requests: Default::default(),
         plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: match crate::session::get_app_dir() {
+            Ok(dir) => super::api::PaneApprovals::with_store(dir.join("pane_approvals.json")),
+            Err(_) => Default::default(),
+        },
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1265,8 +1276,10 @@ pub(crate) async fn start_server(
             listener.as_ref().map(|_| local_port),
             behind_proxy,
         ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
@@ -1278,13 +1291,16 @@ pub(crate) async fn start_server(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    if let Some(host) = &plugin_host {
+        host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
+    }
 
     let app = build_router(state.clone());
 
@@ -1311,6 +1327,7 @@ pub(crate) async fn start_server(
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            super::attach_project::recover_pending_moves(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
             crate::server::api::recover_pending_terminal_handoffs(
                 &state,
@@ -1449,6 +1466,9 @@ pub(crate) async fn start_server(
 
     super::systemd_reconcile::spawn(state.clone());
 
+    // Created before the maintenance loop, whose reconciler publishes statuses the listener applies.
+    let acp_event_listener = acp_event_listener(state.clone());
+
     let maintenance_state = state.clone();
     state
         .runtime
@@ -1500,15 +1520,10 @@ pub(crate) async fn start_server(
     }
 
     // Acp broadcast listener.
-    {
-        let listener_state = state.clone();
-        state
-            .runtime
-            .work
-            .spawn("server.acp_event_listener", async move {
-                acp_event_listener(listener_state).await;
-            });
-    }
+    state
+        .runtime
+        .work
+        .spawn("server.acp_event_listener", acp_event_listener);
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
@@ -1558,6 +1573,9 @@ pub(crate) async fn start_server(
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
+    // Signal completion so bundle provisioning can wait out the sweep before taking the
+    // plugin storage lock.
+    let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1566,11 +1584,12 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            crate::plugin::auto_update::run_if_enabled(
+            let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
             )
             .await;
+            let _ = auto_update_complete_tx.send(());
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1583,15 +1602,17 @@ pub(crate) async fn start_server(
                 serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
             );
         }
-        state.runtime.work.spawn(
-            "server.token_rotation",
-            remote_rotation_loop(
-                state.token_manager.clone(),
-                state.push.clone(),
-                state.shutdown.clone(),
-                remote_serve_url,
-            ),
-        );
+        if dashboard_token_rotates(remote, tailnet) {
+            state.runtime.work.spawn(
+                "server.token_rotation",
+                remote_rotation_loop(
+                    state.token_manager.clone(),
+                    state.push.clone(),
+                    state.shutdown.clone(),
+                    remote_serve_url,
+                ),
+            );
+        }
     } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
         // Debug-build test path.
         token_manager.spawn_rotation_task();
@@ -1646,6 +1667,25 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
+    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+    // slow first install never holds the readiness deadline. The job waits out the auto-update
+    // sweep itself, so the daemon is not blocked while plugins download/build.
+    if !cityhall_plugins.is_empty() {
+        let started = super::api::plugins::start_bundle_plugins_job(
+            state.clone(),
+            cityhall_plugins,
+            crate::session::cityhall_bundle::PluginApproval::Publisher,
+            crate::session::cityhall_bundle::ApplyReport::default(),
+            None,
+            Some(auto_update_complete_rx),
+        );
+        if !started {
+            tracing::warn!(
+                target: "serve.cityhall",
+                "another plugin operation is running; CityHall bundle plugins were not provisioned"
+            );
+        }
+    }
     // Publish counts after readiness so its initial status cannot overwrite them.
     super::systemd_reconcile::push_status(&state).await;
 
@@ -1653,12 +1693,12 @@ pub(crate) async fn start_server(
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
+    let unix_app = app.clone();
     let serve_result = tokio::try_join!(
         async {
             axum::serve(
                 unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
             )
             .with_graceful_shutdown(unix_shutdown.cancelled_owned())
             .await
@@ -1667,7 +1707,7 @@ pub(crate) async fn start_server(
             if let Some(listener) = listener {
                 axum::serve(
                     listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
                 .await
@@ -1809,6 +1849,20 @@ fn browser_url(
         candidates.find(|(kind, _)| *kind == IpKind::Loopback)
     };
     chosen.map(|(_, url)| url.as_str())
+}
+
+/// Only `--remote` rotates: tailnet-only serving is not public exposure and
+/// reuses its token across restarts while its file is fresh.
+fn dashboard_token_rotates(remote: bool, tailnet: bool) -> bool {
+    remote && !tailnet
+}
+
+fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
+    if dashboard_token_rotates(remote, tailnet) {
+        Duration::from_secs(4 * 60 * 60)
+    } else {
+        Duration::from_secs(24 * 60 * 60)
+    }
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
@@ -2220,6 +2274,12 @@ mod tests {
 
         sync_passphrase_file(&path, Some("hunter2")).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         sync_passphrase_file(&path, None).await;
         assert!(!path.exists());
@@ -2699,6 +2759,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tailnet_never_rotates_the_dashboard_token() {
+        assert!(!dashboard_token_rotates(false, true));
+        assert!(!dashboard_token_rotates(true, true));
+        assert_eq!(
+            dashboard_token_lifetime(false, true),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert!(dashboard_token_rotates(true, false));
+        assert_eq!(
+            dashboard_token_lifetime(true, false),
+            Duration::from_secs(4 * 60 * 60)
+        );
+    }
+
     #[tokio::test]
     async fn resolve_auth_mode_matches_about_precedence() {
         let token = TokenManager::new(Some("abc123".to_string()), Duration::from_secs(3600));
@@ -2745,6 +2820,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                login_session: None,
+                registration: String::new(),
                 client: None,
             })
             .await

@@ -1,6 +1,6 @@
 //! Failure diagnostics for tests that touch processes, ports or timing.
 //!
-//! A flake leaves only its failing run as evidence. Hold an [`on_panic`] guard in such
+//! A flake leaves only its failing run as evidence. Hold an `on_panic` guard in such
 //! a test and a failure prints the machine state next to the assertion.
 
 use std::process::Command;
@@ -9,14 +9,14 @@ use std::time::Duration;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LINES: usize = 40;
 
-/// Prints [`report`] when dropped during a panic.
-pub(crate) struct Diag<F: Fn() -> String> {
+/// Prints `report` when dropped during a panic.
+pub struct Diag<F: Fn() -> String> {
     label: &'static str,
     extra: F,
 }
 
 /// `extra` renders the test's own state (rows, files, argv logs) at failure time.
-pub(crate) fn on_panic<F: Fn() -> String>(label: &'static str, extra: F) -> Diag<F> {
+pub fn on_panic<F: Fn() -> String>(label: &'static str, extra: F) -> Diag<F> {
     Diag { label, extra }
 }
 

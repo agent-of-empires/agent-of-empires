@@ -1,0 +1,43 @@
+# Offline launch and sandbox mount contract; an approved plugin declaration supersedes it.
+id = "aoe.antigravity-fallback"
+name = "Antigravity offline fallback"
+version = "1.0.0"
+api_version = 55
+
+[[agent_integrations]]
+tool = "antigravity"
+display_name = "Antigravity CLI"
+command = "agy"
+
+[agent_integrations.launch]
+aliases = ["agy"]
+install_hint = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+[agent_integrations.launch.yolo]
+kind = "flag"
+flag = "--dangerously-skip-permissions"
+
+[[agent_integrations.sandbox_mounts]]
+host_dir = ".gemini/antigravity-cli"
+container_dir = ".gemini/antigravity-cli"
+copy_files = [
+    "settings.json",
+    "keybindings.json",
+    "hooks.json",
+    "mcp_config.json",
+    "skills.json",
+    "plugins.json",
+]
+copy_dirs = ["plugins"]
+native_state = [
+    "conversation_summaries.db*",
+    "jetbox_summaries.pb",
+    "jetbox_summaries_proto.pb",
+    "jetski_state.pbtxt",
+    "history.jsonl",
+    "conversations",
+    "cascade",
+    "brain",
+    "cache",
+    "logs",
+]

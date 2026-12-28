@@ -6,19 +6,19 @@ use tokio::{sync::oneshot, task::JoinSet};
 use tracing::Instrument;
 
 #[derive(Default)]
-pub(crate) struct RuntimeWork {
-    pub(crate) tasks: std::sync::Mutex<JoinSet<()>>,
-    pub(crate) shutdown: tokio_util::sync::CancellationToken,
+pub struct RuntimeWork {
+    pub tasks: std::sync::Mutex<JoinSet<()>>,
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Debug)]
-pub(crate) enum RuntimeWorkError {
+pub enum RuntimeWorkError {
     ShuttingDown,
     Interrupted,
 }
 
 impl RuntimeWork {
-    pub(crate) fn with_shutdown(shutdown: tokio_util::sync::CancellationToken) -> Self {
+    pub fn with_shutdown(shutdown: tokio_util::sync::CancellationToken) -> Self {
         Self {
             tasks: std::sync::Mutex::new(JoinSet::new()),
             shutdown,
@@ -41,7 +41,7 @@ impl RuntimeWork {
         ));
     }
 
-    pub(crate) fn spawn<F>(&self, name: &'static str, future: F)
+    pub fn spawn<F>(&self, name: &'static str, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -52,11 +52,7 @@ impl RuntimeWork {
         );
     }
 
-    pub(crate) async fn run<F, R>(
-        &self,
-        name: &'static str,
-        future: F,
-    ) -> Result<R, RuntimeWorkError>
+    pub async fn run<F, R>(&self, name: &'static str, future: F) -> Result<R, RuntimeWorkError>
     where
         F: Future<Output = R> + Send + 'static,
         R: Send + 'static,
@@ -77,7 +73,7 @@ impl RuntimeWork {
     }
 
     // Stop admissions first. Descendants may enqueue while their parents drain.
-    pub(crate) async fn drain(&self) {
+    pub async fn drain(&self) {
         loop {
             let mut pending = {
                 let mut work = self.tasks.lock().expect("runtime work registry poisoned");

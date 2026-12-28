@@ -10,6 +10,7 @@ const SCHEMA = [
   descriptor({ section: "systemd", field: "enabled", label: "Enabled" }),
   descriptor({ section: "acp", field: "acp_defaults", label: "Agent defaults" }),
   descriptor({ section: "web", field: "mobile_key_bar", label: "Key bar", web_tab: "terminal" }),
+  descriptor({ section: "plugin:acme.kit", field: "retries", label: "Retries" }),
 ];
 
 vi.mock("../../../lib/api", () => ({
@@ -25,9 +26,9 @@ function At() {
 }
 
 function Page({ cityhall }: { cityhall: boolean }) {
-  const { tab } = useParams();
+  const { tab, plugin } = useParams();
   return (
-    <SettingsRedirect tab={tab ?? null} cityhall={cityhall}>
+    <SettingsRedirect tab={plugin ? "plugins" : (tab ?? null)} plugin={plugin ?? null} cityhall={cityhall}>
       <At />
     </SettingsRedirect>
   );
@@ -39,6 +40,7 @@ function open(url: string, cityhall = false) {
       <Routes>
         <Route path="/settings" element={<Page cityhall={cityhall} />} />
         <Route path="/settings/:tab" element={<Page cityhall={cityhall} />} />
+        <Route path="/settings/plugins/:plugin" element={<Page cityhall={cityhall} />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -55,6 +57,17 @@ describe("SettingsRedirect", () => {
     ],
     ["/settings?field=systemd.enabled", false, "/settings/idle-and-sleep?field=systemd.enabled"],
     ["/settings/notifications?field=web.mobile_key_bar", false, "/settings/web-terminal?field=web.mobile_key_bar"],
+    [
+      "/settings/plugins?field=plugin:acme.kit.retries",
+      false,
+      "/settings/plugins/acme.kit?field=plugin:acme.kit.retries",
+    ],
+    [
+      "/settings/plugins/acme.other?field=plugin:acme.kit.retries",
+      false,
+      "/settings/plugins/acme.kit?field=plugin:acme.kit.retries",
+    ],
+    ["/settings/plugins/acme.kit", false, "/settings/plugins/acme.kit"],
     ["/settings/layout?profile=work", false, "/settings/layout?profile=work"],
     ["/settings", false, "/settings"],
   ])("%s (CityHall %s) settles on %s, keeping its query", async (url, cityhall, expected) => {

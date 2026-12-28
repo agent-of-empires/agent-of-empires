@@ -5,7 +5,7 @@
 // resolves through ArtifactImage's authenticated fetch instead (see artifactMedia.tsx).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   AssistantRuntimeProvider,
   ThreadPrimitive,
@@ -14,11 +14,13 @@ import {
 } from "@assistant-ui/react";
 
 import { parseJsonObject } from "../../lib/acpArgs";
+import { AcpPrefsProvider, type AcpPrefs } from "../../lib/acpPrefs";
 import { writeClipboard } from "../../lib/clipboard";
+import { messageTimeFull } from "../../lib/messageTime";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -30,9 +32,10 @@ vi.mock("../../lib/acpArgs", async (importOriginal) => {
 
 const ATTACHMENT_URL = "/api/sessions/s1/acp/attachments/att1";
 
-function Harness({ messages }: { messages: ThreadMessageLike[] }) {
+function Harness({ messages, isRunning = false }: { messages: ThreadMessageLike[]; isRunning?: boolean }) {
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
     messages,
+    isRunning,
     convertMessage: (m) => m,
     onNew: async () => {},
   });
@@ -57,7 +60,7 @@ afterEach(() => {
 });
 
 describe("UserMessage attachment bubble", () => {
-  it("renders the image and the text in one bubble, image first", async () => {
+  it("renders the image with its name and sizes, and the text, in one bubble, image first", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
     const rows: ActivityRow[] = [
       {
@@ -65,7 +68,9 @@ describe("UserMessage attachment bubble", () => {
         kind: "user_prompt",
         text: "look at this",
         at: "2026-10-06T00:00:00Z",
-        attachments: [{ id: "att1", kind: "image", mimeType: "image/png", url: ATTACHMENT_URL }],
+        attachments: [
+          { id: "att1", kind: "image", mimeType: "image/png", name: "screen.png", size: 217_088, url: ATTACHMENT_URL },
+        ],
       },
     ];
     const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
@@ -76,6 +81,37 @@ describe("UserMessage attachment bubble", () => {
     const img = bubbles[0]!.querySelector("img.acp-artifact-image")!;
     const text = Array.from(bubbles[0]!.querySelectorAll("p")).find((p) => p.textContent === "look at this")!;
     expect(img.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(img.getAttribute("alt")).toBe("screen.png");
+    const card = bubbles[0]!.querySelector('[data-testid="user-image"] figcaption')!;
+    expect(card.textContent).toBe("screen.png212 KB");
+    Object.defineProperties(img, { naturalWidth: { value: 390 }, naturalHeight: { value: 844 } });
+    fireEvent.load(img);
+    expect(card.textContent).toBe("screen.png390 × 844 · 212 KB");
+  });
+
+  it("keeps each image's own name on a Not sent row whose two images share a URL", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
+    // Two files with the same bytes get the same in-browser URL, and a Not sent row keeps those URLs.
+    const same = { kind: "image" as const, mimeType: "image/png", size: 1_024, url: "data:image/png;base64,AAAA" };
+    const rows: ActivityRow[] = [
+      {
+        id: "u2",
+        kind: "user_prompt",
+        text: "",
+        at: "2026-10-06T00:00:00Z",
+        notSent: true,
+        attachments: [
+          { ...same, id: "a", name: "before.png" },
+          { ...same, id: "b", name: "after.png" },
+        ],
+      },
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    await waitFor(() => expect(container.querySelectorAll("img.acp-artifact-image")).toHaveLength(2));
+    const images = Array.from(container.querySelectorAll("img.acp-artifact-image"));
+    expect(images.map((img) => img.getAttribute("alt"))).toEqual(["before.png", "after.png"]);
+    const names = Array.from(container.querySelectorAll('[data-testid="user-image"] figcaption span:first-child'));
+    expect(names.map((n) => n.textContent)).toEqual(["before.png", "after.png"]);
   });
 });
 
@@ -83,11 +119,20 @@ describe("UserMessage send labels", () => {
   it.each([
     ["notSent", "Dismiss this unsent message"],
     ["unconfirmed", "Dismiss this unconfirmed message"],
+    ["outcomeUnknown", "Dismiss this unknown outcome"],
   ] as const)("offers Dismiss on a %s message, for that message", (label, name) => {
     const dismiss = vi.fn();
     const rows: ActivityRow[] = [
       { id: "p0", kind: "user_prompt", text: "Sent fine", at: "2026-10-06T00:00:00Z" },
-      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:01Z", [label]: true },
+      {
+        id: "p1",
+        kind: "user_prompt",
+        text: "Bump the changelog",
+        at: "2026-10-06T00:00:01Z",
+        promptSeq: 7,
+        browserLabel: 3,
+        [label]: true,
+      },
     ];
     render(
       <DismissLabelledPromptContext.Provider value={dismiss}>
@@ -96,12 +141,38 @@ describe("UserMessage send labels", () => {
     );
     expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name }));
-    expect(dismiss).toHaveBeenCalledWith("p1");
+    expect(dismiss).toHaveBeenCalledWith("p1", 7, 3);
+  });
+
+  it("offers Put back on a Not sent message only, and says why until the message box is emptied", () => {
+    let onFree = () => {};
+    const putBack = vi.fn((_id: string, _attempt?: number, _label?: number | null, free?: () => void) => {
+      onFree = free!;
+      return "busy" as const;
+    });
+    const rows: ActivityRow[] = [
+      { id: "p1", kind: "user_prompt", text: "Unsent", at: "2026-10-06T00:00:00Z", promptSeq: 7, notSent: true },
+      { id: "p2", kind: "user_prompt", text: "Unconfirmed", at: "2026-10-06T00:00:01Z", unconfirmed: true },
+    ];
+    render(
+      <PutBackLabelledPromptContext.Provider value={putBack}>
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </PutBackLabelledPromptContext.Provider>,
+    );
+    const button = screen.getByRole("button", { name: "Put this unsent message back in the message box" });
+    expect(screen.getAllByRole("button", { name: /^Put this/ })).toHaveLength(1);
+    fireEvent.click(button);
+    expect(putBack).toHaveBeenCalledWith("p1", 7, undefined, expect.any(Function));
+    const status = screen.getByTestId("user-message-put-back-status");
+    expect(status.textContent).toBe("Empty the message box to put this back");
+    act(() => onFree());
+    expect(status.textContent).toBe("");
   });
 
   it.each([
     ["notSent", "Refused (400): <b>prompt too long</b>"],
     ["unconfirmed", "Error 500: boom"],
+    ["outcomeUnknown", "conversation reset outcome is unknown: reply lost"],
   ] as const)("says why under a %s label, as plain text", (label, why) => {
     const rows: ActivityRow[] = [
       { id: "p1", kind: "user_prompt", text: "Bump", at: "2026-10-06T00:00:00Z", [label]: true, sendFailure: why },
@@ -109,18 +180,25 @@ describe("UserMessage send labels", () => {
     render(<Harness messages={activityToThreadMessages(rows, false)} />);
     const reason = screen.getByTestId("user-message-send-failure");
     expect([reason.textContent, reason.children.length, reason.title]).toEqual([why, 0, why]);
-    const labelLine = screen.getByTestId(label === "notSent" ? "user-message-not-sent" : "user-message-unconfirmed");
+    const labelLine = screen.getByTestId(
+      {
+        notSent: "user-message-not-sent",
+        unconfirmed: "user-message-unconfirmed",
+        outcomeUnknown: "user-message-outcome-unknown",
+      }[label],
+    );
     expect(labelLine.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
 describe("SendResultStatus", () => {
-  const sent = (id: string, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+  const sent = (id: string, label?: "notSent" | "unconfirmed", promptSeq?: number): ActivityRow => ({
     id,
     kind: "user_prompt",
     text: id,
     at: "2026-10-06T00:00:00Z",
     ...(label && { [label]: true }),
+    ...(promptSeq !== undefined && { promptSeq }),
   });
 
   it("says nothing about rows marked before it mounted, then says when a message is marked", () => {
@@ -142,6 +220,78 @@ describe("SendResultStatus", () => {
     const view = render(<SendResultStatus rows={[sent("a")]} />);
     view.rerender(<SendResultStatus rows={[{ ...sent("a", "notSent"), sendFailure: "Refused (400): too long" }]} />);
     expect(screen.getByRole("status").textContent).toBe("Your message was not sent. Refused (400): too long");
+  });
+
+  it("announces a label the Daemon puts on a message already shown, not one in history that loads", () => {
+    const unknown: ActivityRow = { ...sent("a"), outcomeUnknown: true, sendFailure: "reply lost" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), sent("a")]} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), unknown]} />);
+    expect(screen.getByRole("status").textContent).toBe("The outcome of your message is unknown. reply lost");
+  });
+
+  it("announces a refusal once when its text goes back to the composer, however late its server row comes", () => {
+    const refused: ActivityRow = { ...sent("a", "notSent"), sendFailure: "too long" };
+    const error = { message: "Could not send prompt (400). too long", promptId: "a" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} error={error} />);
+    expect(status.textContent).toBe(error.message);
+    const said = status.firstChild;
+    // The reconnect replays older history and the message, first without its label.
+    for (const row of [sent("a"), refused]) {
+      view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), row]} error={error} />);
+      expect(status.firstChild).toBe(said);
+    }
+    // The same message sent again is a new send.
+    view.rerender(<SendResultStatus rows={[sent("a")]} serverRows={[sent("old", "notSent")]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), refused]} />);
+    expect(status.firstChild).not.toBe(said);
+    expect(status.textContent).toBe("Your message was not sent. too long");
+  });
+
+  it("announces a refusal once when its server row came first, and a later failed attempt again", () => {
+    const error = { message: "Could not send prompt (400). too long", promptId: "a" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    // The Daemon stores the message before it tries to hand it over, and its row takes this one's place.
+    const rows: ActivityRow[] = [];
+    const stored = [sent("a", undefined, 4)];
+    view.rerender(<SendResultStatus rows={rows} serverRows={stored} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={rows} serverRows={stored} error={error} />);
+    expect(status.textContent).toBe(error.message);
+    const said = status.firstChild;
+    view.rerender(<SendResultStatus rows={rows} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 4)]} />);
+    expect(status.firstChild).toBe(said);
+    // The queue sends it again under its id, and that attempt fails too.
+    view.rerender(<SendResultStatus rows={rows} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 9)]} />);
+    expect(status.firstChild).not.toBe(said);
+    expect(status.textContent).toBe("Your message was not sent.");
+  });
+
+  it("announces the label of a message sent here that a reconnect brings back", () => {
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a")]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "unconfirmed"), sent("a", "notSent")]} />);
+    expect(screen.getByRole("status").textContent).toBe("Your message was not sent.");
+    const said = screen.getByRole("status").firstChild;
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a", "notSent")]} />);
+    expect(screen.getByRole("status").firstChild).toBe(said);
+  });
+
+  it("keeps answering for the 100 messages sent here most recently", () => {
+    const view = render(<SendResultStatus rows={[]} serverRows={[]} />);
+    for (let i = 0; i <= 100; i++) view.rerender(<SendResultStatus rows={[sent(`m${i}`)]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("m0", "notSent")]} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("m0", "notSent"), sent("m100", "notSent")]} />);
+    expect(status.textContent).toBe("Your message was not sent.");
   });
 
   it("announces a second failure with the same label as a new message", () => {
@@ -481,5 +631,46 @@ describe("AssistantMessage copy buttons", () => {
     expect(full).toContain("**Read**");
     expect(full).toContain('"path": "a.rs"');
     expect(full).toContain("fn a() {}");
+  });
+});
+
+describe("message times", () => {
+  const sentAt = new Date("2026-12-16T22:05:09Z");
+  const prefs: AcpPrefs = {
+    showToolDurations: true,
+    wrapToolOutput: false,
+    replayEvents: 0,
+    compactionReminder: false,
+    compactionReminderPercent: 75,
+    noticeDisplay: "persistent",
+    noticeTimeoutSecs: 10,
+    showMessageTimes: true,
+  };
+
+  it("labels each prompt and reply, with the full date and time on hover", async () => {
+    render(
+      <AcpPrefsProvider value={prefs}>
+        <Harness
+          messages={[
+            { role: "user", content: [{ type: "text", text: "hi" }], createdAt: sentAt },
+            { role: "assistant", content: [{ type: "text", text: "hello" }], createdAt: sentAt },
+          ]}
+        />
+      </AcpPrefsProvider>,
+    );
+    const times = screen.getAllByTestId("message-time");
+    expect(times).toHaveLength(2);
+    expect(times[0].getAttribute("datetime")).toBe("2026-12-16T22:05:09.000Z");
+    act(() => times[0].focus());
+    expect((await screen.findByRole("tooltip")).textContent).toContain(messageTimeFull(sentAt));
+
+    // The placeholder reply shown while the agent hasn't answered yet gets no time.
+    cleanup();
+    render(
+      <AcpPrefsProvider value={prefs}>
+        <Harness isRunning messages={[{ role: "user", content: [{ type: "text", text: "hi" }], createdAt: sentAt }]} />
+      </AcpPrefsProvider>,
+    );
+    expect(screen.getAllByTestId("message-time")).toHaveLength(1);
   });
 });

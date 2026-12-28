@@ -121,6 +121,11 @@ fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
     h.tmux_new_detached(&other_name, "sleep 600");
     let caller_pid = tmux_pane_pid(&h, &caller_name);
     let other_pid = tmux_pane_pid(&h, &other_name);
+    h.run_cli_ok(&["session", "snooze", &other_id, "--minutes", "30"]);
+    let before = json_out(&h, &["session", "show", &other_id, "--json"]);
+    let snooze_deadline = before["snoozed_until"]
+        .as_str()
+        .expect("snooze records a deadline");
 
     let output = h.run_cli_ok(&["session", "restart", "--all", "--parallel", "1"]);
 
@@ -142,6 +147,8 @@ fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
         other_pid,
         "the other restartable session was not restarted"
     );
+    let other = json_out(&h, &["session", "show", &other_id, "--json"]);
+    assert_eq!(other["snoozed_until"].as_str(), Some(snooze_deadline));
 }
 
 #[test]
@@ -257,6 +264,101 @@ fn cli_restart_all_refuses_to_run_when_tmux_server_context_does_not_match() {
         "a session restarted before the mismatched context was rejected"
     );
     assert!(h.tmux_has_session(&caller_name));
+}
+
+#[test]
+#[parallel]
+fn cli_restart_all_refuses_a_caller_on_another_tmux_server() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_foreign_tmux");
+    let foreign = TuiTestHarness::new("cli_restart_all_ordinary_tmux");
+    let project = h.project_path();
+    let id = add_restartable_session(&h, &project, "Would Restart");
+    let name = tmux_name(&id, "Would Restart");
+    h.tmux_new_detached(&name, "sleep 600");
+    let pid = tmux_pane_pid(&h, &name);
+
+    foreign.tmux_new_detached("ordinary", "sleep 600");
+    let context = foreign
+        .tmux()
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            "ordinary",
+            "-F",
+            "#{socket_path},#{pid},0|#{pane_id}",
+        ])
+        .output()
+        .unwrap();
+    assert!(context.status.success(), "{:?}", context.stderr);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let (tmux, pane) = context.trim().split_once('|').unwrap();
+    h.set_env("TMUX", tmux);
+    h.set_env("TMUX_PANE", pane);
+
+    let stderr = h.run_cli_err(&["session", "restart", "--all"]);
+    assert!(stderr.contains("on the Daemon's tmux server"), "{stderr}");
+    assert!(stderr.contains("outside tmux"), "{stderr}");
+    assert_eq!(tmux_pane_pid(&h, &name), pid);
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+#[parallel]
+fn cli_restart_all_does_not_wait_indefinitely_for_launch_hooks() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_bounded_hook");
+    h.remove_env("TMUX");
+    h.remove_env("TMUX_PANE");
+    h.set_env("AOE_RECOVERY_HOOK_TIMEOUT_MS", "500");
+    let project = h.project_path();
+    let config = project.join(".agent-of-empires");
+    std::fs::create_dir(&config).unwrap();
+    let entered = h.home_path().join("entered");
+    let release = h.home_path().join("release");
+    let hook = format!(
+        "touch {}; while [ ! -e {} ]; do sleep .02; done",
+        shell_words::quote(entered.to_str().unwrap()),
+        shell_words::quote(release.to_str().unwrap()),
+    );
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "[hooks]\non_launch = [{}]\n",
+            serde_json::to_string(&hook).unwrap()
+        ),
+    )
+    .unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Bounded Hook",
+        "--trust-hooks",
+        "--cmd-override",
+        "sleep 600",
+    ]);
+    let mut run = GatedCli::spawn(h.cli_command(&["session", "restart", "--all"]), release);
+    let output = run.wait_with_output(Duration::from_secs(8));
+    assert!(entered.exists(), "on_launch did not run");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Bounded Hook: restart failed (start_failed)"),
+        "{stdout}"
+    );
+    let name = tmux_name(&id, "Bounded Hook");
+    assert!(
+        !h.tmux_has_session(&name),
+        "the timed-out launch created a pane"
+    );
+    drop(run);
+
+    h.run_cli_ok(&["session", "restart", "--all"]);
+    assert!(
+        h.tmux_has_session(&name),
+        "a new batch should run after the timeout"
+    );
 }
 
 /// #3224: a repeated `aoe add` for the same title and path is a conflict, and
@@ -683,14 +785,16 @@ fn cli_add_rejects_invalid_requests() {
 fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     let h = TuiTestHarness::new("cli_mcp_list");
     let home = h.home_path();
+    let gemini_dir = home.join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).expect("create .gemini dir");
     std::fs::write(
-        home.join(".claude.json"),
+        gemini_dir.join("settings.json"),
         r#"{ "mcpServers": {
             "shared": { "command": "from-native" },
             "native-only": { "command": "n", "env": { "TOKEN": "SUPER_SECRET_DO_NOT_LEAK" } }
         } }"#,
     )
-    .expect("write .claude.json");
+    .expect("write Gemini settings");
     std::fs::write(
         app_dir_in(home).join("mcp.json"),
         r#"{ "mcpServers": {
@@ -700,7 +804,7 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     )
     .expect("write mcp.json");
 
-    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "claude", "--json"]);
+    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "gemini", "--json"]);
     assert!(
         !stdout.contains("SUPER_SECRET_DO_NOT_LEAK"),
         "secret env value leaked to CLI output:\n{stdout}"
@@ -717,7 +821,7 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     };
     assert_eq!(server("shared")["command"], "from-global");
     assert_eq!(server("shared")["provenance"], "global");
-    assert_eq!(server("native-only")["provenance"], "agent-native:claude");
+    assert_eq!(server("native-only")["provenance"], "agent-native:gemini");
     assert_eq!(server("native-only")["envNames"], json!(["TOKEN"]));
 
     // The Codex phase asserts the native layer alone.
@@ -750,13 +854,14 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
 #[parallel]
 fn cli_mcp_add_edit_remove_flow() {
     let mut h = TuiTestHarness::new("cli_mcp_add_edit_remove");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let home = h.home_path();
+    std::fs::create_dir_all(home.join(".codex")).expect("create .codex dir");
     std::fs::write(
-        home.join(".claude.json"),
-        r#"{ "mcpServers": { "native-only": { "command": "n" } } }"#,
+        home.join(".codex/config.toml"),
+        "[mcp_servers.native-only]\ncommand = \"n\"\n",
     )
-    .expect("write .claude.json");
+    .expect("write Codex config");
     let mcp_json =
         || std::fs::read_to_string(app_dir_in(home).join("mcp.json")).unwrap_or_default();
 
@@ -776,7 +881,7 @@ fn cli_mcp_add_edit_remove_flow() {
     // Editing the command keeps the stored secret; --unset-env then removes it.
     h.run_cli_ok(&["mcp", "edit", "fs", "--command", "mcp-fs2"]);
     assert!(mcp_json().contains("SUPER_SECRET"));
-    let listed = json_out(&h, &["mcp", "list", "--agent", "claude", "--json"]);
+    let listed = json_out(&h, &["mcp", "list", "--agent", "codex", "--json"]);
     let fs = listed["effective"]
         .as_array()
         .unwrap()
@@ -814,7 +919,7 @@ fn cli_mcp_add_edit_remove_flow() {
 fn cli_skill_management_flow() {
     let mut h = TuiTestHarness::new_in_tmp("cli_skill_management");
     h.stop_daemon_on_drop();
-    let source = h.home_path().join(".claude/skills/review");
+    let source = h.home_path().join(".gemini/skills/review");
     std::fs::create_dir_all(&source).unwrap();
     let original = "---\nname: review\ndescription: Review code\n---\n\nOriginal body\n";
     std::fs::write(source.join("SKILL.md"), original).unwrap();
@@ -823,11 +928,11 @@ fn cli_skill_management_flow() {
     let listed = json_out(&h, &["skill", "list", "--json"]);
     assert!(listed["skills"].as_array().unwrap().iter().any(|skill| {
         skill["directory"] == "review"
-            && skill["provenance"]["root"] == "claude-user"
+            && skill["provenance"]["root"] == "gemini-user"
             && skill["provenance"]["kind"] == "external"
     }));
 
-    h.run_cli_ok(&["skill", "adopt", "claude-user", "review"]);
+    h.run_cli_ok(&["skill", "adopt", "gemini-user", "review"]);
     assert_eq!(source_text(), original, "adopt must not touch the source");
 
     let edited = "---\nname: review\ndescription: Updated\n---\n\nEdited body\n";
@@ -841,7 +946,7 @@ fn cli_skill_management_flow() {
 
     // Sync writes the managed skill into every agent's own skills dir.
     h.run_cli_ok(&["skill", "sync", "--json"]);
-    for root in ["gemini/skills", "agents/skills", "config/opencode/skills"] {
+    for root in ["claude/skills", "agents/skills", "config/opencode/skills"] {
         let landed = h.home_path().join(format!(".{root}/review/SKILL.md"));
         assert!(landed.is_file(), "{} missing after sync", landed.display());
     }
@@ -855,12 +960,12 @@ fn cli_skill_management_flow() {
         .collect();
     assert_eq!(
         sources,
-        vec!["aoe-managed", "claude-user"],
+        vec!["aoe-managed", "gemini-user"],
         "the copies AoE wrote must not be listed as more external skills"
     );
 
     // The user's own package is a conflict until `--replace` names it.
-    let outcomes = json_out(&h, &["skill", "sync", "--root", "claude-user", "--json"]);
+    let outcomes = json_out(&h, &["skill", "sync", "--root", "gemini-user", "--json"]);
     assert_eq!(outcomes[0]["status"], "conflict", "{outcomes}");
     assert_eq!(source_text(), original);
 
@@ -870,7 +975,7 @@ fn cli_skill_management_flow() {
             "skill",
             "sync",
             "--root",
-            "claude-user",
+            "gemini-user",
             "--replace",
             "review",
             "--json",
@@ -884,7 +989,7 @@ fn cli_skill_management_flow() {
     h.run_cli_ok(&["skill", "remove", "review"]);
     assert!(!app_dir_in(h.home_path()).join("skills/review").exists());
     h.run_cli_ok(&["skill", "sync"]);
-    assert!(!h.home_path().join(".gemini/skills/review").exists());
+    assert!(!h.home_path().join(".claude/skills/review").exists());
     assert!(!source.exists());
 }
 
@@ -893,7 +998,6 @@ fn cli_skill_management_flow() {
 fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_terminal_stop");
-    h.use_claude_agent();
     h.stop_daemon_on_drop();
     let agent = h.home_path().join("stop-agent");
     write_executable(&agent, "#!/bin/sh\nexec sleep 60\n");
@@ -908,7 +1012,7 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
         "-t",
         title,
         "--tool",
-        "claude",
+        "fake-agent",
         "--cmd-override",
         agent.to_str().unwrap(),
         "--terminal-view",
@@ -948,15 +1052,45 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
 
     let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     let before = std::fs::read(&default_path).unwrap();
-    let mismatch = h
-        .cli_command(&["session", "stop", &default_id])
-        .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
-        .output()
-        .unwrap();
-    assert_eq!(mismatch.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"));
+    for verb in ["start", "stop"] {
+        let mismatch = h
+            .cli_command(&["session", verb, &default_id])
+            .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
+            .output()
+            .unwrap();
+        assert_eq!(mismatch.status.code(), Some(1), "{verb}");
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"),
+            "{verb}"
+        );
+    }
     assert_eq!(std::fs::read(&default_path).unwrap(), before);
     assert!(h.tmux_has_session(&other));
+}
+
+#[test]
+#[parallel]
+fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_start_failure");
+    h.stop_daemon_on_drop();
+    let project = h.home_path().join("removed-start-project");
+    std::fs::create_dir(&project).unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Missing directory",
+        "--tool",
+        "fake-agent",
+        "--terminal-view",
+    ]);
+    std::fs::remove_dir(&project).unwrap();
+
+    let failed = h.run_cli_err(&["session", "start", &id]);
+    assert!(failed.contains("working directory"), "{failed}");
+    assert!(failed.contains("removed-start-project"), "{failed}");
+    assert!(!failed.contains("outcome unconfirmed"), "{failed}");
+    assert!(!h.tmux_has_session(&tmux_name(&id, "Missing directory")));
 }
 
 /// #3625: `aoe session capture` must run the profile's own
@@ -1010,142 +1144,117 @@ fn cli_session_capture_honors_configured_status_rules() {
         "a configured status rule must decide what `aoe session capture` reports (#3625)"
     );
 }
-
-#[test]
-#[parallel]
-fn cli_session_capture_reports_standard_omp_confirmation() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_omp_confirmation");
-    let bin = h.install_path_command("omp");
-    let agent = bin.join("omp");
-    write_executable(
-        &agent,
-        "#!/bin/sh\ncat <<'PANEL'\n\
-╭─ Confirm workspace operation ───────────────────────────╮
-│  ❯ Yes                                                  │
-│    No                                                   │
-│ ↑/↓ navigate  ⏎ select  ⎋ cancel                        │
-╰─────────────────────────────────────────────────────────╯
-  ⎋ Waiting
-╭── ⠋ 16s > model status ─╮
-╰─
-PANEL
-exec sleep 60\n",
-    );
-    let project = h.project_path();
-    let session_id = h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "OmpConfirm",
-        "--tool",
-        "omp",
-        "--cmd-override",
-        agent.to_str().unwrap(),
-    ]);
-    h.run_cli_ok(&["session", "start", &session_id]);
-    let json = wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let out = h.run_cli(&["session", "capture", &session_id, "--json"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-        if parsed["content"]
-            .as_str()
-            .is_some_and(|content| content.contains("Confirm workspace operation"))
-            && parsed["status"] == "waiting"
-        {
-            Ok(parsed)
-        } else {
-            Err(format!("OMP confirmation not Waiting: {stdout}"))
-        }
-    });
-    assert_eq!(json["status"], "waiting");
-}
-
-#[test]
-#[parallel]
-fn cli_session_capture_preserves_persisted_omp_history_status() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_omp_history_status");
-    let bin = h.install_path_command("omp");
-    let agent = bin.join("omp");
-    write_executable(
-        &agent,
-        "#!/bin/sh\nprintf '\\033]0;history-probe\\007'\ncat <<'PANEL'\n\
-╭─ History ──────────────────────╮
-│                                │
-│ >                              │
-│                                │
-│ ❯ previous prompt              │
-│                                │
-│ ↑/↓ navigate · ⏎ select · ⎋ cancel │
-│                                │
-╰────────────────────────────────╯
-PANEL
-exec sleep 60\n",
-    );
-    let project = h.project_path();
-    let session_id = h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "OmpHistory",
-        "--tool",
-        "omp",
-        "--cmd-override",
-        agent.to_str().unwrap(),
-    ]);
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.set_env("AOE_NO_AUTOSTART", "1");
-    h.run_cli_ok(&["session", "start", &session_id]);
-    wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
-        let content = json["content"].as_str().unwrap_or_default();
-        if content.contains("previous prompt")
-            && content.contains("╰────────────────────────────────╯")
-        {
-            Ok(())
-        } else {
-            Err(format!("history panel not painted: {json}"))
-        }
-    });
-    for status in ["waiting", "running", "error"] {
-        let mut sessions = h.read_sessions();
-        let row = sessions
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|row| row["id"] == session_id)
-            .unwrap();
-        row["status"] = Value::String(status.to_owned());
-        std::fs::write(h.sessions_path(), serde_json::to_vec(&sessions).unwrap()).unwrap();
-        let captured = json_out(&h, &["session", "capture", &session_id, "--json"]);
-        assert_eq!(captured["status"], status, "{captured}");
-    }
-}
-
 /// Renaming renames the agent's tmux session (#431) and removing kills it.
 #[test]
 #[parallel]
 fn cli_rename_and_rm_move_the_agent_tmux_session() {
     require_tmux!();
-    let h = TuiTestHarness::new("cli_rename_tmux");
+    let mut h = TuiTestHarness::new("cli_rename_tmux");
+    h.stop_daemon_on_drop();
     let project = h.project_path();
     let session_id = h.add_session(&[project.to_str().unwrap(), "-t", "OldName"]);
 
-    let old_name = tmux_name(&session_id, "OldName");
-    h.tmux_new_detached(&old_name, "sleep 60");
+    let not_managed = h.run_cli_err(&["session", "rename", &session_id, "--branch", "topic"]);
+    assert!(
+        not_managed.contains("requires an AoE-managed worktree"),
+        "{not_managed}"
+    );
+    let not_tied = h.run_cli_err(&[
+        "session",
+        "rename",
+        &session_id,
+        "--title",
+        "NewName",
+        "--rename-branch",
+    ]);
+    assert!(not_tied.contains("tied to the session title"), "{not_tied}");
 
-    h.run_cli_ok(&["session", "rename", &session_id, "-t", "NewName"]);
+    let old_name = set_cli_tmux_context(&mut h, &session_id, "OldName");
+    h.run_cli_ok(&["session", "rename", "-t", "NewName", "-g", "next/group"]);
     let new_name = tmux_name(&session_id, "NewName");
     assert!(
         !h.tmux_has_session(&old_name),
         "{old_name} should be renamed away"
     );
     assert!(h.tmux_has_session(&new_name), "{new_name} should exist");
+    let rows = h.read_sessions();
+    assert_eq!(
+        crate::harness::session_by_title(&rows, "NewName")["group_path"],
+        "next/group"
+    );
+    h.run_cli_ok(&["session", "rename", &session_id, "-g", ""]);
+    assert_eq!(
+        crate::harness::session_by_title(&h.read_sessions(), "NewName")["group_path"],
+        ""
+    );
 
     h.run_cli_ok(&["rm", &session_id, "--force"]);
     assert!(
         !h.tmux_has_session(&new_name),
         "tmux session {new_name} should be gone after aoe rm"
     );
+}
+
+#[test]
+#[parallel]
+fn cli_rename_derives_worktree_path_and_opt_in_branch_from_title() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_rename_tied_worktree");
+    h.use_codex_agent();
+    h.stop_daemon_on_drop();
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let id = h.add_session(&[
+        repo.to_str().unwrap(),
+        "-t",
+        "Original",
+        "-w",
+        "original",
+        "-b",
+    ]);
+    let stored = h.read_sessions();
+    let before = Path::new(stored[0]["project_path"].as_str().unwrap());
+    let refused = h.run_cli(&[
+        "session",
+        "rename",
+        &id,
+        "--branch",
+        "other",
+        "--rename-branch",
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cannot be used with"),
+        "{refused:?}"
+    );
+    assert_eq!(h.read_sessions(), stored);
+    let out = h.run_cli_ok(&[
+        "session",
+        "rename",
+        &id,
+        "--title",
+        "New Title",
+        "--rename-branch",
+    ]);
+    let after = before.with_file_name("new-title");
+    assert!(
+        out.contains(&format!("✓ Worktree moved to: {}", after.display())),
+        "{out}"
+    );
+    assert!(out.contains("Branch renamed to: new-title"), "{out}");
+    assert!(!before.exists());
+    assert_eq!(
+        git2::Repository::open(&after)
+            .unwrap()
+            .head()
+            .unwrap()
+            .shorthand()
+            .unwrap(),
+        "new-title"
+    );
+    let rows = h.read_sessions();
+    assert_eq!(rows[0]["title"], "New Title");
+    assert_eq!(rows[0]["project_path"], after.to_str().unwrap());
 }
 
 /// #4060: a failing on_create names `--skip-on-create`, which keeps the session without running it.
@@ -1196,7 +1305,7 @@ fn cli_add_skip_on_create_keeps_a_session_whose_setup_fails() {
 fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_worktree_rename");
-    h.use_claude_agent();
+    h.use_codex_agent();
     h.stop_daemon_on_drop();
     let app = app_dir_in(h.home_path());
     let profile = app.join("profiles/work");
@@ -1354,11 +1463,65 @@ fn stub_runtime_info(capability: &str) -> axum::response::Response {
         .into_response()
 }
 
+#[tokio::test]
+#[parallel]
+async fn last_local_writers_refuse_an_older_daemon_before_sending_intent() {
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let observed = unexpected.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .route(
+            "/api/sessions",
+            get(|| async { Json(json!({"sessions": []})) }),
+        )
+        .fallback(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::NOT_FOUND }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let h = TuiTestHarness::new_in_tmp("cli-writers-old-daemon");
+        for (command, operation) in [
+            (
+                &["session", "import", "--all", "--yes"][..],
+                "session import",
+            ),
+            (
+                &["session", "set-session-id", "fixture", ""][..],
+                "set-session-id",
+            ),
+            (&["worktree", "cleanup", "--force"][..], "worktree cleanup"),
+        ] {
+            let error = h.run_cli_err(&[&["--daemon-url", &url][..], command].concat());
+            assert!(
+                error.contains(&format!("Daemon does not support CLI {operation}; upgrade")),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
 #[test]
 #[parallel]
 fn cli_set_worktree_name_never_writes_without_its_daemon() {
     let mut h = TuiTestHarness::new_in_tmp("cli_worktree_offline");
-    h.use_claude_agent();
+    h.use_codex_agent();
     h.stop_daemon_on_drop();
     h.append_config("[session]\ntie_workdir_to_name = false\n");
     let repo = h.project_path();
@@ -1414,7 +1577,7 @@ fn cli_set_worktree_name_never_writes_without_its_daemon() {
 #[parallel]
 fn cli_add_attaches_to_existing_worktree() {
     let mut h = TuiTestHarness::new("cli_attach_existing");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let project = h.home_path().join("attach-project");
     init_git_repo(&project);
     let project = project.to_str().unwrap();
@@ -1499,7 +1662,7 @@ fn cli_scratch_session_provisions_and_purges_its_dir() {
 fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
     let mut h = TuiTestHarness::new("cli_add_effort");
     h.install_path_command("fake-agent");
-    h.install_path_command("claude-agent-acp");
+    h.install_path_command("fake-agent-acp");
 
     h.run_cli_ok(&[
         "add",
@@ -1750,7 +1913,7 @@ impl Drop for GatedCli {
 #[parallel]
 fn cli_repo_base_uses_original_symlink_names_without_hiding_ambiguity() {
     let mut h = TuiTestHarness::new("cli_repo_base_alias");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let primary = h.home_path().join("primary");
     let added = h.home_path().join("api");
     let other = h.home_path().join("other");
@@ -1934,7 +2097,7 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         (true, false, true),
     ] {
         let mut h = TuiTestHarness::new_in_tmp("cli_deferred_sandbox");
-        h.use_claude_agent();
+        h.use_codex_agent();
         h.stop_daemon_on_drop();
         let engine_down = h.home_path().join("engine-down");
         let container_effect = h.home_path().join("container-effect");
@@ -2032,124 +2195,6 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         assert!(!create_effect.exists());
         assert!(!launch_effect.exists());
         assert!(!container_effect.exists());
-    }
-}
-
-#[cfg(unix)]
-#[test]
-#[parallel]
-fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
-    let parent_id = "11111111-2222-3333-4444-555555555555";
-    for (default_sandbox, parent_flag, fork_title, expected_image) in [
-        (true, "--no-sandbox", "host-fork", None),
-        (
-            false,
-            "--sandbox",
-            "sandboxed-fork",
-            Some("custom-fork-img:1"),
-        ),
-    ] {
-        let mut h = TuiTestHarness::new_in_tmp("cli_fork_sandbox_inherit");
-        h.use_claude_agent();
-        h.stop_daemon_on_drop();
-        std::fs::create_dir_all(h.home_path().join(".claude")).unwrap();
-        let bin = h.install_path_command("docker");
-        write_executable(
-            &bin.join("docker"),
-            "#!/bin/sh\ncase \"$1\" in\n--version|version|info) exit 0;;\nesac\nexit 1\n",
-        );
-        h.append_config(&format!(
-            "[sandbox]\ncontainer_runtime = \"docker\"\nenabled_by_default = {default_sandbox}\ndefault_image = \"ubuntu:latest\"\n"
-        ));
-        h.run_cli_ok(&["serve", "--core-only"]);
-        let project = h.project_path();
-        let path = project.to_str().unwrap();
-        let mut parent_args = vec![
-            "--no-autostart",
-            "add",
-            path,
-            "--tool",
-            "claude",
-            "-t",
-            "parent",
-        ];
-        parent_args.push(parent_flag);
-        if let Some(image) = expected_image {
-            parent_args.extend([
-                "--sandbox-image",
-                image,
-                "--hook-env",
-                "HOOK_VAR=from_parent",
-            ]);
-        }
-        h.run_cli_ok(&parent_args);
-        h.run_cli_ok(&["serve", "--stop"]);
-        let mut sessions = h.read_sessions();
-        let parent = sessions
-            .as_array_mut()
-            .expect("sessions array")
-            .iter_mut()
-            .find(|s| s["title"].as_str() == Some("parent"))
-            .expect("parent session present");
-        if expected_image.is_some() {
-            parent["sandbox_info"]["extra_env"] = serde_json::json!(["EXTRA_VAR=from_parent"]);
-        }
-        parent["agent_session_id"] = serde_json::json!(parent_id);
-        parent["agent_session_binding"] = serde_json::json!({
-            "session_id": parent_id,
-            "execution": null,
-            "provenance": "unknown",
-        });
-        std::fs::write(
-            h.sessions_path(),
-            serde_json::to_string_pretty(&sessions).unwrap(),
-        )
-        .unwrap();
-        h.run_cli_ok(&["serve", "--core-only"]);
-
-        let refused = h.run_cli_err(&[
-            "add",
-            path,
-            "-t",
-            "refused-fork",
-            "--no-sandbox",
-            "--fork-from",
-            "parent",
-        ]);
-        assert!(
-            refused
-                .contains("--fork-from cannot use scratch, worktrees, sandbox or --cmd-override"),
-            "{refused}"
-        );
-
-        let out = h.run_cli_ok(&[
-            "--no-autostart",
-            "add",
-            path,
-            "-t",
-            fork_title,
-            "--fork-from",
-            "parent",
-        ]);
-        let rows = h.read_sessions();
-        let fork = crate::harness::session_by_title(&rows, fork_title);
-        if let Some(image) = expected_image {
-            assert_eq!(fork["sandbox_info"]["enabled"], true, "{fork}");
-            assert_eq!(fork["sandbox_info"]["image"], image, "{fork}");
-            assert_eq!(
-                fork["sandbox_info"]["extra_env"],
-                serde_json::json!(["EXTRA_VAR=from_parent"]),
-                "{fork}"
-            );
-            assert_eq!(
-                fork["sandbox_info"]["before_start_hook_env"],
-                serde_json::json!(["HOOK_VAR=from_parent"]),
-                "{fork}"
-            );
-        } else {
-            assert!(!out.contains("Sandbox: enabled"), "{out}");
-            assert!(fork["sandbox_info"].is_null(), "{fork}");
-        }
     }
 }
 

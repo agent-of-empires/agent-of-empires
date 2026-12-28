@@ -18,7 +18,8 @@ use super::{centered_rect, DialogResult};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
-    InstallConsent, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
+    capability_note, InstallConsent, LiveRestart, LiveToggle, ReapproveConsent, UpdateConsent,
+    UpdatePreview,
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
@@ -91,8 +92,8 @@ enum Pending {
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
-    /// An enable/disable; the Ok string says whether the daemon reconciled.
-    Toggle(oneshot::Receiver<Result<String, String>>),
+    /// A plugin change and its daemon reconciliation result.
+    Mutation(oneshot::Receiver<Result<String, String>>),
     InstallPreview(oneshot::Receiver<Result<InstallConsent, String>>),
     InstallApply(oneshot::Receiver<Result<String, String>>),
     Uninstall(oneshot::Receiver<Result<String, String>>),
@@ -186,9 +187,6 @@ pub struct PluginManagerDialog {
     mutated: bool,
     /// Hosted inside the settings screen, so Esc returns to the categories.
     embedded: bool,
-    /// Set when a plugin-settings pane renders beneath, so the footer can
-    /// advertise the Tab sub-focus.
-    has_settings_pane: bool,
     mode: Mode,
     pending: Option<Pending>,
     #[cfg(test)]
@@ -347,6 +345,45 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
+/// Split `line` into rows of at most `width` columns, keeping every character
+/// and each span's style. A wide glyph moves whole to the next row.
+fn split_line_by_width(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
+    use unicode_width::UnicodeWidthChar;
+    let width = usize::from(width);
+    let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut used = 0;
+    for span in line.spans {
+        let mut piece = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used > 0 && used + w > width {
+                if !piece.is_empty() {
+                    let text = std::mem::take(&mut piece);
+                    rows.last_mut()
+                        .unwrap()
+                        .push(Span::styled(text, span.style));
+                }
+                rows.push(Vec::new());
+                used = 0;
+            }
+            piece.push(c);
+            used += w;
+        }
+        if !piece.is_empty() {
+            rows.last_mut()
+                .unwrap()
+                .push(Span::styled(piece, span.style));
+        }
+    }
+    rows.into_iter()
+        .map(|spans| Line {
+            spans,
+            style: line.style,
+            alignment: line.alignment,
+        })
+        .collect()
+}
+
 fn wrapped_rows_total(lines: &[Line], width: u16) -> u16 {
     let rows: usize = lines.iter().map(|l| wrapped_line_count(l, width)).sum();
     u16::try_from(rows).unwrap_or(u16::MAX)
@@ -365,6 +402,59 @@ fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
     }
 }
 
+fn capability_lines(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for cap in capabilities {
+        lines.push(Line::from(Span::styled(
+            format!("  {cap}"),
+            Style::default().fg(theme.text),
+        )));
+        lines.extend(capability_notes(std::slice::from_ref(cap), theme));
+    }
+    lines
+}
+
+fn capability_notes(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    capabilities
+        .iter()
+        .filter_map(|cap| capability_note(cap))
+        .map(|note| {
+            Line::from(Span::styled(
+                format!("    {note}"),
+                Style::default().fg(theme.dimmed),
+            ))
+        })
+        .collect()
+}
+
+/// What a consent popup says about a plugin's UI: its slots, and the commands its pages run in the terminal.
+fn ui_lines(ui: &[crate::plugin::install::UiView], theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut slots: Vec<&str> = ui.iter().map(|u| u.slot.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    slots.retain(|slot| seen.insert(*slot));
+    if !slots.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("UI slots: {}", slots.join(", ")),
+            Style::default().fg(theme.dimmed),
+        )));
+    }
+    let commands: Vec<&str> = ui.iter().filter_map(|u| u.terminal.as_deref()).collect();
+    if !commands.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Terminal views (run as you, unsandboxed, when opened):",
+            Style::default().fg(theme.waiting),
+        )));
+        lines.extend(commands.iter().map(|command| {
+            Line::from(Span::styled(
+                format!("  $ {command}"),
+                Style::default().fg(theme.dimmed),
+            ))
+        }));
+    }
+    lines
+}
+
 impl PluginManagerDialog {
     pub fn new() -> Self {
         let mut dialog = Self {
@@ -375,7 +465,6 @@ impl PluginManagerDialog {
             info: None,
             mutated: false,
             embedded: false,
-            has_settings_pane: false,
             mode: Mode::Browse,
             pending: None,
             #[cfg(test)]
@@ -413,40 +502,25 @@ impl PluginManagerDialog {
     /// Whether the dialog owns every key (an open popup, or discover mode).
     /// The settings host checks it before intercepting Space.
     pub fn captures_input(&self) -> bool {
-        self.popup.is_some() || self.mode == Mode::Discover
+        self.popup.is_some() || self.discovering()
     }
 
-    pub fn set_has_settings_pane(&mut self, has: bool) {
-        self.has_settings_pane = has;
+    /// Whether the list shows plugins to install, which it needs the whole pane for.
+    pub fn discovering(&self) -> bool {
+        self.mode == Mode::Discover
     }
 
-    /// Height the embedded manager wants, so the settings host can size the
-    /// master-detail split to the rows rather than to half the pane.
-    pub fn preferred_inline_height(&self) -> u16 {
-        let errors: u16 = if self.load_errors.is_empty() { 0 } else { 2 };
-        (self.rows.len().max(1) as u16)
-            .saturating_add(2) // borders
-            .saturating_add(2) // footer
-            .saturating_add(errors)
+    /// The installed plugin `id`, whichever row is selected.
+    pub fn plugin(&self, id: &str) -> Option<&crate::plugin::PluginView> {
+        self.rows.iter().find(|row| row.id == id)
     }
 
-    /// Select the row owning a `plugin:<id>.<field>` ident, so a settings
-    /// search jump lands on the right plugin. True when a row matched.
-    pub fn select_plugin_owning_ident(&mut self, ident: &str) -> bool {
-        let Some(rest) =
-            ident.strip_prefix(crate::session::config::settings_schema::PLUGIN_SECTION_PREFIX)
-        else {
-            return false;
-        };
-        // Plugin ids are dotted, so match "<id>." as a prefix.
-        if let Some(idx) = self.rows.iter().position(|r| {
-            rest.strip_prefix(r.id.as_str())
-                .is_some_and(|tail| tail.starts_with('.'))
-        }) {
-            self.selected = idx;
-            true
-        } else {
-            false
+    /// Back on the list, select `id`'s row, if it is installed.
+    pub fn select_plugin(&mut self, id: &str) {
+        self.mode = Mode::Browse;
+        self.query_editing = false;
+        if let Some(at) = self.rows.iter().position(|row| row.id == id) {
+            self.selected = at;
         }
     }
 
@@ -521,7 +595,7 @@ impl PluginManagerDialog {
                 self.start_toggle();
                 DialogResult::Continue
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('i') => {
                 self.open_details();
                 DialogResult::Continue
             }
@@ -607,17 +681,7 @@ impl PluginManagerDialog {
             },
             Popup::Reapprove(consent) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    match crate::plugin::install::approve_installed(
-                        &consent.id,
-                        &consent.manifest_hash,
-                    ) {
-                        Ok(()) => {
-                            self.info = Some(format!("Approved {}.", consent.id));
-                            self.error = None;
-                            self.reload();
-                        }
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
+                    self.start_reapproval(consent);
                     DialogResult::Continue
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => DialogResult::Continue,
@@ -770,7 +834,47 @@ impl PluginManagerDialog {
             };
             let _ = tx.send(message);
         });
-        self.pending = Some(Pending::Toggle(rx));
+        self.pending = Some(Pending::Mutation(rx));
+        self.loading = Some("Applying…");
+        self.error = None;
+    }
+
+    fn start_reapproval(&mut self, consent: ReapproveConsent) {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let ReapproveConsent {
+                id,
+                fingerprint,
+                adapter_digests,
+                ..
+            } = consent;
+            let approval = tokio::task::spawn_blocking({
+                let id = id.clone();
+                move || {
+                    crate::plugin::install::approve_installed(&id, &fingerprint, &adapter_digests)
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+            let result = match approval {
+                Err(error) => Err(error),
+                Ok(()) => Ok(match crate::plugin::install::restart_worker_live(&id).await {
+                    LiveRestart::Daemon => format!("Approved {id}; daemon refreshed."),
+                    LiveRestart::NoDaemon => {
+                        format!("Approved {id} locally; restart a running daemon to apply it.")
+                    }
+                    LiveRestart::ReadOnlyDaemon => format!(
+                        "Approved {id} locally. The read-only daemon still shows it as inactive; restart it."
+                    ),
+                    LiveRestart::DaemonStale { reason } => format!(
+                        "Approved {id} locally. Daemon not refreshed ({reason}); restart it before launching affected sessions."
+                    ),
+                }),
+            };
+            let _ = tx.send(result);
+        });
+        self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
         self.error = None;
     }
@@ -862,6 +966,9 @@ impl PluginManagerDialog {
 
     /// Re-approval consent for a grant that no longer covers the manifest.
     fn open_reapprove(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
@@ -1249,7 +1356,7 @@ impl PluginManagerDialog {
                 }
                 true
             }
-            Pending::Toggle(rx) => match rx.try_recv() {
+            Pending::Mutation(rx) => match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
                     self.loading = None;
@@ -1265,7 +1372,7 @@ impl PluginManagerDialog {
                 }
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Closed) => {
-                    self.error = Some("Toggle failed.".to_string());
+                    self.error = Some("Plugin change interrupted.".to_string());
                     self.pending = None;
                     self.loading = None;
                     true
@@ -1371,6 +1478,19 @@ impl PluginManagerDialog {
         f.render_widget(block, rect);
         self.mouse.borrow_mut().reset();
         self.render_browse(f, inner, theme);
+        self.render_popup(f, rect, theme);
+        self.mouse
+            .borrow()
+            .paint_hover(f, theme, self.list_len(), self.popup.is_none());
+    }
+
+    /// Render only the open popup, over a plugin's settings.
+    pub fn render_popup_over(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        self.mouse.borrow_mut().reset();
+        self.render_popup(f, area, theme);
+    }
+
+    fn render_popup(&self, f: &mut Frame, rect: Rect, theme: &Theme) {
         match &self.popup {
             Some(Popup::Review(review)) => self.render_review(f, rect, theme, review),
             Some(Popup::Install(consent)) => self.render_install_consent(f, rect, theme, consent),
@@ -1382,9 +1502,6 @@ impl PluginManagerDialog {
             Some(Popup::Progress(progress)) => self.render_progress(f, rect, theme, progress),
             None => {}
         }
-        self.mouse
-            .borrow()
-            .paint_hover(f, theme, self.list_len(), self.popup.is_none());
     }
 
     fn render_review(&self, f: &mut Frame, area: Rect, theme: &Theme, review: &Review) {
@@ -1440,6 +1557,7 @@ impl PluginManagerDialog {
                 ),
                 Style::default().fg(theme.waiting),
             )));
+            lines.extend(capability_notes(&consent.added_capabilities, theme));
         }
         if !consent.removed_capabilities.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1450,6 +1568,15 @@ impl PluginManagerDialog {
         if let Some(change) = &consent.runtime_change {
             lines.push(Line::from(Span::styled(
                 format!("Runtime: {change}"),
+                Style::default().fg(theme.waiting),
+            )));
+        }
+        if !consent.replaced_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Changed on disk, will be replaced from the source: {}",
+                    consent.replaced_files.join(", ")
+                ),
                 Style::default().fg(theme.waiting),
             )));
         }
@@ -1485,18 +1612,7 @@ impl PluginManagerDialog {
                 }
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        lines.extend(ui_lines(&consent.ui, theme));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Approving trusts this plugin; workers, agent commands and build steps run without OS sandboxing.",
@@ -1540,7 +1656,7 @@ impl PluginManagerDialog {
         )));
         if consent.unverified {
             lines.push(Line::from(Span::styled(
-                "Unverified source: not an audited release (explicit ref or default branch).",
+                "Unverified source: an explicit ref or the default branch.",
                 Style::default().fg(theme.waiting),
             )));
         }
@@ -1555,12 +1671,7 @@ impl PluginManagerDialog {
                 "Capabilities:",
                 Style::default().fg(theme.waiting),
             )));
-            for cap in &consent.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&consent.capabilities, theme));
         }
         if !consent.build_steps.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1574,18 +1685,7 @@ impl PluginManagerDialog {
                 )));
             }
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        lines.extend(ui_lines(&consent.ui, theme));
         if !consent.agent_integrations.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Agent declarations (commands run as you when launched):",
@@ -1634,9 +1734,18 @@ impl PluginManagerDialog {
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))];
         lines.push(Line::from(Span::styled(
-            "Its manifest changed since the last approval; it stays inactive until re-approved.",
+            "Changed since the last approval; inactive until re-approved.",
             Style::default().fg(theme.dimmed),
         )));
+        if !consent.changed_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Changed files it runs: {}",
+                    consent.changed_files.join(", ")
+                ),
+                Style::default().fg(theme.waiting),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             format!("Validation: {}", consent.validation),
             Style::default().fg(theme.dimmed),
@@ -1652,25 +1761,9 @@ impl PluginManagerDialog {
                 "Capabilities:",
                 Style::default().fg(theme.waiting),
             )));
-            for cap in &consent.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&consent.capabilities, theme));
         }
-        if !consent.ui.is_empty() {
-            let mut slots: Vec<&str> = Vec::new();
-            for u in &consent.ui {
-                if !slots.contains(&u.slot.as_str()) {
-                    slots.push(u.slot.as_str());
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                format!("UI slots: {}", slots.join(", ")),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+        lines.extend(ui_lines(&consent.ui, theme));
         if !consent.agent_integrations.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Agent declarations (commands run as you when launched):",
@@ -1794,12 +1887,7 @@ impl PluginManagerDialog {
                     theme.waiting
                 }),
             )));
-            for cap in &view.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&view.capabilities, theme));
         }
         if !view.ui_contributions.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1999,7 +2087,14 @@ impl PluginManagerDialog {
             .border_style(Style::default().fg(theme.accent))
             .padding(Padding::horizontal(1));
         let text_width = block.inner(Rect { width, ..area }).width.max(1);
-        let body_rows = wrapped_rows_total(&body, text_width);
+        // ratatui's word wrap drops spaces at a row boundary even with
+        // `trim: false`, which would change a quoted value the user is
+        // approving. Pre-wrap by column so every character is drawn.
+        let body: Vec<Line> = body
+            .into_iter()
+            .flat_map(|line| split_line_by_width(line, text_width))
+            .collect();
+        let body_rows = u16::try_from(body.len()).unwrap_or(u16::MAX);
         // The footer is pinned in full but never starves the body.
         let footer_rows =
             wrapped_rows_total(&footer, text_width).min((area.height.saturating_sub(2) / 2).max(1));
@@ -2033,9 +2128,7 @@ impl PluginManagerDialog {
                 height: body_height,
                 ..inner
             };
-            let body = Paragraph::new(body)
-                .wrap(Wrap { trim: true })
-                .scroll((self.popup_scroll.get(), 0));
+            let body = Paragraph::new(body).scroll((self.popup_scroll.get(), 0));
             f.render_widget(body, body_area);
         }
         if footer_rows > 0 {
@@ -2060,7 +2153,12 @@ impl PluginManagerDialog {
             .constraints([
                 Constraint::Min(3),
                 Constraint::Length(if self.load_errors.is_empty() { 0 } else { 2 }),
-                Constraint::Length(2),
+                // The settings screen shows the key hints in its own footer.
+                Constraint::Length(if self.embedded && self.shows_hints() {
+                    0
+                } else {
+                    2
+                }),
             ])
             .split(area);
 
@@ -2213,57 +2311,60 @@ impl PluginManagerDialog {
         self.mouse.borrow_mut().record_list(area, offset);
     }
 
+    /// A running task or a message takes the hints' place.
+    fn shows_hints(&self) -> bool {
+        self.loading.is_none() && self.error.is_none() && self.info.is_none()
+    }
+
+    /// The keys that act now, each as "key action".
+    pub fn key_hints(&self) -> Vec<&'static str> {
+        // A popup draws its own.
+        if self.embedded && self.popup.is_some() {
+            return Vec::new();
+        }
+        if self.mode == Mode::Discover {
+            return if self.query_editing {
+                vec!["type query", "enter search", "esc cancel"]
+            } else {
+                vec!["enter install", "/ search", "d re-search", "esc back"]
+            };
+        }
+        let mut hints = if self.embedded {
+            vec!["enter open", "space toggle", "i details"]
+        } else {
+            vec!["space toggle", "enter details"]
+        };
+        // Update / approve / uninstall only apply to some rows.
+        if let Some(row) = self.rows.get(self.selected) {
+            if self.updates.get(&row.id).is_some_and(|u| u.needs_update) {
+                hints.push("u update");
+            }
+            if row.needs_reapproval {
+                hints.push("a approve");
+            }
+            if !row.builtin {
+                hints.push("x uninstall");
+            }
+        }
+        hints.extend(["d discover", "c updates", "r refresh"]);
+        hints.push(if self.embedded {
+            "esc back"
+        } else {
+            "esc close"
+        });
+        hints
+    }
+
     fn render_footer(&self, f: &mut Frame, area: Rect, theme: &Theme) {
-        // A running task wins, then a transient message, then the key hints.
-        let showing_hints = self.loading.is_none() && self.error.is_none() && self.info.is_none();
+        let showing_hints = self.shows_hints();
         let (text, color) = if let Some(loading) = self.loading {
             (loading.to_string(), theme.waiting)
         } else if let Some(e) = self.error.as_deref() {
             (e.to_string(), theme.error)
         } else if let Some(i) = self.info.as_deref() {
             (i.to_string(), theme.running)
-        } else if self.mode == Mode::Discover {
-            if self.query_editing {
-                (
-                    "type query · enter search · esc cancel".to_string(),
-                    theme.dimmed,
-                )
-            } else {
-                (
-                    "enter install · / search · d re-search · esc back".to_string(),
-                    theme.dimmed,
-                )
-            }
         } else {
-            let back = if self.embedded {
-                "esc back"
-            } else {
-                "esc close"
-            };
-            // Update / approve / uninstall only apply to some rows.
-            let mut hints = vec![
-                "space toggle",
-                "enter details",
-                "d discover",
-                "c updates",
-                "r refresh",
-            ];
-            if let Some(row) = self.rows.get(self.selected) {
-                if self.updates.get(&row.id).is_some_and(|u| u.needs_update) {
-                    hints.push("u update");
-                }
-                if row.needs_reapproval {
-                    hints.push("a approve");
-                }
-                if !row.builtin {
-                    hints.push("x uninstall");
-                }
-            }
-            if self.embedded && self.has_settings_pane {
-                hints.push("tab settings");
-            }
-            hints.push(back);
-            (hints.join(" · "), theme.dimmed)
+            (self.key_hints().join(" · "), theme.dimmed)
         };
         let footer = Paragraph::new(text)
             .style(Style::default().fg(color))
@@ -2317,6 +2418,29 @@ mod popup_scroll_tests {
         find(&buffer, "END OF BODY");
         find(&buffer, "TAIL");
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn popup_body_keeps_every_space_across_row_boundaries() {
+        // Body text is 68 columns wide: x66 + 4 spaces + word, and a run of
+        // spaces that fills a whole row.
+        for value in [
+            format!("{}    yyyy", "x".repeat(66)),
+            format!("{}{}yy", "x".repeat(67), " ".repeat(70)),
+        ] {
+            let buffer = draw_scrolled_to_end(vec![line(&value)], line(""));
+            let area = buffer.area;
+            // Drop the border and padding columns and the border rows.
+            let drawn: String = (1..area.height.saturating_sub(1))
+                .flat_map(|y| (2..area.width - 2).map(move |x| (x, y)))
+                .map(|(x, y)| buffer[(x, y)].symbol())
+                .collect();
+            assert!(
+                drawn.contains(&value),
+                "{drawn:?} lost spaces from {value:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2347,6 +2471,7 @@ mod mouse_tests {
                         agent_integrations: vec![],
                         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                         runtime_change: None,
+                        replaced_files: Vec::new(),
                         trust_downgrade: false,
                         fingerprint: "reviewed".into(),
                         stays_active_if_declined: true,
@@ -2431,7 +2556,9 @@ mod mouse_tests {
                     ..Default::default()
                 },
             ],
-            manifest_hash: "sha256:hash".into(),
+            fingerprint: "sha256:hash".into(),
+            adapter_digests: Default::default(),
+            changed_files: vec!["bin/worker".into()],
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
         // The command renders with visible escapes and its plain text intact,
@@ -2457,6 +2584,31 @@ mod daemon_update_tests {
         })
         .await
         .unwrap();
+    }
+
+    /// It refuses the reload, so the approval must not pass for one that needs no restart.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_read_only_daemon_is_not_taken_for_an_absent_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.read_only = true,
+        );
+        let socket = dir.path().join("daemon.sock");
+        let server =
+            crate::server::test_support::serve_local_plugin_fixture(state, &socket, Arc::default())
+                .await;
+        let endpoint = crate::daemon::local_unix_endpoint(socket, None);
+        let answer = crate::plugin::install::restart_worker_at(endpoint, "acme.widget").await;
+        server.abort();
+        assert!(matches!(answer, LiveRestart::ReadOnlyDaemon), "{answer:?}");
     }
 
     #[tokio::test]

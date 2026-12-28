@@ -139,4 +139,27 @@ describe("useKeyboardShortcuts", () => {
     expect(actions.onNew).not.toHaveBeenCalled();
     unmount();
   });
+
+  it("runs a shortcut once while its key is held, here and from a plugin page", () => {
+    const { actions, unmount } = mount();
+    const mod = IS_MAC ? { metaKey: true } : { ctrlKey: true };
+    const held: [KeyboardEventInit, ActionName][] = [
+      [{ key: "b", code: "KeyB", ...mod }, "onToggleSidebar"],
+      [{ key: "s", code: "KeyS" }, "onSettings"],
+    ];
+    for (const [init, action] of held) {
+      dispatch(document.body, init);
+      // Still cancelled, so the browser does not act on the repeat either.
+      expect(dispatch(document.body, { ...init, repeat: true }).defaultPrevented).toBe(true);
+      expect(actions[action]).toHaveBeenCalledOnce();
+      for (const repeat of [false, true])
+        window.dispatchEvent(
+          new CustomEvent("aoe-page-key", {
+            detail: { metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, typing: false, ...init, repeat },
+          }),
+        );
+      expect(actions[action]).toHaveBeenCalledTimes(2);
+    }
+    unmount();
+  });
 });

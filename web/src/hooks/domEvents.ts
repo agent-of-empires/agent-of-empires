@@ -2,6 +2,9 @@
 export const RESUME_DIAL_GRACE_MS = 2000;
 // A shorter hide leaves a socket intact, so replacing it would cost a resync and its pane claim.
 export const RESUME_HIDDEN_MIN_MS = 5000;
+// A timer that fires after this wall-clock gap means the page was suspended.
+export const SUSPEND_GAP_MS = 5000;
+export const LIVENESS_INTERVAL_MS = 1000;
 
 /** Whether a page hidden at `hiddenAt` (0 while visible) stayed hidden long enough to be suspended. */
 export function hiddenLongEnough(hiddenAt: number): boolean {

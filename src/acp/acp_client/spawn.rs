@@ -23,7 +23,7 @@ pub enum ProxyFailurePolicy {
 /// A plugin-supplied process that sits between the runner and the adapter.
 /// The runner launches `command args... <adapter argv>`; `SpawnConfig::spec`
 /// stays the adapter.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProxySpec {
     pub plugin_id: String,
     pub command: String,
@@ -35,6 +35,10 @@ pub struct ProxySpec {
     /// `ExpectedAgent` policy; `None` keeps that policy.
     #[serde(default)]
     pub adapter: Option<DeclaredCompat>,
+    /// The spec of the bundled agent a takeover replaced, which its neutral boot launches in
+    /// place of the plugin's; `None` boots the plugin's adapter without the proxy.
+    #[serde(skip)]
+    pub bundled: Option<AgentSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,12 +119,21 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
-    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
-    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    /// The operator's command override preparation applied, which a `NeutralBoot` fallback
+    /// applies again to the bundled spec it swaps in.
+    pub command_override: Option<crate::acp::supervisor::AgentCommandOverride>,
+    /// The compat the plugin declared for the adapter. A `NeutralBoot` fallback that keeps the
+    /// plugin's adapter keeps it, so a raw relaunch is still held to the declared floors.
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
+    /// The execution the worker is pinned with, which the runner writes into its first
+    /// record so a reattach restores it.
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
+    /// The plugin registry row this launch was prepared from, which it runs only while that
+    /// row stands unchanged. `None` for a built-in or custom agent.
+    pub admitted: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
 }
 
 impl SpawnConfig {
@@ -315,7 +328,10 @@ pub(super) fn apply_env_filter(
 
 /// Applies the pin after ambient, inherited, allowlist, and provider layers.
 pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: &SpawnConfig) {
-    let Some(pin) = config.claude_store_pin.as_ref() else {
+    let (Some(pin), Some(store)) = (
+        config.claude_store_pin.as_ref(),
+        crate::session::capture::store::declared_store("claude"),
+    ) else {
         return;
     };
     let home = config
@@ -327,11 +343,10 @@ pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: 
         .or_else(|| effective_env_value(cmd, "HOME").filter(|value| !value.is_empty()))
         .or_else(|| std::env::var("HOME").ok().filter(|value| !value.is_empty()))
         .map(PathBuf::from);
-    let should_export = crate::session::capture::exports_claude_store(pin, home.as_deref());
-    if should_export {
-        cmd.env("CLAUDE_CONFIG_DIR", &pin.store);
+    if pin.exports(store, home.as_deref()) {
+        cmd.env(&store.config_dir_env, &pin.store);
     } else {
-        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        cmd.env_remove(&store.config_dir_env);
     }
 }
 
@@ -406,11 +421,10 @@ pub(super) fn native_store_snapshot(
     command: &std::process::Command,
     overrides: &[(String, String)],
 ) -> Option<crate::session::ExecutionBinding> {
-    if config.sandbox_info.is_some()
-        || !matches!(config.agent_key.as_str(), "claude" | "claude-code")
-    {
+    if config.sandbox_info.is_some() {
         return None;
     }
+    let store = crate::session::capture::store::declared_store(&config.agent_key)?;
     let value = |name: &str| {
         overrides
             .iter()
@@ -421,26 +435,29 @@ pub(super) fn native_store_snapshot(
             .filter(|value| !value.is_empty())
     };
     let cwd = crate::session::capture::canonicalize_allowing_missing_leaf(&config.cwd)?;
-    let exported = value("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let exported = value(&store.config_dir_env).map(PathBuf::from);
     let home = value("HOME").map(PathBuf::from);
     let root = exported
         .clone()
-        .or_else(|| home.as_ref().map(|home| home.join(".claude")))?;
+        .or_else(|| home.as_ref().map(|home| home.join(&store.default_dir)))?;
     let root = if root.is_absolute() {
         root
     } else {
         cwd.join(root)
     };
-    let store = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
+    let dir = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
     let exported_default_store = Some(
         exported.is_some()
             && home
                 .as_ref()
-                .is_some_and(|home| crate::session::capture::is_default_claude_store(&store, home)),
+                .is_some_and(|home| crate::session::capture::store::is_default(store, &dir, home)),
     );
     Some(crate::session::ExecutionBinding {
-        agent: "claude".into(),
-        stores: vec![store],
+        agent: crate::acp::agent_profiles::resolve(&config.agent_key)
+            .native_config_agent
+            .unwrap_or(&config.agent_key)
+            .into(),
+        stores: vec![dir],
         configuration: Vec::new(),
         cwd,
         cwd_filesystem: "host".into(),
@@ -558,7 +575,7 @@ pub(super) fn spawn_subprocess(
     // The daemon's PATH is frozen at launch, so resolve against known
     // node-manager dirs too (#1048).
     let app_dir = crate::session::get_app_dir().ok();
-    let resolved = resolve_agent_command(&config.spec.command, app_dir.as_deref());
+    let resolved = resolve_agent_command(&config.spec, app_dir.as_deref());
     let (spawn_command, extra_path_dirs) = match &resolved {
         Ok(r) => (
             r.path.to_string_lossy().into_owned(),
@@ -585,16 +602,22 @@ pub(super) fn spawn_subprocess(
     };
 
     // Keeps another aoe sharing the app dir from removing this version while it runs.
-    let adapter_lease = match &app_dir {
-        Some(dir) => crate::acp::adapters::hold_version_lease(
-            dir,
-            &std::iter::once(spawn_command.clone())
-                .chain(config.spec.args.iter().cloned())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?,
-        None => None,
-    };
+    let version_dir = resolved
+        .as_ref()
+        .ok()
+        .and_then(|r| r.version_dir.clone())
+        .or_else(|| {
+            crate::acp::adapters::explicit_version_dir(
+                app_dir.as_deref()?,
+                std::iter::once(config.spec.command.as_str())
+                    .chain(config.spec.args.iter().map(String::as_str)),
+            )
+        });
+    let adapter_lease = version_dir
+        .as_deref()
+        .map(crate::acp::adapters::hold_version_lease)
+        .transpose()
+        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?;
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
     cmd.args(&config.spec.args)
@@ -907,21 +930,11 @@ mod tests {
             ..config.spec.clone()
         };
         let custom = crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap();
-        let cases: [(AgentSpec, &[(&str, &str)], &[&str]); 6] = [
+        let cases: [(AgentSpec, &[(&str, &str)], &[&str]); 5] = [
             (
                 reg.get("claude-code").unwrap().clone(),
                 &[("CLAUDE_CONFIG_DIR", "/operator/claude")],
                 &["OPENAI_API_KEY"],
-            ),
-            (
-                reg.get("aoe-agent").unwrap().clone(),
-                &[
-                    ("ANTHROPIC_API_KEY", "sk-anthropic"),
-                    ("OPENAI_API_KEY", "sk-openai"),
-                    ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
-                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
-                ],
-                &["GEMINI_API_KEY"],
             ),
             (
                 reg.get("codex").unwrap().clone(),
@@ -1170,7 +1183,7 @@ mod tests {
             let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
                 "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
                  adapter_args = {adapter_args}\n\
-                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n"
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n"
             ))
             .unwrap();
             let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(

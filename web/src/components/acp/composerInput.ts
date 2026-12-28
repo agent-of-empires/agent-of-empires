@@ -53,8 +53,9 @@ export function decideBeforeInputAction(
 /** iOS keyboard accessory bar height; on an installed PWA it floats over Send. */
 export const IOS_ACCESSORY_BAR_PX = 44;
 
-/** A sticky, solid box at the bottom edge, from which iOS 26 tints the home indicator area instead of blurring it. */
-const EDGE_BAR = "sticky bottom-0 border-t border-surface-800 bg-surface-900";
+/** A sticky, solid box at the bottom edge, from which iOS 26 tints the home indicator area instead of blurring it.
+ *  Its layer keeps the composer's menus over Jump to latest. */
+const EDGE_BAR = "sticky bottom-0 z-10 border-t border-surface-800 bg-surface-900";
 
 export function composerWrapperLayout(opts: { keyboardOpen: boolean; accessoryBarPx?: number }): {
   className: string;
@@ -87,10 +88,17 @@ export function fitTextareaFallback(el: HTMLTextAreaElement, supported = support
  *  patched one, the caret is set before dispatch because the primitive reads it in
  *  the same onChange, and the InputEvent carries the `inputType`/`data` the
  *  trigger popover keys off. */
-function writeComposerValue(ta: HTMLTextAreaElement, next: string, caret: number, inputType: string, data?: string) {
+function writeComposerValue(
+  ta: HTMLTextAreaElement,
+  next: string,
+  caret: number,
+  inputType: string,
+  data?: string,
+  focus = true,
+) {
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
   setter?.call(ta, next);
-  ta.focus();
+  if (focus) ta.focus();
   ta.setSelectionRange(caret, caret);
   ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, ...(data === undefined ? {} : { data }) }));
 }
@@ -106,6 +114,14 @@ export function insertSlashCommand(ref: TextareaRef, item: Unstable_TriggerItem)
   const caret = ta.selectionStart ?? ta.value.length;
   const { text, cursor } = replaceSlashCommand(ta.value, caret, ta.selectionEnd ?? caret, item.id);
   writeComposerValue(ta, text, cursor, "insertText", `/${item.id}`);
+}
+
+/** Leaves the focus alone, so a phone's keyboard stays as it was. */
+export function writeDictatedText(ref: TextareaRef, text: string, caret: number) {
+  const ta = ref.current;
+  if (!ta) return;
+  writeComposerValue(ta, text, caret, "insertText", undefined, false);
+  ta.scrollTop = ta.scrollHeight;
 }
 
 export function insertNewlineAtCaret(ref: TextareaRef): void {

@@ -129,6 +129,7 @@ async fn run_host_player(
                 .map(|(id, event)| (id, sound_for(event)))
                 .collect(),
         };
+        let profiles = state.canonical_metadata.read().await.profiles.clone();
         let instances = state.instances.read().await;
         // Sessions whose dwell ends together play one sound per event and profile; a profile
         // with that sound off must not swallow another profile's.
@@ -136,7 +137,10 @@ async fn run_host_player(
         for (id, event) in due {
             if let Some(inst) = instances.iter().find(|i| i.id == id) {
                 let profile = inst.effective_profile();
-                if host_eligible(inst, event) && sounded.insert((profile.clone(), event)) {
+                if host_eligible(inst, event)
+                    && !super::state::hidden_in(inst, &profiles)
+                    && sounded.insert((profile.clone(), event))
+                {
                     play(profile, event);
                 }
             }

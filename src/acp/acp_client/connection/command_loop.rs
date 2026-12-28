@@ -19,7 +19,7 @@ use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::between_prompt::{
     between_prompt_stop_reason, BETWEEN_PROMPT_IDLE_CHECK_INTERVAL,
 };
-use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
+use crate::acp::acp_client::commands::{ClientCmd, ModeConfirmation, PromptInput};
 use crate::acp::acp_client::config_options::{
     config_option_failure_event, config_options_event, dispatch_set_config_option,
     dispatch_set_mode, mode_config_id, model_config_values, model_option, modes_available_event,
@@ -32,12 +32,15 @@ use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
-use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
+use crate::acp::acp_client::rate_limit::{
+    captured_rate_limit_reset, clear_captured_rejections, take_rate_limit_from_captured_rejection,
+};
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
 use crate::acp::acp_client::session_identity::{ordered_session_request, SessionRequestError};
 use crate::acp::acp_client::turns::CancelOutcome;
+use crate::acp::aoe_meta::Primitive;
 
 pub(super) struct Session {
     pub(super) connection: ConnectionTo<Agent>,
@@ -153,10 +156,16 @@ impl Session {
             value,
             ConfigOptionDispatchPurpose::Generic,
             self.shared.event_tx.clone(),
+            None,
         );
     }
 
-    pub(super) fn dispatch_mode(&self, mode_id: String, while_prompting: bool) {
+    pub(super) fn dispatch_mode(
+        &self,
+        mode_id: String,
+        while_prompting: bool,
+        confirmed: Option<ModeConfirmation>,
+    ) {
         dispatch_set_mode(
             &self.connection,
             &self.acp_session_id,
@@ -164,6 +173,7 @@ impl Session {
             &self.channels,
             self.shared.event_tx.clone(),
             while_prompting,
+            confirmed,
         );
     }
 
@@ -197,11 +207,11 @@ impl Session {
                     outcome = async {
                         completion.wait_for(Option::is_some).await.expect("shared owns the completion sender").clone().unwrap()
                     } => {
-                        let parked = self.finish_adopted_turn(outcome).await;
+                        let finished = self.finish_adopted_turn(outcome).await;
                         shared.adopted_completion_tx.send_replace(None);
                         shared.runner_completion_pending.store(false, Ordering::Release);
                         shared.local_prompt_settled.notify_waiters();
-                        if parked {
+                        if finished? {
                             break;
                         }
                         continue;
@@ -319,7 +329,9 @@ impl Session {
                         debug!(target: "acp.protocol", %error, "cancel notification failed");
                     }
                 }
-                Some(ClientCmd::SetMode(mode_id)) => self.dispatch_mode(mode_id, false),
+                Some(ClientCmd::SetMode { mode_id, confirmed }) => {
+                    self.dispatch_mode(mode_id, false, confirmed)
+                }
                 Some(ClientCmd::DeleteSession {
                     acp_session_id,
                     respond_to,
@@ -342,7 +354,7 @@ impl Session {
                     deadline,
                     respond_to,
                 }) => self.reset_session(text, deadline, respond_to).await?,
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 Some(ClientCmd::FlushForTest(done)) => {
                     let _ = done.send(());
                 }
@@ -374,11 +386,12 @@ impl Session {
         }
     }
 
-    /// Finish the adopted turn, returning whether it must park for a rate limit.
+    /// Finish the adopted turn, returning whether it must park for a rate limit,
+    /// or the error that ends the connection on a missing login.
     pub(super) async fn finish_adopted_turn(
         &self,
         outcome: crate::acp::control_protocol::PromptOutcome,
-    ) -> bool {
+    ) -> Result<bool, agent_client_protocol::Error> {
         let shared = &self.shared;
         // A live notification can open the next turn only after this terminal is queued.
         let _admission = shared.aoe.lifecycle_gate.lock().await;
@@ -386,12 +399,21 @@ impl Session {
         if !shared.adopted_turn_active.swap(false, Ordering::Relaxed)
             || !shared.prompt_in_flight.load(Ordering::Relaxed)
         {
-            return false;
+            return Ok(false);
         }
         let completion_reason = control_outcome_reason(&outcome);
-        let result = prompt_outcome_to_response(outcome);
-        let rate_limit = self.completion_rate_limit(&result);
+        let mut result = prompt_outcome_to_response(outcome);
+        let cancelled = shared.cancel_deadline.lock().unwrap().is_some();
+        let rate_limit = self.shared.completion_rate_limit(&result, cancelled);
         let parked = rate_limit.is_some();
+        // As for a local prompt, a login needs a fresh adapter.
+        if let (Err(error), false) = (&mut result, parked) {
+            if shared.mark_sign_in_failure(error) {
+                shared.prompt_in_flight.store(false, Ordering::Release);
+                return Err(error.clone());
+            }
+        }
+        clear_captured_rejections(&shared.rate_limit_rejections);
         let prompt_failed = !parked && result.is_err();
         let claimed = if prompt_failed {
             shared.terminal_claim.claim_failed()
@@ -399,7 +421,7 @@ impl Session {
             shared.terminal_claim.claim()
         };
         if !claimed {
-            return false;
+            return Ok(false);
         }
         shared.between_prompt.deactivate();
         *shared.cancel_deadline.lock().unwrap() = None;
@@ -420,12 +442,13 @@ impl Session {
         shared.prompt_in_flight.store(false, Ordering::Release);
         shared.reset_message_dedup();
         shared.publish_terminal(owner, reason, preceding).await;
-        parked
+        Ok(parked)
     }
 
     /// Claim an idle terminal without overriding an already-completed turn.
     fn stand_down_idle_completion(&self) -> bool {
         let claimed = self.shared.terminal_claim.claim();
+        clear_captured_rejections(&self.shared.rate_limit_rejections);
         self.shared
             .adopted_turn_active
             .store(false, Ordering::Relaxed);
@@ -446,9 +469,18 @@ impl Session {
         shared.expire_silent_subagents(now_ms()).await;
         // Before the idle fire resets tracking, after which a new turn may arm.
         let owner = shared.turns.current();
+        // A kept window parks past a wakeup-only lease, or the limited turn
+        // would stay open until the wake.
+        let now = crate::time::Timestamp::now();
+        let limited = captured_rate_limit_reset(&shared.rate_limit_rejections, now).is_some();
+        let leased = if limited {
+            shared.aoe.leases.working_besides_wakeups(now_ms())
+        } else {
+            shared.aoe.leases.working(now_ms())
+        };
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
-            shared.aoe.leases.working(now_ms()),
+            leased,
             shared.subagent_working(now_ms()),
         ) else {
             return false;
@@ -465,12 +497,12 @@ impl Session {
             .agent_turn_text
             .lock()
             .expect("agent turn text mutex poisoned")
-            .take_rate_limit();
-        let captured = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
-            crate::time::Timestamp::now(),
-        )
-        .or(lone_text_limit);
+            .take_rate_limit()
+            .filter(|_| !shared.aoe.handles(Primitive::RateLimit));
+        // The text may name the reset a window left out.
+        let captured = take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now)
+            .filter(|info| info.resets_at.is_some() || lone_text_limit.is_none())
+            .or(lone_text_limit);
         if let Some(info) = captured {
             info!(
                 target: "acp.protocol",
@@ -538,8 +570,8 @@ impl Session {
         }
         let work = self.shared.between_prompt.work_state();
         if work.is_busy()
-            || !self.shared.bg_tasks.is_empty()
-            || self.shared.aoe.leases.any_live(now_ms())
+            || self.shared.bg_tasks.has_non_monitor()
+            || self.shared.aoe.leases.holds_reset(now_ms())
         {
             // Old-session events would be attributed to the new conversation.
             warn!(
@@ -606,6 +638,9 @@ impl Session {
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
                 self.shared.turns.end(owner);
+                // Before the replay below, which may arm the new conversation.
+                self.shared.forget_windows();
+                self.shared.between_prompt.reset_for_prompt();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -676,8 +711,12 @@ impl Session {
         warn!(target: "acp.protocol", session = %label, "conversation reset failed: {message}");
         // Replaying buffered updates can start the turn this terminal closes.
         let retained_owner = self.shared.turns.current();
-        if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
-            self.shared.between_prompt.deactivate();
+        // An adopted turn runs on past a failed reset, and keeps its windows.
+        if !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            if retained_owner.is_some() {
+                self.shared.between_prompt.deactivate();
+            }
+            clear_captured_rejections(&self.shared.rate_limit_rejections);
         }
         self.shared
             .publish_terminal(

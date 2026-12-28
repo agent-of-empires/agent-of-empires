@@ -1,12 +1,12 @@
 import { setLiveDebugStored, useLiveDebugStored } from "../../lib/liveDebug";
-import { CAPTION, CARD } from "../../lib/surfaces";
+import { CARD, SECTION_HEADING } from "../../lib/surfaces";
 import { ToggleField } from "./FormFields";
 
 export function LiveDebugSetting() {
   const on = useLiveDebugStored();
   return (
-    <div className="space-y-4">
-      <h4 className={CAPTION}>Diagnostics</h4>
+    <div>
+      <h3 className={`${SECTION_HEADING} mb-2.5`}>Diagnostics</h3>
       <div className={`${CARD} py-4`}>
         <ToggleField
           label="Terminal debug overlay"

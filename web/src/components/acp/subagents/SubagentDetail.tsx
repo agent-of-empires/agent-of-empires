@@ -4,6 +4,7 @@ import { ChevronDown, Sparkles } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { CopyMarkdownButton } from "../CopyMarkdownButton";
+import { BELOW_PROMPT_BAR } from "../PromptBar";
 import { formatDurationSeconds, useToolCardExpansion, type Status } from "../ToolCardChrome";
 import { useBackgroundAgentsContextValue } from "../backgroundAgentsContext";
 import { ActivityFilters, ActivityRows } from "./ActivitySection";
@@ -14,7 +15,7 @@ import { StopSession, StopSubagent } from "./StopSession";
 import { BUTTON_INLINE } from "../../../lib/surfaces";
 
 const STATUS: Record<SubagentStatus, { glyph: string; word: string; dot: string; tone: string }> = {
-  running: { glyph: "●", word: "running", dot: "bg-status-waiting animate-pulse", tone: "text-text-dim" },
+  running: { glyph: "●", word: "running", dot: "bg-status-running animate-pulse", tone: "text-text-dim" },
   waiting: { glyph: "●", word: "Waiting on you", dot: "bg-status-waiting animate-pulse", tone: "text-text-dim" },
   done: { glyph: "✓", word: "done", dot: "bg-status-running", tone: "text-text-dim" },
   stopped: { glyph: "■", word: "stopped", dot: "bg-text-dim/60", tone: "text-text-dim" },
@@ -24,8 +25,7 @@ const STATUS: Record<SubagentStatus, { glyph: string; word: string; dot: string;
   unknown: { glyph: "?", word: "Unknown", dot: "bg-text-dim/60", tone: "text-text-dim" },
 };
 
-const SECTION_HEAD =
-  "sticky top-0 z-10 flex items-center gap-2 px-3 py-1 text-[10px] md:text-meta uppercase tracking-wider";
+const SECTION_HEAD = `sticky ${BELOW_PROMPT_BAR} z-10 flex items-center gap-2 px-3 py-1 text-[10px] md:text-meta uppercase tracking-wider`;
 
 function toCardStatus(s: SubagentStatus): Status {
   return s === "running" || s === "waiting" ? "running" : s === "failed" ? "err" : s === "stopped" ? "stopped" : "ok";
@@ -89,7 +89,7 @@ export function SubagentDetail({ record, alwaysOpen = false, actions, stopChildI
     <section
       data-tool-id={record.id}
       data-testid="subagent-detail"
-      className="@container my-1 rounded-md border border-surface-700 bg-surface-800/50 text-sm"
+      className="@container isolate my-1 rounded-md border border-surface-700 bg-surface-800/50 text-sm"
     >
       {/* Actions wrap below the toggle when narrow; a Stop confirmation takes its own line. */}
       <div className="flex flex-wrap items-center justify-end gap-x-2 pr-2">

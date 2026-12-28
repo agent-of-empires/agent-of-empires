@@ -1,6 +1,6 @@
 import type { Approval, Elicitation } from "../../lib/acpTypes";
 import { humanizePermissionTitle } from "../../lib/acpArgs";
-import { approvalLabel } from "./approvalLabel";
+import { approvalLabel, canDeclineApproval } from "./approvalLabel";
 
 export type NeedsYouItem =
   | { kind: "approval" | "plan"; nonce: string; label: string; title: string; requestedAt: number; approval: Approval }
@@ -23,7 +23,7 @@ export function needsYouItems(approvals: Approval[], elicitations: Elicitation[]
   const items: NeedsYouItem[] = [
     ...approvals.map((approval): NeedsYouItem => {
       const title = humanizePermissionTitle(approval.tool_call.name);
-      if (approval.plan)
+      if (approval.plan && canDeclineApproval(approval))
         return {
           kind: "plan",
           nonce: approval.nonce,

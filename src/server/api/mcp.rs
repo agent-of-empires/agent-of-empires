@@ -45,13 +45,12 @@ pub struct AgentQuery {
 }
 
 /// Resolve the agent to inspect: explicit query value, else the profile's
-/// configured default tool, else `claude`.
+/// configured default tool, else the first available agent.
 pub(super) fn resolve_agent(profile: &str, requested: Option<String>) -> String {
     requested.unwrap_or_else(|| {
-        profile_config::resolve_config_or_warn(profile)
-            .session
-            .default_tool
-            .unwrap_or_else(|| "claude".to_string())
+        crate::agents::session_default_or_configured(
+            &profile_config::resolve_config_or_warn(profile).session,
+        )
     })
 }
 

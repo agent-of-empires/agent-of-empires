@@ -140,6 +140,8 @@ export function DashboardSuggestions({
             key={suggestionKey(item)}
             title={item.title}
             sourceRef={snapshot.prefs.show_source_ref ? item.source_ref : undefined}
+            sourceUrl={item.source_url}
+            providerName={snapshot.providers.find((p) => p.id === item.provider_id)?.name ?? item.provider_id}
             reason={item.reason}
             author={item.author}
             project={item.resolved_project?.name ?? item.project}

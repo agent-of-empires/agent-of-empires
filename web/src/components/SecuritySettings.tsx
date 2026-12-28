@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CARD, CAPTION } from "../lib/surfaces";
+import { CARD } from "../lib/surfaces";
 
 import { fetchAbout, type ServerAbout } from "../lib/api";
 
@@ -17,7 +17,7 @@ function Badge({ tone, children }: { tone: "ok" | "warn" | "muted"; children: Re
     tone === "ok"
       ? "bg-status-running/15 text-status-running"
       : tone === "warn"
-        ? "bg-status-waiting/15 text-status-waiting"
+        ? "bg-status-warning/15 text-status-warning"
         : "bg-surface-800 text-text-muted";
   return (
     <span className={`font-mono text-[10px] md:text-meta uppercase tracking-wider px-1.5 py-0.5 rounded ${cls}`}>
@@ -39,8 +39,6 @@ export function SecuritySettings() {
 
   return (
     <div>
-      <h3 className={CAPTION}>Security</h3>
-
       {loadError && <p className="text-[13px] md:text-body text-status-error mb-3">Could not load server status.</p>}
 
       <div className={`${CARD} py-2`}>

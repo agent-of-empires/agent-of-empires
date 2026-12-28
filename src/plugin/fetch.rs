@@ -84,7 +84,7 @@ impl Staging {
         }
         builder.create(&mount)?;
         super::install::create_staging_marker(&marker, &mount)?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         test_gate::reach(&mount, "staging-acquisition");
         // From this point onward, no TempDir::drop may traverse the mount.
         let mut staging = Self {
@@ -157,9 +157,11 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        // Cleanup is explicit. Unwinding must never detach an uncertain volume.
+        // Cleanup is explicit. Unwinding must never detach an uncertain volume, except a test's.
         if let Some(volume) = self.volume.take() {
-            std::mem::forget(volume);
+            if cfg!(not(all(test, target_os = "macos"))) {
+                std::mem::forget(volume);
+            }
         }
     }
 }
@@ -175,7 +177,7 @@ fn cleanup_staging(
         ))
         .into());
         super::install::log_recovery::<()>(&result);
-        std::mem::forget((staging, operation));
+        std::mem::forget(operation);
         result
     } else {
         Ok(())
@@ -209,7 +211,7 @@ impl FetchedPlugin {
         }
     }
 
-    pub(super) async fn cleanup(self) -> Result<()> {
+    pub async fn cleanup(self) -> Result<()> {
         tokio::task::spawn_blocking(move || self.close())
             .await
             .context("plugin staging cleanup task failed")?
@@ -238,7 +240,7 @@ impl Drop for FetchedPlugin {
                 )
                 .into());
                 super::install::log_recovery::<()>(&result);
-                std::mem::forget((staging, self.operation.take()));
+                std::mem::forget(self.operation.take());
                 return;
             }
             let operation = self.operation.take();
@@ -310,7 +312,7 @@ fn stage(
     stage_with_limit(source, plugins_root, clone_url, STAGING_LIMIT)
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(super) fn stage_remote_fixture(source: PluginSource, repo: &Path) -> Result<FetchedPlugin> {
     stage(
         source,
@@ -349,7 +351,7 @@ fn stage_with_limits(
     let tree = staging.root().join("tree");
 
     let result = super::execution::catch_panic(|| {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         test_gate::reach_observed(&staging.directory, &tree, "staging-ready");
         let (requested_ref, resolved_commit) = match &source {
             PluginSource::Github { reference, .. } => {
@@ -384,7 +386,7 @@ fn stage_with_limits(
             &tree,
             CopyBudget::for_source_with_limits(&source, limit, entry_limit),
         )?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         test_gate::reach_observed(&staging.directory, &tree, "source-prepared");
         Ok(FetchedPlugin {
             staging: None,
@@ -419,9 +421,9 @@ fn stage_with_limits(
                 .downcast_ref::<super::execution::RecoveryRequired>()
                 .is_some()
             {
-                std::mem::forget(staging);
-            } else if let Err(cleanup_error) = staging.close() {
-                std::mem::forget(staging);
+                return Err(error);
+            }
+            if let Err(cleanup_error) = staging.close() {
                 return Err(super::execution::RecoveryRequired(format!(
                     "plugin preparation failed: {error:#}; staging cleanup unproven: {cleanup_error:#}"
                 )).into());
@@ -665,7 +667,7 @@ pub(super) fn ls_remote_with_operation(
     });
     if super::execution::needs_recovery(&result) {
         super::install::log_recovery(&result);
-        std::mem::forget((staging, operation));
+        std::mem::forget(operation);
     } else {
         cleanup_staging(staging, operation)?;
     }
@@ -685,7 +687,7 @@ pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String
     }
 }
 
-fn is_full_commit_sha(s: &str) -> bool {
+pub(crate) fn is_full_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -785,7 +787,7 @@ fn git_clone_checkout(
         budget,
     )?;
     let sha = run_git(&["rev-parse", "HEAD"], &native_tree, staging, budget)?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     test_gate::reach_observed(&staging.directory, dest, "git-checkout");
     super::install::remove_owned_tree(&dest.join(".git"))
         .context("removing staged Git metadata")?;
@@ -856,7 +858,7 @@ fn copy_anchored_tree(
         let stat = source
             .entry_stat(leaf)?
             .ok_or_else(|| anyhow!("plugin source entry disappeared: {}", from.display()))?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         test_gate::reach(&from, "copy");
         match stat.st_mode & libc::S_IFMT {
             libc::S_IFLNK => bail!(
@@ -889,7 +891,7 @@ fn copy_anchored_tree(
                         from.display()
                     );
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 test_gate::reach(&from, "copy-content");
                 let mut output = std::fs::File::create(&to)?;
                 let copied = std::io::copy(&mut (&mut input).take(budget.bytes), &mut output)
@@ -1095,7 +1097,7 @@ async fn download_release_binary(
         let _operation = operation;
         let mut fetched = fetched;
         let result = super::execution::catch_panic(|| {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             test_gate::reach_observed(
                 &fetched.staging.as_ref().expect("staged asset").directory,
                 &fetched.tree,
@@ -1931,7 +1933,8 @@ mod tests {
                     budget,
                 )
             });
-            tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
+            // A clone and a checkout, slow on a busy Mac.
+            tokio::time::timeout(Duration::from_secs(90), &mut gate.entered)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2127,6 +2130,26 @@ mod tests {
         );
     }
 
+    /// Waits for a checkpoint behind the release lookup, or shows how `task` ended without it.
+    /// The lookup gives up after 60 seconds, so the deadline has to be longer.
+    async fn reached<T>(
+        checkpoint: &mut tokio::sync::oneshot::Receiver<T>,
+        task: &mut tokio::task::JoinHandle<Result<FetchedPlugin>>,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            tokio::select! {
+                biased;
+                reached = checkpoint => reached.expect("checkpoint must remain live"),
+                ended = task => panic!(
+                    "fetch ended before its checkpoint: {:?}",
+                    ended.map(|fetched| fetched.map(drop))
+                ),
+            }
+        })
+        .await
+        .expect("fetch must reach its checkpoint or end")
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn release_asset_blocking_tail_owns_staging_lease_and_provenance() {
@@ -2195,18 +2218,15 @@ mod tests {
         let _path = path_without_native_tools(&repositories.path().join("path"));
         let source = PluginSource::parse("gh:acme/bin@v1").unwrap();
         let plugins = crate::plugin::plugins_dir().unwrap();
-        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (entered, mut waiting) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *pause.lock().unwrap() = Some((entered, released));
         let mut preparation = test_gate::install(&plugins, "source-prepared");
         let operation = crate::plugin::install::begin_operation().unwrap();
         let staged_source = source.clone();
-        let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
+        let mut task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .unwrap()
-            .unwrap();
+        reached(&mut waiting, &mut task).await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(crate::plugin::install::begin_operation().is_err());
@@ -2233,43 +2253,9 @@ mod tests {
         let mut preparation = test_gate::install(&plugins, "source-prepared");
         let operation = crate::plugin::install::begin_operation().unwrap();
         let staged_source = source.clone();
-        let task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
+        let mut task = tokio::spawn(async move { fetch(&staged_source, Some(operation)).await });
         preparation.wait_for_preparation().await;
-        let tree = tokio::time::timeout(Duration::from_secs(5), &mut gate.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        // The same single-worker runtime continues serving unrelated API requests.
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let api = axum::Router::new()
-            .route(
-                "/api/plugins",
-                axum::routing::get(crate::server::api::plugins::list_plugins),
-            )
-            .route(
-                "/api/plugins/jobs/{job_id}",
-                axum::routing::get(crate::server::api::plugins::plugin_job_status),
-            )
-            .with_state(state);
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_base = format!("http://{}", api_listener.local_addr().unwrap());
-        let api_server = tokio::spawn(async move { axum::serve(api_listener, api).await.unwrap() });
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{api_base}/api/plugins")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.status().is_success());
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            reqwest::get(format!("{api_base}/api/plugins/jobs/absent")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let tree = reached(&mut gate.entered, &mut task).await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert!(tree.exists());
@@ -2343,7 +2329,6 @@ mod tests {
             .plugins
             .contains_key("acme.bin"));
         assert!(!plugins.join("acme.bin").exists());
-        api_server.abort();
         server.abort();
     }
 
@@ -2663,8 +2648,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_gate {
+#[cfg(any(test, debug_assertions))]
+pub mod test_gate {
     use std::path::{Path, PathBuf};
     use std::sync::{mpsc, Mutex};
 
@@ -2676,14 +2661,14 @@ pub(crate) mod test_gate {
     }
     static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 
-    pub(crate) struct Gate {
+    pub struct Gate {
         pub entered: tokio::sync::oneshot::Receiver<PathBuf>,
         release: Option<mpsc::Sender<bool>>,
         path: PathBuf,
         phase: &'static str,
     }
     impl Gate {
-        pub(crate) async fn wait_for_preparation(&mut self) {
+        pub async fn wait_for_preparation(&mut self) {
             // Disk-image acquisition has its own bounded backend deadline. Do
             // not charge it to the five-second behavior assertion that follows.
             tokio::time::timeout(std::time::Duration::from_secs(90), &mut self.entered)
@@ -2693,14 +2678,14 @@ pub(crate) mod test_gate {
             self.release();
         }
 
-        pub(crate) fn release(&mut self) {
+        pub fn release(&mut self) {
             if let Some(release) = self.release.take() {
                 let _ = release.send(false);
             }
         }
 
         #[cfg(unix)]
-        pub(crate) fn panic_on_release(&mut self) {
+        pub fn panic_on_release(&mut self) {
             if let Some(release) = self.release.take() {
                 let _ = release.send(true);
             }
@@ -2715,7 +2700,7 @@ pub(crate) mod test_gate {
                 .retain(|hook| hook.path != self.path || hook.phase != self.phase);
         }
     }
-    pub(crate) fn install(path: &Path, phase: &'static str) -> Gate {
+    pub fn install(path: &Path, phase: &'static str) -> Gate {
         let path = scope_path(path);
         let (entered, receiver) = tokio::sync::oneshot::channel();
         let (release, waiting) = mpsc::channel();
@@ -2732,7 +2717,7 @@ pub(crate) mod test_gate {
             phase,
         }
     }
-    pub(crate) fn reach(path: &Path, phase: &'static str) {
+    pub fn reach(path: &Path, phase: &'static str) {
         reach_observed(path, path, phase);
     }
 

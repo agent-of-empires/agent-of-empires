@@ -23,7 +23,8 @@ export function PluginNotificationsWidget({ value, save, row }: CustomWidgetProp
     typeof plugins === "string" ? [] : plugins.filter((p) => p.enabled && p.capabilities.includes("notifications"));
 
   return (
-    <div {...rowGroupProps(row)} className="space-y-3">
+    // 18px apart, so each switch's 44px tap box stops short of the next one's.
+    <div {...rowGroupProps(row)} className="space-y-[18px]">
       {plugins === "loading" ? (
         <PanelMessage>Loading plugins…</PanelMessage>
       ) : plugins === "failed" ? (

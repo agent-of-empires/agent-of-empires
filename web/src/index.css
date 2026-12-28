@@ -84,6 +84,10 @@
 
 @import "tailwindcss";
 
+/* A phone on its side, where the keyboard leaves about 170px. By width, not orientation: on Android the keyboard
+   shortens the page, which can make an upright phone count as landscape. */
+@custom-variant phone-landscape (@media (pointer: coarse) and (width >= 35rem) and (height < 31.25rem));
+
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
    (themes/builtin/zinc.toml) so the cold-load paint, before
    useResolvedTheme has fetched and applied the user's selection,
@@ -167,9 +171,11 @@
   --color-status-error: #ef4444;
   /* Text on a solid status-error fill: black or white, whichever reads (see resolved.rs). */
   --color-text-on-status-error: #000000;
-  /* Error and warning as text, lifted to 4.5:1 on the surfaces and their banner tint (resolved.rs); zinc's defaults. */
-  --color-status-error-text: #f26262;
+  /* Status hues as text, lifted to 4.5:1 on the surfaces and their tints (resolved.rs); zinc's defaults. */
+  --color-status-error-text: #f26666;
   --color-status-warning-text: var(--color-status-warning);
+  --color-status-unread-text: var(--color-status-unread);
+  --color-status-waiting-text: var(--color-status-waiting);
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity
@@ -313,6 +319,33 @@ html[data-ios-standalone] {
   }
 }
 
+/* iOS 26 and later colour the strip behind an installed app's clock from the topmost full-width fixed box at the top
+   edge, if it is over 10px tall. #root fills the screen, and iOS keeps the first colour such a box had, so this one
+   declares the page's top surface, over everything. Clipped to text it has none of, it paints nothing. */
+#top-edge {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 2147483647;
+  height: 12px;
+  pointer-events: none;
+  --top-surface: var(--color-surface-900);
+  background-color: var(--top-surface);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+html[data-page-surface="950"] #top-edge {
+  --top-surface: var(--color-surface-950);
+}
+/* Under a dialog's dim the page's top is darker too. */
+@media (width < 48rem) {
+  html:has(.page-dim:not(.invisible, .invisible *, [hidden] > *)) #top-edge {
+    background-color: color-mix(in srgb, #000 60%, var(--top-surface));
+  }
+  html:has(.page-dim-image) #top-edge {
+    background-color: color-mix(in srgb, #000 85%, var(--top-surface));
+  }
+}
+
 /* Structured view markdown — assistant-ui's MarkdownTextPrimitive renders
    raw <p>/<ul>/<ol>/<h*>/<blockquote>/<code> elements (no class
    names). Style them via descendant selectors so the prose looks
@@ -388,9 +421,9 @@ html[data-ios-standalone] {
   margin: 0.5rem 0;
 }
 .acp-markdown blockquote.acp-callout-warn {
-  border-left: 3px solid var(--color-status-waiting);
-  background: color-mix(in srgb, var(--color-status-waiting) 8%, transparent);
-  color: var(--color-status-waiting);
+  border-left: 3px solid var(--color-status-warning);
+  background: color-mix(in srgb, var(--color-status-warning) 8%, transparent);
+  color: var(--color-status-warning);
   font-style: normal;
   padding: 0.5rem 0.75rem;
   border-radius: 0.25rem;

@@ -55,14 +55,14 @@ pub use command_palette::{
 };
 pub use confirm::ConfirmDialog;
 pub use connections::{ConnectionsView, DaemonAttention, SkewRemedy, WebState};
-pub use context_menu::{ContextMenuAction, ContextMenuDialog};
+pub use context_menu::{ContextMenuAction, ContextMenuDialog, HideTarget};
 pub use create_hook_failed::{CreateHookFailedAction, CreateHookFailedDialog};
 pub use custom_instruction::CustomInstructionDialog;
 pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog};
 pub use extension_install::ExtensionInstallDialog;
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
-pub use info::InfoDialog;
+pub use info::{InfoDialog, ScrollMode};
 pub(crate) use mcp_login::{McpLoginDialog, McpLoginRequest};
 pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;

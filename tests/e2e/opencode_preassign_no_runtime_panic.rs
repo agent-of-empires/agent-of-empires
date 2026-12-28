@@ -33,9 +33,9 @@ const RUNTIME_PANIC: &str = "Cannot start a runtime from within a runtime";
 /// answers leaves the generation unknown and the preassign is refused before
 /// `serve` is ever spawned. The help therefore omits the 1.x root `--fork` and
 /// exits successfully, which is what makes this launch a 2.x one. The fake
-/// server never binds its port, so opt-in preassignment still times out and the
-/// launch proceeds without a guessed id.
-fn install_fake_opencode(h: &mut TuiTestHarness) -> PathBuf {
+/// server announces a port that never answers, so opt-in preassignment reaches its
+/// readiness requests, times out, and the launch proceeds without a guessed id.
+fn install_fake_opencode(h: &mut TuiTestHarness, port: u16) -> PathBuf {
     let bin = h.install_path_command("opencode");
     let log = h.home_path().join("fake-opencode.log");
     let script = format!(
@@ -44,6 +44,9 @@ fn install_fake_opencode(h: &mut TuiTestHarness) -> PathBuf {
          if [ \"$1\" = \"--help\" ]; then\n\
          \tprintf '%s\\n' 'Usage: opencode [command] [flags]' 'Commands:' '  serve   Start the API and web server'\n\
          \texit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ]; then\n\
+         \techo 'server listening on http://127.0.0.1:{port}'\n\
          fi\n\
          exec sleep 30\n",
         log = log.display()
@@ -87,7 +90,10 @@ fn opencode_opt_in_preassign_does_not_panic_nested_runtime() {
     require_tmux!();
 
     let mut h = TuiTestHarness::new("opencode_preassign_no_runtime_panic");
-    let log_path = install_fake_opencode(&mut h);
+    let unanswered = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    unanswered.set_nonblocking(true).unwrap();
+    let port = unanswered.local_addr().unwrap().port();
+    let log_path = install_fake_opencode(&mut h, port);
     enable_preassign(&h);
     let project = h.project_path();
 
@@ -120,6 +126,9 @@ fn opencode_opt_in_preassign_does_not_panic_nested_runtime() {
         start.status.success(),
         "aoe session start failed:\n{stderr}"
     );
+    unanswered
+        .accept()
+        .expect("preassign never sent a request to the announced port");
 
     // Prove both sides of the timeout contract: preassignment ran, then the
     // real launch started fresh without a guessed native ID.

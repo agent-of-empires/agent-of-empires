@@ -70,6 +70,7 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
         None,
         false,
         None,
+        None,
     )
     .await
     .expect("attach in_flight=true");
@@ -157,6 +158,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
         None,
         None,
         false,
+        None,
         None,
     )
     .await
@@ -317,6 +319,7 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         None,
         false,
         None,
+        None,
     )
     .await
     .expect("resume after detached completion");
@@ -344,6 +347,7 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         None,
         None,
         false,
+        None,
         None,
     )
     .await

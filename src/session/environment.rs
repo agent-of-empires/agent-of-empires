@@ -50,7 +50,7 @@ pub(crate) fn host_vertex_enabled() -> bool {
 
 /// The LLM backends a session can be pinned to. `None` on a session means the
 /// host environment decides, which is the behavior before a pick is made.
-pub(crate) const AGENT_PROVIDERS: &[&str] = &["api", "bedrock", "vertex"];
+pub const AGENT_PROVIDERS: &[&str] = &["api", "bedrock", "vertex"];
 
 /// The Claude routing flags that pin a session to `provider`, or `None` when
 /// the name is not one of [`AGENT_PROVIDERS`].
@@ -82,17 +82,65 @@ pub(crate) fn vertex_enabled(provider: Option<&str>) -> bool {
     }
 }
 
-/// Returns the user's preferred shell from `$SHELL`, falling back to `bash`.
+/// Returns the user's preferred shell from `$SHELL`, falling back to a usable
+/// OS account login shell on Unix, and ultimately `bash`.
 ///
 /// Used for host-side command wrappers (agent launch, local hook execution)
 /// so that the user's PATH and rc-file sourcing work correctly. Container
 /// contexts should keep using a fixed shell since the user shell may not be
 /// installed inside the image.
-pub(crate) fn user_shell() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+pub fn user_shell() -> String {
+    let env_shell = std::env::var("SHELL").ok();
+    #[cfg(unix)]
+    let account_shell = unix_account_shell;
+    #[cfg(not(unix))]
+    let account_shell = || None;
+    resolve_user_shell(env_shell.as_deref(), account_shell)
+}
+
+fn resolve_user_shell(
+    env_shell: Option<&str>,
+    account_shell: impl FnOnce() -> Option<String>,
+) -> String {
+    if let Some(shell) = env_shell {
+        if !shell.trim().is_empty() {
+            return shell.to_string();
+        }
+    }
+    account_shell()
+        .filter(|shell| !shell.trim().is_empty())
         .unwrap_or_else(|| "bash".to_string())
+}
+
+#[cfg(unix)]
+fn unix_account_shell() -> Option<String> {
+    let uid = nix::unistd::Uid::current();
+    let user = nix::unistd::User::from_uid(uid).ok().flatten()?;
+    usable_account_shell(&user.shell)
+}
+
+/// An account shell must be a UTF-8 path to an executable file that is not a
+/// `nologin`, `false` or `true` stub, or panes exit at once and hooks report
+/// success without running.
+#[cfg(unix)]
+fn usable_account_shell(shell: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shell_str = shell.to_str()?;
+    if shell_str.trim().is_empty() {
+        return None;
+    }
+    if matches!(
+        shell.file_name().and_then(|name| name.to_str()),
+        Some("nologin" | "false" | "true")
+    ) {
+        return None;
+    }
+    let metadata = std::fs::metadata(shell).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(shell_str.to_string())
 }
 
 /// Desktop and session environment variables a user's graphical login sets but
@@ -315,7 +363,7 @@ pub(crate) fn user_posix_shell() -> String {
 /// tmux session commands). This is a fail-closed sanitization of those two
 /// bytes, not a verbatim round-trip: a value carrying a real newline is
 /// altered rather than allowed to split the command.
-pub(crate) fn shell_escape(val: &str) -> String {
+pub fn shell_escape(val: &str) -> String {
     let val = val.replace('\n', "\\n").replace('\r', "\\r");
     let escaped = val.replace('\'', "'\\''");
     format!("'{}'", escaped)
@@ -325,7 +373,7 @@ pub(crate) fn shell_escape(val: &str) -> String {
 ///
 /// Unlike [`shell_escape`], literal CR and LF bytes remain inside the quoted
 /// word. Use this only when writing a script, not a single-line command.
-pub(crate) fn shell_escape_script_word(value: &str) -> String {
+pub fn shell_escape_script_word(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -498,7 +546,7 @@ pub(crate) fn resolve_host_environment_value(
 /// (`REPO_OVERRIDABLE_SECTIONS` in `repo_config` excludes it); callers must
 /// still keep these pairs out of sandboxed agents, whose environment is
 /// controlled by `sandbox.environment` instead.
-pub(crate) fn resolve_host_environment_pairs(entries: &[String]) -> Vec<(String, String)> {
+pub fn resolve_host_environment_pairs(entries: &[String]) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for entry in entries {
         let (key, value) = match entry.split_once('=') {
@@ -536,7 +584,7 @@ pub(crate) fn resolve_host_environment_pairs(entries: &[String]) -> Vec<(String,
 /// Resolve an environment value. If the value starts with `$`, read the
 /// named variable from the host environment (use `$$` to escape a literal `$`).
 /// Otherwise return the literal value.
-pub(crate) fn resolve_env_value(val: &str) -> Option<String> {
+pub fn resolve_env_value(val: &str) -> Option<String> {
     if let Some(rest) = val.strip_prefix("$$") {
         Some(format!("${}", rest))
     } else if let Some(var_name) = val.strip_prefix('$') {
@@ -641,7 +689,7 @@ pub fn validate_env_entry(entry: &str) -> Option<String> {
 /// potentially secret and transports every concrete value out of argv.
 ///
 /// Deduplicates by key (first wins).
-pub(crate) fn collect_environment(
+pub fn collect_environment(
     sandbox_config: &SandboxConfig,
     sandbox_info: &SandboxInfo,
 ) -> Vec<EnvEntry> {
@@ -1689,6 +1737,64 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
                 result.env
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn test_user_shell_precedence_and_fallbacks() {
+        // Explicit non-empty $SHELL wins and does not need account lookup.
+        let _env = EnvGuard::set(&[("SHELL", "/custom/myshell")]);
+        let shell = resolve_user_shell(Some("/custom/myshell"), || {
+            panic!("account lookup should not be called when $SHELL is explicit")
+        });
+        assert_eq!(shell, "/custom/myshell");
+        assert_eq!(user_shell(), "/custom/myshell");
+
+        // Blank $SHELL falls back to the account shell, then to bash.
+        for env_shell in [Some("   "), Some(""), None] {
+            assert_eq!(
+                resolve_user_shell(env_shell, || Some("/bin/zsh".to_string())),
+                "/bin/zsh"
+            );
+            assert_eq!(resolve_user_shell(env_shell, || None), "bash");
+            assert_eq!(
+                resolve_user_shell(env_shell, || Some("   ".to_string())),
+                "bash"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_account_shell_requires_executable_non_login_shell() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let write_shell = |name: &str, mode: u32| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+
+        let zsh = write_shell("zsh", 0o755);
+        assert_eq!(
+            usable_account_shell(&zsh),
+            Some(zsh.to_string_lossy().into_owned())
+        );
+        assert_eq!(usable_account_shell(&tmp.path().join("missing")), None);
+        assert_eq!(usable_account_shell(&write_shell("sh", 0o644)), None);
+        for stub in ["nologin", "false", "true"] {
+            assert_eq!(
+                usable_account_shell(&write_shell(stub, 0o755)),
+                None,
+                "{stub}"
+            );
+        }
+        let non_utf8 =
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', b'b', 0xff]));
+        assert_eq!(usable_account_shell(&non_utf8), None);
     }
 
     #[test]

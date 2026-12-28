@@ -5,7 +5,7 @@
 //! and the preview matches it back onto the row that shows it.
 //!
 //! Unit tests cover the scanner and the column mapping against real tmux and
-//! real Claude Code bytes. Only an e2e can prove the rest of the chain: a live
+//! real agent bytes. Only an e2e can prove the rest of the chain: a live
 //! pane emitting the sequence, the worker's transport, the painted row, and a
 //! real mouse click resolving it. `AOE_OPEN_URL_TO` stands in for the browser
 //! so the resolved URL is asserted exactly.
@@ -89,7 +89,6 @@ last_seen_version = "{version}"
 has_acknowledged_agent_hooks = true
 
 [session]
-default_attach_mode = "live_send"
 default_tool = "fake-agent"
 
 {systemd_off}
