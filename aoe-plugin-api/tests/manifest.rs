@@ -136,9 +136,6 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
     };
     let ok = body("EXAMPLE_HOME", ".example", true);
     assert!(parse(68, &ok).agent_integrations[0].store.is_some());
-    let files = |pattern: &str| format!("{ok}conversation_files = \"{pattern}\"\n");
-    let named = files("chats/*/{session_id}.jsonl");
-    assert!(parse(75, &named).agent_integrations[0].store.is_some());
     for (api, text, expected) in [
         (67, ok.clone(), "store requires api_version >= 68"),
         (
@@ -157,20 +154,46 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
             body("EXAMPLE_HOME", ".example", false),
             "store.pin_per_conversation",
         ),
-        (74, named, "store.conversation_files requires"),
-        (75, files("chats/{session_id}"), "store.conversation_files"),
-        (75, files("*/../*/{session_id}"), "store.conversation_files"),
-        (
-            75,
-            files("/chats/*/{session_id}"),
-            "store.conversation_files",
-        ),
-        (75, files("chats/*/latest"), "store.conversation_files"),
     ] {
         let errors = invalid(api, &text);
         assert!(
             errors.iter().any(|e| e.contains(expected)),
             "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn store_transcript_needs_api_75_and_one_shape() {
+    let body = |transcript: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_HOME\"\n\
+             default_dir = \".example\"\ntranscript = \"{transcript}\"\n"
+        )
+    };
+    let parsed = parse(75, &body("a/b/{cwd}/{id}.jsonl"));
+    let store = parsed.agent_integrations[0].store.as_ref().unwrap();
+    let layout = store.transcript_layout().unwrap();
+    assert_eq!((layout.directory, layout.suffix), ("a/b", ".jsonl"));
+    let errors = invalid(74, &body("projects/{cwd}/{id}.jsonl"));
+    let want = "store.transcript requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    for transcript in [
+        "{cwd}/{id}.jsonl",
+        "projects/{id}.jsonl",
+        "projects/{cwd}/{id}",
+        "projects/{cwd}/{id}.a/b",
+        "projects/{cwd}/{id}.{cwd}",
+        "../projects/{cwd}/{id}.jsonl",
+        "{cwd}/x/{cwd}/{id}.jsonl",
+    ] {
+        let errors = invalid(75, &body(transcript));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("store.transcript must be")),
+            "{transcript}: {errors:?}"
         );
     }
 }
@@ -2327,6 +2350,19 @@ fn acp_initial_mode_requires_api_60() {
     assert_eq!(acp.profile.initial_mode.as_deref(), Some("plan"));
     let errors = invalid(59, &body);
     let want = "acp.profile.initial_mode requires api_version >= 60";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+}
+
+#[test]
+fn acp_transcript_shared_with_cli_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp]\n",
+        "[agent_integrations.acp]\ntranscript_shared_with_cli = false\n",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.transcript_shared_with_cli, Some(false));
+    let errors = invalid(74, &body);
+    let want = "acp.transcript_shared_with_cli requires api_version >= 75";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 }
 

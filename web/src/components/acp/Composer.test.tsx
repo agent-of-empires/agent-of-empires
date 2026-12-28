@@ -18,6 +18,8 @@ import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRec
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
+// Composer loads it on demand, which can take longer than `waitFor` waits.
+import "../SpeechSetup";
 
 const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
   skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },

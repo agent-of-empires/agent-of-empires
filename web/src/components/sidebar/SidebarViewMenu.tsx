@@ -125,7 +125,7 @@ export function SidebarViewMenu({
           data-sort={activePlugin ? "plugin" : sort}
           // Neutral when open: amber stays for Needs you and the selection. A phone shows it as a round button
           // beside the title, as Claude's app does.
-          className={`${TOOLBAR_BUTTON} ${TOOLBAR_TINT(open, OPEN_TINT)} max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control`}
+          className={`${TOOLBAR_BUTTON} ${TOOLBAR_TINT(open, OPEN_TINT)} max-md:relative max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:tap-44`}
         >
           <SlidersHorizontal className="size-3.5" aria-hidden />
         </button>

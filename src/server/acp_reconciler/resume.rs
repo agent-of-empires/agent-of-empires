@@ -25,8 +25,6 @@ use crate::session::Instance;
 pub(super) struct ResumeTarget {
     pub(super) id: String,
     pub(super) lifecycle_generation: u64,
-    tool: String,
-    agent_override: Option<String>,
     pub(super) project_path: String,
     stored_acp_session_id: Option<String>,
     pub(super) source_profile: String,
@@ -36,9 +34,6 @@ pub(super) struct ResumeTarget {
     /// In-flight work, or a background finish the agent has not yet answered.
     pub(super) holds_live_work: bool,
     pub(super) scheduled_wake: bool,
-    yolo_mode: bool,
-    /// The resolved launch command, honored like tmux does (#1766).
-    command: String,
 }
 
 impl ResumeTarget {
@@ -46,8 +41,6 @@ impl ResumeTarget {
         Self {
             id: inst.id.clone(),
             lifecycle_generation: inst.lifecycle_generation,
-            tool: inst.tool.clone(),
-            agent_override: inst.agent_name.clone(),
             project_path: inst.project_path.clone(),
             stored_acp_session_id: inst.acp_session_id.clone(),
             source_profile: inst.source_profile.clone(),
@@ -55,8 +48,6 @@ impl ResumeTarget {
             agent_turn_open: false,
             holds_live_work: false,
             scheduled_wake: false,
-            yolo_mode: inst.yolo_mode,
-            command: inst.command.clone(),
         }
     }
 
@@ -560,10 +551,15 @@ async fn build_spawn_request(
         )
     };
     let config_path = instance.repo_config_path().to_path_buf();
+    // From the same read as `account`: a wake can have moved the session to another account
+    // since the target was taken.
+    let tool = instance.tool.clone();
+    let command = instance.command.clone();
+    let yolo_mode = instance.yolo_mode;
     let agent = supervisor
         .pick_agent_for_tool(
-            &target.tool,
-            target.agent_override.as_deref(),
+            &tool,
+            instance.agent_name.as_deref(),
             &target.source_profile,
             &config_path,
         )
@@ -636,7 +632,7 @@ async fn build_spawn_request(
         expected_lifecycle_generation: target.lifecycle_generation,
         session_id: target.id.clone(),
         agent,
-        tool: target.tool.clone(),
+        tool: tool.clone(),
         cwd,
         config_path,
         additional_dirs: vec![],
@@ -653,9 +649,9 @@ async fn build_spawn_request(
         sandbox_info,
         workspace_info,
         source_profile: Some(target.source_profile.clone()),
-        yolo_mode: target.yolo_mode,
+        yolo_mode,
         acp_mode_id,
-        agent_command_override: command_override_for_spawn(&target.tool, &target.command),
+        agent_command_override: command_override_for_spawn(&tool, &command),
         seed_history_replay,
         prior_conversation,
         claude_store_pin,
@@ -841,6 +837,41 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
+
+    /// A wake can move the session to another account after the launch target was taken; the
+    /// launch must run as the account it is recorded against.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_spawn_request_launches_the_tool_the_row_has_now() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("moved", "/tmp/aoe-account-moved");
+        row.id = "sess-account-moved".to_string();
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.tool = "claude-a".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let target = ResumeTarget::from_instance(&row);
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        state.instances.write().await[0].tool = "claude-b".into();
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].tool = "claude-b".into();
+                Ok(())
+            })
+            .unwrap();
+
+        let request = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the launch is built");
+
+        assert_eq!(request.tool, "claude-b");
+    }
 
     #[tokio::test]
     #[serial_test::serial]

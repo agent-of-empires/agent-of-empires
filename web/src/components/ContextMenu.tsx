@@ -165,7 +165,8 @@ export function MenuItem({
   children,
 }: {
   onClick: (e: MouseEvent<HTMLElement>) => void;
-  /** Makes the item a real link, which Back returns from and the browser can open in a new tab. */
+  /** Makes the item a real link, which Back returns from and the browser can open in a new tab. Not while it is
+   *  unavailable. */
   href?: string;
   testId?: string;
   /** Where the visible text leaves out what an icon shows. */
@@ -232,7 +233,7 @@ export function MenuItem({
       {checked && <Check className="size-4 shrink-0 text-text-primary" strokeWidth={2} aria-hidden />}
     </>
   );
-  return href === undefined ? (
+  return href === undefined || disabled || disabledBy ? (
     <button type="button" disabled={disabled} {...props}>
       {content}
     </button>
