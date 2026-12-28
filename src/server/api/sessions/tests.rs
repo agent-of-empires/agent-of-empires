@@ -15351,7 +15351,8 @@ async fn a_clear_logged_before_a_tool_swap_leaves_the_restored_conversation() {
 
         let row = test_support::load_instances_from_disk_for_test(target).remove(0);
         assert_eq!(row.acp_session_id.as_deref(), Some("restored"), "{target}");
-        assert!(row.parks_acp_session("post"), "{target}");
+        let parked = serde_json::to_value(&row.prior_tool_session_ids).unwrap();
+        assert_eq!(parked["claude"]["acp_session_id"], "post", "{target}");
         listener.abort();
     }
 }

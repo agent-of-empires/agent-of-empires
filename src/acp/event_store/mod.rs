@@ -788,19 +788,6 @@ impl EventStore {
             .transpose()
     }
 
-    /// The seq of the last event stored by `at_ms` (ms epoch), 0 before any.
-    pub fn last_seq_at(&self, session_id: &str, at_ms: i64) -> Result<u64> {
-        let seq: i64 = self.conn().query_row(
-            &format!(
-                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1 AND created_at <= ?2",
-                self.schema.events_table()
-            ),
-            rusqlite::params![session_id, at_ms],
-            |row| row.get(0),
-        )?;
-        Ok(u64::try_from(seq)?)
-    }
-
     pub fn delete_session_checked(&self, session_id: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;

@@ -1725,19 +1725,10 @@ fn owed_changes(
     Ok(changes.split_off(owed))
 }
 
-/// [`owed_changes`] of a row an older build saved without a seq, behind a [`Dropped`] that makes
-/// the row record where they start. Every launch and adoption lands that before its worker runs,
-/// so no later clear can be taken for one the older build applied.
-///
-/// The row's last terminal start settled what was logged before it: the terminal then chose the
-/// conversation a switch back carried in, which is not logged until a worker loads it. A tool
-/// swap settled what was logged up to the conversation it parked. Of the later changes a held id
-/// owes the first clear or reset after its last assignment and what follows. It keeps its id when
-/// another or an unreadable id was assigned after its own last assignment and then cleared or
-/// reset, unless a clear directly follows its own: a swap logs nothing, and a tool that ended its
-/// conversation parks none, so those may be another tool's. With no assignment of its own logged,
-/// the last unreadable one counts as its own, without that exception. An empty row owes them all.
-/// A waiting fork owes its whole log, which its launch emptied.
+/// [`owed_changes`] of a row an older build saved without a seq: only what the listener has not
+/// applied yet, as nothing tells which earlier changes the row reflects. The [`Dropped`] ahead
+/// makes the row record where the log ended. Every launch and adoption lands it before its worker
+/// runs, so each later change has a seq to follow.
 ///
 /// [`Dropped`]: AcpSessionChange::Dropped
 fn owed_since_older_build(
@@ -1746,52 +1737,14 @@ fn owed_since_older_build(
     unread: &[UnreadChange],
     replaced: &[u64],
 ) -> anyhow::Result<Vec<KeptChange>> {
-    let forking = row.fork_pending.is_some() && row.acp_session_id.is_none();
-    let settled = match row.capture_started_at {
-        Some(at) if !forking => {
-            store.last_seq_at(&row.id, crate::time::Timestamp::from(at).as_millis())?
-        }
-        _ => 0,
-    };
-    let mut changes = logged_changes(store, &row.id, 0, forking, replaced)?;
     let first_unread = unread.iter().map(|change| change.seq).min();
-    let read = changes.partition_point(|(seq, _)| first_unread.is_none_or(|first| *seq < first));
-    let start = changes[..read]
-        .iter()
-        .rposition(|(seq, change)| {
-            *seq <= settled
-                || matches!(change, AcpSessionChange::Assigned(id) if row.parks_acp_session(id))
-        })
-        .map_or(0, |at| at + 1);
-    let owed = match &row.acp_session_id {
-        None => start,
-        Some(held) => {
-            let since = &changes[start..read];
-            let last = |wanted: &dyn Fn(&AcpSessionChange) -> bool| {
-                since.iter().rposition(|(_, change)| wanted(change))
-            };
-            let assigned =
-                last(&|change| matches!(change, AcpSessionChange::Assigned(id) if id == held));
-            let from = assigned
-                .or_else(|| last(&|change| matches!(change, AcpSessionChange::Dropped)))
-                .map_or(0, |at| at + 1);
-            let after = &since[from..];
-            let ends = |(_, change): &KeptChange| ends_conversation(change);
-            let cleared =
-                assigned.is_some() && matches!(after.first(), Some((_, AcpSessionChange::Cleared)));
-            let other_ended = after
-                .iter()
-                .position(|change| !ends(change))
-                .is_some_and(|other| after[other..].iter().any(ends));
-            match after.iter().position(ends) {
-                Some(at) if cleared || !other_ended => start + from + at,
-                _ => read,
-            }
-        }
-    };
-    let mut owed = changes.split_off(owed);
-    let boundary = changes.last().map_or(0, |(seq, _)| *seq);
-    owed.insert(0, (boundary, AcpSessionChange::Dropped));
+    let through = first_unread.map_or(i64::MAX as u64, |first| first.saturating_sub(1));
+    let boundary = store
+        .identity_event(&row.id, 0, through)?
+        .map_or(0, |(seq, ..)| seq);
+    let forking = row.fork_pending.is_some() && row.acp_session_id.is_none();
+    let mut owed = vec![(boundary, AcpSessionChange::Dropped)];
+    owed.extend(logged_changes(store, &row.id, boundary, forking, replaced)?);
     Ok(owed)
 }
 
@@ -6225,121 +6178,42 @@ mod tests {
         listener.abort();
     }
 
-    /// A row an older build saved without a sequence takes its boundary from the event log, so a
-    /// clear the channel then drops lands at the next admission and an older one never does.
+    /// A row an older build saved without a sequence keeps what it holds whatever that build
+    /// logged, and a change logged later still lands when the channel drops it.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_dropped_clear_lands_on_a_row_from_an_older_build() {
-        for loaded in [true, false] {
+    async fn a_row_from_an_older_build_keeps_its_id_and_lands_later_changes() {
+        use crate::acp::Event;
+        for held in [Some("old"), None] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut row = Instance::new("legacy", "/tmp");
             row.view = crate::session::View::Structured;
-            row.acp_session_id = Some("old".into());
+            row.acp_session_id = held.map(Into::into);
             row.acp_change_seq = None;
             row.acp_log_matched = None;
-            // The terminal that carried the conversation in started after the first clear.
-            row.capture_started_at = Some(std::time::UNIX_EPOCH + Duration::from_secs(1));
             let id = row.id.clone();
             let state = test_support::build_native_test_app_state(vec![row]).await;
-            let log = |seq, event: &crate::acp::Event| {
-                state.acp_event_store.record(&id, seq, event).unwrap()
-            };
-            let store = &state.acp_event_store;
-            store
-                .record_at(&id, 1, &crate::acp::Event::SessionCleared, 1)
-                .unwrap();
-            if loaded {
-                log(2, &assigned(&id, 2, "old", 1).event);
-            }
+            let log = |seq, event: &Event| state.acp_event_store.record(&id, seq, event).unwrap();
+            log(1, &assigned(&id, 1, "old", 1).event);
+            log(2, &Event::SessionCleared);
+            log(3, &assigned(&id, 3, "new", 1).event);
             let launch =
                 || crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
             let on_disk = || test_support::load_instances_from_disk_for_test("default").remove(0);
             assert!(launch().await.is_ok());
-            assert_eq!(on_disk().acp_session_id.as_deref(), Some("old"), "{loaded}");
+            assert_eq!(on_disk().acp_session_id.as_deref(), held);
+            assert_eq!(on_disk().acp_change_seq, Some(3), "{held:?}");
 
-            let gate = pause_assignment_listener_for_test("busy", 1);
-            let listener = tokio::spawn(acp_event_listener(state.clone()));
-            let send = |seq| state.acp_events_tx.send(assigned("busy", seq, "other", 1));
-            send(1).unwrap();
-            gate.arrived.await.unwrap();
-            log(3, &crate::acp::Event::SessionCleared);
-            for seq in 0..=state.acp_events_capacity as u64 {
-                send(2 + seq).unwrap();
-            }
+            log(4, &Event::SessionCleared);
+            log(5, &assigned(&id, 5, "later", 1).event);
+            recover_after_lag(&state, 2).await;
             assert!(launch().await.is_ok());
-            assert_eq!(on_disk().acp_session_id, None, "{loaded}");
-            assert_eq!(on_disk().acp_change_seq, Some(3), "{loaded}");
-            listener.abort();
-        }
-    }
-
-    /// The first match of a row an older build saved without a sequence keeps the conversation it
-    /// shows and lands the logged changes that older build never saved.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_row_from_an_older_build_recovers_its_unsaved_replacement() {
-        use crate::acp::Event;
-        let (carried, old, new) = (Some("carried"), Some("old"), Some("new"));
-        // `terminal` starts the terminal, every other word but `clear` and `reset` is assigned,
-        // and `parked` is what a tool swap set aside.
-        for (held, log, expected) in [
-            // The carried id never loaded: its reset and replacement were logged, not saved.
-            (carried, "reset new", new),
-            (carried, "old clear other terminal reset new", new),
-            (None, "old terminal reset new", new),
-            // No worker loaded the carried id yet, or a clear was saved before the switch.
-            (carried, "old clear other terminal", carried),
-            (old, "old clear terminal", old),
-            (None, "old terminal", None),
-            // An assignment alone does not end the conversation, as another agent's may be late.
-            (carried, "terminal other", carried),
-            // A tool swap brought the held id back, or left the new tool without one.
-            (old, "old other clear parked", old),
-            (old, "old reset parked", old),
-            (None, "parked", None),
-            (old, "old clear", None),
-            (old, "old clear new", new),
-            (new, "old clear new", new),
-            // Another id was assigned and then ended, perhaps by a tool that so parked nothing.
-            (old, "old other clear", old),
-            (old, "old reset other clear", old),
-            (old, "old parked other clear", old),
-            (old, "old other clear reset new", old),
-            (carried, "old terminal reset new clear", carried),
-            // The held id's own clear lands whatever follows it.
-            (old, "old clear reset new clear", None),
-        ] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let mut row = Instance::new("legacy", "/tmp");
-            row.view = crate::session::View::Structured;
-            row.acp_session_id = Some("parked".into());
-            row.swap_tool("codex");
-            row.acp_session_id = held.map(Into::into);
-            row.acp_change_seq = None;
-            row.acp_log_matched = None;
-            let steps = || (1u64..).zip(log.split(' '));
-            row.capture_started_at = steps()
-                .find(|(_, step)| *step == "terminal")
-                .map(|(at, _)| std::time::UNIX_EPOCH + Duration::from_secs(at));
-            let id = row.id.clone();
-            let state = test_support::build_native_test_app_state(vec![row]).await;
-            for (seq, step) in steps().filter(|(_, step)| *step != "terminal") {
-                let event = match step {
-                    "clear" => Arc::new(Event::SessionCleared),
-                    "reset" => Arc::new(Event::SessionContextReset { reason: "".into() }),
-                    assigned_id => assigned(&id, seq, assigned_id, 1).event,
-                };
-                let store = &state.acp_event_store;
-                store
-                    .record_at(&id, seq, &event, seq as i64 * 1000)
-                    .unwrap();
-            }
-            let launch =
-                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
-            assert!(launch.await.is_ok(), "{held:?} {log}");
-            let disk = test_support::load_instances_from_disk_for_test("default").remove(0);
-            assert_eq!(disk.acp_session_id.as_deref(), expected, "{held:?} {log}");
-            assert!(disk.acp_change_seq.is_some(), "{held:?} {log}");
+            assert_eq!(
+                on_disk().acp_session_id.as_deref(),
+                Some("later"),
+                "{held:?}"
+            );
+            assert_eq!(on_disk().acp_change_seq, Some(5), "{held:?}");
         }
     }
 
