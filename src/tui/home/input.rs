@@ -4911,6 +4911,17 @@ impl HomeView {
             entries.retain(|entry| entry.id != login);
         }
 
+        if self.home_terminal().is_some() {
+            entries.push(PaletteCommand {
+                id: "home-terminal",
+                title: "Terminal: a shell on this computer".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["shell", "home", "host"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenHomeTerminal,
+            });
+        }
+
         // Dynamic session/group entries, one per flat_items row, so the user can
         // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
         // clear that Stop/Delete will be a no-op for them.
@@ -4983,16 +4994,6 @@ impl HomeView {
                             profile: profile.clone(),
                             group_by: self.group_by,
                         },
-                    });
-                }
-                Item::PluginPage { page, .. } if page.is_home_terminal() => {
-                    entries.push(PaletteCommand {
-                        id: "home-terminal",
-                        title: "Terminal: a shell on this computer".to_string(),
-                        group: PaletteGroup::Actions,
-                        keywords: vec!["shell", "home", "host"],
-                        hotkey: String::new(),
-                        payload: PaletteAction::OpenHomeTerminal,
                     });
                 }
                 Item::Suggested { .. } | Item::PluginPage { .. } => {}
@@ -5367,6 +5368,7 @@ impl HomeView {
         if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
+        self.sync_home_terminal_kept();
     }
 
     /// Put the cursor back on `selected_session` after a `flat_items` rebuild. Mode flips

@@ -298,6 +298,7 @@
         "show_diagnostics_pane": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
+        "show_terminal_row": "boolean",
         "show_tips": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",

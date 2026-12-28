@@ -257,8 +257,8 @@ impl HomeView {
     }
 
     /// Index of the first `flat_items` row that belongs to the pinned bottom
-    /// shelf (the Suggested row and the synthetic Archived / Trash sections), or
-    /// `None` when none is present. The shelf is always a contiguous suffix:
+    /// shelf (the Suggested row, the synthetic Archived / Trash sections and the home
+    /// terminal), or `None` when none is present. The shelf is always a contiguous suffix:
     /// `build_flat_items` appends them last, in that order, so the first such row
     /// marks where the workspace list ends. The renderer splits the sidebar here
     /// and hit-testing maps clicks in the shelf region back to this suffix.
@@ -270,7 +270,8 @@ impl HomeView {
                     || crate::session::is_within_trash_section(path)
             }
             Item::Suggested { .. } => true,
-            Item::Session { .. } | Item::PluginPage { .. } => false,
+            Item::PluginPage { page, .. } => page.is_home_terminal(),
+            Item::Session { .. } => false,
         })
     }
 
@@ -345,6 +346,7 @@ impl HomeView {
             self.needs_you_only,
             true,
         ));
+        items.extend(self.home_terminal_row());
         items
     }
 
