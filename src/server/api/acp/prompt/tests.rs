@@ -126,7 +126,7 @@ async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
 }
 
 async fn rename(state: &Arc<AppState>, id: &str) -> Response {
-    crate::server::api::rename_session(
+    Box::pin(crate::server::api::rename_session(
         State(state.clone()),
         Path(id.to_string()),
         Default::default(),
@@ -137,7 +137,7 @@ async fn rename(state: &Arc<AppState>, id: &str) -> Response {
             rename_branch: false,
             cli: None,
         })),
-    )
+    ))
     .await
     .into_response()
 }
@@ -175,7 +175,7 @@ async fn send_now_with_a_blocked_receipt_save(
         unreachable!()
     };
     req.prompt_id = Some("stable".into());
-    let mut send = std::pin::pin!(acp_prompt(
+    let mut send = Box::pin(acp_prompt(
         State(state.clone()),
         Path(id.to_string()),
         dashboard_headers(),
