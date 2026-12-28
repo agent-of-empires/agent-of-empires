@@ -23,8 +23,8 @@ use crate::acp::protocol::PromptAttachmentUpload;
 use crate::daemon::ApiErrorCode;
 use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::session_service::{
-    EditQueuedOutcome, PromptAdmission, QueuePersistFailed, QueueRoom, QueueSender, QueuedRemoval,
-    MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
+    EditQueuedOutcome, PromptAdmission, QueueAdmission, QueuePersistFailed, QueueRoom, QueueSender,
+    QueuedRemoval, MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
 };
 use crate::server::AppState;
 
@@ -154,7 +154,7 @@ pub async fn queue_enqueue(
                 origin_plugin: None,
                 origin_session: None,
                 origin: super::prompt_origin(&headers),
-                supersede_pending_turn: false,
+                admission: QueueAdmission::Explicit,
             },
         )
         .await
@@ -195,8 +195,7 @@ pub(super) struct QueuedPrompt<'a> {
     pub origin_plugin: Option<String>,
     pub origin_session: Option<String>,
     pub origin: crate::daemon::PromptOrigin,
-    /// Drops a queued rate-limit continuation in the same durable write (#3028).
-    pub supersede_pending_turn: bool,
+    pub admission: QueueAdmission,
 }
 
 /// Buffer already-validated attachment blobs under `prompt_id` and append the
@@ -218,7 +217,7 @@ pub(super) async fn buffer_and_enqueue(
         origin_plugin,
         origin_session,
         origin,
-        supersede_pending_turn,
+        admission,
     } = prompt;
     // Before any blob is buffered. The caller holds the session's prompt-submission guard, so
     // the room found here is still there at the enqueue below.
@@ -284,7 +283,7 @@ pub(super) async fn buffer_and_enqueue(
                 session: origin_session,
                 origin,
             },
-            supersede_pending_turn,
+            admission,
         )
         .await;
     match entry {
@@ -807,6 +806,17 @@ mod tests {
             .await
             .expect("the enqueue lands once the delivery releases the session");
         assert_eq!(response.status(), StatusCode::OK);
+        let profile = state.instances.read().await[0].source_profile.clone();
+        let disk = crate::server::test_support::load_instances_from_disk_for_test(&profile);
+        let row = disk.iter().find(|row| row.id == id).unwrap();
+        let [queued] = row.queued_prompts.as_slice() else {
+            panic!("expected exactly one durable queue row");
+        };
+        assert_eq!(
+            (queued.id.as_str(), queued.text.as_str()),
+            ("q1", "rewritten")
+        );
+        assert!(row.require_resolved_acp_selection().is_err());
     }
 
     #[tokio::test]

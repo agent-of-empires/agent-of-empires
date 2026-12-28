@@ -1424,7 +1424,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn legacy_quota_releases_saved_conversation_without_replaying() {
-        use crate::server::session_service::QueueSender;
+        use crate::server::session_service::{QueueAdmission, QueueSender};
         use axum::{
             extract::{Path, State},
             http::StatusCode,
@@ -1448,7 +1448,7 @@ mod tests {
                             Vec::new(),
                             None,
                             QueueSender::default(),
-                            false,
+                            QueueAdmission::Explicit,
                         )
                         .await
                         .ok()

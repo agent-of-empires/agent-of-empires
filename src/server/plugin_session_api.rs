@@ -1787,7 +1787,7 @@ async fn keep_for_login(
                 session: None,
                 origin: crate::daemon::PromptOrigin::Plugin,
             },
-            false,
+            crate::server::session_service::QueueAdmission::Deferred,
         )
         .await
         .map_err(|_| message_not_saved())?
@@ -4098,11 +4098,12 @@ exit 1
         let ctx = ctx_with(&["session.prompt"]);
 
         for n in 0..=MAX_ACTIVE_PLUGIN_SESSIONS {
+            let id = format!("sess-login-cap-{n}");
             let err = dispatch(
                 &deps,
                 &ctx,
                 "sessions.turn.send",
-                &serde_json::json!({ "session_id": format!("sess-login-cap-{n}"), "text": "go" }),
+                &serde_json::json!({ "session_id": id, "text": "go" }),
             )
             .await
             .expect_err("no turn starts");
@@ -4112,6 +4113,16 @@ exit 1
                 "concurrency_limited"
             };
             assert_eq!(kind(&err), want, "turn {n}");
+            let queue = deps.session_service.queued_prompts_snapshot(&id).await;
+            if n < MAX_ACTIVE_PLUGIN_SESSIONS {
+                let [entry] = queue.as_slice() else {
+                    panic!("expected exactly one queued turn for {id}");
+                };
+                assert_eq!(entry.text, "go");
+                assert_eq!(err.data.as_ref().unwrap()["queued_id"], entry.id);
+            } else {
+                assert!(queue.is_empty(), "capacity refusal must not keep the turn");
+            }
         }
         let reserved = state
             .instances

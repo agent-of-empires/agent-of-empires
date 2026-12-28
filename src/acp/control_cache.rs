@@ -768,6 +768,7 @@ impl ControlStateCache {
         mut control_seq: u64,
         identity: Option<(String, crate::time::Timestamp, u64)>,
         current: Option<crate::acp::state::CurrentNativeAvailability>,
+        known_prompt_wake_eligible: bool,
     ) -> Result<
         (
             crate::acp::state::NativeAvailabilityProjection,
@@ -813,62 +814,63 @@ impl ControlStateCache {
             .as_ref()
             .filter(|current| current.scope.context == scope.context)
             .map_or(scope, |current| current.scope.clone());
-        let (_native_guard, (selected, establishment_revision, prepared_retry, retry_same)) =
-            match scope.fence.lock_observation_project(
-                |row, storage| {
-                    use crate::acp::establishment::{
-                        AcpEstablishment, EstablishmentBlockReason, EstablishmentTarget,
-                    };
+        let (
+            _native_guard,
+            (selected, establishment_revision, prepared_retry, retry_same, blocked),
+        ) = match scope.fence.lock_observation_project(
+            |row, storage| {
+                use crate::acp::establishment::{
+                    AcpEstablishment, EstablishmentBlockReason, EstablishmentTarget,
+                };
 
-                    let selected = scope
-                        .choice
-                        .as_ref()
-                        .is_some_and(|choice| choice.matches(row));
-                    let authority = row.acp_establishment.as_ref();
-                    let attempt = authority.and_then(AcpEstablishment::attempt);
-                    let stale = match attempt {
-                        Some(attempt) => !attempt.matches_physical_source(row, storage)?,
-                        None => false,
-                    };
-                    let expected = if stale || row.require_resolved_acp_selection().is_err() {
-                        Some(
-                            crate::acp::establishment::EstablishmentExpected::capture(
-                                row, storage,
-                            )?
+                let selected = scope
+                    .choice
+                    .as_ref()
+                    .is_some_and(|choice| choice.matches(row));
+                let authority = row.acp_establishment.as_ref();
+                let attempt = authority.and_then(AcpEstablishment::attempt);
+                let stale = match attempt {
+                    Some(attempt) => !attempt.matches_physical_source(row, storage)?,
+                    None => false,
+                };
+                let expected = if stale || row.require_resolved_acp_selection().is_err() {
+                    Some(
+                        crate::acp::establishment::EstablishmentExpected::capture(row, storage)?
                             .revision()?,
-                        )
-                    } else {
-                        None
-                    };
-                    let prepared_retry = if let Some(attempt) = row.prepared_acp_retry() {
-                        !stale && expected.is_some() && attempt.matches_pending(row, storage)?
-                    } else {
-                        false
-                    };
-                    // A fixed load target can be reopened even when its previous outcome
-                    // is unknown. A New or Fork could create a second conversation.
-                    let retry_same = expected.is_some()
-                        && !stale
-                        && row.launch_is_finalized()
-                        && attempt.is_some_and(|attempt| {
-                            matches!(&attempt.target, EstablishmentTarget::Load { .. })
+                    )
+                } else {
+                    None
+                };
+                let prepared_retry = if let Some(attempt) = row.prepared_acp_retry() {
+                    !stale && expected.is_some() && attempt.matches_pending(row, storage)?
+                } else {
+                    false
+                };
+                // A fixed load target can be reopened even when its previous outcome
+                // is unknown. A New or Fork could create a second conversation.
+                let retry_same = expected.is_some()
+                    && !stale
+                    && row.launch_is_finalized()
+                    && attempt.is_some_and(|attempt| {
+                        matches!(&attempt.target, EstablishmentTarget::Load { .. })
+                    })
+                    && !matches!(
+                        authority,
+                        Some(AcpEstablishment::Blocked {
+                            reason: EstablishmentBlockReason::Unsupported,
+                            ..
                         })
-                        && !matches!(
-                            authority,
-                            Some(AcpEstablishment::Blocked {
-                                reason: EstablishmentBlockReason::Unsupported,
-                                ..
-                            })
-                        )
-                        && row.validate_acp_establishment(storage).is_ok();
-                    Ok((selected, expected, prepared_retry, retry_same))
-                },
-                true,
-            ) {
-                Ok(Some(observation)) => observation,
-                Ok(None) => return Err(crate::acp::state::NativeObservationWait::native(&scope)),
-                Err(_) => return Ok(Default::default()),
-            };
+                    )
+                    && row.validate_acp_establishment(storage).is_ok();
+                let blocked = matches!(authority, Some(AcpEstablishment::Blocked { .. }));
+                Ok((selected, expected, prepared_retry, retry_same, blocked))
+            },
+            true,
+        ) {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return Err(crate::acp::state::NativeObservationWait::native(&scope)),
+            Err(_) => return Ok(Default::default()),
+        };
         let context = Some(scope.context);
         let current = match current {
             Some(mut current) if Some(current.scope.context) == context => {
@@ -928,6 +930,12 @@ impl ControlStateCache {
         );
         projection.prepared_retry = prepared_retry;
         projection.retry_same = retry_same;
+        // A cached wake hint can outlive the admitted start. The fenced row
+        // decides whether Send may resume it or explicit recovery is required.
+        let wake_eligible = !blocked
+            && !prepared_retry
+            && (projection.prompt_wake_eligible || known_prompt_wake_eligible);
+        projection = projection.with_prompt_wake_eligibility(wake_eligible);
         projection.control_failure = failed_control
             .filter(|(seq, subject)| {
                 *seq > control_seq
@@ -1278,9 +1286,13 @@ mod tests {
                 .unwrap();
 
             let (projection, revision) = cache
-                .native_projection(&id, None, 0, Some(route), None)
+                .native_projection(&id, None, 0, Some(route), None, true)
                 .unwrap();
             assert!(revision.is_some());
+            assert!(
+                !projection.prompt_wake_eligible,
+                "a stale admission cannot wake a blocked selection"
+            );
             assert!(!projection.prepared_retry);
             assert_eq!(projection.retry_same, retry_same);
         }

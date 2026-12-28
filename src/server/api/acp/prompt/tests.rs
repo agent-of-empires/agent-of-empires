@@ -2383,7 +2383,7 @@ async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
                 origin_device: None,
                 origin_plugin: None,
                 origin_session: None,
-                supersede_pending_turn: true,
+                admission: QueueAdmission::Dispatch,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -3160,6 +3160,7 @@ async fn current_owned_native_receipt_needs_no_historical_ready_and_refreshes_be
                             row.lifecycle_generation,
                         )),
                         Some(carried.clone()),
+                        false,
                     ) {
                         Ok((projection, _expected)) => {
                             assert!(!projection.ready, "latched loss cannot become Ready");
@@ -4098,6 +4099,73 @@ async fn no_revive_prompt_to_a_stop_fenced_session_stays_fenced() {
         .is_empty());
 }
 
+#[tokio::test]
+async fn explicit_queue_does_not_authorize_send_after_a_refused_load() {
+    use crate::acp::establishment::{
+        EstablishmentBlockReason, EstablishmentRefusal, EstablishmentTarget,
+    };
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-refused-load-queue";
+    let mut row = structured_instance(id, true);
+    row.mark_idle_dormant();
+    let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+    let attempt = row.arm_acp_establishment(&storage, None).unwrap();
+    assert!(matches!(attempt.target, EstablishmentTarget::Load { .. }));
+    row.block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)
+        .unwrap();
+    let saved_authority = row.acp_establishment.clone();
+    let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+
+    let response = queue_enqueue(
+        State(state.clone()),
+        Path(id.into()),
+        dashboard_headers(),
+        Ok(Json(EnqueueRequest {
+            id: "kept".into(),
+            text: "follow-up".into(),
+            origin_device: None,
+            attachments: vec![],
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    for request in [prompt_req("new turn"), send_now_req("follow-up", "kept")] {
+        let response = acp_prompt(
+            State(state.clone()),
+            Path(id.into()),
+            dashboard_headers(),
+            request,
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_text(response).await,
+            EstablishmentRefusal::Unresolved.to_string()
+        );
+    }
+
+    state.session_service.drain_queued_prompts_once(id).await;
+    assert!(!published(&state, id, |event| matches!(
+        event,
+        Event::UserPromptSent { .. }
+    )));
+    let rows = storage.load().unwrap();
+    let stored = rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(stored.acp_establishment, saved_authority);
+    let [kept] = stored.queued_prompts.as_slice() else {
+        panic!("refused sends must preserve exactly the explicitly queued turn");
+    };
+    assert_eq!(
+        (kept.id.as_str(), kept.text.as_str()),
+        ("kept", "follow-up")
+    );
+}
+
 /// A sandbox login refusal keeps the prompt and gives the dashboard the profile to log in.
 #[cfg(unix)]
 #[tokio::test]
@@ -4108,6 +4176,9 @@ async fn sandbox_login_queue_keeps_http_prompt() {
     let (_runtime, calls) = crate::session::test_support::failing_container_runtime(app_dir.path());
     let id = "sess-login-http".to_string();
     let mut row = structured_instance(&id, true);
+    let project = app_dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    row.project_path = project.to_string_lossy().into_owned();
     row.mark_idle_dormant();
     row.pending_initial_turn = Some(crate::session::PendingInitialTurn {
         text: "run the nightly task".to_string(),
@@ -4119,7 +4190,8 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         origin: crate::daemon::PromptOrigin::Unknown,
         origin_session: None,
     });
-    crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut row);
+    let shared = crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut row);
+    let selected = row.selected_acp_target().unwrap();
     let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
     let mut request = prompt_req("caption").unwrap().0;
     request.prompt_id = Some("p-login".into());
@@ -4185,10 +4257,39 @@ async fn sandbox_login_queue_keeps_http_prompt() {
             .map(|turn| turn.text.as_str()),
         Some("run the nightly task")
     );
+    let mut rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+    let row = rows.pop().expect("persisted session");
+    assert_eq!(row.id, id);
+    row.require_resolved_acp_selection().unwrap();
+    assert_eq!(row.selected_acp_target().unwrap(), selected);
+    assert_eq!(row.queued_prompts, queue);
+    assert_eq!(
+        row.pending_initial_turn.map(|turn| turn.text),
+        Some("run the nightly task".into())
+    );
     assert!(!events
         .iter()
         .any(|stored| matches!(stored.event.as_ref(), Event::UserPromptSent { .. })));
     assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+
+    crate::session::test_support::write_fake_shared_credential(&shared);
+    crate::server::acp_reconciler::reconcile_acp_workers(
+        &state,
+        &mut Default::default(),
+        &mut Default::default(),
+        &mut Default::default(),
+        &mut Default::default(),
+        &mut Default::default(),
+        &mut Default::default(),
+    )
+    .await;
+    assert!(!state.session_service.sandbox_login.is_held(&id));
+    assert!(
+        !std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .is_empty(),
+        "the automatic wake passed preflight and reached the container runtime"
+    );
 }
 
 /// A stop that lands while the `before_start` hook runs is newer than the one the prompt
@@ -5290,6 +5391,12 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
             .map(|t| t.text.as_str()),
         Some("continuation"),
         "the pending turn stays"
+    );
+    assert_eq!(
+        persisted_pending_turn(&state, &id)
+            .await
+            .map(|turn| turn.text),
+        Some("continuation".into())
     );
 }
 

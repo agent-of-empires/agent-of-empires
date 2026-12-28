@@ -142,6 +142,10 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   expect(stopped.status, await stopped.text()).toBe(204);
   await spawnAcpAgent(serve.baseUrl, sessionId);
 
+  await expect(page.getByRole("region", { name: "Structured view startup error" })).toContainText(
+    "adapter refused to open the saved conversation",
+    { timeout: 15_000 },
+  );
   const recovery = page.getByTestId("conversation-recovery-line");
   const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
   await expect(retry).toBeEnabled({ timeout: 15_000 });
@@ -149,6 +153,7 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   await expect(recovery.getByRole("button", { name: "Start fresh", exact: true })).toBeEnabled();
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
   await expect(composer).toHaveValue(draft);
+  await expect(composer).toBeDisabled();
   await expect(
     page.getByRole("button", { name: "Messages can't be sent until the conversation is ready.", exact: true }),
   ).toBeDisabled();

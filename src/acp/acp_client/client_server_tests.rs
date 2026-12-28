@@ -1838,21 +1838,21 @@ done
             Box::pin(async move {
                 let temp = scope.tempdir();
                 let db = temp.path().join("opencode.db");
-                rusqlite::Connection::open(&db)
-                    .unwrap()
-                    .execute_batch(
+                let store = rusqlite::Connection::open(&db).unwrap();
+                store.execute_batch(
                         r#"CREATE TABLE session_message (
                             session_id TEXT, type TEXT, time_created INTEGER, data TEXT
                         );
                         INSERT INTO session_message VALUES (
-                            'sid-1', 'assistant', 9223372036854775807,
-                            '{"error":{"message":"provider refused this prompt"}}'
+                            'sid-1', 'assistant', 0,
+                            '{"error":{"message":"historical provider error"}}'
                         );"#,
                     )
                     .unwrap();
                 scope.save_environment(&["OPENCODE_DB"]);
                 std::env::set_var("OPENCODE_DB", &db);
-                let (path, _) = FakeAgent::default().write(temp.path());
+                let (path, capture) = FakeAgent::default().write(temp.path());
+                let release = temp.path().join("capture.ndjson.prompt-release");
                 let script = std::fs::read_to_string(&path)
                     .unwrap()
                     .replace("\ncount=0\n", "\ncount=0\nprompts=0\n")
@@ -1860,7 +1860,10 @@ done
                         r#"    *'"method":"session/prompt"'*)"#,
                         r#"    *'"method":"session/prompt"'*)
       prompts=$((prompts+1))
-      if [ "$prompts" -eq 1 ]; then
+      if [ "$prompts" -le 2 ]; then
+        if [ "$prompts" -eq 2 ]; then
+          while [ -f "$CAPTURE" ] && [ ! -f "$CAPTURE.prompt-release" ]; do sleep 0.01; done
+        fi
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-%d","update":{"sessionUpdate":"usage_update","used":10,"size":1000}}}\n' "$count"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         continue
@@ -1872,7 +1875,23 @@ done
                 config.tool = "opencode".into();
                 let mut client = scope.spawn(config, "opencode-recovered-error").await.unwrap();
                 client.ready().await;
+
+                client.send_prompt("no current error", &[]).await.unwrap();
+                let events = identity_events_until_stop(&mut client).await;
+                assert!(!events.iter().any(|event| matches!(event, Event::PromptRuntimeError { .. })));
+                assert!(matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"));
+
                 client.send_prompt("hello", &[]).await.unwrap();
+                wait_for_captured_requests(&capture, "session/prompt", 2).await;
+                store.execute(
+                    "INSERT INTO session_message VALUES ('sid-1', 'assistant', ?1, ?2)",
+                    rusqlite::params![
+                        crate::time::Timestamp::now().as_millis(),
+                        r#"{"error":{"message":"provider refused this prompt"}}"#,
+                    ],
+                ).unwrap();
+                std::fs::write(&release, "").unwrap();
+
                 let events = identity_events_until_stop(&mut client).await;
                 assert!(events.iter().any(|event| matches!(event,
                     Event::PromptRuntimeError { message, evidence: Some(evidence), .. }

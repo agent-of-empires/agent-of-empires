@@ -239,6 +239,17 @@ impl Drop for PersistedMutation {
     }
 }
 
+/// Why this row is being parked. Accepting durable intent never authorizes Native input.
+#[derive(Clone, Copy)]
+pub(crate) enum QueueAdmission {
+    /// The user explicitly added a queue row, without asking for dispatch.
+    Explicit,
+    /// Dispatch chose to queue; recheck selection and supersede the pending turn atomically.
+    Dispatch,
+    /// Preflight deferred the send before issuing Native input; keep the pending turn.
+    Deferred,
+}
+
 #[derive(Debug)]
 pub(crate) enum QueuePersistFailed {
     RolledBack,
@@ -2098,6 +2109,75 @@ impl SessionService {
         host.then(|| SandboxRefusal::for_launch(false)).flatten()
     }
 
+    /// Preflight rejected the launch before Native input. Undo only the ordinary
+    /// selection this reservation armed, so a later wake can select the same conversation.
+    async fn restore_preflight_selection(
+        &self,
+        attempt: Option<&Arc<crate::acp::establishment::EstablishmentAttempt>>,
+    ) -> Result<(), SendTurnError> {
+        use crate::acp::establishment::{
+            AcpEstablishment, AuthorityPhase, EstablishmentDispatch, EstablishmentOrigin,
+            EstablishmentRefusal,
+        };
+        use crate::session::SessionStore;
+
+        let Some(attempt) = attempt
+            .filter(|attempt| {
+                attempt.origin == EstablishmentOrigin::Selection && attempt.producer.is_none()
+            })
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let state = self
+            .native_state()
+            .map_err(|_| SendTurnError::ControlStateUnavailable)?;
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let store = crate::server::session_store::NativeSessionStore::open(
+                state,
+                &attempt.profile,
+                Some(attempt.session_id.clone()),
+            )?;
+            let storage = store.storage();
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(&attempt.session_id)?;
+            store.commit_unissued_selection(&mut |rows, _| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row.id == attempt.session_id)
+                    .ok_or(crate::session::SessionGone)?;
+                anyhow::ensure!(
+                    matches!(
+                        &row.acp_establishment,
+                        Some(AcpEstablishment::Pending {
+                            dispatch: Some(EstablishmentDispatch::Unissued), ..
+                        })
+                    ) && row.unissued_acp_provider_switch().is_none()
+                        && attempt.matches_pending(row, storage)?
+                        && attempt.preimage.selection_matches(row),
+                    EstablishmentRefusal::Superseded
+                );
+                row.acp_establishment = match attempt.preimage.authority {
+                    None => None,
+                    Some(key) if key.phase == AuthorityPhase::Applied => {
+                        Some(AcpEstablishment::Applied { attempt_id: key.id })
+                    }
+                    Some(_) => return Err(EstablishmentRefusal::Superseded.into()),
+                };
+                row.validate_acp_establishment(storage)
+            })
+        })
+        .await
+        .map_err(|_| SendTurnError::ControlStateUnavailable)?
+        .map_err(|error| {
+            if let Some(refusal) = error.downcast_ref::<EstablishmentRefusal>() {
+                SendTurnError::ResumeFailed((*refusal).into())
+            } else {
+                tracing::warn!(target: "acp.supervisor", %error, "could not restore preflight selection");
+                SendTurnError::ControlStateUnavailable
+            }
+        })
+    }
+
     async fn send_turn_inner(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -2226,9 +2306,15 @@ impl SessionService {
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
+        let preflight_attempt = resume_reservation
+            .as_ref()
+            .and_then(|reservation| reservation.establishment.as_ref());
         if needs_resume {
             match self.waits_on_missing_container(id).await {
-                Some(true) => return Err(SendTurnError::ContainerMissing),
+                Some(true) => {
+                    self.restore_preflight_selection(preflight_attempt).await?;
+                    return Err(SendTurnError::ContainerMissing);
+                }
                 Some(false) => {}
                 None => return Err(SendTurnError::ControlStateUnavailable),
             }
@@ -2276,7 +2362,10 @@ impl SessionService {
                         Err(e) => match e.downcast::<crate::session::BeforeStartHookError>() {
                             // The hook's own failure, not a login refusal: the caller keeps
                             // the turn and its pending turn.
-                            Ok(hook) => return Err(SendTurnError::HookFailed(hook.to_string())),
+                            Ok(hook) => {
+                                self.restore_preflight_selection(preflight_attempt).await?;
+                                return Err(SendTurnError::HookFailed(hook.to_string()));
+                            }
                             // A runtime that cannot log in is refused by the launch itself,
                             // and a store that cannot open by the container ensure.
                             Err(_) => Ok(()),
@@ -2286,6 +2375,7 @@ impl SessionService {
                     Err(_) => Ok(()),
                 };
                 if let Err(blocked) = gate {
+                    self.restore_preflight_selection(preflight_attempt).await?;
                     // The held session resumes after the login under automatic authority,
                     // which a stop token fences: admit the explicit revival now. The
                     // reservation is dropped at once; a stop landing later still wins.
@@ -3568,7 +3658,7 @@ impl SessionService {
     async fn mutate_instance_persisted_checked<T, F>(
         self: &Arc<Self>,
         id: &str,
-        adding_to_queue: bool,
+        check_queue_selection: bool,
         mutate: F,
     ) -> Option<(T, Result<(), QueuePersistFailed>)>
     where
@@ -3626,7 +3716,9 @@ impl SessionService {
                 Ok(storage) => storage
                     .update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            if adding_to_queue && !service.can_queue_for_selection(inst, &storage) {
+                            if check_queue_selection
+                                && !service.can_queue_for_selection(inst, &storage)
+                            {
                                 return Ok(false);
                             }
                             let clear_pending = match &mirrored.pending_turn_clear {
@@ -3904,7 +3996,7 @@ impl SessionService {
             attachments,
             origin_device,
             sender,
-            true,
+            QueueAdmission::Dispatch,
         )
         .await
     }
@@ -3919,10 +4011,11 @@ impl SessionService {
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin_device: Option<String>,
         sender: QueueSender,
-        supersede_pending_turn: bool,
+        admission: QueueAdmission,
     ) -> Result<Option<QueuedPromptEntry>, QueuePersistFailed> {
+        let check_selection = matches!(admission, QueueAdmission::Dispatch);
         let outcome = self
-            .mutate_instance_persisted_checked(id, true, move |inst, clear| {
+            .mutate_instance_persisted_checked(id, check_selection, move |inst, clear| {
                 let previous_row = inst
                     .queued_prompts
                     .iter()
@@ -3930,10 +4023,10 @@ impl SessionService {
                     .cloned();
                 let previous_seq = inst.queued_prompt_next_seq;
                 let entry = enqueue_row(inst, prompt_id, text, attachments, origin_device, sender);
-                let continuation = if supersede_pending_turn {
+                let continuation = if matches!(admission, QueueAdmission::Dispatch) {
                     *clear = PendingTurnClear::Any;
                     inst.pending_initial_turn.take()
-                } else if previous_row.is_none() {
+                } else if matches!(admission, QueueAdmission::Explicit) && previous_row.is_none() {
                     let superseded = inst
                         .pending_initial_turn
                         .as_ref()
@@ -4640,20 +4733,12 @@ impl SessionService {
                 control_seq,
                 captured_identity,
                 captured_current,
+                prompt_wake_eligible,
             )
         })
         .await;
         let (projection, establishment_revision, wait) = match result {
-            Ok(Ok((projection, expected))) => {
-                // A prepared selection can be resumed by explicit Retry, never by Send.
-                let eligible = !projection.prepared_retry
-                    && (projection.prompt_wake_eligible || prompt_wake_eligible);
-                (
-                    projection.with_prompt_wake_eligibility(eligible),
-                    expected,
-                    None,
-                )
-            }
+            Ok(Ok((projection, expected))) => (projection, expected, None),
             Ok(Err(wait)) => (Default::default(), None, Some(wait)),
             Err(_) => (Default::default(), None, None),
         };
@@ -7629,16 +7714,18 @@ mod tests {
                     PromptDispatch::Queued { reason: QueueReason::WorkerDown },
                 );
                 let queued = service
-                    .enqueue_prompt(
+                    .enqueue_prompt_durably(
                         id,
                         "during-load".into(),
                         "after load".into(),
                         vec![],
                         None,
                         QueueSender::default(),
+                        QueueAdmission::Dispatch,
                     )
                     .await
-                    .expect("matching in-flight Load accepts a durable queue entry");
+                    .expect("matching in-flight Load accepts a durable queue entry")
+                    .expect("session exists");
                 assert_eq!(queued.text, "after load");
                 assert_eq!(native.requests(), ["initialize", "session/load"]);
                 native.send(serde_json::json!({
@@ -11342,6 +11429,7 @@ ready_markers = ["ask anything"]
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-supersede".to_string();
         inst.view = crate::session::View::Structured;
+        crate::server::test_support::select_retained_for_test(&mut inst);
         inst.pending_initial_turn = Some(crate::session::PendingInitialTurn {
             error: None,
             error_code: None,
@@ -11367,15 +11455,17 @@ ready_markers = ["ask anything"]
         };
 
         service
-            .enqueue_prompt(
+            .enqueue_prompt_durably(
                 "sess-supersede",
                 "a".into(),
                 "plain".into(),
                 vec![],
                 None,
                 QueueSender::default(),
+                QueueAdmission::Explicit,
             )
             .await
+            .expect("queue write succeeds")
             .expect("session exists");
         assert!(on_disk().pending_initial_turn.is_some());
 
@@ -11389,10 +11479,17 @@ ready_markers = ["ask anything"]
                 QueueSender::default(),
             )
             .await
+            .expect("queue write succeeds")
             .expect("session exists");
         let row = on_disk();
         assert!(row.pending_initial_turn.is_none());
-        assert_eq!(row.queued_prompts.len(), 2);
+        assert_eq!(
+            row.queued_prompts
+                .iter()
+                .map(|prompt| (prompt.id.as_str(), prompt.text.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "plain"), ("b", "fresh")]
+        );
     }
 
     /// A write that fails is reported and undone: the prompt is not left queued only in
@@ -11415,6 +11512,7 @@ ready_markers = ["ask anything"]
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-undo".to_string();
         inst.view = crate::session::View::Structured;
+        crate::server::test_support::select_retained_for_test(&mut inst);
         inst.pending_initial_turn = Some(seeded.clone());
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let profile = state.instances.read().await[0].source_profile.clone();

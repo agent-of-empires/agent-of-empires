@@ -12,8 +12,8 @@ use crate::acp::protocol::{
     ApprovalDecisionWire, DiffCommentsPromptRequest, PromptRequest, ResolveApprovalRequest,
 };
 use crate::server::session_service::{
-    PromptAdmission, PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
-    SubmissionHold,
+    PromptAdmission, PromptTouch, QueueAdmission, QueueSender, SendTurnError, SendTurnRequest,
+    SessionCaller, SubmissionHold,
 };
 
 use super::*;
@@ -571,7 +571,7 @@ async fn submit_prompt_locked(
                     origin_plugin: origin_plugin.clone(),
                     origin_session: origin_session.clone(),
                     origin,
-                    supersede_pending_turn: true,
+                    admission: QueueAdmission::Dispatch,
                 },
             )
             .await
@@ -841,7 +841,7 @@ async fn keep_held_prompt(
             origin_plugin: sender.plugin,
             origin_session: sender.session,
             origin: sender.origin,
-            supersede_pending_turn: false,
+            admission: QueueAdmission::Deferred,
         },
     )
     .await

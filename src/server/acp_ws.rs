@@ -950,14 +950,13 @@ async fn drain_replay_into_socket(
 
 /// State fields large enough, and static enough, to be worth suppressing when they have not
 /// changed since the last frame on this connection.
-const COLD_STATE_FIELDS: [&str; 6] = [
+const COLD_STATE_FIELDS: [&str; 5] = [
     "available_commands",
     "available_modes",
     "config_options",
     // Not static, but big and bursty.
     "recent_diffs",
     "background_agents",
-    "establishment_revision",
 ];
 
 async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option<String>) {
@@ -1219,6 +1218,8 @@ fn reduced_state_payload(
     state["connection_unavailable"] = serde_json::json!(native.unavailable);
     state["prompt_wake_eligible"] = serde_json::json!(native.prompt_wake_eligible);
     state["host_prompt_intent"] = serde_json::json!(native.host_prompt_intent);
+    // Raw lifecycle events can revoke the client's cached revision between
+    // projections, even if the authoritative revision itself didn't change.
     state["establishment_revision"] = serde_json::json!(establishment_revision);
     state["prepared_retry"] = serde_json::json!(native.prepared_retry);
     state["retry_same"] = serde_json::json!(native.retry_same);
@@ -2232,22 +2233,27 @@ mod tests {
                         AgentName("claude".into()),
                         None,
                     );
-                    assert!(
-                        send_projected_reduced_state(
-                            &mut socket,
-                            "recovery-privacy",
-                            0,
-                            &reduced,
-                            &mut cold,
-                            LiveControlProjection {
-                                native: Default::default(),
-                                establishment_revision: Some(revision),
-                                rate_limit_park: None,
-                                original: &original,
-                            },
-                        )
-                        .await
-                    );
+                    for (seq, establishment_revision) in [Some(revision), Some(revision), None]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        assert!(
+                            send_projected_reduced_state(
+                                &mut socket,
+                                "recovery-privacy",
+                                seq as u64,
+                                &reduced,
+                                &mut cold,
+                                LiveControlProjection {
+                                    native: Default::default(),
+                                    establishment_revision,
+                                    rate_limit_park: None,
+                                    original: &original,
+                                },
+                            )
+                            .await
+                        );
+                    }
                 })
             }),
         );
@@ -2257,17 +2263,20 @@ mod tests {
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
             .await
             .unwrap();
-        let public = receive_kind(&mut socket, "reduced_state").await;
+        let revision = serde_json::json!(revision);
+        for expected in [&revision, &revision, &serde_json::Value::Null] {
+            let public = receive_kind(&mut socket, "reduced_state").await;
+            assert_eq!(
+                public["state"].get("establishment_revision"),
+                Some(expected)
+            );
+            assert!(public["state"].get("establishment_expected").is_none());
+            assert!(!public.to_string().contains("SENSITIVE_REVISION_"));
+            assert_eq!(public["state"]["connection_ready"], false);
+            assert!(public["state"]["host_prompt_intent"].is_null());
+        }
         drop(socket);
         server.abort();
-        assert_eq!(
-            public["state"]["establishment_revision"],
-            serde_json::json!(revision)
-        );
-        assert!(public["state"].get("establishment_expected").is_none());
-        assert!(!public.to_string().contains("SENSITIVE_REVISION_"));
-        assert_eq!(public["state"]["connection_ready"], false);
-        assert!(public["state"]["host_prompt_intent"].is_null());
     }
     #[test]
     fn quota_snapshot_never_claims_knowledge_at_a_different_frontier() {

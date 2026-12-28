@@ -14,6 +14,7 @@ use crate::acp::event_sender::{EstablishmentDelivery, EventMetadata};
 use crate::acp::operation_effect::NativePromptResult;
 use crate::acp::protocol::AcpOriginalRequestResult;
 use crate::acp::state::Event;
+use crate::session::{ErrorEvidenceSource, ErrorOperation, OperationErrorEvidence};
 
 pub(super) const TABLE: &str = "acp_establishment_commit";
 
@@ -103,7 +104,22 @@ impl CommitData {
 #[serde(rename_all = "snake_case")]
 enum PromptDiagnosticKind {
     RuntimeError,
+    TranscriptRecovery,
     RateLimit,
+}
+
+impl PromptDiagnosticKind {
+    fn accepts(self, key: NativePromptResult) -> bool {
+        match self {
+            Self::RuntimeError => key.outcome == AcpOriginalRequestResult::Failed,
+            // A successful ACP reply can omit a provider failure. Preserve the
+            // actual wire outcome and attach the recovered error separately.
+            Self::TranscriptRecovery => {
+                key.outcome == AcpOriginalRequestResult::Succeeded && !key.uncertain
+            }
+            Self::RateLimit => true,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,8 +167,7 @@ impl PromptCommit {
                     .diagnostic
                     .as_ref()
                     .is_none_or(|known| known.seq <= i64::MAX as u64
-                        && (known.kind == PromptDiagnosticKind::RateLimit
-                            || commit.key.outcome == AcpOriginalRequestResult::Failed)
+                        && known.kind.accepts(commit.key)
                         && commit.stopped != Some(known.seq))
                 && commit.stopped.is_none_or(|seq| seq <= i64::MAX as u64),
             "invalid Native prompt commit"
@@ -632,6 +647,15 @@ impl EventStore {
             return Ok(None);
         };
         let component = match event {
+            Event::PromptRuntimeError {
+                evidence:
+                    Some(OperationErrorEvidence {
+                        source: ErrorEvidenceSource::TranscriptRecovery,
+                        operation: ErrorOperation::Prompt,
+                        ..
+                    }),
+                ..
+            } => PromptComponent::Diagnostic(PromptDiagnosticKind::TranscriptRecovery),
             Event::PromptRuntimeError { .. } | Event::AgentStartupError { .. } => {
                 PromptComponent::Diagnostic(PromptDiagnosticKind::RuntimeError)
             }
@@ -641,13 +665,12 @@ impl EventStore {
         };
         let key =
             NativePromptResult::from_metadata(metadata).ok_or(EstablishmentRefusal::Unconfirmed)?;
-        anyhow::ensure!(
-            !matches!(
-                component,
-                PromptComponent::Diagnostic(PromptDiagnosticKind::RuntimeError)
-            ) || key.outcome == AcpOriginalRequestResult::Failed,
-            "successful Native result has an error diagnostic"
-        );
+        if let PromptComponent::Diagnostic(kind) = component {
+            anyhow::ensure!(
+                kind.accepts(key),
+                "Native prompt diagnostic conflicts with its original result"
+            );
+        }
         let sql_seq = i64::try_from(seq).context("ACP sequence exceeds SQLite range")?;
         let requested: Option<(bool, i64, Option<String>)> = tx
             .query_row(

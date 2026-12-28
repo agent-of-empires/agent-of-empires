@@ -2069,6 +2069,7 @@ while True:
     async fn retained_attach_timeouts_preserve_original_turn(exhaust: bool) {
         use super::super::{test_fixtures::Tick, DeferredResume, RETAINED_ATTACH_ATTEMPTS};
         use crate::acp::event_store::ControlKnowledge::Known;
+        use crate::acp::state::NativeSubjectEvent;
         use crate::acp::Event;
         use crate::server::managed::with_managed;
         struct SuspendedOwnedRunner(crate::process::test_support::RunnerProcessGuard);
@@ -2096,6 +2097,10 @@ while True:
                     .unwrap();
                 let owner = original.owner.unwrap();
                 let record = worker_registry::load(&id).unwrap().unwrap();
+                let expected_refusal = worker_registry::ControlAdmissionRefusal::from_record(
+                    &record,
+                    worker_registry::ControlRefusalReason::OwnershipUnconfirmed,
+                );
                 let methods = live.native.requests();
                 live.client = scope
                     .reconcile_after(live.client, |state, id| async move {
@@ -2125,7 +2130,7 @@ while True:
                         assert!(matches!(
                             tick.resume_deferred.get(&id).map(|entry| &entry.entry),
                             Some(DeferredResume::InterruptedAttach { attempts: 1, refusal, .. })
-                                if refusal.owner == Some(owner)
+                                if *refusal == expected_refusal
                         ));
                         assert_eq!(
                             state.acp_event_store.has_in_flight_turn(&id).unwrap(),
@@ -2228,6 +2233,40 @@ while True:
                     Some(owner)
                 );
                 assert_eq!(live.native.requests(), methods);
+                if exhaust {
+                    // The observer subscribed before the retry loop. Consume its one
+                    // expected refusal before checking for errors from the prompt.
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            let event = live
+                                .client
+                                .next_event()
+                                .await
+                                .expect("managed drain stays alive");
+                            match event {
+                                Event::AcpConnectionUnavailable {
+                                    native_subject: Some(subject),
+                                    ..
+                                } if subject.owner == Some(owner)
+                                    && subject.kind
+                                        == NativeSubjectEvent::AdmissionRefusal(expected_refusal) =>
+                                {
+                                    break;
+                                }
+                                Event::AcpConnectionUnavailable { .. }
+                                | Event::AgentStartupError { .. }
+                                | Event::Stopped { .. } => {
+                                    panic!(
+                                        "unexpected event before the retained attach refusal: {event:?}"
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await
+                    .expect("exhausted attach publishes its exact retained refusal");
+                }
                 live.finish_prompt(&pending, None).await;
                 let reasons = live.state.acp_event_store.replay_from(&id, 0).unwrap();
                 let reasons = reasons
