@@ -1186,6 +1186,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                     admission.release_unissued_selection(producer).await;
                 }
             }
+            // The producer has released its reservation. Stop can finish here,
+            // before the caller handles the result and cleans up its own intent.
+            #[cfg(test)]
+            crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+                "{}#spawn-result",
+                req.session_id
+            ))
+            .await;
             result
         })
     }

@@ -171,11 +171,10 @@ fn daemon_breadcrumbs_reach_per_session_log() {
 fn acp_refuses_input_after_unresolved_first_handshake() {
     require_tmux!();
     require_node!();
-    let mut h = TuiTestHarness::new_acp(
+    let h = TuiTestHarness::new_acp(
         "acp_orphan_recovery",
-        r#"{ "turns": [ { "updates": [], "stopReason": "end_turn" } ] }"#,
+        r#"{"turns":[],"exitBeforeNewReply":true}"#,
     );
-    h.set_env("AOE_ACP_TEST_FAIL_FIRST_HANDSHAKES", "1");
     let (port, session_id) = h.start_structured_session("orphan-recovery");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let client = reqwest::Client::new();
@@ -183,6 +182,20 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let prompt = "please proceed";
 
     let log = app_dir_in(h.home_path()).join("fake-acp.log");
+    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let rows = h.read_sessions();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == session_id)
+            .unwrap();
+        let evidence = &row["acp_establishment"];
+        (evidence["reason"] == "outcome_unknown"
+            || (evidence["dispatch"] == "may_have_issued" && row["status"] == "Error"))
+            .then_some(())
+            .ok_or_else(|| format!("waiting for the issued handshake to settle: {row}"))
+    });
     let blocked = wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
         let (status, body) = runtime.block_on(async {
             let response = client
@@ -214,17 +227,17 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let row = rows.iter().find(|row| row.id == session_id).unwrap();
     assert!(row.queued_prompts.is_empty());
     assert!(row.acp_session_id.is_none());
-    match std::fs::read_to_string(&log) {
-        Ok(contents) => {
-            assert!(!contents.contains("session/prompt prompt="), "{contents}");
-            assert!(
-                contents.matches("fake-acp starting pid=").count() <= 1,
-                "{contents}"
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("read adapter log: {error}"),
-    }
+    let contents = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        contents.contains("handleRequest method=session/new"),
+        "{contents}"
+    );
+    assert!(!contents.contains("session/prompt prompt="), "{contents}");
+    assert_eq!(
+        contents.matches("fake-acp starting pid=").count(),
+        1,
+        "{contents}"
+    );
 }
 
 #[test]

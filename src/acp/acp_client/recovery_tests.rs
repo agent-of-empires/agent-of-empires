@@ -1,9 +1,7 @@
 //! Control recovery preserves the original resources and turn ownership.
 
 #![cfg(unix)]
-use crate::acp::acp_client::{
-    connection, control, AcpClient, CancelGrace, SdkTestOptions, SessionState,
-};
+use crate::acp::acp_client::{control, AcpClient, CancelGrace, SdkTestOptions, SessionState};
 use crate::acp::control_protocol::{ControlBody, PromptCompletedMarker};
 use crate::acp::establishment::NativeRequestScope;
 use crate::acp::event_sender::EventScope;

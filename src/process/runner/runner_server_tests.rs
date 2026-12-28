@@ -417,7 +417,7 @@ async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
             for stage in ["queued", "committed"] {
                 let relevant: Vec<_> = producer_frames(&snapshot, stage).into_iter().filter(|frame| {
                     matches!(frame, ControlBody::PromptStarted { .. } | ControlBody::PromptCompleted { .. })
-                        || matches!(frame, ControlBody::Notify { params, .. } if params == &usage)
+                        || matches!(frame, ControlBody::Notify { method, .. } if method == "session/update")
                         || matches!(frame, ControlBody::Notify { method, .. } if PromptCompletedMarker::matches_method(method))
                 }).collect();
                 let [ControlBody::PromptStarted { prompt_req_id, correlation, window_id },
@@ -426,7 +426,9 @@ async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
                     = relevant.as_slice() else { panic!("producer {stage} order: {relevant:?}"); };
                 assert_eq!((*prompt_req_id, *completed), (id, id));
                 assert_eq!(method, "session/update");
-                assert_eq!(params, &usage);
+                assert_eq!(params["sessionId"], usage["sessionId"]);
+                assert_eq!(params["update"], usage["update"]);
+                assert!(params["_meta"][crate::acp::aoe_meta::RECEIVED_AT_META].is_i64());
                 assert_eq!(*replay, None);
                 assert_eq!(outcome, &PromptOutcome::Completed { stop_reason: Some("end_turn".into()) });
                 assert_eq!(evidence.prompt_req_id, id);
@@ -488,7 +490,7 @@ async fn prompt_start_precedes_agent_write_and_is_not_replayed() {
                 "method": "session/update",
                 "params": {"sessionId": fixture.session_id, "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": ""},
+                    "content": {"type": "text", "text": "old attachment content"},
                     "_meta": {"aoe": {
                         "v": 4,
                         "key": signal_key,
@@ -501,11 +503,14 @@ async fn prompt_start_precedes_agent_write_and_is_not_replayed() {
                 event["stage"] == "committed"
                     && event["body"]["params"]["update"]["_meta"]["aoe"]["key"] == signal_key
             };
-            producer_until(&fixture.inspection, |snapshot| {
+            let original_signal = producer_until(&fixture.inspection, |snapshot| {
                 snapshot["events"].as_array().unwrap().iter().any(|event| {
                     event["attachment"] == old_attachment && is_turn_signal(event)
                 })
             }).await;
+            let original_signal = &original_signal["events"].as_array().unwrap().iter()
+                .find(|event| event["attachment"] == old_attachment && is_turn_signal(event))
+                .unwrap()["body"];
 
             fixture.client = scope.adopt(fixture.client, true).await;
             ordering_deadline(fixture.client.ready()).await;
@@ -543,9 +548,30 @@ async fn prompt_start_precedes_agent_write_and_is_not_replayed() {
             assert_eq!(*prompt_req_id, id);
             assert_eq!(outcome, &PromptOutcome::Completed { stop_reason: Some("end_turn".into()) });
             assert_eq!(serde_json::to_value(&evidence.scope).unwrap(), admitted["scope"]);
-            assert!(!completed["events"].as_array().unwrap().iter().any(|event| {
+            let committed = completed["events"].as_array().unwrap();
+            let signals: Vec<_> = committed.iter().enumerate().filter(|(_, event)| {
                 event["attachment"] == replacement && is_turn_signal(event)
-            }), "adoption must not receive the original attachment's turn signal");
+            }).collect();
+            let [(signal_at, signal)] = signals.as_slice()
+                else { panic!("replacement must receive exactly one retained turn signal: {signals:?}"); };
+            let completion_at = committed.iter().position(|event| {
+                event["stage"] == "committed" && event["attachment"] == replacement
+                    && event["body"]["kind"] == "prompt_completed"
+                    && event["body"]["prompt_req_id"] == id
+            }).unwrap();
+            assert!(*signal_at < completion_at);
+            let mut retained_signal = original_signal.clone();
+            assert_eq!(retained_signal["params"]["update"]["content"]["text"], "old attachment content");
+            retained_signal["params"]["update"]["content"]["text"] = "".into();
+            let ControlBody::Notify { evidence: original_evidence, .. } =
+                serde_json::from_value::<ControlBody>(retained_signal.clone()).unwrap()
+                else { panic!("original turn signal must be a notification"); };
+            retained_signal["evidence"] = serde_json::to_value(crate::acp::control_protocol::NativeNotifyEvidence {
+                physical_source: original_evidence.physical_source,
+                prompt_observation: original_evidence.prompt_observation,
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(signal["body"], retained_signal);
             assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == PROMPT_METHOD).count(), 1);
             assert!(completed["pending"].as_array().unwrap().iter().all(|call| call["id"] != id));
             assert!(completed["loss"].is_null());
@@ -668,11 +694,12 @@ async fn established_session_barrier_follows_its_replay() {
                 else { panic!("actual producer flush order must be ready, original replay, genuine barrier: {relevant:?}"); };
             assert_eq!(acp_session_id, &fixture.session_id);
             assert_eq!(method, "session/update");
-            assert_eq!(params, &serde_json::json!({
-                "sessionId":fixture.session_id,
-                "update":{"sessionUpdate":"agent_message_chunk",
-                    "content":{"type":"text","text":"original replay prefix"}}
+            assert_eq!(params["sessionId"], fixture.session_id);
+            assert_eq!(params["update"], serde_json::json!({
+                "sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":"original replay prefix"}
             }));
+            assert!(params["_meta"][crate::acp::aoe_meta::RECEIVED_AT_META].is_i64());
             assert_eq!(prefix.attempt_id, receipt.attempt.id);
             assert_eq!(prefix.ordinal, 1);
             assert_eq!(receipt.replay.notifications, 1);

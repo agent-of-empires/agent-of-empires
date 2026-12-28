@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use crate::acp::acp_client::SdkTestOptions;
 use crate::acp::control_protocol::{self, ControlBody};
-use crate::acp::establishment::NativeRequestScope;
 use crate::acp::state::Event;
 use crate::process::runner::test_support::managed_runner::{child_if_requested, RunnerInspection};
 use crate::server::managed::{with_managed, ManagedClient, ManagedScope, NativePeer};
@@ -167,48 +166,6 @@ async fn blocked_callback(inspection: &RunnerInspection) {
         }
     })
     .await;
-}
-
-async fn observe(stream: &mut UnixStream, id: u64, index: usize) {
-    control_protocol::write_frame(
-        stream,
-        &ControlBody::AgentCall {
-            call_id: id,
-            method: "session/list".into(),
-            params: serde_json::json!({"index":index}),
-            scope: NativeRequestScope::Observation,
-        },
-    )
-    .await
-    .unwrap();
-}
-
-async fn reverse(stream: &mut UnixStream, index: usize) -> u64 {
-    match frame(stream).await {
-        ControlBody::ServerCall {
-            call_id,
-            method,
-            params,
-            ..
-        } => {
-            assert_eq!(method, "x/transport-observation");
-            assert_eq!(params, serde_json::json!({"index":index}));
-            call_id
-        }
-        other => panic!("expected real reverse call, got {other:?}"),
-    }
-}
-
-async fn answer(stream: &mut UnixStream, call_id: u64, index: usize) {
-    control_protocol::write_frame(
-        stream,
-        &ControlBody::ServerResult {
-            call_id,
-            result: serde_json::json!({"index":index}),
-        },
-    )
-    .await
-    .unwrap();
 }
 
 async fn settled(stream: &mut UnixStream, expected: u64) {

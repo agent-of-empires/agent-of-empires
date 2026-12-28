@@ -525,6 +525,9 @@ async function handleRequest(msg) {
 
     case "session/new":
     case "session/load": {
+      if (method === "session/new" && script.exitBeforeNewReply === true) {
+        process.exit(0);
+      }
       if (method === "session/new" && ++newSessionRequests === 2) {
         if (process.env.FAKE_ACP_RESET_REPLY === "exit") {
           process.exit(0);

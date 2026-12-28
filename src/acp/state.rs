@@ -4902,15 +4902,6 @@ mod tests {
         }
     }
 
-    fn notice(title: &str) -> Event {
-        Event::SessionNotice {
-            severity: "warning".into(),
-            title: title.into(),
-            description: None,
-            key: None,
-        }
-    }
-
     fn auth(kind: AuthStatusKind, label: &str) -> AuthStatus {
         AuthStatus {
             kind,
@@ -4968,15 +4959,6 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-        }
-    }
-
-    fn diff(path: &str) -> DiffPreview {
-        DiffPreview {
-            path: path.into(),
-            old_text: None,
-            new_text: Some("new".into()),
-            created_at: Timestamp::now(),
         }
     }
 

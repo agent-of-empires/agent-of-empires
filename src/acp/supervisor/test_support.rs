@@ -543,258 +543,6 @@ impl<S: BroadcastSink> Supervisor<S> {
 }
 
 #[cfg(test)]
-mod capture {
-    use super::*;
-    type ReplayPublicationObserver = Arc<dyn Fn(&Event) + Send + Sync>;
-
-    /// Capture completed publications through the actual production persistence path.
-    pub(in crate::acp::supervisor) struct VecSink {
-        pub(in crate::acp::supervisor) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
-        pub(in crate::acp::supervisor) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
-        pub(in crate::acp::supervisor) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
-        pub(in crate::acp::supervisor) stale_background_agent_ids: std::sync::Mutex<Vec<String>>,
-        pub(in crate::acp::supervisor) durable: ChannelSink,
-        pub(in crate::acp::supervisor) completed:
-            std::sync::Mutex<broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>>,
-        pub(in crate::acp::supervisor) before_orphan_query:
-            std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        pub(in crate::acp::supervisor) wrap_worker: std::sync::Mutex<
-            Option<
-                Box<
-                    dyn FnOnce(
-                            crate::acp::supervisor::WorkerPublication,
-                        ) -> crate::acp::supervisor::WorkerPublication
-                        + Send,
-                >,
-            >,
-        >,
-        pub(in crate::acp::supervisor) worker_queued:
-            std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        pub(in crate::acp::supervisor) before_replay:
-            std::sync::Mutex<Option<ReplayPublicationObserver>>,
-    }
-
-    impl Default for VecSink {
-        fn default() -> Self {
-            let store =
-                Arc::new(EventStore::temporary_for_test(1000).expect("observer event store"));
-            let (tx, completed) = broadcast::channel(16);
-            Self {
-                frames: Default::default(),
-                stale_nonces: Default::default(),
-                stale_elicitation_nonces: Default::default(),
-                stale_background_agent_ids: Default::default(),
-                durable: ChannelSink::new(tx, store),
-                completed: std::sync::Mutex::new(completed),
-                before_orphan_query: Default::default(),
-                wrap_worker: Default::default(),
-                worker_queued: Default::default(),
-                before_replay: Default::default(),
-            }
-        }
-    }
-
-    impl VecSink {
-        pub(in crate::acp::supervisor) fn new() -> Arc<Self> {
-            Arc::default()
-        }
-
-        fn capture_completed(&self) {
-            let mut completed = self.completed.lock().unwrap();
-            let mut frames = self.frames.lock().unwrap();
-            loop {
-                match completed.try_recv() {
-                    Ok(frame) => {
-                        frames.push((frame.session_id, frame.seq, frame.event.as_ref().clone()))
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(error) => panic!("actual completed observer publication was lost: {error}"),
-                }
-            }
-        }
-    }
-
-    impl BroadcastSink for VecSink {
-        fn publish(
-            &self,
-            session_id: &str,
-            seq: u64,
-            data: &crate::acp::event_sender::AcpEventData,
-        ) {
-            self.durable.publish(session_id, seq, data);
-            self.capture_completed();
-        }
-        fn publish_persisted(
-            &self,
-            session_id: &str,
-            seq: u64,
-            data: &crate::acp::event_sender::AcpEventData,
-        ) -> bool {
-            let stored = self.durable.publish_persisted(session_id, seq, data);
-            self.capture_completed();
-            stored
-        }
-        fn queue_persisted(
-            &self,
-            session_id: &str,
-            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
-            data: crate::acp::event_sender::AcpEventData,
-            expected_seq: Option<u64>,
-        ) -> crate::acp::supervisor::Persisted {
-            let receipt = self
-                .durable
-                .queue_persisted(session_id, next_seqs, data, expected_seq);
-            self.durable.flush();
-            self.capture_completed();
-            receipt
-        }
-        fn queue_prompt(
-            &self,
-            session_id: &str,
-            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
-            attachments: &[crate::acp::event_store::AttachmentBlob],
-            data: crate::acp::event_sender::AcpEventData,
-        ) -> crate::acp::supervisor::Persisted {
-            let receipt = self
-                .durable
-                .queue_prompt(session_id, next_seqs, attachments, data);
-            self.durable.flush();
-            self.capture_completed();
-            receipt
-        }
-        async fn publish_from_worker(
-            &self,
-            publication: crate::acp::supervisor::WorkerPublication,
-        ) -> Option<crate::acp::supervisor::WorkerPublication> {
-            let wrap = self.wrap_worker.lock().unwrap().take();
-            let publication = match wrap {
-                Some(wrap) => wrap(publication),
-                None => publication,
-            };
-            let result = self.durable.publish_from_worker(publication).await;
-            if result.is_none() {
-                let queued = self.worker_queued.lock().unwrap().take();
-                if let Some(queued) = queued {
-                    queued();
-                }
-            }
-            result
-        }
-        fn publish_replay_from_worker(
-            &self,
-            session_id: &str,
-            seq: u64,
-            data: &crate::acp::event_sender::AcpEventData,
-            generation: u64,
-            subject: Option<crate::acp::state::NativeEventSubject>,
-            replay: Option<(u64, &mut crate::acp::event_store::ReplayCommit)>,
-        ) -> (u64, bool) {
-            let probe = self.before_replay.lock().unwrap().clone();
-            if let Some(probe) = probe {
-                probe(data.event.as_ref());
-            }
-            let stored = self
-                .durable
-                .publish_replay_from_worker(session_id, seq, data, generation, subject, replay);
-            self.capture_completed();
-            stored
-        }
-        fn establishment_store(&self) -> Option<Arc<EventStore>> {
-            self.durable.establishment_store()
-        }
-        fn clear_session_events(
-            &self,
-            session_id: &str,
-            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
-        ) -> anyhow::Result<()> {
-            self.durable.clear_session_events(session_id, next_seqs)
-        }
-        fn unsuccessful_main(
-            &self,
-            session_id: &str,
-        ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
-            self.durable.unsuccessful_main(session_id)
-        }
-        fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
-            self.durable.unresolved_background_task_ids(session_id)
-        }
-        fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
-            self.durable.unresolved_workflow_run_ids(session_id)
-        }
-        fn unresolved_background_task_launches(
-            &self,
-            session_id: &str,
-        ) -> anyhow::Result<Vec<crate::acp::state::BackgroundTaskLaunch>> {
-            self.durable.unresolved_background_task_launches(session_id)
-        }
-        fn unresolved_background_agent_launches(
-            &self,
-            session_id: &str,
-        ) -> anyhow::Result<Vec<crate::acp::event_store::UnresolvedBackgroundAgentLaunch>> {
-            self.durable
-                .unresolved_background_agent_launches(session_id)
-        }
-        fn record_attachment(
-            &self,
-            session_id: &str,
-            seq: u64,
-            blob: &crate::acp::event_store::AttachmentBlob,
-        ) -> bool {
-            self.durable.record_attachment(session_id, seq, blob)
-        }
-        fn delete_attachments_for_seq(&self, session_id: &str, seq: u64) {
-            self.durable.delete_attachments_for_seq(session_id, seq);
-        }
-        fn unresolved_approval_nonces(&self, session_id: &str) -> Vec<Nonce> {
-            let probe = self.before_orphan_query.lock().unwrap().take();
-            if let Some(probe) = probe {
-                probe();
-            }
-            let mut unresolved = self.durable.unresolved_approval_nonces(session_id);
-            for nonce in self.stale_nonces.lock().unwrap().iter() {
-                if !unresolved.contains(nonce) {
-                    unresolved.push(nonce.clone());
-                }
-            }
-            unresolved
-        }
-        fn unresolved_elicitation_nonces(&self, session_id: &str) -> Vec<Nonce> {
-            let mut unresolved = self.durable.unresolved_elicitation_nonces(session_id);
-            for nonce in self.stale_elicitation_nonces.lock().unwrap().iter() {
-                if !unresolved.contains(nonce) {
-                    unresolved.push(nonce.clone());
-                }
-            }
-            unresolved
-        }
-        fn unresolved_background_agent_ids(&self, session_id: &str) -> Vec<String> {
-            let mut unresolved = self.durable.unresolved_background_agent_ids(session_id);
-            for id in self.stale_background_agent_ids.lock().unwrap().iter() {
-                if !unresolved.contains(id) {
-                    unresolved.push(id.clone());
-                }
-            }
-            unresolved
-        }
-    }
-
-    pub(in crate::acp::supervisor) fn stopped_reasons(
-        sink: &VecSink,
-        session_id: &str,
-    ) -> Vec<String> {
-        sink.frames
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, _, _)| id == session_id)
-            .filter_map(|(_, _, ev)| match ev {
-                Event::Stopped { reason, .. } => Some(reason.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-}
-#[cfg(test)]
 pub(super) use capture::{stopped_reasons, VecSink};
 pub fn channel_sink() -> (
     Arc<ChannelSink>,
@@ -2001,4 +1749,257 @@ pub async fn runner_record(id: &str) -> Option<WorkerRecord> {
     })
     .await
     .expect("fixture registry observation did not become readable")
+}
+
+#[cfg(test)]
+mod capture {
+    use super::*;
+    type ReplayPublicationObserver = Arc<dyn Fn(&Event) + Send + Sync>;
+
+    /// Capture completed publications through the actual production persistence path.
+    pub(in crate::acp::supervisor) struct VecSink {
+        pub(in crate::acp::supervisor) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
+        pub(in crate::acp::supervisor) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
+        pub(in crate::acp::supervisor) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
+        pub(in crate::acp::supervisor) stale_background_agent_ids: std::sync::Mutex<Vec<String>>,
+        pub(in crate::acp::supervisor) durable: ChannelSink,
+        pub(in crate::acp::supervisor) completed:
+            std::sync::Mutex<broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>>,
+        pub(in crate::acp::supervisor) before_orphan_query:
+            std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        pub(in crate::acp::supervisor) wrap_worker: std::sync::Mutex<
+            Option<
+                Box<
+                    dyn FnOnce(
+                            crate::acp::supervisor::WorkerPublication,
+                        ) -> crate::acp::supervisor::WorkerPublication
+                        + Send,
+                >,
+            >,
+        >,
+        pub(in crate::acp::supervisor) worker_queued:
+            std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        pub(in crate::acp::supervisor) before_replay:
+            std::sync::Mutex<Option<ReplayPublicationObserver>>,
+    }
+
+    impl Default for VecSink {
+        fn default() -> Self {
+            let store =
+                Arc::new(EventStore::temporary_for_test(1000).expect("observer event store"));
+            let (tx, completed) = broadcast::channel(16);
+            Self {
+                frames: Default::default(),
+                stale_nonces: Default::default(),
+                stale_elicitation_nonces: Default::default(),
+                stale_background_agent_ids: Default::default(),
+                durable: ChannelSink::new(tx, store),
+                completed: std::sync::Mutex::new(completed),
+                before_orphan_query: Default::default(),
+                wrap_worker: Default::default(),
+                worker_queued: Default::default(),
+                before_replay: Default::default(),
+            }
+        }
+    }
+
+    impl VecSink {
+        pub(in crate::acp::supervisor) fn new() -> Arc<Self> {
+            Arc::default()
+        }
+
+        fn capture_completed(&self) {
+            let mut completed = self.completed.lock().unwrap();
+            let mut frames = self.frames.lock().unwrap();
+            loop {
+                match completed.try_recv() {
+                    Ok(frame) => {
+                        frames.push((frame.session_id, frame.seq, frame.event.as_ref().clone()))
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(error) => panic!("actual completed observer publication was lost: {error}"),
+                }
+            }
+        }
+    }
+
+    impl BroadcastSink for VecSink {
+        fn publish(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+        ) {
+            self.durable.publish(session_id, seq, data);
+            self.capture_completed();
+        }
+        fn publish_persisted(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+        ) -> bool {
+            let stored = self.durable.publish_persisted(session_id, seq, data);
+            self.capture_completed();
+            stored
+        }
+        fn queue_persisted(
+            &self,
+            session_id: &str,
+            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
+            data: crate::acp::event_sender::AcpEventData,
+            expected_seq: Option<u64>,
+        ) -> crate::acp::supervisor::Persisted {
+            let receipt = self
+                .durable
+                .queue_persisted(session_id, next_seqs, data, expected_seq);
+            self.durable.flush();
+            self.capture_completed();
+            receipt
+        }
+        fn queue_prompt(
+            &self,
+            session_id: &str,
+            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
+            attachments: &[crate::acp::event_store::AttachmentBlob],
+            data: crate::acp::event_sender::AcpEventData,
+        ) -> crate::acp::supervisor::Persisted {
+            let receipt = self
+                .durable
+                .queue_prompt(session_id, next_seqs, attachments, data);
+            self.durable.flush();
+            self.capture_completed();
+            receipt
+        }
+        async fn publish_from_worker(
+            &self,
+            publication: crate::acp::supervisor::WorkerPublication,
+        ) -> Option<crate::acp::supervisor::WorkerPublication> {
+            let wrap = self.wrap_worker.lock().unwrap().take();
+            let publication = match wrap {
+                Some(wrap) => wrap(publication),
+                None => publication,
+            };
+            let result = self.durable.publish_from_worker(publication).await;
+            if result.is_none() {
+                let queued = self.worker_queued.lock().unwrap().take();
+                if let Some(queued) = queued {
+                    queued();
+                }
+            }
+            result
+        }
+        fn publish_replay_from_worker(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+            generation: u64,
+            subject: Option<crate::acp::state::NativeEventSubject>,
+            replay: Option<(u64, &mut crate::acp::event_store::ReplayCommit)>,
+        ) -> (u64, bool) {
+            let probe = self.before_replay.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe(data.event.as_ref());
+            }
+            let stored = self
+                .durable
+                .publish_replay_from_worker(session_id, seq, data, generation, subject, replay);
+            self.capture_completed();
+            stored
+        }
+        fn establishment_store(&self) -> Option<Arc<EventStore>> {
+            self.durable.establishment_store()
+        }
+        fn clear_session_events(
+            &self,
+            session_id: &str,
+            next_seqs: Arc<crate::acp::supervisor::SeqMap>,
+        ) -> anyhow::Result<()> {
+            self.durable.clear_session_events(session_id, next_seqs)
+        }
+        fn unsuccessful_main(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
+            self.durable.unsuccessful_main(session_id)
+        }
+        fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
+            self.durable.unresolved_background_task_ids(session_id)
+        }
+        fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
+            self.durable.unresolved_workflow_run_ids(session_id)
+        }
+        fn unresolved_background_task_launches(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Vec<crate::acp::state::BackgroundTaskLaunch>> {
+            self.durable.unresolved_background_task_launches(session_id)
+        }
+        fn unresolved_background_agent_launches(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Vec<crate::acp::event_store::UnresolvedBackgroundAgentLaunch>> {
+            self.durable
+                .unresolved_background_agent_launches(session_id)
+        }
+        fn record_attachment(
+            &self,
+            session_id: &str,
+            seq: u64,
+            blob: &crate::acp::event_store::AttachmentBlob,
+        ) -> bool {
+            self.durable.record_attachment(session_id, seq, blob)
+        }
+        fn delete_attachments_for_seq(&self, session_id: &str, seq: u64) {
+            self.durable.delete_attachments_for_seq(session_id, seq);
+        }
+        fn unresolved_approval_nonces(&self, session_id: &str) -> Vec<Nonce> {
+            let probe = self.before_orphan_query.lock().unwrap().take();
+            if let Some(probe) = probe {
+                probe();
+            }
+            let mut unresolved = self.durable.unresolved_approval_nonces(session_id);
+            for nonce in self.stale_nonces.lock().unwrap().iter() {
+                if !unresolved.contains(nonce) {
+                    unresolved.push(nonce.clone());
+                }
+            }
+            unresolved
+        }
+        fn unresolved_elicitation_nonces(&self, session_id: &str) -> Vec<Nonce> {
+            let mut unresolved = self.durable.unresolved_elicitation_nonces(session_id);
+            for nonce in self.stale_elicitation_nonces.lock().unwrap().iter() {
+                if !unresolved.contains(nonce) {
+                    unresolved.push(nonce.clone());
+                }
+            }
+            unresolved
+        }
+        fn unresolved_background_agent_ids(&self, session_id: &str) -> Vec<String> {
+            let mut unresolved = self.durable.unresolved_background_agent_ids(session_id);
+            for id in self.stale_background_agent_ids.lock().unwrap().iter() {
+                if !unresolved.contains(id) {
+                    unresolved.push(id.clone());
+                }
+            }
+            unresolved
+        }
+    }
+
+    pub(in crate::acp::supervisor) fn stopped_reasons(
+        sink: &VecSink,
+        session_id: &str,
+    ) -> Vec<String> {
+        sink.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _, _)| id == session_id)
+            .filter_map(|(_, _, ev)| match ev {
+                Event::Stopped { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 }

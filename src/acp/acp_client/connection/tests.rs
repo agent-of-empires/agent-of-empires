@@ -125,32 +125,11 @@ fn admission_keeps_known_loss_after_foreground_completion_without_issuing_work()
 }
 
 struct DirectConnection {
-    events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
+    _events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
     connection: tokio::task::JoinHandle<()>,
     agent: tokio::task::JoinHandle<()>,
-    agent_write: SharedWrite,
     _commands: mpsc::Sender<super::super::commands::QueuedClientCmd>,
     _cwd: tempfile::TempDir,
-}
-
-impl DirectConnection {
-    async fn next_event(&mut self) -> Option<Event> {
-        use crate::acp::event_sender::SdkEvent;
-        loop {
-            match self.events.recv().await? {
-                SdkEvent::Data(data) => return Some(Arc::unwrap_or_clone(data.event)),
-                SdkEvent::ControlPlaneLoss(loss) => {
-                    return Some(Event::AcpConnectionUnavailable {
-                        source: loss.observation.source,
-                        cause: loss.observation.cause,
-                        phase: loss.observation.phase,
-                        native_subject: None,
-                    });
-                }
-                SdkEvent::EstablishmentClosed { .. } => {}
-            }
-        }
-    }
 }
 
 async fn spawn_direct_connection(
@@ -248,10 +227,9 @@ async fn spawn_direct_connection(
     (
         ready,
         DirectConnection {
-            events,
+            _events: events,
             connection,
             agent,
-            agent_write,
             _commands: commands,
             _cwd: cwd,
         },
@@ -347,13 +325,24 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
 /// An unknown reset still parks the agent-initiated turn past a wakeup-only lease.
 #[tokio::test]
 async fn rejected_window_parks_without_waiting_for_a_wakeup() {
-    let (ready, mut fake) = spawn_direct_connection("s-limit", "", None, false).await;
-    ready.unwrap();
+    use crate::acp::{aoe_meta::Primitive, event_sender::SdkEvent};
+
+    // Test the live watchdog, not the initialize-only direct connection.
+    // Fresh establishment now requires an owned runner.
+    let mut actor = local_actor(Arc::default(), false, false, |shared| {
+        shared.aoe.begin_connection(
+            true,
+            [Primitive::Wakeup, Primitive::RateLimit]
+                .into_iter()
+                .collect(),
+        );
+    })
+    .await;
 
     let update = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": {"sessionId": "s-limit", "update": {
+        "params": {"sessionId": "local-orphan", "update": {
             "sessionUpdate": "usage_update", "used": 10, "size": 100,
             "cost": {"amount": 0.1, "currency": "USD"},
             "_meta": {"aoe": {
@@ -364,18 +353,27 @@ async fn rejected_window_parks_without_waiting_for_a_wakeup() {
             }}
         }}
     });
-    write_line(&fake.agent_write, &update.to_string()).await;
+    actor
+        .peer
+        .write_all(format!("{update}\n").as_bytes())
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_wakeup = false;
         let mut saw_limit = false;
-        while let Some(event) = fake.next_event().await {
-            match event {
+        while let Some(event) = actor.events.recv().await {
+            let SdkEvent::Data(data) = event else {
+                panic!("unexpected control event from local actor");
+            };
+            match &*data.event {
+                Event::WakeupScheduled { .. } => saw_wakeup = true,
                 Event::RateLimit { info } => {
                     assert_eq!(info.kind, "five_hour");
                     assert_eq!(info.resets_at, None);
                     saw_limit = true;
                 }
                 Event::Stopped { reason, .. } => {
-                    assert!(saw_limit);
+                    assert!(saw_wakeup && saw_limit);
                     assert_eq!(reason, "rate_limited");
                     return;
                 }
@@ -386,8 +384,7 @@ async fn rejected_window_parks_without_waiting_for_a_wakeup() {
     })
     .await
     .expect("park before the wakeup lease expires");
-    fake.agent.abort();
-    fake.connection.abort();
+    actor.task.abort();
 }
 
 fn proxy_update() -> (

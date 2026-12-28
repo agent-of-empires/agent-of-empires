@@ -115,11 +115,12 @@ mod tests {
         fs::create_dir_all(sessions.parent().unwrap())?;
         let original = br#"[{"id":"session","acp_establishment":{"version":999}}]"#;
         fs::write(&sessions, original)?;
-        set_version(89)?;
+        let previous_version = 90;
+        set_version(previous_version)?;
 
         let err = run_migrations().unwrap_err();
         assert!(format!("{err:#}").contains("existing ACP establishment authority is malformed"));
-        assert_eq!(get_current_version(), 89);
+        assert_eq!(get_current_version(), previous_version);
         assert_eq!(fs::read(&sessions)?, original.as_slice());
         Ok(())
     }

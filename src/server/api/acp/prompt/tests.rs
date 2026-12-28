@@ -136,7 +136,7 @@ async fn send_now_with_a_blocked_receipt_save(
 ) -> (
     Arc<AppState>,
     Arc<std::sync::Mutex<Vec<String>>>,
-    crate::session::StorageFlock,
+    tokio::sync::oneshot::Sender<()>,
 ) {
     let mut row = structured_instance(id, true);
     row.default_instructions_sent = true;
@@ -183,29 +183,21 @@ async fn send_now_with_a_blocked_receipt_save(
         .await
         .expect("the rename waited for a prompt that is still being sent");
     assert_eq!(while_sending.status(), StatusCode::CONFLICT);
-    let profile_dir = crate::session::get_profile_dir("default").unwrap();
-    let lock = tokio::task::spawn_blocking(move || {
-        crate::session::acquire_storage_flock(&profile_dir, crate::session::STORAGE_LOCK_FILENAME)
-    });
-    let lock = tokio::time::timeout(Duration::from_secs(5), lock)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let release_receipt = state.session_service.arm_receipt_save_gate();
     let (response, _) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(&mut send, gate.wait())
     })
     .await
     .expect("the 202 waited for the receipt save");
     assert_eq!(response.into_response().status(), StatusCode::ACCEPTED);
-    (state, prompts, lock)
+    (state, prompts, release_receipt)
 }
 
 #[tokio::test]
 async fn a_send_now_is_answered_before_its_receipt_is_saved() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "receipt-save-blocked";
-    let (state, prompts, lock) = send_now_with_a_blocked_receipt_save(id).await;
+    let (state, prompts, release_receipt) = send_now_with_a_blocked_receipt_save(id).await;
     assert!(state
         .session_service
         .queued_prompt_views(id)
@@ -226,7 +218,7 @@ async fn a_send_now_is_answered_before_its_receipt_is_saved() {
         .await
         .is_none());
 
-    drop(lock);
+    release_receipt.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), drain)
         .await
         .unwrap();
@@ -246,7 +238,7 @@ async fn a_send_now_is_answered_before_its_receipt_is_saved() {
 async fn a_rename_waits_out_a_running_receipt_save() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "rename-during-receipt-save";
-    let (state, _prompts, lock) = send_now_with_a_blocked_receipt_save(id).await;
+    let (state, _prompts, release_receipt) = send_now_with_a_blocked_receipt_save(id).await;
     let mut rename = std::pin::pin!(rename(&state, id));
     assert!(
         tokio::time::timeout(Duration::from_millis(600), &mut rename)
@@ -255,7 +247,7 @@ async fn a_rename_waits_out_a_running_receipt_save() {
         "the rename gave up on the receipt save"
     );
 
-    drop(lock);
+    release_receipt.send(()).unwrap();
     let renamed = tokio::time::timeout(Duration::from_secs(5), rename)
         .await
         .unwrap();

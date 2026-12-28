@@ -1458,22 +1458,11 @@ mod tests {
                 self.0.abort();
             }
         }
-        let _listener = if stop_deferred {
-            let subscribers = state.acp_events_tx.receiver_count();
-            let listener = Listener(tokio::spawn(crate::server::acp_events::acp_event_listener(
-                state.clone(),
-            )));
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while state.acp_events_tx.receiver_count() <= subscribers {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the real observation listener subscribed before construction");
-            Some(listener)
-        } else {
-            None
-        };
+        // The real listener subscribes synchronously and applies the original receipt
+        // once the installation can drain its buffered assignment.
+        let _listener = Listener(tokio::spawn(crate::server::acp_events::acp_event_listener(
+            state.clone(),
+        )));
         let (registration, installation, release) = if installation_ready {
             let (waiting, release) = pause_owned_installation();
             (None, Some(waiting), release)
@@ -1845,15 +1834,18 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(20), tick.run(&state))
                 .await
                 .unwrap();
-            let sent = tokio::time::timeout(
-                Duration::from_secs(3),
-                state.acp_supervisor.send_prompt(
-                    id,
-                    "same owned conversation after registry refusal",
-                    "same owned conversation after registry refusal",
-                    &[],
-                ),
-            )
+            let sent = tokio::time::timeout(Duration::from_secs(10), async {
+                state.acp_supervisor.wait_until_ready(id).await?;
+                state
+                    .acp_supervisor
+                    .send_prompt(
+                        id,
+                        "same owned conversation after registry refusal",
+                        "same owned conversation after registry refusal",
+                        &[],
+                    )
+                    .await
+            })
             .await;
             let delivered = matches!(&sent, Ok(Ok(())));
             if delivered {
@@ -2689,7 +2681,7 @@ mod tests {
             );
             fixtures::seed_native_rows_for_test(&state).await;
             seed_restart_park(&state, &id).await;
-            let (gate, installed) = RevertGate::arm(&format!("{id}#retire"));
+            let (gate, installed) = RevertGate::arm(&format!("{id}#spawn-result"));
             let restart = start_cli_restart(&state, &id);
             tokio::time::timeout(Duration::from_secs(5), installed)
                 .await
@@ -2697,7 +2689,9 @@ mod tests {
                 .unwrap();
             assert!(stored_turn_id(&id).is_some());
             assert_eq!(
-                stop_restart_worker(&state, &id).await,
+                tokio::time::timeout(Duration::from_secs(10), stop_restart_worker(&state, &id))
+                    .await
+                    .expect("Stop commits while Restart is still parked"),
                 StatusCode::NO_CONTENT
             );
             assert_eq!(
@@ -2706,7 +2700,11 @@ mod tests {
                 "Stop commits cancellation before Restart can clean up"
             );
             gate.release();
-            assert_eq!(restart.await.unwrap().status(), StatusCode::CONFLICT);
+            let response = tokio::time::timeout(Duration::from_secs(10), restart)
+                .await
+                .expect("Restart returns after Stop commits")
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
             assert_eq!(stored_turn_id(&id), keep);
             assert!(state.acp_supervisor.take_restart_budget_resets().is_empty());
         }

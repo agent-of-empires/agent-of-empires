@@ -2554,20 +2554,6 @@ impl AcpClient {
     }
 }
 
-#[cfg(test)]
-mod shutdown_tests {
-    use super::*;
-
-    struct OnDrop(Option<oneshot::Sender<()>>);
-    impl Drop for OnDrop {
-        fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-}
-
 #[cfg(all(test, unix))]
 mod fs_roots_tests {
     use super::*;

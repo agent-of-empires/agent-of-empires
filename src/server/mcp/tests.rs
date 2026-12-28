@@ -1860,9 +1860,8 @@ async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key()
     assert_ne!(created["prompt_delivery"], "replayed", "{created}");
 }
 
-/// The other half of the same create: an omitted view that opens Structured submits the prompt
-/// now that the view is known, instead of storing it with the create, and reports the dispatch.
-/// A worker that cannot start leaves the prompt queued behind it instead.
+/// An omitted view that opens Structured submits the prompt after create. A
+/// finished launch without proof of a conversation cannot deliver or queue it.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view() {

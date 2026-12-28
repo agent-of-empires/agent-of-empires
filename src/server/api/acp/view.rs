@@ -6716,6 +6716,8 @@ mod tests {
         // (none is left once the last pane ends), gives the remedy back after the pane's fate
         // (#5829).
         let poll = |row: &mut Instance| {
+            let handoff_refusal = Instance::handoff_refused(&row.id);
+            let already_named = row.last_error.as_deref() == Some(handoff_refusal.as_str());
             crate::tmux::refresh_session_cache();
             row.unknown_since =
                 Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
@@ -6726,9 +6728,13 @@ mod tests {
             );
             assert_eq!(row.status, Status::Error, "{}", row.title);
             assert!(
-                row.last_error
-                    .as_deref()
-                    .is_some_and(|error| error.ends_with(&remedy)),
+                row.last_error.as_deref().is_some_and(|error| {
+                    if already_named {
+                        error == handoff_refusal
+                    } else {
+                        error.ends_with(&remedy)
+                    }
+                }),
                 "{}: {:?}",
                 row.title,
                 row.last_error
@@ -7628,11 +7634,12 @@ mod tests {
         let attempt = row
             .arm_acp_establishment(&storage, Some(&recovery))
             .unwrap();
-        row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Blocked {
-            attempt: Box::new(attempt),
-            reason: crate::acp::establishment::EstablishmentBlockReason::OutcomeUnknown,
-            dispatch_owner: None,
-        });
+        row.block_acp_establishment(
+            &storage,
+            &attempt,
+            crate::acp::establishment::EstablishmentBlockReason::OutcomeUnknown,
+        )
+        .unwrap();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let (state, launches) = state_recording_launches(row.clone()).await;
         let namespace = state.profile_namespace.clone().read_owned().await;

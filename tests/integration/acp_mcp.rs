@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::acp::acp_client::SpawnConfig;
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::mcp_config;
-use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
+use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::mcp::project_mcp::parse_standard_mcp_servers;
 
 use crate::server::managed::{shim_path, shim_ready};

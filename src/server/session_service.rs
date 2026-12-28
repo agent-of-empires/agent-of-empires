@@ -676,6 +676,8 @@ pub struct SessionService {
         )>,
     >,
     #[cfg(test)]
+    receipt_save_gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
     creation_commit_barrier: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
     >,
@@ -1015,6 +1017,8 @@ impl SessionService {
             creation_commit_barrier: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_prompt_send_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            receipt_save_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -1572,14 +1576,14 @@ impl SessionService {
                     resume_reservation: None,
                 };
             }
-            let initial_prompt = if let Err(refusal) = expected.require_resolved_acp_selection() {
+            let initial_prompt = if let Err(refusal) = Self::require_prompt_selection(&expected) {
                 if !needs_resume && self.admitted_queue_start(&expected, Some(native.storage())) {
                     return PromptTouch::Touched {
                         idle_dormant: false,
                         resume_reservation: None,
                     };
                 }
-                if needs_resume {
+                if needs_resume || !creating {
                     return PromptTouch::Establishment(refusal);
                 }
                 let Some(current) = current_native.as_mut() else {
@@ -1757,7 +1761,7 @@ impl SessionService {
                         anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Superseded);
                     }
                 } else if resume_reservation.is_none() {
-                    if let Err(refusal) = row.require_resolved_acp_selection() {
+                    if let Err(refusal) = Self::require_prompt_selection(row) {
                         refused = Some(PromptTouch::Establishment(refusal));
                         return Err(refusal.into());
                     }
@@ -2244,15 +2248,17 @@ impl SessionService {
             }
             let mut initial_candidate = false;
             let mut unresolved = None;
-            if let Err(refusal) = inst.require_resolved_acp_selection() {
+            if let Err(refusal) = Self::require_prompt_selection(inst) {
                 let original = resume_reservation
                     .as_ref()
                     .and_then(|reservation| reservation.establishment.as_ref());
                 initial_candidate = resume_reservation.is_none()
                     && matches!(
                         &inst.acp_establishment,
-                        Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
-                            if matches!(attempt.origin,
+                        Some(crate::acp::establishment::AcpEstablishment::Pending {
+                            attempt,
+                            dispatch: Some(_),
+                        }) if matches!(attempt.origin,
                                 crate::acp::establishment::EstablishmentOrigin::Creation {
                                     stage: crate::acp::establishment::CreationStage::Admitted
                                 })
@@ -2905,6 +2911,13 @@ impl SessionService {
                 Some(submission) if outcome.is_ok() => {
                     let (service, id) = (Arc::clone(self), id.to_string());
                     self.work.spawn("acp.receipt_save", async move {
+                        #[cfg(test)]
+                        {
+                            let gate = service.receipt_save_gate.lock().unwrap().take();
+                            if let Some(gate) = gate {
+                                let _ = gate.await;
+                            }
+                        }
                         let _ = service.flush_prompt_outcome(&id).await;
                         drop(handoff);
                         drop(submission);
@@ -3601,18 +3614,18 @@ impl SessionService {
         self.clear_pending_turn(id, false).await;
     }
 
-    /// A named queue row remains parked during creation; it does not replace the first turn.
+    /// A named queue row does not replace pending intent while selection is unresolved.
     pub(crate) async fn clear_pending_turn_for_queued_dispatch(self: &Arc<Self>, id: &str) {
         self.clear_pending_turn(id, true).await;
     }
 
-    async fn clear_pending_turn(self: &Arc<Self>, id: &str, preserve_creation: bool) {
+    async fn clear_pending_turn(self: &Arc<Self>, id: &str, preserve_unresolved: bool) {
         let Some(turn_key) = self
             .instances
             .read()
             .await
             .iter()
-            .find(|i| i.id == id && !(preserve_creation && Self::pending_creation(i)))
+            .find(|i| i.id == id && !(preserve_unresolved && i.has_unresolved_acp_establishment()))
             .and_then(|i| i.pending_initial_turn.as_ref().map(|turn| turn.key()))
         else {
             return;
@@ -5494,10 +5507,14 @@ impl SessionService {
             .ok()
     }
 
-    fn pending_creation(row: &Instance) -> bool {
-        use crate::acp::establishment::{AcpEstablishment, EstablishmentOrigin};
-        matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
-            if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }))
+    fn require_prompt_selection(
+        row: &Instance,
+    ) -> Result<(), crate::acp::establishment::EstablishmentRefusal> {
+        // A Ready creation authorizes launch admission, not prompt delivery.
+        if row.has_unresolved_acp_establishment() {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Unresolved);
+        }
+        row.require_resolved_acp_selection()
     }
 
     /// A creation may hold prompts before startup owns a producer. Once bound,
@@ -5526,7 +5543,8 @@ impl SessionService {
             return false;
         }
         if attempt.producer.is_some() {
-            return stage == CreationStage::Admitted
+            return dispatch.is_some()
+                && stage == CreationStage::Admitted
                 && row.launch_is_finalized()
                 && self.matches_admitted_queue_start(row, attempt);
         }
@@ -5535,13 +5553,17 @@ impl SessionService {
                 CreationStage::Preparing | CreationStage::PreparingAdmitted => {
                     !row.launch_is_finalized()
                 }
-                CreationStage::Ready => row.launch_is_finalized(),
+                CreationStage::Ready => {
+                    row.launch_is_finalized() && row.status == crate::session::Status::Starting
+                }
                 CreationStage::Admitted => {
-                    row.launch_is_finalized()
+                    row.status == crate::session::Status::Starting
+                        && row.launch_is_finalized()
                         && self
                             .acp_supervisor
                             .current_lease(&row.id)
                             .is_some_and(|lease| !lease.cancellation().is_cancelled())
+                        && self.acp_supervisor.running_lease(&row.id).is_none()
                 }
             }
     }
@@ -5553,7 +5575,11 @@ impl SessionService {
         storage: Option<&crate::session::Storage>,
     ) -> bool {
         use crate::acp::establishment::{AcpEstablishment, EstablishmentOrigin};
-        let Some(AcpEstablishment::Pending { attempt, .. }) = &row.acp_establishment else {
+        let Some(AcpEstablishment::Pending {
+            attempt,
+            dispatch: Some(_),
+        }) = &row.acp_establishment
+        else {
             return false;
         };
         if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
@@ -5571,7 +5597,11 @@ impl SessionService {
         let Some(lease) = self.acp_supervisor.current_lease(&row.id) else {
             return false;
         };
+        // A constructor may hold queue entries before birth. An installed actor
+        // that still lacks proof must at least own the physical runner.
         !lease.cancellation().is_cancelled()
+            && (self.acp_supervisor.running_lease(&row.id).is_none()
+                || lease.spawned_runner().is_some())
             && attempt.producer == Some(lease.producer_id())
             && attempt.generation == row.lifecycle_generation
             && lease
@@ -5959,6 +5989,13 @@ impl SessionService {
             .expect("creation commit barrier poisoned") = Some(tx);
         rx
     }
+    #[cfg(test)]
+    pub(crate) fn arm_receipt_save_gate(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.receipt_save_gate.lock().unwrap() = Some(released);
+        release
+    }
+
     #[cfg(test)]
     pub(crate) fn arm_native_prompt_send_gate(
         &self,

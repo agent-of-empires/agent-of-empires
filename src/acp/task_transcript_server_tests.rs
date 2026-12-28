@@ -28,7 +28,6 @@ struct Fixture {
     _peer: NativePeer,
     authority: Arc<NativeResourceAuthority>,
     prior_authority: Option<Arc<NativeResourceAuthority>>,
-    second_authority: Option<Arc<NativeResourceAuthority>>,
     workflow: Option<(
         crate::acp::state::WorkflowLaunch,
         crate::acp::state::WorkflowAgents,
@@ -46,7 +45,6 @@ struct Fixture {
 
 enum FixtureSource<'a> {
     Bash(Option<&'a str>),
-    BashPair,
     Workflow,
 }
 
@@ -69,7 +67,7 @@ async fn fixture_for(
 ) -> Fixture {
     let prior_tool = match &source {
         FixtureSource::Bash(prior) => *prior,
-        FixtureSource::BashPair | FixtureSource::Workflow => None,
+        FixtureSource::Workflow => None,
     };
     let selected_task = "t-1";
     let mut native = resource_test_support::NativeBootstrap::new(scope, "claude").await;
@@ -171,21 +169,10 @@ async fn fixture_for(
                     {}
                 }).await.expect("actual Native task allocation is published");
         }
-        if matches!(source, FixtureSource::BashPair) {
-            native
-                .tool(
-                    scope,
-                    "toolu_2",
-                    "Bash",
-                    serde_json::json!({"backgroundTaskId":"t-2"}),
-                )
-                .await;
-        }
         None
     };
     let mut witness = None;
     let mut prior_witness = None;
-    let mut second_witness = None;
     for stored in scope
         .state
         .acp_event_store
@@ -198,12 +185,6 @@ async fn fixture_for(
             ..
         } = stored.event.as_ref()
         {
-            if matches!(source, FixtureSource::BashPair) && task_id == "t-2" && tool == "toolu_2" {
-                if let Some(allocated) = stored.metadata.resource_witness {
-                    assert!(second_witness.replace(allocated).is_none());
-                }
-                continue;
-            }
             if task_id != selected_task {
                 continue;
             }
@@ -237,8 +218,6 @@ async fn fixture_for(
     let prior_authority = prior_witness
         .map(|witness| NativeResourceAuthority::adopt(witness, receipt.as_ref()).unwrap());
     assert_eq!(prior_authority.is_some(), prior_tool.is_some());
-    let second_authority = second_witness
-        .map(|witness| NativeResourceAuthority::adopt(witness, receipt.as_ref()).unwrap());
     if let Some(prior) = &prior_authority {
         assert!(matches!(prior.selector(),
                 crate::acp::establishment::NativeResourceSelector::Task {
@@ -265,7 +244,6 @@ async fn fixture_for(
         _peer: peer,
         authority,
         prior_authority,
-        second_authority,
         workflow,
         session_id,
         transcript,

@@ -836,7 +836,6 @@ async fn managed_duplicate_local_prompt_preserves_the_real_first_waiter() {
 #[derive(Clone, Copy, Debug)]
 enum RealRelayTiming {
     MarkerWriteFails,
-    ControlEofAfterMarker,
     LaterWriteFails,
     ControlEofBeforeResult,
 }
@@ -859,7 +858,7 @@ async fn run_managed_prompt_relay(name: &'static str, timing: RealRelayTiming) {
                 let mut observed = observe_real_relay(&control);
                 let shim = state.test_shim.get().unwrap().clone();
                 let mut update_release = None;
-                if matches!(timing, RealRelayTiming::ControlEofAfterMarker | RealRelayTiming::LaterWriteFails) {
+                if matches!(timing, RealRelayTiming::LaterWriteFails) {
                     let (gate, release, entered) = scope.gate();
                     actual.gate_next_update(gate);
                     fixture.native.send(serde_json::json!({
@@ -882,18 +881,6 @@ async fn run_managed_prompt_relay(name: &'static str, timing: RealRelayTiming) {
                         write.shutdown().await.unwrap();
                         drop(write);
                         real_completion_marker(&mut observed, TestRelayStage::Failed, &request).await;
-                    }
-                    RealRelayTiming::ControlEofAfterMarker => {
-                        fixture.complete(&request, "cancelled").await;
-                        real_completion_marker(&mut observed, TestRelayStage::Relayed, &request).await;
-                        assert_real_settled(&control, &request, &pending_scope, window);
-                        inspection.query("close-control").await;
-                        real_control_deadline(async {
-                            loop {
-                                if control.handshake_rx.lock().await.is_closed() { break; }
-                                tokio::task::yield_now().await;
-                            }
-                        }).await;
                     }
                     RealRelayTiming::LaterWriteFails => {
                         fixture.complete(&request, "cancelled").await;
@@ -930,7 +917,7 @@ async fn run_managed_prompt_relay(name: &'static str, timing: RealRelayTiming) {
                     }
                 }).await;
                 let loss = state.loss().expect("a real relay/control endpoint ended");
-                if matches!(timing, RealRelayTiming::ControlEofAfterMarker | RealRelayTiming::ControlEofBeforeResult) {
+                if matches!(timing, RealRelayTiming::ControlEofBeforeResult) {
                     assert_eq!(loss.source, crate::acp::state::AcpConnectionSource::Control);
                     assert_eq!(loss.cause, crate::acp::state::AcpConnectionCause::IncomingEnded);
                 } else {

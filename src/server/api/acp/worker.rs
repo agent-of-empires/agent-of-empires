@@ -1232,13 +1232,26 @@ async fn current_is_noop(
     Response,
 > {
     use crate::acp::establishment::{
-        AcpEstablishment, EstablishmentRecoveryAction, EstablishmentRefusal, EstablishmentTarget,
+        AcpEstablishment, EstablishmentDispatch, EstablishmentRecoveryAction, EstablishmentRefusal,
+        EstablishmentTarget,
     };
     let mut current = state
         .acp_supervisor
         .current_native_availability(&expected.id)
         .await;
     let worker = state.acp_supervisor.worker_state(&expected.id).await;
+    // Restart can cancel its exact prebirth constructor before waiting for its launch locks.
+    // Retirement still compares the full durable attempt (or its exact Unissued release).
+    let unissued = recovery
+        .filter(|recovery| recovery.action == EstablishmentRecoveryAction::Same)
+        .and_then(|_| state.acp_supervisor.current_lease(&expected.id))
+        .filter(|lease| lease.spawned_runner().is_none())
+        .and_then(|lease| {
+            lease
+                .admission()?
+                .establishment
+                .filter(|attempt| attempt.producer == Some(lease.producer_id()))
+        });
     let owner = state.clone();
     let profile = expected.source_profile.clone();
     let id = expected.id.clone();
@@ -1283,12 +1296,21 @@ async fn current_is_noop(
                             matches!(&attempt.target, EstablishmentTarget::Load { .. })
                         })
                     {
+                        let same_unissued = matches!(
+                            &row.acp_establishment,
+                            Some(AcpEstablishment::Pending {
+                                attempt,
+                                dispatch: Some(EstablishmentDispatch::Unissued),
+                            }) if unissued.as_deref() == Some(attempt.as_ref())
+                                && attempt.matches_pending(row, storage)?
+                        );
                         anyhow::ensure!(
-                            native.acp_control_cache().retry_same_load(
-                                row,
-                                storage,
-                                current.as_ref()
-                            ),
+                            same_unissued
+                                || native.acp_control_cache().retry_same_load(
+                                    row,
+                                    storage,
+                                    current.as_ref()
+                                ),
                             EstablishmentRefusal::Unconfirmed
                         );
                     }
@@ -4376,6 +4398,12 @@ mod tests {
             .await
             .expect("restart starts its replacement"),
             Some(())
+        );
+        let replacement = find_instance(&state, &id).await.unwrap();
+        assert_eq!(
+            replacement.selected_acp_target().unwrap(),
+            pending.selected_acp_target().unwrap(),
+            "replacement keeps the exact load target"
         );
 
         let duplicate = restart_acp(
