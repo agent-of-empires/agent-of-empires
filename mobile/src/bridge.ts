@@ -71,7 +71,8 @@ export function bridgeScript(key: string, serverName: string): string {
           return blob;
         });
       };
-    }).catch(function () {});
+      // The dashboard asks once more when the network failed.
+    }, function () { opens = true; }).catch(function () {});
   }
   window.fetch = function (input, init) {
     var path = "";

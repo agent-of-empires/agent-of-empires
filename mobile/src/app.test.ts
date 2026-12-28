@@ -105,7 +105,12 @@ test("a new window saves the page's own file, and an empty one leaves the dashbo
 });
 
 test("files that the page opens in new tabs keep their own names, also when a later one comes first", async () => {
-  const { context, fetch } = page(async () => new Response("made up"));
+  let cut = false;
+  const { context, fetch } = page(async () => {
+    if (!cut) return new Response("made up");
+    cut = false;
+    throw new TypeError("Load failed");
+  });
   const open = async (asked: string) => {
     context.window.open("about:blank", "_blank");
     const answer = await fetch(asked);
@@ -126,6 +131,10 @@ test("files that the page opens in new tabs keep their own names, also when a la
   const earlier = context.URL.createObjectURL(await first.blob());
   assert.deepEqual([save(later), save(earlier)], ["plan.pdf", "my notes.txt"]);
   assert.equal(save('blob:"'), "", "a file without a name");
+  cut = true;
+  await assert.rejects(open("/api/sessions/1/artifacts/late.txt"));
+  const again = await fetch("/api/sessions/1/artifacts/late.txt");
+  assert.equal(save(context.URL.createObjectURL(await again.blob())), "late.txt", "the second try after a cut");
 });
 
 test("the list counts the sessions that need you, quiet ones left out", () => {
