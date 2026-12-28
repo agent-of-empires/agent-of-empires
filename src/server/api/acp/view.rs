@@ -748,6 +748,12 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
     {
         return launch_error_response("sandbox container for Terminal view", error);
     }
+    if let Some(unfinished) = error.downcast_ref::<crate::server::acp_sandbox::SwitchUnfinished>() {
+        return crate::server::api::text_error_with_code_header(
+            crate::daemon::ApiErrorCode::LifecycleLocked,
+            unfinished.to_string(),
+        );
+    }
     tracing::warn!(target: "acp.switch", %error, "sandbox container did not start before the switch");
     crate::server::api::text_error_with_code_header(
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(
@@ -5441,6 +5447,21 @@ mod tests {
             status,
             serde_json::json!({ "error": code, "message": message }),
         ))
+    }
+
+    /// The container runs, so this refusal must not say that it did not start.
+    #[tokio::test]
+    async fn an_unfinished_switch_refuses_terminal_view_in_its_own_words() -> anyhow::Result<()> {
+        let error = crate::server::acp_sandbox::SwitchUnfinished.into();
+        let (status, body) = response_json(sandbox_preflight_refusal(&error)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "lifecycle_locked");
+        assert_eq!(
+            body["message"],
+            "The session stays in the structured view, because a switch of its agent or provider \
+             is not finished. Wait for the switch to end or stop the session, then try again."
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

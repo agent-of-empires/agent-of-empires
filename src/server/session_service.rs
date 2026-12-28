@@ -1679,9 +1679,12 @@ impl SessionService {
         .await
     }
 
-    /// Why the session has no worker after a wait for one, if its launch is refused.
+    /// Why the session has no worker after a wait for one, if its launch is refused. A runner
+    /// still to be reattached needs no launch, so that wait can be retried.
     pub(crate) async fn refused_launch(&self, id: &str) -> Option<SandboxRefusal> {
-        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent {
+        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent
+            || self.acp_supervisor.has_reachable_worker(id)
+        {
             return None;
         }
         self.host_launch_refusal(id).await

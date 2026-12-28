@@ -64,6 +64,15 @@ export const FONT_ROW: SettingsSearchRow = {
   keywords: ["typeface", "family", "monospace", "nerd font", "terminal"],
 };
 
+/** Only with the user's own Speech server. */
+export const SUGGEST_WORDS_ROW: SettingsSearchRow = {
+  id: "suggest-words",
+  tab: "speech",
+  label: "Suggest words I fix twice",
+  summary: "Fix the same dictated word in two messages, and it waits under Suggested in My words.",
+  keywords: ["dictation", "correction", "speech.suggest_words"],
+};
+
 export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
   FONT_ROW,
   CONNECTED_DEVICES_ROW,
@@ -71,6 +80,7 @@ export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
   SPLIT_DIFF_ROW,
   TREE_DIFF_ROW,
   MOBILE_KEYS_ROW,
+  SUGGEST_WORDS_ROW,
 ];
 
 /** Scrolls to and highlights the row marked `data-settings-anchor={id}`, waiting for it if its page has not rendered

@@ -4641,6 +4641,44 @@ fn build_rename_test_state(
     (storage, state)
 }
 
+/// The client waits 15 s: a recorded endpoint that hangs is reported well before, both on the
+/// first request and on a repeated one, with no worktree to move.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (_path, _containers) = container_files_runtime(root.path(), ":");
+    let mut row = Instance::new("hanging", &root.path().to_string_lossy());
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": "c1",
+    }))?);
+    let (pin, _) = fake_sandbox_pin(root.path(), "c1", 0, "");
+    std::fs::write(&pin.runtime.program, "#!/bin/sh\nexec sleep 300\n")?;
+    row.sandbox_pin = Some(pin);
+    let id = row.id.clone();
+    let (_storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for attempt in ["first", "repeated"] {
+        let asked = std::time::Instant::now();
+        let body = TrashSessionBody {
+            kill_pane: false,
+            ..Default::default()
+        };
+        let response = trash_session(State(state.clone()), Path(id.clone()), Some(Json(body)));
+        let body = start_response_json(response.await.into_response()).await;
+        assert!(asked.elapsed().as_secs() < 12, "{attempt}: {body}");
+        let relocation = &body["outcome"]["relocation"];
+        assert_eq!(relocation["status"], "failed", "{attempt}: {body}");
+        let reason = relocation["reason"].as_str().unwrap();
+        assert!(reason.contains("may still run"), "{attempt}: {body}");
+    }
+    Ok(())
+}
+
 /// A pinned endpoint that does not answer: the route asks and changes nothing. Consent to leave
 /// its container never deletes it, and goes on only while the endpoint stays silent.
 #[cfg(unix)]

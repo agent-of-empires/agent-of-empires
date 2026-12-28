@@ -93,7 +93,11 @@ pub(crate) fn config() -> Value {
         },
         "tmux": {"socket_name": "aoe"},
         "systemd": {"memory_max": "1G"},
-        "web": {"notify_muted_plugins": ["acme.desks"]},
+        "web": {
+            "notify_muted_plugins": ["acme.desks"],
+            "server_name": "Studio",
+            "servers": ["Mac mini=https://mini.example.com"],
+        },
         "hooks": {"on_create": ["make"], "on_launch": ["make"], "on_destroy": ["make"]},
         "host_hooks": {"before_start": ["a"], "before_session": ["b"], "before_destroy": ["c"]},
         "sound": {"server_volume": 0.5, "browser_volume": 0.5, "browser_scope": "hidden_tab"},

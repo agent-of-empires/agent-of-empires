@@ -1380,12 +1380,57 @@ async fn check_switch_target(
     Ok(from_agent)
 }
 
-/// Saves a switch with `change`, and the container it started, while its launch is current.
+/// How long the agent of a switch may take to open its conversation. `session/load` replays a
+/// long one, so this ends only an agent that hangs.
+const SWITCH_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Waits until the agent of a switch runs, and returns the conversation it reported. Answering
+/// `initialize` is not enough: a missing sign-in shows only after it.
+async fn agent_started(
+    state: &AppState,
+    id: &str,
+    started: tokio::sync::oneshot::Receiver<crate::acp::runner_lifecycle::SwitchStart>,
+) -> Result<String, SupervisorError> {
+    let start = tokio::select! {
+        biased;
+        start = started => start,
+        // As after a crash, the next Daemon stops the agent and goes back.
+        () = state.shutdown.cancelled() => return Err(SupervisorError::spawn_cancelled(id)),
+        () = tokio::time::sleep(SWITCH_START_LIMIT) => {
+            return Err(SupervisorError::Acp(AcpError::SessionTimedOut));
+        }
+    };
+    match start {
+        Ok(Ok(conversation)) => Ok(conversation),
+        _ if crate::process::worker_registry::stop_requested(id) => {
+            Err(SupervisorError::spawn_cancelled(id))
+        }
+        Ok(Err(Some(error))) => Err(SupervisorError::Acp(error)),
+        // Stopped or replaced.
+        Ok(Err(None)) | Err(_) => Err(SupervisorError::spawn_cancelled(id)),
+    }
+}
+
+/// Ends the turn of a message that came in while a failed switch waited for its agent. The error
+/// that would have ended it is only in the answer of the switch.
+async fn end_unanswered_turn(state: &AppState, id: &str) {
+    let supervisor = &state.acp_supervisor;
+    if supervisor.current_lease(id).is_some() {
+        return;
+    }
+    let control = state.session_service.try_fold_control_state(id).await;
+    if let Some(control) = control.filter(|control| control.turn_active) {
+        supervisor.publish_stopped_if_seq(id, "delivery_failed", control.last_seq);
+    }
+}
+
+/// Saves a switch with `change`, the conversation its agent reported and the container it
+/// started, while its launch is current.
 async fn complete_switch(
     state: &Arc<AppState>,
     store: Arc<crate::server::session_store::NativeSessionStore>,
     id: &str,
-    launch_epoch: u64,
+    (launch_epoch, conversation): (u64, String),
     container: Option<crate::server::acp_sandbox::UnsavedContainer>,
     change: impl Fn(&mut crate::session::Instance) + Send + 'static,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
@@ -1398,6 +1443,14 @@ async fn complete_switch(
             .await,
         crate::session::LifecycleReservationError::Superseded
     );
+    let observed = state
+        .acp_supervisor
+        .native_handoff_store(id, &conversation)
+        .await;
+    let change = move |row: &mut crate::session::Instance| {
+        change(row);
+        crate::server::acp_events::adopt_conversation(row, &conversation, observed.as_ref());
+    };
     persist_switch(store, id, container, exclusion, change).await
 }
 
@@ -1460,14 +1513,25 @@ fn provider_change(
     }
 }
 
-/// Runs a switch in a task of its own. A client that disconnects drops its request, which must
+/// Runs a switch as work of the Daemon. A client that disconnects drops its request, which must
 /// not leave the switch between two agents.
-async fn run_to_the_end<Answer: IntoResponse + Send + 'static>(
-    switch: impl std::future::Future<Output = Result<Answer, SwitchRefused>> + Send + 'static,
+async fn run_switch<Answer: IntoResponse + Send + 'static>(
+    state: &AppState,
+    what: &str,
+    // Boxed: it runs near the thread stack limit.
+    switch: futures_util::future::BoxFuture<'static, Result<Answer, SwitchRefused>>,
 ) -> Response {
-    match tokio::spawn(switch).await {
+    use crate::runtime_work::RuntimeWorkError::{Interrupted, ShuttingDown};
+    match state.runtime.work.run("server.acp.switch", switch).await {
         Ok(answer) => answer.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(ShuttingDown) => SwitchRefused::new(
+            Left::On(what),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "because the Daemon is stopping. Switch again once it runs.",
+        )
+        .into_response(),
+        Err(Interrupted) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -1505,7 +1569,12 @@ pub async fn switch_acp_agent(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
-    run_to_the_end(switch_agent(state, id, req)).await
+    run_switch(
+        &state.clone(),
+        "agent",
+        Box::pin(switch_agent(state, id, req)),
+    )
+    .await
 }
 
 async fn switch_agent(
@@ -1553,7 +1622,7 @@ async fn switch_agent(
             native.clone(),
             instance.clone(),
             exclusion,
-            Some(target.clone()),
+            (Some(target.clone()), None),
             Vec::new(),
         )
         .await
@@ -1646,20 +1715,28 @@ async fn switch_agent(
             .await
             .map_err(|error| before.not_started(&state, "agent", &error))?;
         let launch_epoch = reservation.lease().epoch();
-        // The limit is the target's: parking the session on it would hold the old agent back.
-        reservation.lease().defer_rate_limit_rejection();
-        reservation.lease().note_switch(&instance);
-        drop(exclusion);
-        state
+        let started = state
             .acp_supervisor
-            .spawn_inner(request, reservation)
-            .await
-            .map_err(|error| before.not_started(&state, "agent", &error))?;
+            .note_switch(reservation.lease(), &instance);
+        drop(exclusion);
+        let spawned = state.acp_supervisor.spawn_inner(request, reservation).await;
+        if let Err(error) = spawned {
+            end_unanswered_turn(&state, &id).await;
+            return Err(before.not_started(&state, "agent", &error));
+        }
+        let conversation = match agent_started(&state, &id, started).await {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                return Err(before
+                    .not_established(&state, "agent", launch_epoch, &error)
+                    .await)
+            }
+        };
         let _exclusion = match complete_switch(
             &state,
             native,
             &id,
-            launch_epoch,
+            (launch_epoch, conversation),
             container,
             agent_change(&target, model.as_deref()),
         )
@@ -1803,6 +1880,34 @@ impl BeforeSwitch {
             self.ask_back(state);
         }
         SwitchRefused::start_failed(&self.row.id, what, error)
+    }
+
+    /// [`Self::not_started`] for an agent that answered but opened no conversation. It, or its
+    /// runner, may still be up, and would keep the container of the switch.
+    async fn not_established(
+        &self,
+        state: &Arc<AppState>,
+        what: &str,
+        launch_epoch: u64,
+        error: &SupervisorError,
+    ) -> SwitchRefused {
+        let id = &self.row.id;
+        if !matches!(error, SupervisorError::SpawnCancelled(_)) {
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await;
+            let supervisor = &state.acp_supervisor;
+            if supervisor.is_current_launch(id, launch_epoch).await
+                || supervisor.current_lease(id).is_none()
+            {
+                let deadline = std::time::Duration::from_secs(5);
+                if let Err(error) = supervisor.shutdown_and_wait(id, deadline).await {
+                    tracing::warn!(target: "acp.switch", session = %id, %error, "could not stop the runner of a switch whose agent did not start");
+                }
+            }
+            end_unanswered_turn(state, id).await;
+            drop(exclusion);
+        }
+        self.not_started(state, what, error)
     }
 
     /// Stops the agent of a switch to `picked` that could not be saved, unless another launch
@@ -1964,7 +2069,12 @@ pub async fn switch_acp_provider(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
-    run_to_the_end(switch_provider(state, id, req)).await
+    run_switch(
+        &state.clone(),
+        "provider",
+        Box::pin(switch_provider(state, id, req)),
+    )
+    .await
 }
 
 async fn switch_provider(
@@ -2007,15 +2117,7 @@ async fn switch_provider(
     }
     // The submission guard keeps new prompts out but does not wait for the
     // running one, and the shutdown below aborts it.
-    let control = state.session_service.fold_control_state(&id).await;
-    if control.turn_active || control.has_active_background_agent() {
-        return Err(SwitchRefused::new(
-            Left::On("provider"),
-            StatusCode::CONFLICT,
-            "turn_active",
-            "because its agent is still working. Switch again once it has finished.",
-        ));
-    }
+    refuse_while_working(&state, &id).await?;
     refuse_switch_before_stop(&instance, &agent, Some(&provider)).await?;
     let model = agents.provider_switch_model(&agent, &session);
     let mut before = BeforeSwitch::capture(&state, &instance).await;
@@ -2035,6 +2137,19 @@ async fn switch_provider(
     switched
 }
 
+async fn refuse_while_working(state: &AppState, id: &str) -> Result<(), SwitchRefused> {
+    let control = state.session_service.fold_control_state(id).await;
+    if control.turn_active || control.has_active_background_agent() {
+        return Err(SwitchRefused::new(
+            Left::On("provider"),
+            StatusCode::CONFLICT,
+            "turn_active",
+            "because its agent is still working. Switch again once it has finished.",
+        ));
+    }
+    Ok(())
+}
+
 /// The part of [`switch_acp_provider`] that changes the session.
 async fn switch_provider_checked(
     state: Arc<AppState>,
@@ -2044,12 +2159,26 @@ async fn switch_provider_checked(
     (before, unsaved): (&mut BeforeSwitch, &mut Option<UnsavedLaunch>),
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Result<Json<SwitchProviderResponse>, SwitchRefused> {
+    // As in an agent switch: a missing login of the new provider leaves the agent running.
+    let (native, exclusion) =
+        switch_store_for(&state, &before.row, exclusion, Left::On("provider")).await?;
+    let exclusion = crate::server::acp_sandbox::admit_sandbox_launch(
+        native,
+        before.row.clone(),
+        exclusion,
+        (Some(agent.clone()), Some(provider.clone())),
+        Vec::new(),
+    )
+    .await
+    .map_err(|error| SwitchRefused::undone(&id, "provider", &error))?;
+    // A `before_start` hook runs without the guards, so a prompt may have come in.
+    refuse_while_working(&state, &id).await?;
+    // `sandbox.required` may have turned on while this waited: keep the running worker.
+    ensure_sandbox_policy(&before.row, "provider")?;
     let instance = before.resume(&state, "provider").await?;
     let (native, exclusion) =
         switch_store_for(&state, &instance, exclusion, Left::On("provider")).await?;
     let native = native.switching_to(&provider);
-    // `sandbox.required` may have turned on while this waited: keep the running worker.
-    ensure_sandbox_policy(&instance, "provider")?;
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -2111,24 +2240,32 @@ async fn switch_provider_checked(
         .await
         .map_err(|error| before.not_started(&state, "provider", &error))?;
     let launch_epoch = reservation.lease().epoch();
-    // The limit is the new provider's: parking the session on it would hold the old one back.
-    reservation.lease().defer_rate_limit_rejection();
-    reservation.lease().note_switch(&instance);
-    drop(exclusion);
-    state
+    let started = state
         .acp_supervisor
-        .spawn_inner(request, reservation)
-        .await
-        .map_err(|error| before.not_started(&state, "provider", &error))?;
-    let _exclusion =
-        match complete_switch(&state, native, &id, launch_epoch, container, change).await {
-            Ok(exclusion) => exclusion,
-            Err(error) => {
-                return Err(before
-                    .unsaved(&state, ("provider", &provider), launch_epoch, &error)
-                    .await);
-            }
-        };
+        .note_switch(reservation.lease(), &instance);
+    drop(exclusion);
+    let spawned = state.acp_supervisor.spawn_inner(request, reservation).await;
+    if let Err(error) = spawned {
+        end_unanswered_turn(&state, &id).await;
+        return Err(before.not_started(&state, "provider", &error));
+    }
+    let conversation = match agent_started(&state, &id, started).await {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            return Err(before
+                .not_established(&state, "provider", launch_epoch, &error)
+                .await)
+        }
+    };
+    let launched = (launch_epoch, conversation);
+    let _exclusion = match complete_switch(&state, native, &id, launched, container, change).await {
+        Ok(exclusion) => exclusion,
+        Err(error) => {
+            return Err(before
+                .unsaved(&state, ("provider", &provider), launch_epoch, &error)
+                .await);
+        }
+    };
     tracing::info!(
         target: "acp.switch",
         session = %id,
@@ -2156,6 +2293,155 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         state
+    }
+
+    /// A stop while the new agent opens its conversation is not a failure of that agent, and the
+    /// old one must not come back.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_while_a_switch_waits_for_its_agent_cancels_the_switch() {
+        use crate::server::test_support as support;
+        for (what, pick) in [("agent", "codex"), ("provider", "api")] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            let mut row = crate::session::Instance::new("claude", "/tmp");
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            // Its workers never report a conversation.
+            let launcher = support::succeeding_launcher();
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+
+            let switch = tokio::spawn(switch_for_test(state.clone(), id.clone(), what, pick));
+            let limit = std::time::Duration::from_secs(20);
+            let waits = async {
+                let supervisor = &state.acp_supervisor;
+                while !supervisor
+                    .running_lease(&id)
+                    .is_some_and(|l| l.switch_awaits_start())
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(limit, waits).await.expect(what);
+            let query = axum::extract::Query(Default::default());
+            let stop = shutdown_acp(State(state.clone()), Path(id.clone()), query).await;
+            assert!(stop.into_response().status().is_success(), "{what}");
+
+            let answer = tokio::time::timeout(limit, switch).await.expect(what);
+            let body = axum::body::to_bytes(answer.unwrap().into_body(), usize::MAX).await;
+            let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(!body.contains("exited"), "{what}: {body}");
+            let respawns = state.acp_supervisor.take_respawn_requests();
+            assert!(respawns.is_empty(), "{what}: {body}");
+            let stored = support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(stored.agent_name.as_deref(), Some("claude"), "{what}");
+            assert_eq!(stored.agent_provider, None, "{what}");
+        }
+    }
+
+    /// The session goes back to the agent it had, so only the answer of the switch names why the
+    /// new one failed. The turn of a message sent meanwhile ends.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_whose_agent_does_not_start_keeps_the_error_to_its_answer() {
+        use crate::acp::state::{Event, StartupCause};
+        use crate::server::test_support as support;
+        let picks = [("agent", "codex"), ("provider", "api")];
+        let ends = [
+            ("hangs", "You can switch again."),
+            ("signed out", "sign in here"),
+            ("not installed", "no CLI"),
+            ("integration lost", "integration was lost"),
+        ];
+        for ((what, pick), (end, says)) in picks.into_iter().flat_map(|p| ends.map(|e| (p, e))) {
+            let case = format!("{what}, {end}");
+            let _app = crate::session::test_support::isolate_app_dir();
+            let mut row = crate::session::Instance::new("claude", "/tmp");
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let (start, senders) = support::succeeding_launcher_with_senders();
+            let launcher: crate::acp::supervisor::Launcher = if end == "not installed" {
+                Arc::new(|_, _| {
+                    let (agent, message) = ("codex".into(), "no CLI".into());
+                    Box::pin(async { Err(AcpError::AgentCliMissing { agent, message }) })
+                })
+            } else {
+                start
+            };
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let supervisor = &state.acp_supervisor;
+            supervisor.test_insert_worker(&id).await;
+
+            let switch = tokio::spawn(switch_for_test(state.clone(), id.clone(), what, pick));
+            let limit = std::time::Duration::from_secs(20);
+            if end != "not installed" {
+                let waits = async {
+                    let waits = |l: crate::acp::runner_lifecycle::Lease| l.switch_awaits_start();
+                    while !supervisor.running_lease(&id).is_some_and(waits) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(limit, waits).await.expect(&case);
+                supervisor.publish_user_prompt(&id, "go on".into()).await;
+                assert!(
+                    state
+                        .session_service
+                        .fold_control_state(&id)
+                        .await
+                        .turn_active
+                );
+            }
+            if end == "hangs" {
+                // The timer may not be set yet, so the clock moves until it has fired.
+                while supervisor.running_lease(&id).is_some() {
+                    tokio::time::pause();
+                    tokio::time::advance(SWITCH_START_LIMIT).await;
+                    tokio::time::resume();
+                    tokio::task::yield_now().await;
+                }
+            } else if end == "signed out" {
+                let error = Event::AgentStartupError {
+                    message: "sign in here".into(),
+                    cause: Some(StartupCause::AuthRequired),
+                    scheduled_wake: false,
+                };
+                // The connection ends with it.
+                let sender = senders.lock().unwrap().pop().unwrap();
+                sender.try_send(error).unwrap();
+            } else if end == "integration lost" {
+                let reason = crate::acp::state::IntegrationLostReason::ProxyExited;
+                // Its connection stays open: a broken contract alone does not close one.
+                let sender = senders.lock().unwrap().last().cloned().unwrap();
+                sender.try_send(Event::IntegrationLost { reason }).unwrap();
+            }
+            let answer = tokio::time::timeout(limit, switch).await.expect(&case);
+            let body = axum::body::to_bytes(answer.unwrap().into_body(), usize::MAX).await;
+            let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            let stays = format!("The session stays on its current {what}, because");
+            assert!(
+                body.contains(&stays) && body.contains(says),
+                "{case}: {body}"
+            );
+
+            let events = state.acp_event_store.replay_from(&id, 0);
+            let told = |(_, event): &(u64, Event)| {
+                use Event::{AgentStartupError, IntegrationLost};
+                matches!(event, AgentStartupError { .. } | IntegrationLost { .. })
+            };
+            assert!(!events.iter().any(told), "{case}: {events:?}");
+            let control = state.session_service.fold_control_state(&id).await;
+            assert!(!control.turn_active, "{case}: {events:?}");
+            let worker = supervisor.worker_state(&id).await;
+            assert_eq!(worker, crate::daemon::AcpWorkerState::Absent, "{case}");
+            assert_eq!(supervisor.take_respawn_requests(), [id], "{case}");
+        }
     }
 
     /// The stop intent of a session whose worker the user stopped.
@@ -3904,7 +4190,7 @@ mod tests {
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(profile, vec![inst.clone()]);
         let state =
-            support::build_test_app_state_with_launcher(vec![inst], support::succeeding_launcher());
+            support::build_test_app_state_with_launcher(vec![inst], support::assigning_launcher());
         support::refresh_canonical_metadata_for_test(&state).await;
         state.acp_supervisor.test_insert_worker(&id).await;
         let switch = || async {
@@ -4002,7 +4288,7 @@ mod tests {
         let id = row.id.clone();
         support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let failure = Arc::new(std::sync::Mutex::new(None));
-        let (held, start) = (failure.clone(), support::succeeding_launcher());
+        let (held, start) = (failure.clone(), support::assigning_launcher());
         let state = support::build_test_app_state_with_launcher(
             vec![row],
             Arc::new(move |config, id| {

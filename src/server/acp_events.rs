@@ -832,10 +832,15 @@ async fn listen_to_acp_events(
             let unread_profile =
                 should_mark_acp_unread(inst, old_status, crate::session::unread_enabled())
                     .then(|| inst.source_profile.clone());
+            // A switch that is not saved must not cost the session the conversation it had.
+            let unsaved = acp_change.is_some()
+                && state
+                    .acp_supervisor
+                    .switch_is_unsaved(frame.worker_generation, inst);
             let profile_to_save = apply_acp_session_change(
                 inst,
                 &frame.session_id,
-                acp_change.as_ref(),
+                acp_change.as_ref().filter(|_| !unsaved),
                 false,
                 live_worker,
             );
@@ -1200,8 +1205,12 @@ async fn persist_assigned_observation(
                         Status::Idle
                     });
                 }
-                apply_acp_session_change(row, &id, Some(&change), correlated, true);
-                if correlated {
+                // The row still names what the session had: the switch saves its conversation.
+                let unsaved = owner.acp_supervisor.switch_is_unsaved(issuing_epoch, row);
+                if !unsaved {
+                    apply_acp_session_change(row, &id, Some(&change), correlated, true);
+                }
+                if correlated && !unsaved {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
                         row.record_observed_acp_store(assigned, observed.as_ref());
@@ -2484,6 +2493,19 @@ pub(super) fn apply_acp_session_change(
     Some(inst.source_profile.clone())
 }
 
+/// What [`persist_assigned_observation`] saves, for a switch that saves the row itself.
+pub(crate) fn adopt_conversation(
+    row: &mut Instance,
+    conversation: &str,
+    observed: Option<&crate::session::ExecutionBinding>,
+) {
+    let id = row.id.clone();
+    let change = AcpSessionChange::Assigned(conversation.to_owned());
+    apply_acp_session_change(row, &id, Some(&change), true, true);
+    row.attest_launch_default_store(observed);
+    row.record_observed_acp_store(conversation, observed);
+}
+
 /// What an event tells the ACP-session-id listener to do. `None` means
 /// the event is irrelevant. Extracted so the JSON-shape parsing has a
 /// pure-function test surface.
@@ -2851,6 +2873,73 @@ mod tests {
             let _ = listener.await;
         }
     }
+
+    /// Until a switch is saved, the row keeps the conversation of the agent it names.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unsaved_switch_keeps_the_conversation_the_session_had() {
+        use crate::acp::Event;
+        // `ended`: the launch is over before its queued events are read.
+        for (saved, ended, kept) in [
+            (false, false, "acp-old"),
+            (false, true, "acp-old"),
+            (true, false, "acp-new"),
+        ] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            let mut row = Instance::new("switched", "/tmp/acp");
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            row.acp_session_id = Some("acp-old".into());
+            let id = row.id.clone();
+            test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let state = test_support::build_test_app_state(vec![row.clone()]);
+            test_support::refresh_canonical_metadata_for_test(&state).await;
+            let epoch = state.acp_supervisor.test_insert_worker(&id).await;
+            if saved {
+                row.agent_name = Some("codex".into());
+            }
+            let lease = state.acp_supervisor.current_lease(&id).unwrap();
+            let _started = state.acp_supervisor.note_switch(&lease, &row);
+
+            let gate = pause_assignment_listener_for_test(&id, 2);
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            let events = [
+                Event::SessionContextReset {
+                    reason: "lost".into(),
+                },
+                Event::AcpSessionAssigned {
+                    acp_session_id: "acp-new".into(),
+                },
+            ];
+            for (seq, event) in (1..).zip(events) {
+                let frame = AcpBroadcastFrame {
+                    session_id: id.clone(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: Some(epoch),
+                    sidebar_status: None,
+                    recorded_at: None,
+                };
+                state.acp_events_tx.send(frame).expect("a listener");
+            }
+            let limit = std::time::Duration::from_secs(5);
+            let arrived = tokio::time::timeout(limit, gate.arrived).await;
+            arrived.unwrap().unwrap();
+            if ended {
+                state.acp_supervisor.test_remove_worker(&id).await;
+                assert!(state.acp_supervisor.current_lease(&id).is_none());
+            }
+            gate.release.send(()).unwrap();
+            let applied = tokio::time::timeout(limit, gate.applied).await;
+            applied.unwrap().unwrap();
+            listener.abort();
+            let stored = test_support::load_instances_from_disk_for_test("default").remove(0);
+            let id = stored.acp_session_id.as_deref();
+            assert_eq!(id, Some(kept), "saved={saved}, ended={ended}");
+        }
+    }
+
     /// End to end over `acp_event_listener` itself, the path that actually
     /// closes #3181. The predicate table and the TUI ownership tests all pass
     /// even if the snapshot is taken *after* `apply_status_intent`, the persist

@@ -1012,6 +1012,21 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|worker| worker.lease.epoch() == generation)
     }
 
+    /// Marks a launch as a switch of `row`; see [`LifecycleTable::note_switch`].
+    pub fn note_switch(
+        &self,
+        lease: &Lease,
+        row: &crate::session::Instance,
+    ) -> tokio::sync::oneshot::Receiver<crate::acp::runner_lifecycle::SwitchStart> {
+        lock_recover(&self.lifecycle).note_switch(lease, row)
+    }
+
+    /// Whether an event of the launch at `epoch` belongs to a switch that `row` does not name,
+    /// also after that launch ended.
+    pub fn switch_is_unsaved(&self, epoch: Option<u64>, row: &crate::session::Instance) -> bool {
+        epoch.is_some_and(|epoch| lock_recover(&self.lifecycle).switch_is_unsaved(epoch, row))
+    }
+
     /// Automatic respawns retain the originating launch; a new launch supersedes it.
     pub async fn is_current_launch(&self, session_id: &str, launch_epoch: u64) -> bool {
         self.workers

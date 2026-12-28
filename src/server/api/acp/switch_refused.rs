@@ -379,6 +379,19 @@ impl SwitchRefused {
             Acp(AcpError::AuthRequired(_)) => {
                 "because the new one is not signed in. Sign in to it, then switch again."
             }
+            Acp(AcpError::SessionTimedOut) => {
+                tracing::warn!(target: "acp.switch", session = %id, "the agent of a switch opened no conversation in time");
+                let slow = match provider {
+                    true => "its agent took too long to open the conversation on the new one",
+                    false => "the new one took too long to open a conversation",
+                };
+                return Self::new(
+                    left,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    ApiErrorCode::StartFailed.as_str(),
+                    format!("because {slow}. You can switch again."),
+                );
+            }
             _ if provider => "because its agent could not start on the new one.",
             _ => "because the new one could not start.",
         };

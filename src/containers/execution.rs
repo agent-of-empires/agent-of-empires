@@ -35,6 +35,14 @@ pub(crate) fn persisted_sample() -> Value {
 /// 15 s a client waits for a rename or a restore, so it gets the question and not a timeout.
 const RECORDED_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The routing keys that pick which store a local Podman uses.
+const PODMAN_STORE_KEYS: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "CONTAINERS_STORAGE_CONF",
+];
+
 const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
@@ -97,9 +105,37 @@ impl RuntimeExecutionSnapshot {
     }
 
     /// Whether the configured runtime does not reach this endpoint.
-    pub(crate) fn is_elsewhere(&self) -> bool {
-        !Self::capture(&super::get_container_runtime())
-            .is_ok_and(|ambient| ambient.same_endpoint(self))
+    pub fn is_elsewhere(&self) -> bool {
+        let Ok(ambient) = Self::capture(&super::get_container_runtime()) else {
+            return true;
+        };
+        if !ambient.same_endpoint(self) {
+            return true;
+        }
+        // `local://podman` names no store: the environment picks it.
+        if self.endpoint != "local://podman"
+            || PODMAN_STORE_KEYS
+                .iter()
+                .all(|key| self.value(key) == ambient.value(key))
+        {
+            return false;
+        }
+        // With today's program and folder: the recorded ones may be gone.
+        let mut saved = ambient.clone();
+        for key in PODMAN_STORE_KEYS {
+            saved.set(key, self.value(key).map(str::to_owned));
+        }
+        saved
+            .store()
+            .is_none_or(|store| ambient.store() != Some(store))
+    }
+
+    /// The local Podman store this route reaches, when it answers.
+    fn store(&self) -> Option<Vec<u8>> {
+        let args = ["info", "--format", "{{json .Store.GraphRoot}}"].map(str::to_owned);
+        let runtime = self.asking();
+        let output = runtime.base.probe_output(&mut self.command(&args)).ok()?;
+        output.status.success().then_some(output.stdout)
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
@@ -193,13 +229,33 @@ impl RuntimeExecutionSnapshot {
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
+        self.stop(id, None)
+    }
+
+    /// [`Self::stop_container`] for an endpoint the configured runtime does not reach, which may
+    /// be gone: one that does not answer the first question in time is not asked to stop.
+    pub(crate) fn stop_container_elsewhere(&self, id: &str) -> anyhow::Result<()> {
+        self.stop(id, Some(RECORDED_PROBE_LIMIT))
+    }
+
+    fn stop(&self, id: &str, reach: Option<std::time::Duration>) -> anyhow::Result<()> {
         let runtime = self.runtime();
+        let mut answered = None;
         let args = super::runtime_base::stop_args_for(id, |args, timeout| {
-            runtime
+            let timeout = match answered {
+                None => reach.unwrap_or(timeout),
+                Some(_) => timeout,
+            };
+            let output = runtime
                 .base
-                .probe_output_with_timeout(&mut self.command(args), timeout)
-                .ok()
+                .probe_output_with_timeout(&mut self.command(args), timeout);
+            answered.get_or_insert(output.is_ok());
+            output.ok()
         });
+        anyhow::ensure!(
+            reach.is_none() || answered != Some(false),
+            "stop not sent: the runtime did not answer"
+        );
         let output = runtime.base.probe_output(&mut self.command(&args))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::ensure!(

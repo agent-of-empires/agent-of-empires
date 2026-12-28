@@ -212,10 +212,9 @@ pub(crate) fn purge_pinned_sandbox_containers(row: &super::Instance, remove: boo
 
 fn purge_container(row: &super::Instance, pin: &SandboxPin, remove: bool) -> Option<String> {
     let name = DockerContainer::generate_name(&row.id);
-    // Asked first, with the short limit: a stop waits much longer for a silent endpoint.
-    let removed = (pin.runtime.exists_under_any_name(&name))
-        .map_err(anyhow::Error::from)
-        .and_then(|_| pin.runtime.stop_container(&pin.container_id))
+    let removed = pin
+        .runtime
+        .stop_container_elsewhere(&pin.container_id)
         .and_then(|()| {
             if !remove {
                 return Ok(false);
@@ -376,8 +375,9 @@ pub fn stop_sandbox_container(
     if !is_sandboxed {
         return Ok(());
     }
-    let pinned =
-        pinned_elsewhere(pin).map_or(Ok(()), |pin| pin.runtime.stop_container(&pin.container_id));
+    let pinned = pinned_elsewhere(pin).map_or(Ok(()), |pin| {
+        pin.runtime.stop_container_elsewhere(&pin.container_id)
+    });
     stop_configured_container(session_id).and(pinned)
 }
 
@@ -398,7 +398,8 @@ fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
 }
 
 /// Stop, but retain, the container this row pinned. Unpinned or replaced containers are
-/// left running rather than guessed from the current runtime configuration.
+/// left running rather than guessed from the current runtime configuration, except the one of
+/// an agent or provider switch that was cut off before the row named it.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
@@ -407,6 +408,16 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
         .sandbox_info
         .as_ref()
         .and_then(|s| s.container_id.as_deref());
+    let unsaved = crate::containers::DockerContainer::from_session_id(&row.id);
+    match unsaved.replaced_is(recorded) {
+        Ok(true) => {
+            // Logs its own failure. The next start removes it.
+            let _ = unsaved.stop();
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(target: "containers.runtime", session = %row.id, %error,
+            "could not check for the sandbox container of an unsaved switch"),
+    }
     match &row.sandbox_pin {
         Some(pin) if recorded == Some(pin.container_id.as_str()) => {
             pin.runtime.stop_container(&pin.container_id)
@@ -878,6 +889,66 @@ mod tests {
                 assert!(release_sandbox_container(id, true, None, root.path(), remove).is_ok());
             }
             assert_eq!(container_file_names(&pinned).is_empty(), reachable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pin_on_another_local_podman_store_is_elsewhere() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // The store is a folder `CONTAINERS_STORAGE_CONF` picks, as with real Podman.
+        let podman = root.path().join("podman");
+        let script = format!(
+            "#!/bin/sh\nstore=${{CONTAINERS_STORAGE_CONF:-default}}\ncd '{}'/$store\n\
+             for target do :; done\ncase \"$*\" in *ServiceIsRemote*) echo false;; \
+             *GraphRoot*) echo $store;; ps*) ls;; stop*) printf false > $target;; \
+             *) [ -e $target ] || {{ echo 'no such container' >&2; exit 1; }}; cat $target;; esac\n",
+            root.path().display()
+        );
+        std::fs::write(&podman, script).unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(root.path());
+        let id = "0123456789abcdef";
+        let name = DockerContainer::generate_name(id);
+
+        // (what the pin's launch overrode, the store that reaches, whether that is elsewhere)
+        for (key, store, elsewhere) in [
+            ("CONTAINERS_CONF", "default", false),
+            ("CONTAINERS_STORAGE_CONF", "other", true),
+            // The same store, recorded with a program and folder since removed.
+            ("SSH_AUTH_SOCK", "default", false),
+        ] {
+            // Only this row's store has the container.
+            let _ = std::fs::remove_file(root.path().join("default").join(&name));
+            std::fs::create_dir_all(root.path().join(store)).unwrap();
+            std::fs::write(root.path().join(store).join(&name), "true").unwrap();
+            let mut pin = SandboxPin {
+                runtime: crate::containers::RuntimeExecutionSnapshot::capture_with(
+                    &crate::containers::get_container_runtime(),
+                    &[(key.into(), store.into())],
+                )
+                .unwrap(),
+                container_id: name.clone(),
+            };
+            if key == "SSH_AUTH_SOCK" {
+                pin.runtime.cwd = root.path().join("gone");
+                pin.runtime.program = root.path().join("gone/podman");
+            }
+            assert_eq!(pinned_elsewhere(Some(&pin)).is_some(), elsewhere, "{key}");
+            assert!(
+                has_sandbox_container(id, true, Some(&pin)).unwrap(),
+                "{key}"
+            );
+            stop_sandbox_container(id, true, Some(&pin)).unwrap();
+            let state = std::fs::read_to_string(root.path().join(store).join(&name)).unwrap();
+            assert_eq!(state.trim(), "false", "{key}");
         }
     }
 

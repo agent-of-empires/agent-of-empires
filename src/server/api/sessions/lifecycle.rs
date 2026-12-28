@@ -917,7 +917,7 @@ pub async fn trash_session(
                     return Err(LifecycleTargetError::Busy.into());
                 }
                 if !row.lifecycle_reservation_is_owned(LifecycleOperation::Trash, row.lifecycle_generation) {
-                    return Ok(None);
+                    return Ok(Err(row.clone()));
                 }
             }
             row.try_acquire_lifecycle_reservation(
@@ -925,10 +925,18 @@ pub async fn trash_session(
             )?;
             retirement.generation = Some(row.lifecycle_generation);
             row.trash();
-            Ok(Some((row.clone(), retrying)))
+            Ok(Ok((row.clone(), retrying)))
         })?;
-        let Some((mut instance, retrying)) = instance else {
-            return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
+        let (mut instance, retrying) = match instance {
+            Ok(reserved) => reserved,
+            // The first answer may not have reached its client, so ask the container again.
+            Err(trashed) => {
+                let outcome = match crate::session::trash::stop_trashed_sandbox(&trashed) {
+                    Ok(()) => crate::session::trash::RelocateOutcome::Skipped,
+                    Err(reason) => crate::session::trash::RelocateOutcome::Failed { reason },
+                };
+                return Ok((outcome, None));
+            }
         };
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
@@ -977,7 +985,16 @@ pub async fn trash_session(
             Ok(()) => {
                 let outcome = crate::session::trash::prepare_trashed_worktree(&mut instance);
                 if retrying && !matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. }) {
-                    crate::session::trash::recover_trashed_worktree_move(&mut instance).unwrap_or(outcome)
+                    use crate::session::trash::{RelocateOutcome, STOP_FAILED};
+                    match (crate::session::trash::recover_trashed_worktree_move(&mut instance), outcome) {
+                        // The move had landed; the stop warning still has to reach the user.
+                        (Some(RelocateOutcome::Relocated { from, to, .. }), RelocateOutcome::Failed { reason })
+                            if reason == STOP_FAILED =>
+                        {
+                            RelocateOutcome::Relocated { from, to, warning: Some(reason) }
+                        }
+                        (recovered, outcome) => recovered.unwrap_or(outcome),
+                    }
                 } else {
                     outcome
                 }
