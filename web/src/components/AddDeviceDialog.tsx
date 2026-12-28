@@ -130,14 +130,15 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     if (!watched) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
-    /** When the Daemon last knew the code as claimed or allowed, unless an answer was missed since. */
+    /** When the last answer that knew the code as claimed or allowed was asked for, unless one was missed since. */
     let unusedAt = -Infinity;
     const poll = async () => {
+      const sent = Date.now();
       const seen = await fetchDeviceCodeStatus(watched);
       if (!live) return;
       if (seen.ok && (seen.value.state === "allowed" || seen.value.state === "signed_in")) openCode.current = null;
       const unused = Date.now() - unusedAt < MISSED_MS;
-      unusedAt = seen.ok && (seen.value.state === "claimed" || seen.value.state === "allowed") ? Date.now() : -Infinity;
+      unusedAt = seen.ok && (seen.value.state === "claimed" || seen.value.state === "allowed") ? sent : -Infinity;
       setPhase((now) => next(now, seen, unused));
       timer = setTimeout(() => void poll(), POLL_MS);
     };

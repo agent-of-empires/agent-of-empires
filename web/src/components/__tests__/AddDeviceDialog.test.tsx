@@ -164,10 +164,15 @@ it("offers a new code when one has ended, and says when wrong codes ended it", a
   screen.getByText(/Too many wrong codes/);
 });
 
+const slowAllowed = () => {
+  vi.setSystemTime(Date.now() + READ_RETRY_PAUSE_MS);
+  return ALLOWED;
+};
 it.each([
   ["it ends right after it was allowed", [OK], [ALLOWED], 0, false],
   ["an answer was missed after Allow", [OK], [ALLOWED, NO_ANSWER], 0, true],
   ["the next answer comes late, as after a retry or sleep", [OK], [ALLOWED], READ_RETRY_PAUSE_MS, true],
+  ['"allowed" itself was slow to arrive', [OK], [slowAllowed], 0, true],
   ["Allow is still on its way", [new Promise<never>(() => {})], [NO_ANSWER], 0, true],
   ["Allow had no answer, and the code runs out later", [NO_ANSWER], [CLAIMED_NOW], 0, false],
   ["Allow and the next poll had no answer", [NO_ANSWER], [NO_ANSWER], 0, true],
@@ -183,7 +188,9 @@ it.each([
   }
   expect(allowDevice).toHaveBeenCalledTimes(allows.length);
   for (const answer of polls) {
-    vi.mocked(fetchDeviceCodeStatus).mockResolvedValueOnce(answer);
+    vi.mocked(fetchDeviceCodeStatus).mockImplementationOnce(async () =>
+      typeof answer === "function" ? answer() : answer,
+    );
     await tick(1000);
   }
   vi.setSystemTime(Date.now() + late);
