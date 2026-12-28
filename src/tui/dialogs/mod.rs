@@ -71,7 +71,7 @@ pub use new_session::{remember_launch, NewSessionData, NewSessionDialog, PromptO
 pub use no_agents::{NoAgentsAction, NoAgentsDialog};
 pub use option_picker::{GroupPickerDialog, Pick, SortPickerDialog};
 pub use permission_response::{PermissionResponseChoice, PermissionResponseDialog};
-pub use plugin_link_picker::PluginLinkPickerDialog;
+pub use plugin_link_picker::{PluginLinkOption, PluginLinkPickerDialog};
 pub use plugin_manager::PluginManagerDialog;
 pub use profile_picker::{ProfileEntry, ProfilePickerAction, ProfilePickerDialog};
 pub use project_session_picker::ProjectSessionPickerDialog;

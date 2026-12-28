@@ -8,8 +8,33 @@ use super::DialogResult;
 use crate::tui::components::hint_buttons::HintButtons;
 use crate::tui::styles::Theme;
 
+/// One declared link of an `open-ui-link` command. A relative link without a
+/// dashboard origin has no URL to open; `target` then holds the reason.
+pub struct PluginLinkOption {
+    pub label: String,
+    pub target: Result<String, String>,
+    pub is_absolute: bool,
+}
+
+impl PluginLinkOption {
+    fn display_label(&self) -> String {
+        match self.target {
+            Ok(_) => self.label.clone(),
+            Err(_) => format!("{} (unavailable)", self.label),
+        }
+    }
+
+    fn detail(&self) -> String {
+        match &self.target {
+            Ok(_) => self.label.clone(),
+            Err(reason) => format!("{} (unavailable: {reason})", self.label),
+        }
+    }
+}
+
 pub struct PluginLinkPickerDialog {
-    links: Vec<(String, String)>,
+    what: String,
+    links: Vec<PluginLinkOption>,
     cursor: usize,
     scroll_offset: usize,
     dialog_area: Rect,
@@ -18,8 +43,9 @@ pub struct PluginLinkPickerDialog {
 }
 
 impl PluginLinkPickerDialog {
-    pub fn new(links: Vec<(String, String)>) -> Self {
+    pub fn new(what: impl Into<String>, links: Vec<PluginLinkOption>) -> Self {
         Self {
+            what: what.into(),
             links,
             cursor: 0,
             scroll_offset: 0,
@@ -29,7 +55,16 @@ impl PluginLinkPickerDialog {
         }
     }
 
-    pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<String> {
+    /// Name of the command, for the status flash that must not show the URL.
+    pub fn what(&self) -> &str {
+        &self.what
+    }
+
+    pub fn option(&self, idx: usize) -> Option<&PluginLinkOption> {
+        self.links.get(idx)
+    }
+
+    pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<usize> {
         if !super::contains(self.dialog_area, col, row) {
             return DialogResult::Cancel;
         }
@@ -42,7 +77,7 @@ impl PluginLinkPickerDialog {
             return DialogResult::Continue;
         };
         self.cursor = idx;
-        DialogResult::Submit(self.links[idx].0.clone())
+        DialogResult::Submit(idx)
     }
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
@@ -52,18 +87,19 @@ impl PluginLinkPickerDialog {
         self.footer.handle_hover(col, row) | super::hover_select(&mut self.cursor, hovered)
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<String> {
+    pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<usize> {
         match key.code {
             KeyCode::Esc | KeyCode::Char(';') => DialogResult::Cancel,
             KeyCode::Enter => match self.links.get(self.cursor) {
-                Some((href, _)) => DialogResult::Submit(href.clone()),
+                Some(_) => DialogResult::Submit(self.cursor),
                 None => DialogResult::Cancel,
             },
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as u8 - b'1') as usize;
-                match self.links.get(idx) {
-                    Some((href, _)) => DialogResult::Submit(href.clone()),
-                    None => DialogResult::Continue,
+                if idx < self.links.len() {
+                    DialogResult::Submit(idx)
+                } else {
+                    DialogResult::Continue
                 }
             }
             code => {
@@ -75,7 +111,16 @@ impl PluginLinkPickerDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let width = 50u16.min(area.width.saturating_sub(4));
-        let height = (self.links.len() as u16 + 3).min(area.height.saturating_sub(4));
+        let inner_width = width.saturating_sub(2).max(1) as usize;
+        // Reserve a wrapped detail line when a label cannot fit in the list, so
+        // the full text stays readable without opening the link.
+        let detail_lines = u16::from(
+            self.links
+                .iter()
+                .any(|option| option.display_label().chars().count() + 3 > inner_width),
+        ) * 2;
+        let height =
+            (self.links.len() as u16 + 3 + detail_lines).min(area.height.saturating_sub(4));
         let block = Block::default()
             .title(" Open link ")
             .title_style(Style::default().fg(theme.title))
@@ -87,27 +132,32 @@ impl PluginLinkPickerDialog {
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(detail_lines),
+                Constraint::Length(1),
+            ])
             .split(inner);
         let list_area = chunks[0];
-        let footer_area = chunks[1];
+        let detail_area = chunks[1];
+        let footer_area = chunks[2];
         self.list_area = list_area;
 
         let items: Vec<ListItem> = self
             .links
             .iter()
             .enumerate()
-            .map(|(i, (_, label))| {
+            .map(|(i, option)| {
+                let color = if i == self.cursor {
+                    theme.accent
+                } else if option.target.is_ok() {
+                    theme.text
+                } else {
+                    theme.dimmed
+                };
                 let line = Line::from(vec![
                     Span::styled(format!("{}. ", i + 1), Style::default().fg(theme.hint)),
-                    Span::styled(
-                        label.as_str(),
-                        Style::default().fg(if i == self.cursor {
-                            theme.accent
-                        } else {
-                            theme.text
-                        }),
-                    ),
+                    Span::styled(option.display_label(), Style::default().fg(color)),
                 ]);
                 ListItem::new(line)
             })
@@ -119,10 +169,23 @@ impl PluginLinkPickerDialog {
                 .add_modifier(Modifier::BOLD),
         );
 
-        let mut state = ListState::default();
-        state.select(Some(self.cursor));
+        let mut state = ListState::default()
+            .with_offset(self.scroll_offset)
+            .with_selected(Some(self.cursor));
         frame.render_stateful_widget(list, list_area, &mut state);
         self.scroll_offset = state.offset();
+
+        if detail_lines > 0 {
+            let detail = self
+                .links
+                .get(self.cursor)
+                .map(PluginLinkOption::detail)
+                .unwrap_or_default();
+            let detail = Paragraph::new(detail)
+                .style(Style::default().fg(theme.dimmed))
+                .wrap(Wrap { trim: true });
+            frame.render_widget(detail, detail_area);
+        }
 
         self.footer.render(
             frame,

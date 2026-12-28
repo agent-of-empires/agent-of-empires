@@ -354,22 +354,14 @@ impl HomeView {
         self.open_link_with_fallback(url, false);
     }
 
-    /// Open a plugin-provided link resolved against the dashboard origin. The
-    /// flash never names the link or copies it, since it may carry the token.
-    pub(in crate::tui) fn open_plugin_link(&mut self, href: &str) {
-        let url = match crate::tui::structured_view::dashboard_href::resolve_href(
-            self.plugin_ui.dashboard_url.as_deref(),
-            href,
-        ) {
-            Ok(url) => url,
-            Err(error) => {
-                self.flash_status(format!("Could not open the link: {error}"));
-                return;
-            }
-        };
-        match crate::util::open_url::open_url(&url) {
-            Ok(()) => self.flash_status("Opened the link in your browser"),
-            Err(error) => self.flash_status(format!("Could not open the link: {error}")),
+    /// Open a plugin link. An absolute link carries no token, so its URL is
+    /// shown when no browser opens; a relative one may carry the dashboard
+    /// token and is copied to the clipboard instead, named only by `what`.
+    pub(in crate::tui) fn open_plugin_link(&mut self, url: &str, is_absolute: bool, what: &str) {
+        if is_absolute {
+            self.open_record_link(url);
+        } else {
+            self.open_dashboard_url(url, what);
         }
     }
 

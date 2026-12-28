@@ -22,9 +22,9 @@ use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
-    PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    PaletteAction, PaletteCommand, PaletteGroup, Pick, PluginLinkOption, ProfilePickerAction,
+    ProjectsDialog, RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog,
+    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -2086,15 +2086,13 @@ impl HomeView {
             return true;
         }
         if let Some(picker) = &mut self.plugin_link_picker_dialog {
-            match picker.handle_click(col, row) {
+            let result = picker.handle_click(col, row);
+            match result {
                 DialogResult::Continue => {}
                 DialogResult::Cancel => {
                     self.plugin_link_picker_dialog = None;
                 }
-                DialogResult::Submit(href) => {
-                    self.plugin_link_picker_dialog = None;
-                    self.open_plugin_link(&href);
-                }
+                DialogResult::Submit(idx) => self.submit_plugin_link(idx),
             }
             return true;
         }
@@ -2829,15 +2827,15 @@ impl HomeView {
         }
 
         if let Some(picker) = &mut self.plugin_link_picker_dialog {
-            match picker.handle_key(key) {
+            let result = picker.handle_key(key);
+            match result {
                 DialogResult::Continue => return None,
                 DialogResult::Cancel => {
                     self.plugin_link_picker_dialog = None;
                     return None;
                 }
-                DialogResult::Submit(href) => {
-                    self.plugin_link_picker_dialog = None;
-                    self.open_plugin_link(&href);
+                DialogResult::Submit(idx) => {
+                    self.submit_plugin_link(idx);
                     return None;
                 }
             }
@@ -5055,7 +5053,7 @@ impl HomeView {
                 acc
             });
 
-        for command in &self.plugin_ui.commands {
+        for (index, command) in self.plugin_ui.commands.iter().enumerate() {
             let title = match (
                 command.title.is_empty(),
                 title_counts
@@ -5073,7 +5071,7 @@ impl HomeView {
                 title,
                 group: PaletteGroup::Actions,
                 keywords: vec!["plugin"],
-                hotkey: command.keybinds.first().cloned().unwrap_or_default(),
+                hotkey: self.plugin_shortcut_label(index),
                 payload: PaletteAction::PluginCommand {
                     fqid: command.fqid.clone(),
                 },
@@ -5177,13 +5175,76 @@ impl HomeView {
         self.plugin_ui
             .commands
             .iter()
-            .find(|command| {
+            .enumerate()
+            .find(|(index, command)| {
+                command.keybinds.iter().any(|keybind| {
+                    self.plugin_keybind_reaches(*index, keybind)
+                        && bindings::keybind_matches(keybind, key)
+                })
+            })
+            .map(|(_, command)| command.fqid.clone())
+    }
+
+    /// Whether `key_str` can run the command at `index` on Home: it parses, and
+    /// no tool hotkey, core binding, navigation key or earlier plugin command
+    /// claims the same chord first.
+    fn plugin_keybind_reaches(&self, index: usize, key_str: &str) -> bool {
+        let Some(chord) = bindings::parse_chord(key_str) else {
+            return false;
+        };
+        if super::keybinds::navigation_owner(&chord).is_some() {
+            return false;
+        }
+        let mut modifiers = KeyModifiers::NONE;
+        if chord.ctrl {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if chord.alt {
+            modifiers |= KeyModifiers::ALT;
+        }
+        if chord.shift {
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        let key = KeyEvent::new(chord.code, modifiers);
+        if self.match_tool_hotkey(&key).is_some()
+            || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
+        {
+            return false;
+        }
+        !self.plugin_ui.commands[..index].iter().any(|command| {
+            command
+                .keybinds
+                .iter()
+                .any(|keybind| bindings::keybind_matches(keybind, &key))
+        })
+    }
+
+    /// First declared shortcut that actually runs the command at `index`.
+    fn plugin_shortcut_label(&self, index: usize) -> String {
+        self.plugin_ui
+            .commands
+            .get(index)
+            .and_then(|command| {
                 command
                     .keybinds
                     .iter()
-                    .any(|keybind| bindings::keybind_matches(keybind, key))
+                    .find(|keybind| self.plugin_keybind_reaches(index, keybind))
             })
-            .map(|command| command.fqid.clone())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn submit_plugin_link(&mut self, idx: usize) {
+        let Some(picker) = self.plugin_link_picker_dialog.take() else {
+            return;
+        };
+        let what = picker.what().to_string();
+        if let Some(option) = picker.option(idx) {
+            match &option.target {
+                Ok(url) => self.open_plugin_link(url, option.is_absolute, &what),
+                Err(error) => self.flash_status(format!("Could not open the link: {error}")),
+            }
+        }
     }
 
     fn run_plugin_command_from_keybind(&mut self, fqid: &str) -> Option<Action> {
@@ -5245,39 +5306,45 @@ impl HomeView {
                     self.plugin_ui
                         .snapshot
                         .links_for(&command.plugin_id, slot, &id, &session_id);
-                // Resolve relative links against the dashboard origin captured
-                // now, so a later poll that changes the origin cannot retarget a
-                // link the user opens from the picker.
-                let origin = self.plugin_ui.dashboard_url.clone();
-                let mut resolved = Vec::new();
-                let mut resolve_error = None;
-                for (href, label) in links {
-                    match crate::tui::structured_view::dashboard_href::resolve_href(
-                        origin.as_deref(),
-                        &href,
-                    ) {
-                        Ok(url) => resolved.push((url, label)),
-                        Err(error) if resolve_error.is_none() => {
-                            resolve_error = Some(error);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if resolved.is_empty() {
-                    if let Some(error) = resolve_error {
-                        self.flash_status(format!("Could not open the link: {error}"));
-                    } else {
-                        self.flash_status("No link for this session yet");
-                    }
+                if links.is_empty() {
+                    self.flash_status("No link for this session yet");
                     return None;
                 }
-                match resolved.len() {
-                    1 => self.open_plugin_link(&resolved[0].0),
-                    _ => {
-                        self.plugin_link_picker_dialog = Some(
-                            crate::tui::dialogs::PluginLinkPickerDialog::new(resolved),
-                        );
+                // Resolve relative links against the dashboard origin captured
+                // now, so a later poll that changes the origin cannot retarget a
+                // pending choice. A declared link that cannot resolve stays in
+                // the picker as an unavailable option.
+                let origin = self.plugin_ui.dashboard_url.clone();
+                let options: Vec<PluginLinkOption> = links
+                    .into_iter()
+                    .map(|(href, label)| {
+                        let is_absolute = crate::util::is_http_url(&href);
+                        let target = crate::tui::structured_view::dashboard_href::resolve_href(
+                            origin.as_deref(),
+                            &href,
+                        )
+                        .map_err(|error| error.to_string());
+                        PluginLinkOption {
+                            label,
+                            target,
+                            is_absolute,
+                        }
+                    })
+                    .collect();
+                if options.len() == 1 {
+                    let option = options.into_iter().next().expect("one option");
+                    match option.target {
+                        Ok(url) => self.open_plugin_link(&url, option.is_absolute, &command.title),
+                        Err(error) => {
+                            self.flash_status(format!("Could not open the link: {error}"))
+                        }
                     }
+                } else {
+                    self.plugin_link_picker_dialog =
+                        Some(crate::tui::dialogs::PluginLinkPickerDialog::new(
+                            command.title.clone(),
+                            options,
+                        ));
                 }
             }
             None => match self.plugin_ui.invoke_command(fqid, &session_id) {
@@ -7512,6 +7579,11 @@ impl HomeView {
         // paste-into-dialog sequence, which never goes through `handle_key`.
         self.clear_preview_selection();
         self.end_hover_preview();
+        // The link picker has no text input and owns the keys, so a paste must
+        // not open a compose dialog underneath it.
+        if self.plugin_link_picker_dialog.is_some() {
+            return;
+        }
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
             if !self.has_non_live_send_overlay() || self.send_message_dialog.is_some() {

@@ -46,6 +46,34 @@ fn the_palette_lists_actionless_plugin_commands() {
     }
     let screen = render_home_to_string(&mut env.view, 120, 30);
     assert!(screen.contains("Open desks"), "{screen}");
+    assert!(screen.contains("Ctrl+G"), "{screen}");
+}
+
+#[test]
+#[serial]
+fn palette_omits_a_plugin_shortcut_that_home_sends_elsewhere() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.plugin_ui.commands.push(command(
+        "plugin.acme.desks.open",
+        "Open desks",
+        Some("Ctrl+K"),
+    ));
+    env.view
+        .plugin_ui
+        .commands
+        .push(command("plugin.acme.desks.nav", "Nav desks", Some("j")));
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    for c in "desks".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    let screen = render_home_to_string(&mut env.view, 160, 40);
+    for line in screen.lines().filter(|l| l.contains("desks")) {
+        assert!(!line.contains("Ctrl+K"), "{line}");
+        assert!(!line.contains(" j "), "{line}");
+    }
 }
 
 #[test]
@@ -264,6 +292,58 @@ fn a_keybind_opens_the_link_picker_and_the_chosen_link() {
         opened,
         ["http://127.0.0.1:8080/session/xyz?token=secret&tab=activity"]
     );
+}
+
+#[test]
+#[serial]
+fn a_mixed_link_command_keeps_the_picker_and_blocks_paste() {
+    let mut env = create_test_env_with_sessions(1);
+    let selected = env.view.selected_session.clone().expect("session selected");
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [{
+            "plugin_id": "acme.desks",
+            "slot": "detail-badge",
+            "id": "pr",
+            "session_id": selected,
+            "payload": { "items": [
+                { "href": "https://example.com/pr/1", "text": "PR 1" },
+                { "href": "/session/xyz", "text": "Session" }
+            ]}
+        }],
+        "notifications": []
+    }))
+    .unwrap();
+    // No dashboard_url: the relative link cannot resolve, the absolute one can.
+    env.view.plugin_ui.commands.push(PluginCommandView {
+        fqid: "plugin.acme.desks.open".into(),
+        plugin_id: "acme.desks".into(),
+        title: "Open desks".into(),
+        keybinds: vec!["Ctrl+G".into()],
+        action: Some(aoe_plugin_api::ClientAction::OpenUiLink {
+            slot: aoe_plugin_api::UiSlot::DetailBadge,
+            id: "pr".into(),
+        }),
+    });
+
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        None,
+    );
+    assert!(env.view.plugin_link_picker_dialog.is_some());
+    env.view.handle_paste("ignored");
+    assert!(env.view.send_message_dialog.is_none());
+
+    // The second option has no URL; choosing it explains why and opens nothing.
+    env.view.handle_key(key(KeyCode::Down), None);
+    let opened = recorded_opens(|| {
+        env.view.handle_key(key(KeyCode::Enter), None);
+    });
+    assert!(opened.is_empty());
+    assert!(env
+        .view
+        .status_flash_text()
+        .unwrap()
+        .contains("Could not open the link"));
 }
 
 #[test]
