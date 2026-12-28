@@ -1515,6 +1515,9 @@ async fn handle_live_ws_inner(
         let mut output_rx = capture_osc52.as_ref().map(|ch| ch.subscribe_output());
         #[cfg(unix)]
         let mut dirty = true;
+        // The window of the last capture, and the armed grid's output generation before it.
+        #[cfg(unix)]
+        let mut captured_at: Option<(usize, u64)> = None;
         #[cfg(unix)]
         let mut wake = Wake::Timeout;
         // Pane 0 of the snapshot path, re-resolved after a failed capture.
@@ -1696,6 +1699,7 @@ async fn handle_live_ws_inner(
                     dirty = true;
                 }
             }
+            let lines = capture_settings.window_lines.load(Ordering::Relaxed);
             #[cfg(unix)]
             let idle_frame = {
                 dirty |= last_published.is_none()
@@ -1705,13 +1709,17 @@ async fn handle_live_ws_inner(
                         .resize_settle_until_ms
                         .load(Ordering::Relaxed)
                         != 0;
+                // A window the grid can't serve still learns from it when the pane wrote.
+                let grid_at = live_grid.as_ref().map(|ch| (lines, ch.output_generation()));
+                let unwritten = captured_at.is_some() && captured_at == grid_at;
                 let due = capture_due(
-                    pane_observed(output_rx.is_some(), pane_count.0),
+                    pane_observed(output_rx.is_some() || unwritten, pane_count.0),
                     dirty,
                     wake,
                 );
                 wake = Wake::Timeout;
                 if due {
+                    captured_at = grid_at;
                     if let Some(rx) = output_rx.as_mut() {
                         rx.borrow_and_update();
                     }
@@ -1722,7 +1730,6 @@ async fn handle_live_ws_inner(
             };
 
             let sample_started = std::time::Instant::now();
-            let lines = capture_settings.window_lines.load(Ordering::Relaxed);
 
             // Fetch tmux's authoritative rendered cells.
             let outcome: CaptureOutcome;
@@ -1900,6 +1907,9 @@ async fn handle_live_ws_inner(
                 };
                 if captured {
                     dirty = capture_remains_dirty(&outcome, output_rx.as_ref());
+                    if grid_frame {
+                        captured_at = None;
+                    }
                 }
             }
             #[cfg(not(unix))]

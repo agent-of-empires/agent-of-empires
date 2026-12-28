@@ -307,6 +307,7 @@ pub(crate) fn spawn_request_for(
         claude_store_pin: instance.selected_claude_store_pin(),
         proxy: None,
         account: crate::server::acp_reconciler::launch_account(instance),
+        minted_host_env: None,
     }
 }
 

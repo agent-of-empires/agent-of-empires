@@ -3110,7 +3110,11 @@
       "id": "sidebar.system-health",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/api.test.ts", "src/components/__tests__/SystemHealthStrip.test.tsx"],
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/SystemHealthStrip.test.tsx",
+        "tests/sidebar-chrome.spec.ts"
+      ],
       "components": [
         "web/src/lib/systemHealth.ts",
         "web/src/lib/sessionFlagGate.ts",

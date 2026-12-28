@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { TipDto } from "../lib/api";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../lib/surfaces";
 import { Dialog } from "./Dialog";
+import { useDialogFocus } from "./dialogHooks";
 
 interface Props {
   tips: TipDto[];
@@ -27,9 +28,7 @@ export function TipsModal({ tips, startIndex, enabled, onMarkSeen, onSetEnabled,
   const [index, setIndex] = useState(clampedStart);
   const closeRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    closeRef.current?.focus();
-  }, []);
+  useDialogFocus(closeRef);
 
   // The initially shown tip is marked seen by the opener (App); navigation
   // marks the rest, so mark-on-view never runs from an effect.
