@@ -533,15 +533,21 @@ html[data-page-surface="950"] #top-edge {
 }
 /* Copy rows of a message, its text parts and its tables: hidden until hover or keyboard focus (touch has no hover,
    so they stay visible there). Only keyboard focus counts: a clicked button keeps focus, which must not pin the row
-   open. Direct children only, so a hovered message does not reveal its parts' rows. */
+   open. Direct children only, or in a row with a mark beside them, so a hovered message does not reveal its parts'
+   rows. */
 @media (hover: hover) and (pointer: fine) {
-  .acp-copy-host > .acp-copy-reveal {
+  .acp-copy-host > .acp-copy-reveal,
+  .acp-copy-host > .acp-copy-row > .acp-copy-reveal {
     opacity: 0;
   }
   .acp-copy-host:hover > .acp-copy-reveal,
+  .acp-copy-host:hover > .acp-copy-row > .acp-copy-reveal,
   .acp-copy-host > .acp-copy-reveal:has(:focus-visible),
   .acp-copy-host > .acp-copy-reveal[data-open="true"],
-  .acp-copy-host > .acp-copy-reveal[data-copied="true"] {
+  .acp-copy-host > .acp-copy-reveal[data-copied="true"],
+  .acp-copy-host > .acp-copy-row > .acp-copy-reveal:has(:focus-visible),
+  .acp-copy-host > .acp-copy-row > .acp-copy-reveal[data-open="true"],
+  .acp-copy-host > .acp-copy-row > .acp-copy-reveal[data-copied="true"] {
     opacity: 1;
   }
 }

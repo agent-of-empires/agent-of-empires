@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useId, useMemo, useState } from "react";
+import { createContext, Fragment, type ReactNode, useContext, useEffect, useId, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 import { FileText } from "lucide-react";
@@ -35,6 +35,7 @@ import {
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
+import { Spinner } from "../SandboxImageBanner";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
 import { messageActionRows, PromptActionsContext, type MessageAction } from "./messageActions";
@@ -52,6 +53,33 @@ const PRESSING = "data-pressing:select-none data-pressing:[-webkit-touch-callout
 
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
+
+// Most resends go within a moment; a mark only for a wait long enough to notice.
+const SENDING_AGAIN_AFTER_MS = 400;
+// True while this message's resend has waited that long.
+const SendingAgainContext = createContext(false);
+
+/** A bubble's copy row, with the resend mark beside the copy button. The mark sits outside the reveal, so it shows
+ *  while the button is hover-only. Screen readers get the message's status line instead. */
+function CopyRow({ children }: { children?: ReactNode }) {
+  const sendingAgain = useContext(SendingAgainContext);
+  if (!sendingAgain && !children) return null;
+  return (
+    <div className="acp-copy-row flex items-center gap-1.5">
+      {sendingAgain && (
+        <span
+          aria-hidden
+          data-testid="user-message-sending-again-mark"
+          className="flex items-center gap-1 text-meta italic text-text-secondary"
+        >
+          <Spinner size="h-3 w-3" />
+          Sending again
+        </span>
+      )}
+      {children && <div className="acp-copy-reveal">{children}</div>}
+    </div>
+  );
+}
 
 const NO_ROWS: readonly ActivityRow[] = [];
 
@@ -209,6 +237,16 @@ export function UserMessage() {
   });
   const promptActions = useContext(PromptActionsContext);
   const resending = !!promptActions?.resending.includes(messageId);
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    if (!resending) return;
+    const timer = setTimeout(() => setWaited(true), SENDING_AGAIN_AFTER_MS);
+    return () => {
+      clearTimeout(timer);
+      setWaited(false);
+    };
+  }, [resending]);
+  const sendingAgain = resending && waited;
   const resendingId = useId();
   const [editBusy, setEditBusy] = useState(false);
   const [, copy] = useCopy();
@@ -234,7 +272,7 @@ export function UserMessage() {
     <MessagePrimitive.Root
       ref={rootRef}
       {...rootProps}
-      aria-describedby={resending ? resendingId : undefined}
+      aria-describedby={sendingAgain ? resendingId : undefined}
       className={`group mt-4 flex flex-col items-end gap-1 ${PRESSING}`}
     >
       {menu}
@@ -330,33 +368,28 @@ export function UserMessage() {
           </div>
         )
       )}
-      {shareBubble ? (
-        <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
-          <div
-            data-testid="user-message-bubble"
-            data-message-body
-            className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
-          >
-            <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
-          </div>
-          {promptText.trim() && (
-            <div className="acp-copy-reveal">
-              <CopyMarkdownButton compact source={promptText} label="Copy prompt" />
+      <SendingAgainContext.Provider value={sendingAgain}>
+        {shareBubble ? (
+          <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
+            <div
+              data-testid="user-message-bubble"
+              data-message-body
+              className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
+            >
+              <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
             </div>
-          )}
-        </div>
-      ) : (
-        parts
-      )}
+            <CopyRow>
+              {promptText.trim() && <CopyMarkdownButton compact source={promptText} label="Copy prompt" />}
+            </CopyRow>
+          </div>
+        ) : (
+          parts
+        )}
+      </SendingAgainContext.Provider>
       {!labelled && promptActions && (
-        // Below the message it belongs to. Mounted with the row, so a Send again starting is announced.
-        <div
-          id={resendingId}
-          data-testid="user-message-sending-again"
-          role="status"
-          className={resending ? "text-meta text-text-secondary text-right" : "sr-only"}
-        >
-          {resending && "Sending again"}
+        // Mounted with the row, so the mark is announced once when it shows.
+        <div id={resendingId} data-testid="user-message-sending-again" role="status" className="sr-only">
+          {sendingAgain && "Sending again"}
         </div>
       )}
     </MessagePrimitive.Root>
@@ -448,9 +481,9 @@ function UserText({ text }: { text: string }) {
       >
         <Markdown text={text} smooth={false} breaks />
       </div>
-      <div className="acp-copy-reveal">
+      <CopyRow>
         <CopyMarkdownButton compact source={text} label="Copy prompt" />
-      </div>
+      </CopyRow>
     </div>
   );
 }

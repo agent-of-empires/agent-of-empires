@@ -4,7 +4,7 @@
 // device-binding header, so it renders broken. Pin that the Image part
 // resolves through ArtifactImage's authenticated fetch instead (see artifactMedia.tsx).
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   AssistantRuntimeProvider,
@@ -226,7 +226,9 @@ describe("UserMessage send labels", () => {
     expect(status.textContent).toBe("");
   });
 
-  it("marks the message being sent again, for screen readers too, and offers no second Send again on it", async () => {
+  it("marks a resent message beside its copy button after a moment, and offers no second Send again", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => vi.useRealTimers());
     const rows: ActivityRow[] = ["Check the logs", "Check the config"].map((text, i): ActivityRow => ({
       id: `p${i}`,
       kind: "user_prompt",
@@ -239,6 +241,10 @@ describe("UserMessage send labels", () => {
         <Harness messages={activityToThreadMessages(rows, false)} />
       </PromptActionsContext.Provider>,
     );
+    act(() => vi.advanceTimersByTime(399));
+    expect(screen.queryByTestId("user-message-sending-again-mark")).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    vi.useRealTimers();
     const marks = screen.getAllByTestId("user-message-sending-again");
     expect(marks.map((m) => [m.textContent, m.getAttribute("role")])).toEqual([
       ["", "status"],
@@ -246,8 +252,11 @@ describe("UserMessage send labels", () => {
     ]);
     const root = document.querySelector(`[aria-describedby="${marks[1]!.id}"]`);
     expect(root?.textContent).toContain("Check the config");
-    // At the message's bottom, below its text.
-    expect(root?.lastElementChild).toBe(marks[1]);
+    // Beside the copy button of the message it belongs to, and silent: the status line speaks for it.
+    const mark = screen.getByTestId("user-message-sending-again-mark");
+    expect(mark.closest(".acp-copy-row")?.querySelector('[aria-label="Copy prompt"]')).not.toBeNull();
+    expect(root?.contains(mark)).toBe(true);
+    expect(mark.getAttribute("aria-hidden")).toBe("true");
     fireEvent.contextMenu(screen.getByText("Check the config"));
     await screen.findByTestId("message-menu-edit");
     expect(screen.queryByTestId("message-menu-resend")).toBeNull();
