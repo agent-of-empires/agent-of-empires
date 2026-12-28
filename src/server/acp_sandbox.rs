@@ -378,6 +378,13 @@ fn ensure_container_blocking(
     if !instance.is_sandboxed() {
         return Ok(None);
     }
+    // Before the hook below, the provider pick and any undo: a refusal changes nothing.
+    let lease = exclusion.state.acp_supervisor.running_lease(&instance.id);
+    if lease.is_none() || instance.terminal_destination_preflight {
+        let path = instance.repo_config_path();
+        let config = <dyn SessionStore>::launch_configuration(&**store, path)?;
+        instance.ensure_sandbox_endpoint(&config)?;
+    }
     instance.ensure_sandbox_launchable_for(
         &**store,
         launch_agent,
@@ -897,6 +904,141 @@ mod tests {
         .await
         .unwrap()
         .unwrap()
+    }
+
+    /// #8313: a start must not build a second container while the pinned one may still exist.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_start_away_from_the_pinned_endpoint_builds_no_second_container() {
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin, EnvGuard};
+        const PINNED: &str = "fake://pinned";
+        const HERE: &str = "fake://launch";
+        // (case, pinned endpoint, container there, endpoint answers, configured, expected)
+        // Two entry points over one set of fakes, so the table is longer than the guard.
+        let cases = [
+            ("present", Some(PINNED), true, true, Some(HERE), "refused"),
+            (
+                "unreachable",
+                Some(PINNED),
+                true,
+                false,
+                Some(HERE),
+                "refused",
+            ),
+            ("gone", Some(PINNED), false, true, Some(HERE), "built"),
+            (
+                "same endpoint",
+                Some(HERE),
+                false,
+                true,
+                Some(HERE),
+                "built",
+            ),
+            (
+                "another address",
+                Some(PINNED),
+                true,
+                true,
+                Some(HERE),
+                "reused",
+            ),
+            ("unidentified", Some(PINNED), true, true, None, "built"),
+            ("no pin", None, false, true, Some(HERE), "built"),
+        ];
+        for (case, pinned, present, answers, configured, expected) in cases {
+            for structured in [false, true] {
+                let case = format!("{case}, structured={structured}");
+                let _app = crate::session::test_support::isolate_app_dir();
+                crate::session::config::update_config(|config| {
+                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                })
+                .unwrap();
+                let (runtime, _path) = construction_runtime();
+                let _host = match configured {
+                    Some(host) => EnvGuard::set(&[("DOCKER_HOST", host)]),
+                    None => EnvGuard::unset(&["DOCKER_HOST"]),
+                };
+                let project = runtime.path().join("project");
+                std::fs::create_dir(&project).unwrap();
+                let mut instance = construction_instance(&project);
+                if !structured {
+                    instance.view = crate::session::View::Terminal;
+                }
+                let _hooks = ConstructionHookCleanup(instance.id.clone());
+                let other = tempfile::tempdir().unwrap();
+                let (path, containers) = container_files_runtime(other.path(), "true");
+                drop(path);
+                if let Some(endpoint) = pinned {
+                    let (mut pin, _) = fake_sandbox_pin(other.path(), "old", 0, "");
+                    pin.runtime.endpoint = endpoint.into();
+                    pin.runtime.program = other.path().join(if answers {
+                        "runtime-bin/docker"
+                    } else {
+                        "runtime-bin/missing"
+                    });
+                    let sandbox = instance.sandbox_info.as_mut().unwrap();
+                    sandbox.container_id = Some("old".into());
+                    if present {
+                        std::fs::write(containers.join(&sandbox.container_name), "true").unwrap();
+                    }
+                    instance.sandbox_pin = Some(pin);
+                    // The configured address reaches the engine that holds the pinned one.
+                    if expected == "reused" {
+                        seed_running_resource(runtime.path(), "old", &sandbox.container_name);
+                    }
+                }
+                let before = instance.sandbox_pin.clone();
+                let error = if structured {
+                    let (state, store) = native(&instance).await;
+                    let exclusion = LaunchExclusion::acquire(state, &instance.id, false)
+                        .await
+                        .unwrap();
+                    ensure_container_for_session(store, instance, exclusion)
+                        .await
+                        .err()
+                } else {
+                    crate::server::test_support::seed_instances_on_disk_for_test(
+                        "default",
+                        vec![instance.clone()],
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let store = crate::session::Storage::new_unwatched("default").unwrap();
+                        instance
+                            .ensure_container_with_hook_in(
+                                &store,
+                                &tokio_util::sync::CancellationToken::new(),
+                                None,
+                                Instance::mint_before_start_env,
+                            )
+                            .err()
+                    })
+                    .await
+                    .unwrap()
+                };
+
+                let calls = std::fs::read_to_string(runtime.path().join("calls"));
+                let built = calls
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| l.starts_with("run "));
+                let refused = expected == "refused";
+                assert_eq!(built, expected == "built", "{case}: {error:?}");
+                assert_eq!(error.is_some(), refused, "{case}: {error:?}");
+                if refused {
+                    let row =
+                        crate::server::test_support::load_instances_from_disk_for_test("default")
+                            .remove(0);
+                    assert_eq!(row.sandbox_pin, before, "{case}");
+                    assert_eq!(
+                        row.sandbox_info.unwrap().container_id.as_deref(),
+                        Some("old"),
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

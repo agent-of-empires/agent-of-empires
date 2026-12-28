@@ -596,6 +596,33 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true)
     }
 
+    /// Refuses a start that would leave the pinned container behind on another endpoint and
+    /// build a second one. Changes nothing.
+    pub fn ensure_sandbox_endpoint(&self, config: &crate::session::LaunchConfig) -> Result<()> {
+        let sandbox = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled);
+        let (Some(pin), Some(sandbox)) = (&self.sandbox_pin, sandbox) else {
+            return Ok(());
+        };
+        // What a create would route by, as `DockerContainer::pin` records it.
+        let environment =
+            crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
+        let inherit = containers::container_interface::docker_env_args(&environment).inherit;
+        Ok(pin.runtime.ensure_start_reaches(
+            &config.global.sandbox.container_runtime.into(),
+            &inherit,
+            &DockerContainer::generate_name(&self.id),
+            &pin.container_id,
+        )?)
+    }
+
+    /// [`Self::ensure_sandbox_endpoint`] for a caller that holds no store.
+    pub fn ensure_local_sandbox_endpoint(&self) -> Result<()> {
+        self.ensure_sandbox_endpoint(&crate::session::storage::local_launch_configuration(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        ))
+    }
+
     /// `agent_launch` starts the agent, so a running container that does not hold its
     /// provider inputs is replaced; without it a running container is always reused.
     fn ensure_container_guarded(
@@ -608,6 +635,8 @@ impl Instance {
     ) -> Result<(containers::DockerContainer, bool)> {
         let acp_workspace_guard = self.is_structured();
         let launch_config = store.launch_configuration(self.repo_config_path())?;
+        // Before anything is recovered, removed or built, on every path into a container.
+        self.ensure_sandbox_endpoint(&launch_config)?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
         let checkpoint = || {
@@ -1158,6 +1187,7 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         );
+        self.ensure_sandbox_endpoint(&config)?;
         if !config.profile.host_hooks.before_start.is_empty() || self.sandbox_store_move_pending() {
             return Ok(());
         }

@@ -135,6 +135,46 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
+    /// Refuses a start that would build a second container while `name`, built as `id`, is or
+    /// may be on this endpoint. A configured endpoint that cannot be identified does not count as
+    /// another one, and neither does another address that holds the same container.
+    pub(crate) fn ensure_start_reaches(
+        &self,
+        configured: &ContainerRuntime,
+        inherit: &[(String, String)],
+        name: &str,
+        id: &str,
+    ) -> super::error::Result<()> {
+        let elsewhere = Self::capture_with(configured, inherit)
+            .is_ok_and(|now| now.kind != self.kind || now.endpoint != self.endpoint);
+        if !elsewhere
+            || configured
+                .inspect_container_id(name)
+                .is_ok_and(|found| found == id)
+        {
+            return Ok(());
+        }
+        let place = self.place();
+        let refusal = match self.exists_under_any_name(name) {
+            Ok(false) => return Ok(()),
+            Ok(true) => format!(
+                "AoE did not start this session. Its sandbox container is still on {place}, and \
+                 AoE now builds containers somewhere else. Nothing has changed. Point AoE back at \
+                 {place}, or remove the container there, then start the session again."
+            ),
+            Err(_) => format!(
+                "AoE did not start this session. Its sandbox container was built on {place}, AoE \
+                 now builds containers somewhere else, and it could not ask {place} about the \
+                 container. Nothing has changed. Check that {} is running there, or point AoE \
+                 back at it, then start the session again.",
+                self.runtime().display_name(),
+            ),
+        };
+        tracing::warn!(target: "containers.runtime", %name, endpoint = %self.endpoint,
+            "refused a start away from the pinned sandbox runtime");
+        Err(super::error::DockerError::PinnedElsewhere(refusal))
+    }
+
     /// Whether this endpoint has a container under any of `name`'s names.
     pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
         let runtime = self.runtime();

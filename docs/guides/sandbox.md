@@ -110,6 +110,10 @@ If `containers.conf` also supplies a value or mount that you withdraw from AoE, 
 
 AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
 
+### When the runtime address changes
+
+AoE records the runtime and address each Sandbox container was built on. If the configured one differs at the next start, for example because `CONTAINER_HOST`, `DOCKER_HOST`, the default connection or `container_runtime` changed, AoE does not start the Session while the old container is still there, or while that address does not answer. Nothing changes: point AoE back at the old address (restart the Daemon after changing its environment), or remove the container there, then start again. Once the container is gone, the next start builds on the configured runtime. The container is named `aoe-sandbox-` followed by the first eight characters of the Session ID; `docker ps -a` or `podman --url <address> ps -a` lists it. If that engine is gone for good, delete the Session, or make a change that offers to leave the container there, such as renaming its worktree directory.
+
 ## Requiring a sandbox
 
 ```toml

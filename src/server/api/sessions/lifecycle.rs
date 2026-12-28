@@ -3978,6 +3978,7 @@ fn reserve_structured_restart(
                 .as_ref()
                 .map_or(&native as &dyn SessionStore, |target| target),
         )?;
+        gated.ensure_local_sandbox_endpoint()?;
         if switches_agent(instance, body) {
             gated.ensure_agent_can_change()?;
         }
@@ -5387,6 +5388,7 @@ async fn prepare_agent_session_inner(
                             target
                         }),
                 )?;
+                probe.ensure_local_sandbox_endpoint()?;
                 if switches_agent(&instance, body) {
                     probe.ensure_agent_can_change()?;
                 }
