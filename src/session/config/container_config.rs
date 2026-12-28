@@ -1772,22 +1772,29 @@ fn configured_tools(session: &super::SessionConfig) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Two agents are set to use one config directory, which only the first to use it may.
+/// Two agents are set to use one config directory, which only `first` may.
 #[derive(Debug, thiserror::Error)]
 #[error("{} {}.", self.problem(), self.fix())]
 pub(crate) struct SharedConfigDir {
     folder: PathBuf,
     first: &'static str,
     second: &'static str,
+    /// `first` has the folder as its default, not by a recorded use.
+    by_default: bool,
 }
 
 impl SharedConfigDir {
     fn problem(&self) -> String {
+        let first = agent_display_name(self.first);
+        let reason = if self.by_default {
+            format!("it is the default folder of {first}")
+        } else {
+            format!("{first} used it first")
+        };
         format!(
-            "{} cannot use the folder `{}`, because {} used it first.",
+            "{} cannot use the folder `{}`, because {reason}.",
             agent_display_name(self.second),
             self.folder.display(),
-            agent_display_name(self.first),
         )
     }
 
@@ -1813,32 +1820,49 @@ fn agent_display_name(name: &'static str) -> &'static str {
     crate::agents::get_agent(name).map_or(name, |agent| agent.display_name)
 }
 
-/// Refuse `roots`, those of one agent, on a directory that another agent used
-/// first and is still set to use. Every name of one agent counts as that agent.
-/// Writes nothing: only [`take_config_dirs`] records a first use.
+/// Refuse `roots`, those of one agent, on a directory another agent has: the
+/// one recorded as its first user, else the one whose default directory it is,
+/// as long as that agent is set to use it. Every name of one agent counts as
+/// that agent. Writes nothing: only [`take_config_dirs`] records a first use.
 pub(crate) fn refuse_shared_config_dirs(
     app: &Path,
     roots: &[crate::migrations::v033_isolate_sandbox_content::ContentRoot],
     home: &Path,
     session: &super::SessionConfig,
 ) -> Result<()> {
-    use crate::migrations::v033_isolate_sandbox_content::first_user;
+    use crate::migrations::v033_isolate_sandbox_content::{canonical_expected_path, first_user};
     for root in roots {
-        let (Some(second), Some(recorded)) = (root_agent(root), first_user(app, &root.host)?)
-        else {
+        let Some(second) = root_agent(root) else {
             continue;
         };
-        let first = agent_config_mount_tools()
-            .into_iter()
-            .find(|agent| *agent == recorded && *agent != second);
-        let Some(first) = first else { continue };
-        if set_to_use(first, &root.host, home, session)? {
-            return Err(SharedConfigDir {
-                folder: root.host.clone(),
-                first,
-                second,
+        let recorded = first_user(app, &root.host)?;
+        if recorded.as_deref() == Some(second) {
+            continue;
+        }
+        let mut holders = Vec::new();
+        let mut owners = Vec::new();
+        for mount in agent_config_mounts() {
+            if recorded.as_deref() == Some(mount.tool_name) {
+                holders.push((mount.tool_name, false));
             }
-            .into());
+            if canonical_expected_path(&home.join(&mount.host_rel))? == root.host {
+                owners.push((mount.tool_name, true));
+            }
+        }
+        // Links can make one directory the default of two agents.
+        if !owners.contains(&(second, true)) {
+            holders.append(&mut owners);
+        }
+        for (first, by_default) in holders {
+            if set_to_use(first, &root.host, home, session)? {
+                return Err(SharedConfigDir {
+                    folder: root.host.clone(),
+                    first,
+                    second,
+                    by_default,
+                }
+                .into());
+            }
         }
     }
     Ok(())
@@ -5185,13 +5209,20 @@ mod tests {
     }
 
     /// The first agent to launch on a directory keeps it while a profile points
-    /// it there. In `launches`, `!` marks a refusal and `-` drops the tool's entry.
+    /// it there; before that, its default owner has it. In `launches`, `!` marks a
+    /// refusal and `-` points the tool elsewhere.
     #[test]
     #[serial_test::serial]
     fn a_config_directory_serves_the_agent_that_used_it_first() {
         for (case, folder, launches) in [
             ("not the first name", "shared", "codex claude! codex"),
-            ("not the default's owner", ".claude", "codex claude!"),
+            ("default owner", ".claude", "codex! claude codex!"),
+            ("record over owner", ".claude", "-claude codex claude!"),
+            (
+                "freed to the owner",
+                ".claude",
+                "-claude codex -codex claude",
+            ),
             ("one agent, two names", ".claude", "work claude codex!"),
             ("two agents, no record", "shared", "codex claude!"),
             ("freed", "shared", "codex -codex claude codex!"),
@@ -5216,11 +5247,12 @@ mod tests {
             let mut session = crate::session::config::SessionConfig::default();
             let work = ("work".to_owned(), "claude".to_owned());
             session.agent_detect_as.extend([work]);
-            let dirs = ["claude", "codex", "work"].map(|tool| (tool.to_owned(), entry.clone()));
+            let dirs = ["claude", "codex"].map(|tool| (tool.to_owned(), entry.clone()));
             session.agent_config_dir.extend(dirs);
             for launch in launches.split(' ') {
                 if let Some(tool) = launch.strip_prefix('-') {
-                    session.agent_config_dir.remove(tool);
+                    let elsewhere = home.join("elsewhere").to_str().unwrap().to_owned();
+                    session.agent_config_dir.insert(tool.into(), elsewhere);
                     continue;
                 }
                 let tool = launch.trim_end_matches('!');

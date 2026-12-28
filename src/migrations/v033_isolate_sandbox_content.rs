@@ -711,7 +711,8 @@ fn owned_root(app: &Path, instance: &str, path: &Path) -> Result<Option<RootCert
 }
 
 /// The agent that used a config directory first. Kept beside the certificates,
-/// outside every store a container mounts. A directory without one is free.
+/// outside every store a container mounts. A directory without one goes to the
+/// agent whose default it is, else to the next that launches there.
 #[derive(Serialize, Deserialize)]
 struct FirstUse {
     host: PathBuf,

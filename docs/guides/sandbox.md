@@ -239,25 +239,29 @@ synced and atomically installed. The resulting physical-root certificate binds
 the store to its instance; an unproven store is never treated as disposable.
 
 One config directory serves one agent. When `session.agent_config_dir` points two
-different agents at the same directory, only the agent that used it first in a
-sandbox can use it there. AoE records that agent in its own app directory when a
-sandbox launch takes the directory. It refuses to start, restart or switch to the
-other agent in a sandbox before it stops or removes anything, and the message
-names both agents and the directory. Give the other agent its own directory in
+different agents at the same directory, only one of them can use it in a sandbox:
+the agent that used it there first. AoE records that agent in its own app
+directory when a sandbox launch takes the directory. It refuses to start, restart
+or switch to the other agent in a sandbox before it stops or removes anything,
+and the message names both agents and the directory. Give the other agent its own
+directory in
 `session.agent_config_dir`. Two names for one agent, such as `claude` and a
 custom agent that runs Claude, can share a directory. A refused session keeps its
 files: AoE does not move, refresh or delete its store, and `aoe migrate` leaves
 it pending until the directories are separate.
 
-A directory with no record belongs to no agent yet, even when two agents already
-have stores in it from an earlier version: the next agent to launch there in a
-sandbox takes it. `aoe migrate` moves stores but takes no directory.
+A directory with no record belongs to the agent whose default directory it is,
+unless every profile points that agent elsewhere: `~/.claude` is Claude's, and AoE
+refuses Codex there even if Codex launches first or you never start Claude. If no
+agent has it as its default, the next agent to launch there in a sandbox takes it.
+Both rules also cover a directory where two agents already have stores from an
+earlier version. `aoe migrate` moves stores but takes no directory.
 
 To hand a directory to another agent, point the first agent somewhere else in
 `session.agent_config_dir`, in every profile that points it there. An agent with
 no entry uses its default directory, so `~/.claude` stays with Claude until
-Claude has an entry of its own. The next agent to launch in the directory then
-takes it.
+Claude has an entry of its own. The directory then has no record that counts, and
+the rule above decides who gets it.
 
 An agent given a new directory starts with a fresh store there, and its old store
 stays in the shared directory. To keep using the old store, give the first agent
