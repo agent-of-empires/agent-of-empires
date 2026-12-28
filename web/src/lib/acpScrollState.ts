@@ -28,6 +28,12 @@ export function saveScrollState(sessionId: string, state: AcpScrollState): void 
   safeSetItem(SCROLL_KEY_PREFIX + sessionId, JSON.stringify({ ...state, savedAt: Date.now() }));
 }
 
+/** Saves only over what opening the conversation stored. A sign-out or a deletion clears that while the view is still
+ *  open, and its last save must not bring it back. */
+export function updateScrollState(sessionId: string, state: AcpScrollState): void {
+  if (safeGetItem(SCROLL_KEY_PREFIX + sessionId) !== null) saveScrollState(sessionId, state);
+}
+
 export function loadScrollState(sessionId: string): AcpScrollState | null {
   if (!sessionId) return null;
   const raw = safeGetItem(SCROLL_KEY_PREFIX + sessionId);

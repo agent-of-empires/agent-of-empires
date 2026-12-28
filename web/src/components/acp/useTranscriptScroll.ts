@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
-import { loadScrollState, restoredScrollTop, saveScrollState } from "../../lib/acpScrollState";
+import { loadScrollState, restoredScrollTop, saveScrollState, updateScrollState } from "../../lib/acpScrollState";
 import { anchorIsStale, autoLoadDecision, isPinnedToBottom, scrollRestoreDelta } from "../../lib/historyScroll";
 import { promptRepinDecision } from "../../lib/promptRepin";
 import { readingPlace, readingPlaceDelta, type ReadingPlace } from "../../lib/readingPlace";
@@ -195,7 +195,7 @@ export function useTranscriptScroll({
           // Gated on the restore having run: the forced mount sample reads a tall
           // transcript at scrollTop 0 as unpinned and would clobber the saved intent.
           if (pinned !== prevStuck && didRestoreScrollRef.current) {
-            saveScrollState(sessionId, { stuck: pinned, top: vp.scrollTop });
+            updateScrollState(sessionId, { stuck: pinned, top: vp.scrollTop });
           }
         }
         // Momentum scrolling fires with no fresh touchmove; keep the gesture alive.
@@ -283,6 +283,7 @@ export function useTranscriptScroll({
     if (!didRestoreScrollRef.current) {
       didRestoreScrollRef.current = true;
       const saved = loadScrollState(sessionId);
+      if (!saved) saveScrollState(sessionId, { stuck: true, top: 0 });
       const stick = !saved || saved.stuck;
       wasAtBottomRef.current = stick;
       anchorIntentRef.current = stick;
@@ -307,7 +308,7 @@ export function useTranscriptScroll({
 
     const saveScroll = () => {
       const top = vp.clientHeight === 0 ? lastScrollTopRef.current : vp.scrollTop;
-      saveScrollState(sessionId, { stuck: wasAtBottomRef.current, top, place: placeRef.current });
+      updateScrollState(sessionId, { stuck: wasAtBottomRef.current, top, place: placeRef.current });
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") saveScroll();
