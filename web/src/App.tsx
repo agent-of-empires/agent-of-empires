@@ -3831,7 +3831,7 @@ function AppContent({
                       );
                       setShowSessionWizard(true);
                     }}
-                    onGroupCreated={refreshSessions}
+                    onRefresh={refreshSessions}
                     onCreateSession={handleCreateSession}
                     onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}
