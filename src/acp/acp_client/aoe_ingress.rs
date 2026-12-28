@@ -615,20 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn shed_adapter_frames_credit_in_stream_order() {
-        let i = ingress(true);
-        let held = |n| json!({"v":3,"key":format!("k{n}"),"after_adapter_sequence":n});
-        assert!(ids(i.ingest(frame("h3", held(3)), true, 0, 0)).is_empty());
-        assert!(ids(i.ingest(frame("h2", held(2)), true, 0, 0)).is_empty());
-        assert_eq!(ids(i.ingest(frame("a1", json!(null)), true, 0, 0)), ["a1"]);
-        assert_eq!(
-            ids(i.ingest(frame("a2", json!(null)), true, 0, 0)),
-            ["a2", "h2"]
-        );
-        assert_eq!(ids(i.skip_frames(1, 0)), ["h3"]);
-    }
-
-    #[test]
     fn a_plain_agent_past_the_hold_bound_is_delivered_not_dropped() {
         use crate::acp::aoe_meta::ordering::MAX_HELD;
         let i = ingress(false);

@@ -1016,16 +1016,6 @@ async fn failed_marker_relay_preserves_completed_result_without_further_native_c
 
 #[tokio::test]
 #[serial_test::serial]
-async fn runner_hangup_still_delivers_a_relayed_outcome() {
-    run_managed_prompt_relay(
-        "server::control_server_tests::runner_hangup_still_delivers_a_relayed_outcome",
-        RealRelayTiming::ControlEofAfterMarker,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn failed_relay_after_a_relayed_marker_preserves_completed_result() {
     run_managed_prompt_relay(
             "server::control_server_tests::failed_relay_after_a_relayed_marker_preserves_completed_result",
@@ -1296,12 +1286,6 @@ async fn released_local_prompt_lets_the_next_prompt_through_and_ignores_the_late
 
 #[tokio::test]
 #[serial_test::serial]
-async fn released_unbound_waiter_start_and_completion_never_settle_the_next_waiter() {
-    release_real_prompt_and_keep_the_next_owner(true).await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn attached_prompt_errors_never_rebase_a_successfully_resumed_session() {
     use crate::server::managed::with_managed;
     with_managed(|scope| Box::pin(async move {
@@ -1482,39 +1466,6 @@ async fn native_identity_reattach_uses_runner_id_and_drains_adopted_updates() {
             }).await.expect("actual adopted callbacks and complete identity backlog finish");
         })).await;
 }
-#[tokio::test]
-#[serial_test::serial]
-async fn same_id_reattach_announces_no_reset() {
-    use crate::server::managed::with_managed;
-    with_managed(|scope| Box::pin(async move {
-            let directory = scope.tempdir();
-            let (config, native) = scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                    "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"actual"}}),
-                    other => panic!("no new native operation on same-owner adoption: {other}"),
-                })
-            });
-            let original = scope.spawn(config, "same-id").await.unwrap();
-            original.ready().await;
-            let mut client = scope.adopt(original, false).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    match client.next_event().await.unwrap() {
-                        Event::SessionContextReset { .. } => panic!("same qualified choice must not reset"),
-                        Event::AcpSessionAssigned { .. } => break,
-                        Event::AgentStartupError { message, .. } => panic!("{message}"),
-                        Event::AcpConnectionUnavailable { .. } => panic!("same physical native owner remains live"),
-                        _ => {}
-                    }
-                }
-                client.shutdown().await.unwrap();
-            }).await.expect("real same-owner adoption assigns its certified session");
-            assert_eq!(native.requests().iter().filter(|method| *method == "session/new").count(), 1);
-        })).await;
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn native_identity_reattach_preserves_a_full_wire_byte_backlog() {

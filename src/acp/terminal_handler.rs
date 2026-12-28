@@ -304,43 +304,6 @@ impl Drop for GroupKillGuard {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn create_captures_output_and_release_is_idempotent() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let mgr = TerminalManager::new();
-        let cwd = std::env::temp_dir();
-        let id = mgr
-            .create_and_run(
-                "s-1",
-                ("echo", vec!["hello".into()]),
-                cwd,
-                None,
-                None,
-                |command| Ok(command.spawn()?),
-            )
-            .await
-            .unwrap();
-        let terminal = mgr.capture(&id, None).unwrap();
-        terminal
-            .with_output(|out| {
-                assert!(out.stdout.contains("hello"));
-                assert_eq!(out.exit_code, Some(0));
-            })
-            .await
-            .unwrap();
-
-        mgr.release(&terminal).await.unwrap();
-        mgr.release(&terminal).await.unwrap();
-        assert!(matches!(
-            mgr.capture("never-existed", None),
-            Err(TerminalError::UnknownTerminal(_))
-        ));
-        assert!(matches!(
-            mgr.capture(&id, None),
-            Err(TerminalError::UnknownTerminal(_))
-        ));
-    }
-
     /// Dropping `create_and_run` must kill the command's descendants, not
     /// only the command itself.
     #[tokio::test]

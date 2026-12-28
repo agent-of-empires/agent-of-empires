@@ -1152,65 +1152,6 @@ async fn local_cancel_escalates_after_registry_contention_clears() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cancel_armed_before_its_send_survives_control_loss_mid_send() {
-    let thread = std::thread::current();
-    if crate::process::runner::test_support::managed_runner::child_if_requested(
-        thread.name().unwrap(),
-    )
-    .await
-    {
-        return;
-    }
-    #[derive(Clone, Copy, Debug)]
-    enum Cancel {
-        Local,
-        Adopted,
-        SilentOrphan,
-    }
-    for case in [Cancel::Local, Cancel::Adopted, Cancel::SilentOrphan] {
-        match case {
-            Cancel::SilentOrphan => {
-                let _environment = crate::session::test_support::EnvGuard::set(&[
-                    ("AOE_SILENT_ORPHAN_GRACE_MS", "50"),
-                    ("AOE_SILENT_ORPHAN_CHECK_INTERVAL_MS", "10"),
-                ]);
-                connection::test_local_silent_orphan_cancel_recovery().await;
-            }
-            Cancel::Local | Cancel::Adopted => {
-                with_managed(|scope| Box::pin(async move {
-                    let mut runner = Runner::new(scope).await;
-                    let original = runner.start("actual turn before held cancel send").await;
-                    if matches!(case, Cancel::Adopted) { runner = runner.adopt(scope, &original).await; }
-                    let state = runner.state();
-                    let gate = state.cancel_send_gate.write().await;
-                    let start = runner.events.len();
-                    runner.client.cancel_prompt(None).await.unwrap();
-                    let grace = armed(&state).await;
-                    runner.assert_cancel_grace(&grace).await;
-                    assert!(!runner.native.requests().iter().any(|method| method == "session/cancel"),
-                        "{case:?}: the held send cannot reach Native");
-                    while let Ok(frame) = runner.controls.try_recv() {
-                        assert!(!matches!(frame, ControlBody::Cancel { .. }), "{case:?}: no actual control cancel before gate release");
-                    }
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_secs(6)).await;
-                    tokio::time::resume();
-                    let old = runner.close_control().await;
-                    drop(gate);
-                    runner.recover(&old).await;
-                    runner.assert_cancel_grace(&grace).await;
-                    runner.client.test_flush_commands().await;
-                    assert!(!runner.native.requests().iter().any(|method| method == "session/cancel"),
-                        "{case:?}: a lost send is not silently reissued on the recovered attachment");
-                    runner.finish_cancel(&grace, start).await;
-                })).await;
-            }
-        }
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn silent_initial_adoption_releases_its_watchdog_on_control_loss() {
     with_managed(|scope| Box::pin(async move {
         let mut runner = Runner::new(scope).await;

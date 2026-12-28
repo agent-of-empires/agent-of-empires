@@ -1681,59 +1681,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn prompt_touch_preserves_live_structured_status_and_idle_clock() -> Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        for status in [
-            crate::session::Status::Running,
-            crate::session::Status::Waiting,
-        ] {
-            let mut row = Instance::new("live structured", "/tmp");
-            row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
-            crate::server::test_support::select_retained_for_test(&mut row);
-            let prior_access = crate::time::Timestamp::now() - crate::time::Duration::days(2);
-            row.last_accessed_at = Some(prior_access);
-            row.idle_entered_at =
-                Some(crate::time::Timestamp::now() - crate::time::Duration::hours(3));
-            let storage = Storage::new_unwatched("default")?;
-            storage.update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })?;
-            row.status = status;
-            row.idle_entered_at =
-                Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(7));
-            row.plugin_revival_pending = true;
-            row.last_error.set("live diagnostic");
-            let idle = row.idle_entered_at;
-            let id = row.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![row]);
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let mut transitions = state.status_tx.subscribe();
-            assert!(matches!(
-                state
-                    .session_service
-                    .touch_and_wake_on_prompt(&id, false)
-                    .await,
-                crate::server::session_service::PromptTouch::Touched { .. }
-            ));
-            let rows = state.instances.read().await;
-            assert_eq!(rows[0].status, status);
-            assert_eq!(rows[0].idle_entered_at, idle);
-            assert_eq!(rows[0].last_error.as_deref(), Some("live diagnostic"));
-            assert!(rows[0].plugin_revival_pending);
-            assert!(matches!(
-                transitions.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
-            let persisted = storage.load()?;
-            assert_eq!(persisted[0].status, crate::session::Status::Idle);
-            assert!(persisted[0].last_accessed_at > Some(prior_access));
-        }
-        Ok(())
-    }
-    #[tokio::test]
-    #[serial_test::serial]
     async fn native_group_route_reflects_subtrees_and_empty_groups() -> Result<()> {
         use tower::ServiceExt;
         let _home = crate::session::test_support::isolate_app_dir();

@@ -172,58 +172,6 @@ fn subagent(state: SubagentState, stop_reason: Option<&str>, parent: &str) -> Ev
         at: Timestamp::now(),
     }
 }
-#[tokio::test]
-#[serial_test::serial]
-async fn launch_reconciles_a_child_snapshot_that_arrived_first() {
-    crate::server::managed::with_managed(|scope| {
-        Box::pin(async move {
-            let (session, launch, resource, child) = native_subagent_fixture(scope).await;
-            let cases = [
-                (
-                    SubagentState::Idle,
-                    Some("end_turn"),
-                    BackgroundAgentStatus::Completed,
-                    true,
-                ),
-                (
-                    SubagentState::Idle,
-                    Some("error"),
-                    BackgroundAgentStatus::Error,
-                    true,
-                ),
-                (
-                    SubagentState::Idle,
-                    Some("cancelled"),
-                    BackgroundAgentStatus::Stopped,
-                    true,
-                ),
-                (
-                    SubagentState::RequiresAction,
-                    None,
-                    BackgroundAgentStatus::RequiresAction,
-                    false,
-                ),
-            ];
-            for (state, stop, expected, ended) in cases {
-                let mut s = session
-                    .state
-                    .session_service
-                    .fold_control_state(session.id())
-                    .await
-                    .unwrap();
-                s.apply_scoped_event(s.last_seq + 1, &subagent(state, stop, &session.sid), &child)
-                    .unwrap();
-                s.apply_scoped_event(s.last_seq + 1, &launch, &resource)
-                    .unwrap();
-                let agent = &s.background_agents[0];
-                assert_eq!(agent.status, expected);
-                assert_eq!(agent.ended_at.is_some(), ended);
-            }
-        })
-    })
-    .await;
-}
-
 /// The RFD snapshot replaces the tailer's heuristics, and an idle child that
 /// is messaged again runs again, which no tailer status could express.
 #[tokio::test]

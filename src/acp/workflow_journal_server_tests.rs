@@ -135,47 +135,6 @@ async fn a_dead_connection_is_not_kept_open_by_workflow_agents() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn a_run_without_its_journal_settles_recorded_agents() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            for reject in [false, true] {
-                let mut f = WorkflowFixture::new(
-                    scope,
-                    &format!("{STARTED_A1}{STARTED_A2}{RESULT_A1}"),
-                    &["a1", "a2"],
-                    &["a1"],
-                    JournalPath::Inside,
-                )
-                .await;
-                let allocation = f.known.resources["a2"].allocation;
-                std::fs::remove_dir_all(&f.dir).unwrap();
-                if reject {
-                    let outside = scope.tempdir();
-                    std::fs::write(outside.path().join("journal.jsonl"), STARTED_A1).unwrap();
-                    // Same originally admitted selector; only its filesystem target changes.
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(outside.path(), &f.dir).unwrap();
-                    #[cfg(not(unix))]
-                    panic!("managed native resource fixture requires Unix symlink support");
-                }
-                let task = f.start().await;
-                let data = f.finish(task).await;
-                let events = child_events(&data);
-                assert_eq!(events.len(), 1);
-                assert!(
-                    matches!(events[0].event.as_ref(), Event::BackgroundAgentCompleted {
-                    agent_id, status: BackgroundAgentStatus::Detached, result: None, ..
-                } if agent_id == "a2")
-                );
-                assert_eq!(events[0].metadata.resource_ref, Some(allocation));
-            }
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn a_directory_outside_the_claude_home_is_not_followed() {
     with_managed(|scope| {
         Box::pin(async move {

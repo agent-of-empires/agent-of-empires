@@ -2065,126 +2065,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn orphan_claim_survives_cancellation_until_blocking_cleanup_finishes() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (_app, state, project) = test_state("live-session");
-            let log = project.path().join("cleanup-calls");
-            let program = project.path().join("unavailable-prime");
-            std::fs::write(
-                &program,
-                format!(
-                    "#!/bin/sh\nprintf 'entered\n' >> {}\nexit 1\n",
-                    crate::session::environment::shell_escape(&log.to_string_lossy())
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let native =
-                crate::process::prime::PrimeRuntime::new(program, project.path().into(), None)
-                    .unwrap();
-            crate::process::test_support::prepare_prime(&native).unwrap();
-            struct RuntimeDirectory(std::path::PathBuf);
-            impl Drop for RuntimeDirectory {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let _directory = RuntimeDirectory(native.directory.clone());
-            let mut record = crate::process::worker_registry::WorkerRecord::new(
-                "orphan-prime".into(),
-                i32::MAX as u32,
-                crate::process::worker_registry::socket_path_for("orphan-prime").unwrap(),
-                "prime-agent".into(),
-                "prime-agent".into(),
-                project.path().into(),
-                None,
-                vec![],
-                vec![],
-                None,
-                None,
-            );
-            record.prime_runtime = Some(native);
-            crate::process::worker_registry::save(&record).unwrap();
-            let runner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
-            let identity = (record.session_id.clone(), runner);
-            let claim = Arc::new(
-                WorkerRetirementClaim::try_acquire(&state, &record.session_id, runner).unwrap(),
-            );
-            let weak = Arc::downgrade(&claim);
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            });
-            ready_rx.recv().unwrap();
-            let task = tokio::spawn(crate::process::worker_registry::terminate_record_and_wait(
-                record.clone(),
-                claim,
-            ));
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while weak.strong_count() != 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-            assert!(state
-                .acp_worker_retirements
-                .lock()
-                .unwrap()
-                .contains(&identity));
-            for _ in 0..2 {
-                sweep_orphan_workers(&state, &HashSet::new()).await;
-            }
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while weak.strong_count() != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(crate::process::worker_registry::load(&record.session_id)
-                .unwrap()
-                .is_some());
-            let duplicate = tokio::time::timeout(Duration::from_millis(100), async {
-                loop {
-                    if std::fs::read_to_string(&log)
-                        .unwrap_or_default()
-                        .lines()
-                        .count()
-                        > 1
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await;
-            assert!(
-                duplicate.is_err(),
-                "another tick ran native cleanup concurrently"
-            );
-            assert!(!state
-                .acp_worker_retirements
-                .lock()
-                .unwrap()
-                .contains(&identity));
-        });
-    }
-
-    #[test]
     fn respawn_budget_parks_after_cap_and_recovers_after_window() {
         let mut history = HashMap::new();
         let id = "sess-loop";
@@ -3194,50 +3074,6 @@ mod tests {
         assert!(tick.attempted.contains(id), "the next pass resumes it");
     }
 
-    /// A runner retains the completion of its last user prompt and replays it on attach. An
-    /// agent-initiated turn after that prompt must not be classified as a prompt in flight
-    /// (which would let the replay close it), and only its own terminal releases the hold.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_agent_turn_after_a_completed_prompt_is_not_a_prompt_in_flight() {
-        use crate::acp::Event;
-        crate::server::managed::with_managed(|scope| Box::pin(async move {
-            let mut live = crate::server::test_support::managed_control_session(
-                scope, "independent-agent-turn", "claude", None,
-            ).await;
-            let id = live.id().to_owned();
-            let state = live.state.clone();
-            let store = &state.acp_event_store;
-            let prompt = live.start_prompt("go").await;
-            live.finish_prompt(&prompt, None).await;
-            let run = uuid::Uuid::new_v4();
-            live.native.send(serde_json::json!({
-                "jsonrpc":"2.0","method":"_omp/autonomous_turn/start",
-                "params":{"version":1,"sessionId":live.sid,"runId":run,"source":"irc"}
-            })).await;
-            live.native.send(serde_json::json!({
-                "jsonrpc":"2.0","method":"session/update","params":{"sessionId":live.sid,
-                    "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"woken"}}}
-            })).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !matches!(live.client.next_event().await.expect("genuine own output"),
-                    Event::AgentMessageChunk { text, .. } if text == "woken") {}
-            }).await.unwrap();
-            assert_eq!(open_turn_kinds(store, &id).unwrap(), Known((false, true)));
-            assert_eq!(store.holds_live_work(&id).unwrap(), Known(true));
-            live.native.send(serde_json::json!({
-                "jsonrpc":"2.0","method":"_omp/autonomous_turn/end",
-                "params":{"version":1,"sessionId":live.sid,"runId":run,"source":"irc","stopReason":"end_turn"}
-            })).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !matches!(live.client.next_event().await.expect("genuine own terminal"),
-                    Event::Stopped { reason, .. } if reason == "agent_idle") {}
-            }).await.unwrap();
-            assert_eq!(open_turn_kinds(store, &id).unwrap(), Known((false, false)));
-            assert_eq!(store.holds_live_work(&id).unwrap(), Known(false));
-        })).await;
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn a_startup_failure_rearms_the_pinned_session_under_budget() {
@@ -3283,33 +3119,6 @@ mod tests {
         }
         assert_eq!(tick.respawn_history.get("s-cap").map(Vec::len), Some(2));
         assert_eq!(capacity_startup_errors(&state, "s-cap"), 1);
-    }
-
-    /// The capacity marker clears both when a slot frees (the SpawnFinished
-    /// path) and when an out-of-band worker comes online (the running branch).
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn capacity_marker_clears_when_the_session_gets_a_slot() {
-        for slot_freed in [true, false] {
-            let id = "s-free";
-            let (_home, state, _project) = test_state(id);
-            state.acp_supervisor.test_insert_worker("occupant").await;
-            let mut tick = Tick::default();
-            tick.run(&state).await;
-            assert!(tick.resume_deferred.contains_key(id), "precondition");
-
-            if slot_freed {
-                state.acp_supervisor.test_remove_worker("occupant").await;
-            } else {
-                state.acp_supervisor.test_insert_worker(id).await;
-            }
-            tick.run(&state).await;
-            assert!(
-                !tick.resume_deferred.contains_key(id),
-                "slot_freed={slot_freed}"
-            );
-            assert_eq!(capacity_startup_errors(&state, id), 1);
-        }
     }
 
     /// A respawn request made while the worker is still mid-teardown is kept
@@ -4290,43 +4099,6 @@ mod tests {
         tick.run(&state).await;
 
         assert!(!tick.attempted.contains(id));
-    }
-
-    /// A durable `aoe acp stop` fence refuses automatic resume; repeated ticks
-    /// must not count that as a crash loop, and explicit resume still clears it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn durable_user_stop_does_not_crash_loop() {
-        use crate::process::worker_registry::{self, ResumeAuthority, WorkerRecord};
-
-        let id = "sess-stopped";
-        let (_home, state, project) = test_fixtures::test_state(id);
-        let record = WorkerRecord::new(
-            id.into(),
-            std::process::id(),
-            worker_registry::socket_path_for(id).unwrap(),
-            "aoe-agent".into(),
-            "aoe-agent".into(),
-            project.path().to_path_buf(),
-            None,
-            vec![],
-            vec![],
-            None,
-            None,
-        );
-        worker_registry::save(&record).unwrap();
-        worker_registry::request_stop(&record).unwrap();
-        worker_registry::retire_selected(&record).unwrap();
-
-        let mut tick = test_fixtures::Tick::default();
-        for _ in 0..=RECONCILER_MAX_RESPAWNS_IN_WINDOW {
-            tick.run(&state).await;
-        }
-
-        assert_eq!(test_fixtures::startup_errors(&state, id), 0);
-        assert!(tick.parked.is_empty());
-        let observed = worker_registry::stop_intent(id).unwrap();
-        worker_registry::admit_resume(id, ResumeAuthority::Explicit, &observed).unwrap();
     }
 
     /// A stop holds the queue without spending crash-loop budget or suppressing

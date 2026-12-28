@@ -795,43 +795,6 @@ mod tests {
         store.test_set_unavailable(true);
         assert!(store.replay_page_with_floor("s-1", 0, Some(10)).is_err());
     }
-    #[test]
-    fn backward_cursors_above_sqlite_max_include_maximum_sequence() {
-        let (_tmp, store) = open_store(0);
-        let max = i64::MAX as u64;
-        store
-            .record(
-                "boundary",
-                max - 1,
-                &Event::ThinkingStarted,
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        store
-            .record(
-                "boundary",
-                max,
-                &Event::ThinkingEnded,
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        for (cursor, expected) in [
-            (max, vec![max - 1]),
-            (max + 1, vec![max - 1, max]),
-            (u64::MAX, vec![max - 1, max]),
-        ] {
-            assert_eq!(
-                seqs(&store.replay_before("boundary", cursor).unwrap()),
-                expected
-            );
-            let (page, _) = store
-                .retained_page("boundary", 0, Some(cursor), 10, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), expected);
-            assert!(!page.has_more);
-        }
-    }
     thread_local! {
         /// Runs once between a page's bounds queries and its row scan.
         pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =

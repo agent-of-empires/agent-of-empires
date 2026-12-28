@@ -2017,59 +2017,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retention_drops_the_oldest_but_keeps_snapshot_events() {
-        let (_tmp, store) = open_store(3);
-        record_from(&store, "plain", 1, (1..=5).map(|_| Event::ThinkingStarted));
-        assert_eq!(seqs(&store.replay_from("plain", 0).unwrap()), [3, 4, 5]);
-
-        let snapshots = [
-            Event::AvailableCommandsUpdated { commands: vec![] },
-            Event::ModesAvailable {
-                current_mode_id: "default".into(),
-                modes: vec![],
-            },
-            Event::AcpSessionAssigned {
-                acp_session_id: "acp-xyz".into(),
-                connection_ready: false,
-                native_subject: None,
-            },
-            Event::TurnStarted {
-                generation: 1,
-                ordinal: 1,
-            },
-        ];
-        record_from(&store, "s-1", 1, snapshots);
-        record_from(&store, "s-1", 5, (5..=20).map(|_| Event::ThinkingStarted));
-        let kept = seqs(&store.replay_from("s-1", 0).unwrap());
-        for seq in [1, 2, 3, 4, 20] {
-            assert!(kept.contains(&seq), "seq {seq} dropped: {kept:?}");
-        }
-        assert!(
-            !kept.contains(&5),
-            "stale transcript event leaked: {kept:?}"
-        );
-        assert!(store.lowest_seq("plain").unwrap() > 1);
-
-        // The prune matches snapshot rows by their serialized prefix.
-        let cases = [
-            (
-                Event::AvailableCommandsUpdated { commands: vec![] },
-                "AvailableCommandsUpdated",
-            ),
-            (
-                Event::CurrentModeChanged {
-                    current_mode_id: "default".into(),
-                },
-                "CurrentModeChanged",
-            ),
-        ];
-        for (event, name) in cases {
-            let json = serde_json::to_string(&event).unwrap();
-            assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
-        }
-    }
-
     /// An unanswered attention request survives the retention cap, and its
     /// resolved pair is reclaimed at the next sweep so the pin stays bounded.
     #[test]

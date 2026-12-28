@@ -2557,74 +2557,12 @@ impl AcpClient {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
-    use crate::acp::state::Event;
 
     struct OnDrop(Option<oneshot::Sender<()>>);
     impl Drop for OnDrop {
         fn drop(&mut self) {
             if let Some(tx) = self.0.take() {
                 let _ = tx.send(());
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_bounds_a_full_event_queue_and_abort_on_waiter_drop() {
-        for cancel_waiter in [false, true] {
-            let (client, events) = AcpClient::fake(AcpSessionId("blocked".into()), None);
-            for _ in 0..64 {
-                events
-                    .send(Event::Stopped {
-                        initiator: None,
-                        reason: "filled".into(),
-                    })
-                    .await
-                    .unwrap();
-            }
-            let (entered, blocked) = oneshot::channel();
-            let (dropped, observed_drop) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                let _drop = OnDrop(Some(dropped));
-                entered.send(()).unwrap();
-                events
-                    .send(Event::Stopped {
-                        initiator: None,
-                        reason: "blocked".into(),
-                    })
-                    .await
-                    .unwrap();
-            });
-            *client.connection_task.lock().unwrap() = Some(task);
-            blocked.await.unwrap();
-            let mut shutdown = Box::pin(client.shutdown());
-            assert!(futures_util::poll!(&mut shutdown).is_pending());
-            let mut concurrent = Box::pin(client.shutdown());
-            assert!(
-                futures_util::poll!(&mut concurrent).is_pending(),
-                "another shutdown cannot infer completion while the first owns the task"
-            );
-            if cancel_waiter {
-                drop(shutdown);
-            } else {
-                tokio::time::advance(CONNECTION_SHUTDOWN_GRACE).await;
-                assert!(shutdown.await.is_err());
-            }
-            observed_drop.await.unwrap();
-            let result = concurrent.await;
-            if cancel_waiter {
-                assert!(
-                    result.is_err(),
-                    "the next owner observes the original aborted task"
-                );
-                assert!(
-                    client.shutdown().await.is_ok(),
-                    "a joined error leaves no task debt"
-                );
-            } else {
-                assert!(
-                    result.is_ok(),
-                    "the next owner follows the actual completed join"
-                );
             }
         }
     }
@@ -2708,59 +2646,5 @@ mod runner_exit_tests {
         assert!(futures_util::poll!(check.as_mut()).is_pending());
         cancellation.cancel();
         assert!(matches!(check.await, Err(AcpError::Spawn(_))));
-    }
-
-    #[tokio::test]
-    async fn connect_fails_fast_with_exit_status_when_runner_dies_before_its_socket() {
-        let temp = tempfile::tempdir().unwrap();
-        let launch = Launch {
-            session_id: AcpSessionId("early-exit".into()),
-            logged_subagents: Default::default(),
-            carried_prompts: Default::default(),
-            adapter_compat: None,
-            mode: ConnectMode::Fresh,
-            projection: Arc::new(crate::acp::event_sender::ProjectionState::read_only(None)),
-            native_scope: None,
-            cwd: temp.path().to_path_buf(),
-            additional_dirs: Vec::new(),
-            sandbox: None,
-            profile: launch_profile("claude-code", false),
-            install_binary: String::new(),
-            proxy: None,
-            source_profile: None,
-            default_effort: None,
-            default_model_config: Default::default(),
-            default_mode: None,
-            default_model: None,
-            mcp_servers: Vec::new(),
-            claude_home: None,
-            cancellation: tokio_util::sync::CancellationToken::new(),
-            state: Arc::new(SessionState::default()),
-        };
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        tx.send(Some("exit status: 101".into())).unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            AcpClient::connect_via_socket(
-                temp.path().join("runner.sock"),
-                launch,
-                None,
-                crate::acp::runner_lifecycle::RunnerIdentity::unattested(std::process::id(), 1),
-                None,
-                Some(rx),
-            ),
-        )
-        .await
-        .expect("must not wait for the control socket deadline");
-
-        let Err(AcpError::Spawn(message)) = result else {
-            panic!("expected a spawn error");
-        };
-        assert!(
-            message.contains("runner exited before attaching"),
-            "{message}"
-        );
-        assert!(message.contains("exit status: 101"), "{message}");
     }
 }

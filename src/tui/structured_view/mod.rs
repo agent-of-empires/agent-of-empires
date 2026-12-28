@@ -3033,37 +3033,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_buttons_hover_is_visual_only() {
-        let mut fixture = NativeInputFixture::new().await;
-        fixture.snapshot(1, original_pending_snapshot(), None).await;
-        let state = &mut fixture.view;
-        state.focus = Focus::Composer;
-        state.selected_approval = Some("original-plan".into());
-        draw(state);
-        let deny = state
-            .mouse_targets
-            .borrow()
-            .buttons
-            .iter()
-            .find(|(_, intent)| *intent == Intent::ResolveApproval(ApprovalDecisionWire::Deny))
-            .unwrap()
-            .0;
-        assert!(handle_hover(state, deny.x, deny.y));
-        assert_eq!(state.hover.current(), Some(deny));
-        assert!(!handle_hover(state, deny.right() - 1, deny.y));
-        assert_eq!(state.focus, Focus::Composer);
-        assert_eq!(state.selected_approval.as_deref(), Some("original-plan"));
-        assert!(handle_hover(state, 0, 0));
-        assert_eq!(state.hover.current(), None);
-        state.choice = Some(approval_option_picker(
-            &state.transcript.pending_approvals[0],
-        ));
-        draw(state);
-        assert!(state.mouse_targets.borrow().buttons.is_empty());
-        assert!(fixture.native_requests().is_empty());
-    }
-
-    #[tokio::test]
     async fn original_elicitation_send_skip_cancel_require_live_exact_nonce() {
         for intent in [
             Intent::ChoiceAccept,

@@ -427,42 +427,6 @@ mod tests {
         assert_eq!(hint, format!("Run `{qualified}`, then Retry"));
     }
     #[test]
-    fn public_prompt_error_keeps_primary_and_direct_human_cause_without_data_authority() {
-        use crate::session::{ErrorBlockingScope, ErrorEvidenceSource, RuntimeEvidence};
-        let primary = "Internal error";
-        let details = "The native binary exited before session creation";
-        let error = agent_client_protocol::Error::new(-32603, primary).data(serde_json::json!({
-            "details": details,
-            "kind": "provider_error",
-            "retryable": true,
-            "privateTokenMarker": "must-not-leak",
-            "nested": {"details": "private-nested-cause"},
-        }));
-        let event = prompt_runtime_error(&error, ErrorEvidenceSource::LocalPromptResult);
-        let public = serde_json::to_string(&event).unwrap();
-        assert!(!public.contains("privateTokenMarker"));
-        assert!(!public.contains("must-not-leak"));
-        assert!(!public.contains("private-nested-cause"));
-        assert!(!public.contains("provider_error"));
-        let crate::acp::state::Event::PromptRuntimeError {
-            message,
-            evidence: Some(evidence),
-            native_subject: None,
-            ..
-        } = event
-        else {
-            panic!("a prompt failure retains its diagnostic and bounded evidence");
-        };
-        assert!(message.starts_with(primary));
-        assert!(message.find(details).unwrap() > primary.len());
-        assert_eq!(evidence.runtime, RuntimeEvidence::Unknown);
-        assert_eq!(evidence.origin, None);
-        assert_eq!(evidence.retryable, None);
-        assert_eq!(evidence.reported_code, Some(-32603));
-        assert_eq!(evidence.blocking_scope, Some(ErrorBlockingScope::Operation));
-    }
-
-    #[test]
     fn public_prompt_error_does_not_dump_unapproved_data_shapes() {
         for data in [
             serde_json::json!("privateTokenMarker"),

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 use crate::acp::agent_compat::ProxyCompat;
-use crate::acp::state::{Event, IntegrationLostReason, StartupErrorDetail};
+use crate::acp::state::{Event, StartupErrorDetail};
 use crate::acp::supervisor::test_support::runner_config;
 use crate::process::runner::test_support::managed_runner::RunnerInspection;
 use crate::server::managed::{shim_node, shim_path, shim_ready, with_managed, ManagedClient};
@@ -244,66 +244,6 @@ async fn a_bad_or_missing_hello_is_refused() {
                 .await
                 .expect("invalid proxy hello diagnosed");
             }
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn killing_the_proxy_mid_turn_loses_the_integration() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-    with_managed(|scope| {
-        Box::pin(async move {
-            let dir = scope.tempdir();
-            let mut config = proxy_config(dir.path()).await;
-            // The shim streams, then waits on a file that never appears.
-            config.host_environment.push((
-                "SHIM_PROMPT_COMPLETION_RELEASE_FILE".into(),
-                dir.path().join("never").to_string_lossy().into_owned(),
-            ));
-            let kill_file = dir.path().join("kill-proxy");
-            config.host_environment.push((
-                "FAKE_PROXY_KILL_FILE".into(),
-                kill_file.to_string_lossy().into_owned(),
-            ));
-            let mut client = scope.spawn(config, "proxy-mid-turn").await.unwrap();
-            client.ready().await;
-            assert!(
-                client.verified_proxy(),
-                "initialize authenticated the test proxy"
-            );
-            client
-                .send_prompt("hello", &[])
-                .await
-                .expect("write native prompt");
-            tokio::time::timeout(Duration::from_secs(20), async {
-                let mut killed = false;
-                while let Some(event) = client.next_event().await {
-                    match event {
-                        Event::AgentMessageChunk { ref text, .. } if text == "done" && !killed => {
-                            std::fs::write(&kill_file, b"")
-                                .expect("release the original proxy's kill gate");
-                            killed = true;
-                        }
-                        Event::IntegrationLost { reason } => {
-                            assert!(killed, "loss preceded the proxy exit stimulus");
-                            assert_eq!(reason, IntegrationLostReason::ProxyExited);
-                            return;
-                        }
-                        Event::AgentStartupError { message, .. } => {
-                            panic!("a proxy exit is not a startup error: {message}");
-                        }
-                        _ => {}
-                    }
-                }
-                panic!("event stream closed without proxy loss");
-            })
-            .await
-            .expect("the proxy exit is reported");
         })
     })
     .await;

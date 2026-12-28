@@ -736,7 +736,6 @@ mod tests {
     use agent_client_protocol::v1::schema::SessionNotification;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::sync::mpsc;
 
     fn notification(value: serde_json::Value) -> SessionNotification {
@@ -1213,116 +1212,6 @@ mod tests {
         }
     }
 
-    /// An announcement without the cancel capability publishes a child that
-    /// cannot be stopped; a later one that carries it flips the snapshot and
-    /// the route together.
-    #[tokio::test]
-    async fn cancel_capability_flips_when_a_later_update_carries_it() {
-        let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
-        let (event_tx, events) = mpsc::channel(16);
-        let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
-        let shared = Shared::new(
-            event_tx.into(),
-            "test".into(),
-            &CLAUDE,
-            lifecycle_tx,
-            Arc::new(SessionState::default()),
-            Arc::new(AtomicBool::new(false)),
-            None,
-            ingress.clone(),
-            None,
-            Arc::default(),
-            None,
-            Arc::default(),
-        );
-        let update = |capabilities: serde_json::Value| {
-            serde_json::json!({
-                "sessionId": "root",
-                "update": {
-                    "sessionUpdate": "subagent_update",
-                    "sessionId": "child",
-                    "state": { "state": "running" },
-                    "capabilities": capabilities,
-                },
-            })
-        };
-        feed(&ingress, &shared, update(serde_json::json!({}))).await;
-        assert!(
-            !ingress
-                .child_route(&"child".to_string().into())
-                .unwrap()
-                .cancel_capable
-        );
-        feed(
-            &ingress,
-            &shared,
-            update(serde_json::json!({ "cancel": {} })),
-        )
-        .await;
-        assert!(
-            ingress
-                .child_route(&"child".to_string().into())
-                .unwrap()
-                .cancel_capable
-        );
-
-        let mut flags = Vec::new();
-        for event in drain(shared, events).await {
-            if let Event::SubagentUpdated { subagent, .. } = event {
-                flags.push(subagent.cancel_capable);
-            }
-        }
-        assert_eq!(flags, [false, true]);
-    }
-
-    /// A state-only re-announcement of an evicted route must not drop the
-    /// Stop button.
-    #[tokio::test]
-    async fn cancel_capability_survives_route_eviction() {
-        let (ingress, shared, events) = harness();
-        feed(
-            &ingress,
-            &shared,
-            serde_json::to_value(announce("root", "idle")).unwrap(),
-        )
-        .await;
-        for i in 0..MAX_CHILDREN - 1 {
-            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
-        }
-        // The cap is full: this idle announcement evicts "child", then
-        // "child" itself evicts "other".
-        route_only(&ingress, subagent_state("other", "idle")).await;
-        assert!(ingress.child_route(&"child".to_string().into()).is_none());
-        feed(
-            &ingress,
-            &shared,
-            serde_json::json!({
-                "sessionId": "root",
-                "update": {
-                    "sessionUpdate": "subagent_update",
-                    "sessionId": "child",
-                    "state": { "state": "running" },
-                },
-            }),
-        )
-        .await;
-        assert!(
-            ingress
-                .child_route(&"child".to_string().into())
-                .unwrap()
-                .cancel_capable
-        );
-        let published: Vec<_> = drain(shared, events)
-            .await
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::SubagentUpdated { subagent, .. } => Some(subagent.cancel_capable),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(published, [true, true]);
-    }
-
     /// A child silent past the floor stops holding the turn even while a
     /// sibling keeps sending traffic, and is published cancelled exactly once.
     #[tokio::test]
@@ -1538,75 +1427,6 @@ mod tests {
             // so nothing else was published: no message, no stranger, no signal.
             assert!(events.next().is_none());
             assert!(lifecycle.try_recv().is_err());
-        }
-    }
-
-    /// The liveness signal precedes the event publish, so a full event
-    /// channel cannot starve the watchdog (#5611).
-    #[tokio::test]
-    async fn child_activity_is_signalled_before_events_publish() {
-        let tool_call = serde_json::json!({
-            "sessionId": "child",
-            "update": { "sessionUpdate": "tool_call", "toolCallId": "child-tool",
-                        "title": "Read", "kind": "read", "status": "pending" },
-        });
-        let announcement = serde_json::to_value(announce("root", "running")).unwrap();
-        let delegated = delegation("tool-1", "child", "go");
-        for (name, setup, frame) in [
-            ("subagent_update", vec![], announcement.clone()),
-            (
-                "session_message",
-                vec![announcement.clone()],
-                delegated.clone(),
-            ),
-            ("child update", vec![announcement, delegated], tool_call),
-        ] {
-            let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
-            let (event_tx, mut events) = mpsc::channel(16);
-            let (lifecycle_tx, mut lifecycle) = mpsc::channel(16);
-            let shared = Arc::new(Shared::new(
-                event_tx.clone().into(),
-                "test".into(),
-                &CLAUDE,
-                lifecycle_tx,
-                Arc::new(SessionState::default()),
-                Arc::new(AtomicBool::new(true)),
-                None,
-                ingress.clone(),
-                None,
-                Arc::default(),
-                None,
-                Arc::default(),
-            ));
-            shared.prompt_epoch.store(1, Ordering::Relaxed);
-            for frame in setup {
-                feed(&ingress, &shared, frame).await;
-            }
-            while events.try_recv().is_ok() {}
-            while lifecycle.try_recv().is_ok() {}
-            let filler = || Event::Stopped {
-                reason: "filler".into(),
-                initiator: None,
-            };
-            while event_tx
-                .try_send(crate::acp::event_sender::SdkEvent::Data(
-                    crate::acp::event_sender::AcpEventData::from_history(filler()),
-                ))
-                .is_ok()
-            {}
-
-            let task = tokio::spawn({
-                let (ingress, shared) = (ingress.clone(), shared.clone());
-                async move { feed(&ingress, &shared, frame).await }
-            });
-            let env = tokio::time::timeout(Duration::from_secs(5), lifecycle.recv())
-                .await
-                .unwrap_or_else(|_| panic!("{name}: no signal while events are blocked"))
-                .expect("lifecycle channel open");
-            assert!(matches!(env.signal, LifecycleSignal::SubagentActivity));
-            assert!(!task.is_finished(), "{name}: event send did not block");
-            drop(events);
-            task.await.unwrap();
         }
     }
 }

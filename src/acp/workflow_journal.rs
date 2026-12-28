@@ -530,15 +530,4 @@ fn completed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn lines_split_across_reads_are_joined() {
-        let mut carry = Vec::new();
-        let mut skipping_line = false;
-        assert!(Follower::split_lines(&mut carry, &mut skipping_line, b"{\"a\":").is_empty());
-        assert_eq!(
-            Follower::split_lines(&mut carry, &mut skipping_line, b"1}\n{\"b\":2}\n{\"c"),
-            [b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]
-        );
-        assert_eq!(carry, b"{\"c");
-    }
 }

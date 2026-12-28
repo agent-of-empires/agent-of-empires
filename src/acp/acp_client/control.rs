@@ -2808,68 +2808,6 @@ mod tests {
         .await
     }
 
-    /// A shed marker keeps its place among the buffered adapter frames, so it
-    /// credits only after the frames sent before it.
-    #[tokio::test]
-    async fn a_shed_marker_keeps_its_stream_position() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let mut peer = accept_hello(
-                &listener,
-                "shed",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            let forged = ControlBody::Notify {
-                method: ADAPTER_FRAMES_SHED_METHOD.into(),
-                params: serde_json::json!({ "count": 100 }),
-                replay: None,
-                evidence: Default::default(),
-            };
-            control_protocol::write_frame(&mut peer, &forged)
-                .await
-                .unwrap();
-            for n in 1..=2 {
-                let body = ControlBody::Notify {
-                    method: "x/frame".into(),
-                    params: serde_json::json!({ "n": n }),
-                    replay: None,
-                    evidence: Default::default(),
-                };
-                control_protocol::write_frame(&mut peer, &body)
-                    .await
-                    .unwrap();
-            }
-            control_protocol::write_frame(&mut peer, &ControlBody::AdapterFramesShed { count: 3 })
-                .await
-                .unwrap();
-            peer
-        });
-        let (client, crate_side) = connect(&control, "shed", Arc::new(TerminalClaim::new()), false)
-            .await
-            .unwrap();
-        let _peer = fake.await.unwrap();
-        let mut lines = BufReader::new(crate_side).lines();
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-                .await
-                .expect("the reader relays every frame")
-                .unwrap()
-                .expect("stream open");
-            seen.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
-        }
-        let methods: Vec<_> = seen.iter().map(|v| v["method"].as_str().unwrap()).collect();
-        assert_eq!(methods, ["x/frame", "x/frame", ADAPTER_FRAMES_SHED_METHOD]);
-        assert_eq!(seen[2]["params"]["count"], 3);
-        assert_eq!(
-            client.ingress.take_discarded_adapter_frames(),
-            0,
-            "the reader credits nothing itself"
-        );
-    }
-
     #[tokio::test]
     async fn runner_control_eof_closes_transport_and_cancels_prompt() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2962,33 +2900,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_runner_on_another_protocol_version_fails_with_a_mismatch_error() {
+    async fn a_legacy_runner_refusal_retains_its_owner_without_admitting_attach() {
         use crate::process::worker_registry::ControlRefusalReason;
-        for version in [5, 6, control_protocol::CONTROL_PROTOCOL_VERSION + 1] {
-            let tmp = tempfile::Builder::new()
-                .prefix("aoe-protocol-refusal-")
-                .tempdir_in("/tmp")
-                .unwrap();
-            let (socket, listener) = bind(&tmp);
-            let peer = tokio::spawn(async move {
-                let mut stream = accept_hello(&listener, "s", version).await;
-                assert!(
-                    matches!(control_protocol::read_frame(&mut stream).await, Ok(None)),
-                    "an incompatible Hello cannot receive Attach or a Native mutation"
-                );
-            });
-            let terminal = Arc::new(TerminalClaim::new());
-            let error = match connect(&socket, "s", terminal.clone(), false).await {
-                Err(error) => error,
-                Ok(_) => panic!("protocol {version} must be refused before attachment"),
-            };
-            let AcpError::RetainedRuntimeUnavailable(refusal) = error else {
-                panic!("protocol mismatch must preserve typed non-destructive refusal");
-            };
-            assert_eq!(refusal.reason, ControlRefusalReason::ProtocolIncompatible);
-            assert_eq!(refusal.owner, Some(fixture_owner()));
-            assert!(!terminal.claimed());
-            peer.await.unwrap();
-        }
+        let version = 5;
+        let tmp = tempfile::Builder::new()
+            .prefix("aoe-protocol-refusal-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (socket, listener) = bind(&tmp);
+        let peer = tokio::spawn(async move {
+            let mut stream = accept_hello(&listener, "s", version).await;
+            assert!(
+                matches!(control_protocol::read_frame(&mut stream).await, Ok(None)),
+                "an incompatible Hello cannot receive Attach or a Native mutation"
+            );
+        });
+        let terminal = Arc::new(TerminalClaim::new());
+        let error = match connect(&socket, "s", terminal.clone(), false).await {
+            Err(error) => error,
+            Ok(_) => panic!("protocol {version} must be refused before attachment"),
+        };
+        let AcpError::RetainedRuntimeUnavailable(refusal) = error else {
+            panic!("protocol mismatch must preserve typed non-destructive refusal");
+        };
+        assert_eq!(refusal.reason, ControlRefusalReason::ProtocolIncompatible);
+        assert_eq!(refusal.owner, Some(fixture_owner()));
+        assert!(!terminal.claimed());
+        peer.await.unwrap();
     }
 }

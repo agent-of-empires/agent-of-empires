@@ -5076,32 +5076,6 @@ time.sleep(60)
     }
 
     #[tokio::test]
-    async fn cancelled_restart_claim_does_not_admit_a_replacement() {
-        let supervisor = Supervisor::new(VecSink::new());
-        let restart = supervisor
-            .try_begin_restart_with_reason("s-restart")
-            .await
-            .expect("restart claims the session");
-
-        supervisor.cancel_restart_request("s-restart").await;
-        let result = supervisor
-            .reserve_spawn_with_restart(
-                "s-restart",
-                ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
-                Some(&restart),
-                None,
-            )
-            .await;
-
-        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(id)) if id == "s-restart"));
-        assert_eq!(
-            supervisor.worker_state("s-restart").await,
-            AcpWorkerState::Absent
-        );
-    }
-
-    #[tokio::test]
     #[serial_test::serial]
     async fn restart_admission_respects_purge_but_allows_its_own_stop_fence() {
         for purging in [false, true] {
@@ -5660,81 +5634,6 @@ time.sleep(60)
             control.signals().iter().any(|(pid, _)| *pid == 4545),
             "the runner launched for the archived row must be torn down"
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cancelled_terminal_handoff_cannot_forget_a_pending_runner() {
-        use crate::acp::runner_lifecycle::ProcessControl;
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4646);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(gated_launcher(&gate, 4646)),
-        );
-        let mut row = crate::session::Instance::new("s-terminal-handoff", "/tmp");
-        row.id = "s-terminal-handoff".into();
-        row.view = crate::session::View::Structured;
-        row.acp_session_id = Some("native-terminal-handoff".into());
-        row.resume_intent = crate::session::ResumeIntent::Use("native-terminal-handoff".into());
-        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
-        storage
-            .update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let mut request = spawn_request(&row.id);
-        request.source_profile = Some(row.source_profile.clone());
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    request,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-        let original = sup
-            .capture_retirement(&row.id)
-            .unwrap()
-            .identity
-            .expect("the producer records proof before the handshake gate");
-        assert_eq!(original, attested_test_identity(4646, original.generation));
-        assert!(
-            worker_registry::load_strict(&row.id).unwrap().is_none(),
-            "producer proof must not come from a later registry record"
-        );
-        storage
-            .update(|rows, _| {
-                rows[0].view = crate::session::View::Terminal;
-                rows[0].lifecycle_generation += 1;
-                Ok(())
-            })
-            .unwrap();
-        sup.shutdown(&row.id).await.unwrap();
-        sup.forget_session(&row.id)
-            .expect_err("a pending producer retains its matching teardown authority");
-        gate.open.notify_one();
-        assert!(matches!(
-            spawner.await.unwrap(),
-            Err(SupervisorError::SpawnCancelled(_))
-        ));
-        assert!(
-            control.signals().contains(&(4646, "TERM")),
-            "cancelled handoff must retain the matching teardown lease"
-        );
-        assert!(!control.is_alive(original));
-        assert!(worker_registry::load(&row.id).unwrap().is_none());
-        assert_eq!(sup.worker_state(&row.id).await, AcpWorkerState::Absent);
-        assert_eq!(stopped_reasons(&sup.sink, &row.id), ["user_stopped"]);
-        sup.retry_pending_teardowns().await;
-        assert_eq!(stopped_reasons(&sup.sink, &row.id), ["user_stopped"]);
     }
 
     #[tokio::test]

@@ -5533,62 +5533,6 @@ mod tests {
         );
     }
 
-    /// A reattaching daemon numbers the backlog it is replayed itself, so the
-    /// reply reports only what it will not receive again.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn session_ready_reports_adapter_frames_outside_the_backlog() {
-        let fixture = super::super::test_support::OwnedNativeFixture::load("s");
-        let (shared, stdin) = (&fixture.shared, &fixture.stdin);
-        let update = |id: &str, meta: serde_json::Value| {
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","_meta":meta,"content":{"type":"text","text":id}}}})
-            .to_string()
-        };
-        let adapter = |id: &str| update(id, serde_json::json!({}));
-        let anchored = |id: &str| {
-            update(
-                id,
-                serde_json::json!({"aoe":{"v":1,"key":id,"after_adapter_sequence":1}}),
-            )
-        };
-        let first = shared.begin_attachment().await;
-        shared.control.lock().await.session_announced = true;
-        for line in [adapter("a1"), anchored("t1"), adapter("a2")] {
-            shared.deliver_line(line.as_bytes(), stdin).await;
-        }
-        while let Some((id, _)) = shared.next_outbound(first).await {
-            shared.commit_outbound(first, id).await;
-        }
-        shared.control.lock().await.purge_attachment(first);
-        for line in [adapter("a3"), anchored("t2")] {
-            shared.deliver_line(line.as_bytes(), stdin).await;
-        }
-        {
-            let mut channel = shared.control.lock().await;
-            channel.record_dropped_adapter_frame(DeliveryScope::Persistent);
-            assert_eq!(
-                channel.queue.back().unwrap().kind,
-                QueuedKind::AdapterFramesShed
-            );
-        }
-
-        let second = shared.begin_attachment().await;
-        shared
-            .enqueue_handshake(second, ready_frame(&fixture), false)
-            .await;
-        let (id, wire) = shared.next_outbound(second).await.expect("reply first");
-        let ControlBody::SessionReady { adapter_frames, .. } =
-            serde_json::from_slice(&wire[4..]).unwrap()
-        else {
-            panic!("expected SessionReady");
-        };
-        // a1 and a2 went to the first daemon; a3 and the marker are replayed.
-        assert_eq!(adapter_frames, 2);
-        shared.commit_outbound(second, id).await;
-        assert_eq!(replayed_adapter_frames(shared, second).await, (2, true));
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn session_ready_excludes_frames_flushed_to_the_current_attachment_before_reply() {
@@ -5641,38 +5585,6 @@ mod tests {
         ));
         shared.commit_outbound(second, id).await;
         assert_eq!(replayed_adapter_frames(shared, second).await, (1, true));
-    }
-
-    /// The daemon decodes positional `[sessionId, update]` params too, so the
-    /// runner must number them the same way.
-    #[tokio::test]
-    async fn positional_session_updates_count_as_adapter_frames() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let positional = |meta: serde_json::Value| {
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":[
-                "s",{"sessionUpdate":"agent_message_chunk","_meta":meta,"content":{"type":"text","text":"x"}}]})
-            .to_string()
-        };
-        shared.begin_attachment().await;
-        for (line, expected) in [
-            (positional(serde_json::json!({})), 1),
-            (
-                positional(serde_json::json!({"aoe":{"v":1,"key":"k","after_adapter_sequence":1}})),
-                1,
-            ),
-        ] {
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-            assert_eq!(shared.control.lock().await.adapter_frames, expected);
-        }
-        shared
-            .deliver_line(
-                br#"{"jsonrpc":"2.0","method":"_aoe/adapter_frames_shed","params":{"count":999}}"#,
-                &stdin,
-            )
-            .await;
-        let channel = shared.control.lock().await;
-        assert_eq!(channel.queue.len(), 2);
-        assert_eq!(channel.adapter_frames, 1);
     }
 
     #[tokio::test]

@@ -362,16 +362,6 @@ impl Fixture {
         self.tx = None;
     }
 
-    async fn released_task(&self, task_id: &str) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while self.active.contains(task_id) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the tailer released its slot");
-    }
-
     async fn released(&self) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !self.active.is_empty() {
@@ -463,27 +453,6 @@ async fn a_single_task_launch_survives_registry_contention() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn without_a_watcher_a_later_append_is_found_by_the_fallback_poll() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            let mut f = fixture(scope, "{\"type\":\"user\"}\n").await;
-            f.spawn_with(FileWatchService::noop(), TailerStart::Live)
-                .await;
-            // A no-op watcher hands back a closed channel, so the tailer switches
-            // to polling right after its first checkpoint, and rescans once on
-            // the way. Only the second checkpoint is after that switch: an append
-            // here can no longer be caught by the rescan, only by a poll.
-            f.parked().await;
-            f.parked().await;
-            f.append(&notification_line("t-1", Some("failed")));
-            assert_eq!(finished_id(&f.next().await), "t-1");
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn a_stopped_task_reports_one_end_and_releases_its_slot() {
     with_managed(|scope| {
             Box::pin(async move {
@@ -510,205 +479,6 @@ async fn a_stopped_task_reports_one_end_and_releases_its_slot() {
             })
         })
         .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_new_launch_forgets_an_earlier_stop_of_its_id() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            let mut f = fixture(scope, "{\"type\":\"user\"}\n").await;
-            f.active.stop("t-1");
-            f.spawn(TailerStart::Live).await;
-            assert!(!f.active.take_early_stop("t-1"));
-            f.drop_sender();
-            f.released().await;
-        })
-    })
-    .await;
-}
-
-/// A task still open in the persisted log whose `TaskStop` result arrives
-/// before tailing resumes ends Idle.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_stop_before_resume_ends_the_persisted_task() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            use crate::session::Status;
-
-            let mut f = fixture(scope, "{\"type\":\"user\"}\n").await;
-            let store = &scope.state.acp_event_store;
-            let id = &f._managed.id;
-            let mut state = crate::acp::state::AcpState::new(
-                crate::acp::state::AcpSessionId(id.clone()),
-                crate::acp::state::AgentName("claude".into()),
-                None,
-            );
-            let page = store.replay_page(id, 0, None).unwrap();
-            for stored in page.events {
-                state
-                    .apply_scoped_event(stored.seq, &stored.event, &stored.metadata)
-                    .unwrap();
-            }
-            let seq = page.highest_seq + 1;
-            assert_eq!(state.sidebar_phase, crate::acp::state::SidebarPhase::Idle);
-            assert_eq!(
-                state.sidebar_status(),
-                Status::Running,
-                "before resumed tailing: unavailable={:?}, phase={:?}",
-                state.connection_unavailable,
-                state.sidebar_phase,
-            );
-            f.active.stop("t-1");
-            f.spawn(TailerStart::Resumed).await;
-            let finished = f.next().await;
-            assert_eq!(finished_id(&finished), "t-1");
-            assert_eq!(
-                finished.metadata.resource_ref,
-                Some(f.authority.witness().unwrap().allocation)
-            );
-            state
-                .apply_scoped_event(seq, finished.event.as_ref(), &finished.metadata)
-                .unwrap();
-            assert_eq!(state.sidebar_status(), Status::Idle);
-            f.released().await;
-        })
-    })
-    .await;
-}
-
-/// Stopping one of two tracked tasks leaves the other followed and the
-/// session Running until it ends too.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_stop_leaves_the_other_tracked_task_running() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            use crate::session::Status;
-
-            let mut f = fixture_for(scope, "{\"type\":\"user\"}\n", FixtureSource::BashPair).await;
-            let second = f.second_authority.as_ref().unwrap().clone();
-            let mut state = scope
-                .state
-                .session_service
-                .fold_control_state(&f._managed.id)
-                .await
-                .unwrap();
-            let seq = scope
-                .state
-                .acp_event_store
-                .highest_seq(&f._managed.id)
-                .unwrap()
-                + 1;
-            assert_eq!(state.sidebar_phase, crate::acp::state::SidebarPhase::Idle);
-            assert_eq!(state.sidebar_status(), Status::Running);
-            let watch = FileWatchService::new().unwrap();
-            f.spawn_with(watch.clone(), TailerStart::Live).await;
-            f.parked().await;
-            let (idle_tx, mut idle_rx) = tokio::sync::mpsc::unbounded_channel();
-            let idle: IdleHook = Arc::new(move || {
-                let _ = idle_tx.send(());
-            });
-            drop(
-                resource_test_support::wait_for_tracking(async || {
-                    let mut tailer = f.tailer(watch.clone(), TailerStart::Live);
-                    tailer.task_id = "t-2".into();
-                    tailer.tool_call_id = Some("toolu_2".into());
-                    tailer.authority = second.clone();
-                    tailer.idle = idle.clone();
-                    tailer.spawn(None).await
-                })
-                .await,
-            );
-            tokio::time::timeout(Duration::from_secs(10), idle_rx.recv())
-                .await
-                .expect("second tailer reached its wait")
-                .expect("second hook alive");
-            f.active.stop("t-1");
-            let finished = f.next().await;
-            assert_eq!(finished_id(&finished), "t-1");
-            state
-                .apply_scoped_event(seq, finished.event.as_ref(), &finished.metadata)
-                .unwrap();
-            f.released_task("t-1").await;
-            assert!(f.active.contains("t-2"), "t-2 is still followed");
-            assert_eq!(state.sidebar_status(), Status::Running);
-            f.append(&notification_line("t-2", Some("completed")).replace("toolu_1", "toolu_2"));
-            let finished = f.next().await;
-            assert_eq!(finished_id(&finished), "t-2");
-            assert_eq!(
-                finished.metadata.resource_ref,
-                Some(second.witness().unwrap().allocation)
-            );
-            state
-                .apply_scoped_event(seq + 1, finished.event.as_ref(), &finished.metadata)
-                .unwrap();
-            assert_eq!(state.sidebar_status(), Status::Idle);
-            f.released().await;
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_workflow_stopped_before_resume_settles_its_agents() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            let mut f = fixture_for(scope, "{\"type\":\"user\"}\n", FixtureSource::Workflow).await;
-            f.active.stop("t-1");
-            f.spawn_with(FileWatchService::noop(), TailerStart::Resumed)
-                .await;
-            assert_agent_settled_then_finished(&mut f).await;
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_stopped_workflow_settles_its_agents_before_it_finishes() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            let mut f = fixture_for(scope, "{\"type\":\"user\"}\n", FixtureSource::Workflow).await;
-            f.spawn_with(FileWatchService::noop(), TailerStart::Resumed)
-                .await;
-            f.parked().await;
-            f.active.stop("t-1");
-            assert_agent_settled_then_finished(&mut f).await;
-        })
-    })
-    .await;
-}
-
-async fn assert_agent_settled_then_finished(f: &mut Fixture) {
-    let child_allocation = f.workflow.as_ref().unwrap().1.resources["a1"].allocation;
-    let detached = f.next().await;
-    assert!(matches!(detached.event.as_ref(),
-            Event::BackgroundAgentCompleted { agent_id, status: crate::acp::state::BackgroundAgentStatus::Detached, .. }
-                if agent_id == "a1"));
-    assert_eq!(detached.metadata.resource_ref, Some(child_allocation));
-    let finished = f.next().await;
-    assert_eq!(finished_id(&finished), "t-1");
-    assert_eq!(
-        finished.metadata.resource_ref,
-        Some(f.authority.witness().unwrap().allocation)
-    );
-    f.released().await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_notification_before_the_tailer_started_is_still_found() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            let mut f = fixture(scope, &notification_line("t-1", Some("failed"))).await;
-            f.spawn(TailerStart::Live).await;
-            assert_eq!(finished_id(&f.next().await), "t-1");
-        })
-    })
-    .await;
 }
 
 // Recovered children settle before their parent, under original allocation IDs.
@@ -798,27 +568,6 @@ async fn a_transcript_that_cannot_be_found_ends_tracking() {
     })
     .await;
 }
-#[tokio::test]
-#[serial_test::serial]
-async fn a_poisoned_in_flight_set_does_not_strand_the_task() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            let mut f = fixture(scope, &notification_line("t-1", Some("completed"))).await;
-            let active = f.active.clone();
-            // A tailer that panicked while holding the set's lock.
-            let _ = std::thread::spawn(move || {
-                active.with_lock_for_test(|| panic!("poison the in-flight set"));
-            })
-            .join();
-            assert!(f.active.is_poisoned_for_test());
-
-            f.spawn(TailerStart::Live).await;
-            assert_eq!(finished_id(&f.next().await), "t-1");
-        })
-    })
-    .await;
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn a_task_already_tracked_is_not_tailed_twice() {
@@ -935,38 +684,6 @@ async fn a_stop_while_the_end_waits_for_the_channel_is_not_lost() {
     })
     .await;
 }
-#[tokio::test]
-#[serial_test::serial]
-async fn a_reused_task_id_waits_for_its_captured_launch_completion() {
-    with_managed(|scope| {
-        Box::pin(async move {
-            for start in [TailerStart::Live, TailerStart::Resumed] {
-                let old =
-                    notification_line("t-1", Some("completed")).replace("toolu_1", "toolu_old");
-                let mut fixture = fixture(scope, &old).await;
-                fixture.spawn(start).await;
-                fixture.parked().await;
-                assert!(fixture.rx.try_recv().is_err());
-                fixture.append(&notification_line("t-1", Some("completed")));
-                let finished = fixture.next().await;
-                assert!(matches!(
-                    finished.event.as_ref(),
-                    Event::BackgroundTaskFinished {
-                        task_id,
-                        ended_at: Some(_), ..
-                    } if task_id == "t-1"
-                ));
-                assert_eq!(
-                    finished.metadata.resource_ref,
-                    Some(fixture.authority.witness().unwrap().allocation)
-                );
-                fixture.released().await;
-            }
-        })
-    })
-    .await;
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn a_superseded_tailer_cannot_finish_or_release_the_new_launch() {

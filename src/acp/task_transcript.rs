@@ -1082,25 +1082,6 @@ mod tests {
     }
 
     #[test]
-    fn an_early_notification_stops_the_read_before_the_large_suffix() {
-        let mut contents = notification_line("t-1", Some("completed"));
-        contents.push_str(&"filler\n".repeat(READ_CHUNK_BYTES * 4 / 7));
-        let (_dir, path) = write_transcript(&contents);
-        assert!(contents.len() > READ_CHUNK_BYTES * 3);
-
-        let mut cursor = start_of_transcript();
-        assert!(matches!(
-            scan_file(&path, &mut cursor, "t-1", "toolu_1"),
-            Scan::Ended(_)
-        ));
-        assert!(
-            cursor.offset <= READ_CHUNK_BYTES as u64,
-            "read {} bytes for a notification in the first line",
-            cursor.offset
-        );
-    }
-
-    #[test]
     fn a_notification_straddling_a_chunk_boundary_is_found() {
         // The line starts 50 bytes before the boundary and runs past it.
         let mut contents = "x".repeat(READ_CHUNK_BYTES - 51);
@@ -1118,20 +1099,5 @@ mod tests {
             cursor.offset > READ_CHUNK_BYTES as u64,
             "the second chunk was needed"
         );
-    }
-
-    #[test]
-    fn an_overlong_line_is_skipped_without_being_buffered() {
-        let mut contents = "y".repeat(MAX_LINE_BYTES + 10);
-        contents.push('\n');
-        contents.push_str(&notification_line("t-1", Some("completed")));
-        let (_dir, path) = write_transcript(&contents);
-
-        let mut cursor = start_of_transcript();
-        assert!(matches!(
-            scan_file(&path, &mut cursor, "t-1", "toolu_1"),
-            Scan::Ended(_)
-        ));
-        assert!(cursor.carry.len() <= MAX_LINE_BYTES);
     }
 }

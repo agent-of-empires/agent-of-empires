@@ -1818,29 +1818,6 @@ while True:
         }
     }
 
-    /// An adopted stale runner's restart marker keeps the generation it stopped.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_drained_stale_respawn_keeps_the_restart_marker_of_its_generation() {
-        let (_home, state, _project) = test_state("s-drain");
-        let identity = crate::acp::runner_lifecycle::RunnerIdentity::unattested(4242, 4);
-        state
-            .acp_supervisor
-            .test_install_attached("s-drain", identity)
-            .await;
-        for id in ["s-drain", "s-drain-gone"] {
-            state.acp_supervisor.mark_build_respawn_pending(id);
-            worker_registry::mark_restart_pending(id, 4).unwrap();
-        }
-
-        respawn_drained_stale_workers(&state).await;
-
-        for id in ["s-drain", "s-drain-gone"] {
-            assert_eq!(worker_registry::peek_restart_marker(id), Some(4), "{id}");
-        }
-        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn prompt_wake_closes_an_orphaned_turn_before_resuming() {

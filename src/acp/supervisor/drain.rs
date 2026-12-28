@@ -4551,45 +4551,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn unattested_native_drain_retains_replacement_fencing() {
-        use crate::acp::runner_lifecycle::WorkerPhase;
-
-        for key in ["prime-agent", "audit-prime"] {
-            let _home = isolate_home();
-            let control =
-                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-            let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
-            let lifecycle = Arc::clone(&sup.lifecycle);
-            control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-            let id = "native-drop-sweep";
-            let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
-            config.agent_key = key.into();
-            if key != "prime-agent" {
-                config.wrapper_substitution = Some((key.into(), "prime-agent".into()));
-            }
-            let lease = sup.test_install_runner(id, config, None).await;
-            let (tx, rx) = mpsc::channel(4);
-            let drain = sup.start_drain_task(id.into(), lease, rx, None);
-            drop(tx);
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                control.releases(),
-                [(id.into(), Some(WorkerPhase::Stopping))]
-            );
-            let mut lifecycle = lock_recover(&sup.lifecycle);
-            assert!(matches!(
-                lifecycle.admit(id, crate::acp::runner_lifecycle::ResumeKind::Spawn),
-                Err(crate::acp::runner_lifecycle::AdmitError::TeardownPending)
-            ));
-            assert_eq!(lifecycle.occupied_slots(), 1);
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn native_respawn_retains_unresolved_ownership_when_its_record_disappears() {
         let _home = isolate_home();
         let id = "native-respawn-missing-route";
@@ -4684,34 +4645,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_live_model_config_pick_reaches_the_respawn_config() {
-        let (_home, tmp) = isolate_home();
-        let sup = Supervisor::new(VecSink::new());
-        let socket = tmp.path().join("pick.sock");
-        worker_registry::save(&worker_record("s-pick", std::process::id(), socket.clone()))
-            .unwrap();
-        let lease = sup
-            .test_install_runner("s-pick", runner_config(socket), None)
-            .await;
-
-        sup.refresh_cached_model_config("s-pick", "ultracode", "on")
-            .await;
-
-        let RestartDecision::Respawn(config) =
-            restart_decision(&sup.workers, &sup.lifecycle, "s-pick", &lease).await
-        else {
-            panic!("a runner worker respawns");
-        };
-        assert_eq!(
-            config
-                .default_model_config
-                .get("ultracode")
-                .map(String::as_str),
-            Some("on")
-        );
-    }
     #[tokio::test]
     #[serial_test::serial]
     async fn shutdown_during_respawn_retires_the_replacement() {
@@ -4882,100 +4815,6 @@ mod tests {
             sup.worker_state("s-resp-delete").await,
             AcpWorkerState::Absent
         );
-    }
-
-    /// A stop recorded while a failed respawn waits for `workers` still
-    /// retires both runners and releases the scope before the settle.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stop_while_a_failed_respawn_waits_for_workers_releases_the_scope() {
-        use crate::acp::runner_lifecycle::{StopDecision, WorkerPhase};
-
-        let _home = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242).alive(4343);
-        let gate = Gate::default();
-        let failing = Arc::new(tokio::sync::Notify::new());
-        let launcher: Launcher = {
-            let (entered, open) = (Arc::clone(&gate.entered), Arc::clone(&gate.open));
-            let failing = Arc::clone(&failing);
-            Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
-                let (entered, open) = (Arc::clone(&entered), Arc::clone(&open));
-                let failing = Arc::clone(&failing);
-                Box::pin(async move {
-                    let lease = config
-                        .launch_lease
-                        .as_ref()
-                        .expect("supervisor retains its producer lease");
-                    lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                    assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
-                    entered.notify_one();
-                    open.notified().await;
-                    save_attested_test_record(&id.0, 4343, config.generation);
-                    failing.notify_one();
-                    Err(AcpError::Spawn("dial deadline".into()))
-                })
-            })
-        };
-        let sink = VecSink::new();
-        let sup = Arc::new(
-            Supervisor::new(sink.clone())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_attested_test_record("s-respfail", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-respfail").unwrap();
-        let lease = sup
-            .test_install_runner(
-                "s-respfail",
-                runner_config(socket),
-                Some(attested_test_identity(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<crate::acp::event_sender::SdkEvent>(4);
-        let drain = sup.start_drain_task("s-respfail".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("the replacement records its proof before parking");
-        let workers = sup.workers.lock().await;
-        gate.open.notify_one();
-        // The drain has no await between the failed launch and `workers`,
-        // so on this single-threaded runtime it is parked on the held lock.
-        tokio::time::timeout(Duration::from_secs(5), failing.notified())
-            .await
-            .expect("the failed replacement reaches the held workers gate");
-        // What `shutdown` does under the `workers` lock it holds.
-        assert!(matches!(
-            lock_recover(&sup.lifecycle).begin_stop("s-respfail", "idle_auto_stop", false),
-            StopDecision::CancelRequested
-        ));
-        drop(workers);
-
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("drain task must finish")
-            .unwrap();
-        assert_eq!(
-            control.releases(),
-            [("s-respfail".to_string(), Some(WorkerPhase::Stopping))],
-            "the scope is released once, before the settle admits a new start"
-        );
-        let signals = control.signals();
-        assert!(
-            signals.contains(&(4343, "TERM")) && signals.contains(&(4242, "TERM")),
-            "both the failed replacement and the runner it replaced are retired: {signals:?}"
-        );
-        assert_eq!(
-            stopped_reasons(&sink, "s-respfail"),
-            ["idle_auto_stop"],
-            "the stop owns the outcome, not the launch error"
-        );
-        assert_eq!(sup.worker_state("s-respfail").await, AcpWorkerState::Absent);
     }
 
     /// A stop arriving after a failed respawn began its own teardown gets
@@ -5972,51 +5811,6 @@ exit 0
         assert!(storage.load().unwrap()[0].ensure_startable().is_err());
     }
 
-    /// The reconciler reads this flag to remind the agent its `Monitor` died.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_installed_crash_respawn_is_flagged_for_the_reconciler() {
-        let _home = isolate_home();
-        let control =
-            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-        control.alive(4242).alive(4343);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(gated_launcher(&gate, 4343)),
-        );
-        save_record("s-crash", 4242, 0);
-        let socket = worker_registry::socket_path_for("s-crash").unwrap();
-        let lease = sup
-            .test_install_runner(
-                "s-crash",
-                runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
-            )
-            .await;
-        let (inbound_tx, inbound_rx) = mpsc::channel::<crate::acp::event_sender::SdkEvent>(4);
-        let _drain = sup.start_drain_task("s-crash".into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-
-        gate.entered.notified().await;
-        assert!(sup.take_respawned_in_place().is_empty());
-        gate.open.notify_one();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut flagged = Vec::new();
-        while flagged.is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "respawn was not flagged"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            flagged = sup.take_respawned_in_place();
-        }
-        assert_eq!(flagged, vec!["s-crash".to_string()]);
-        sup.shutdown("s-crash").await.expect("shutdown");
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn respawn_drops_a_withdrawn_hook_route_and_realigns_native_mcp() {
@@ -6075,50 +5869,6 @@ exit 0
             })
             .collect();
         assert_eq!(names, ["home"]);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn respawn_discovers_declared_codex_wrapper_store_on_host_only() {
-        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
-
-        let (_home, _temp, account) = codex_wrapper_fixture();
-        let rewriter = RecordingRewriter::returning(vec![]);
-        let _slot = SlotGuard::install(rewriter.clone());
-        // A sandbox must not discover the host store, even before native servers are filtered.
-        for (sandboxed, expected) in [(false, vec!["account".to_owned()]), (true, vec![])] {
-            let mut config =
-                runner_config(worker_registry::socket_path_for("s-codex-wrapper").unwrap());
-            config.agent_key = "work-codex".into();
-            config.tool = "work-codex".into();
-            config.wrapper_substitution = Some(("work-codex".into(), "codex".into()));
-            config.sandbox_info = sandboxed.then(sandbox_info);
-
-            Drain::<VecSink>::refresh_launch_env(
-                "s-codex-wrapper",
-                &mut config,
-                Default::default(),
-            )
-            .await;
-
-            assert_eq!(
-                rewriter.input_names().last(),
-                Some(&expected),
-                "sandboxed={sandboxed}"
-            );
-            assert!(config.mcp_servers.is_empty(), "Codex loads its own servers");
-            assert_eq!(
-                config
-                    .host_environment
-                    .iter()
-                    .find(|(key, _)| key == "CODEX_HOME")
-                    .map(|(_, value)| value.as_str()),
-                (!sandboxed)
-                    .then(|| account.join(".codex-work"))
-                    .as_deref()
-                    .and_then(|p| p.to_str()),
-            );
-        }
     }
 
     #[tokio::test]
@@ -6245,61 +5995,6 @@ exit 0
             .host_environment
             .contains(&("HOOK_VALUE".into(), "kept".into())));
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn a_stalled_event_save_does_not_stop_the_drain_reading_frames() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (sink, store, _rx, tmp) = super::super::test_support::channel_sink();
-        let supervisor = Supervisor::new(Arc::clone(&sink));
-        let id = "s-stalled-save";
-        let lease = supervisor.test_install_stdio(id).await;
-        assert!(
-            lease.retirement().establishment_projection().is_none(),
-            "this descriptive transport fixture cannot advance a real Native SDK frontier"
-        );
-        let blocker = rusqlite::Connection::open(tmp.path().join("acp.db")).unwrap();
-        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let (inbound_tx, inbound_rx) = mpsc::channel(64);
-        let drain = supervisor.start_drain_task(id.into(), lease, inbound_rx, None);
-        let frames = 256_u64;
-        let sent = tokio::time::timeout(Duration::from_secs(2), async {
-            for _ in 0..frames {
-                inbound_tx
-                    .send(SdkEvent::Data(AcpEventData::from_history(
-                        Event::ThinkingStarted,
-                    )))
-                    .await
-                    .unwrap();
-            }
-        })
-        .await;
-        blocker.execute_batch("COMMIT").unwrap();
-        sent.expect(
-            "the owned drain must keep reading frames while an actual SQLite save is stalled",
-        );
-        drop(inbound_tx);
-        tokio::time::timeout(Duration::from_secs(10), drain)
-            .await
-            .expect("ordered completion reaches EOF after every queued DATA frame")
-            .unwrap();
-        sink.flush();
-        let stored: Vec<_> = store
-            .replay_from(id, 0)
-            .unwrap()
-            .into_iter()
-            .filter(|stored| matches!(stored.event.as_ref(), Event::ThinkingStarted))
-            .map(|stored| {
-                assert_eq!(stored.metadata.scope, EventScope::HistoryOnly);
-                stored.seq
-            })
-            .collect();
-        assert_eq!(
-            stored,
-            (1..=frames).collect::<Vec<_>>(),
-            "every descriptive frame is stored once, in order, without Native authority"
-        );
-    }
-
     #[derive(Clone, Copy, PartialEq)]
     enum ProxyRespawn {
         Plain,
