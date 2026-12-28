@@ -131,7 +131,7 @@ function shadowSentence(name: string, layer: string): string {
     return `A global server named "${name}" also exists and wins over the native config. Keep AoE version does not replace a global server with different settings.`;
   }
   if (layer === "project-local") {
-    return `The .mcp.json in the Daemon's working folder also has a server named "${name}". Sessions in that project use that one.`;
+    return `The project in the Daemon's working folder also has a server named "${name}" in its .mcp.json. Sessions in that project use that one.`;
   }
   const profile = layer.replace("profile:", "");
   return `The "${profile}" profile also has a server named "${name}". Sessions under that profile use it unless their project defines the same name.`;
@@ -160,9 +160,9 @@ function ConflictModal({
           Conflict: <span className="font-mono">{conflict.name}</span>
         </h3>
         <p className="text-[13px] md:text-body leading-normal text-text-secondary mb-3">
-          This server's definition in the agent's native config changed since AoE last saw it. Accept native only
-          records the new definition as seen. Keep AoE version saves the old one to the global mcp.json. AoE never
-          writes to the native config. A profile or project definition with the same name can still win in a Session.
+          This server's definition in the agent's native config changed since AoE last saw it. Both choices record the
+          new definition as seen; Keep AoE version also saves the old one to the global mcp.json. AoE never writes to
+          the native config. A profile or project definition with the same name can still win in a Session.
         </p>
         {conflict.shadowedBy && (
           <p className="text-[13px] md:text-body leading-normal text-text-primary mb-3">
@@ -538,7 +538,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       {data.keptOnRemoval.length > 0 && (
         <SettingsGroup
           title="Kept after removal from the native config"
-          description="These are no longer in the native config, and AoE does not forward its recorded copy. Keep saves it to the global mcp.json; Drop discards it. A profile or project definition with the same name can still win in a Session."
+          description="AoE recorded these servers before they left the native config, and does not forward those copies. Keep saves a copy to the global mcp.json; Drop discards it. A profile or project definition with the same name can still win in a Session."
           testId="mcp-kept"
         >
           <div className={`${CARD} ${ROWS}`}>
