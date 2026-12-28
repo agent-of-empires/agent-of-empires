@@ -279,39 +279,7 @@ pub fn read_confined_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::{DiffPreview, MemoryRecall, ToolCall};
     use std::fs;
-
-    fn tool_call(args_preview: &str, diffs: Vec<&str>, recall: Vec<&str>) -> ToolCall {
-        ToolCall {
-            prompt: None,
-            tool_presentation: None,
-            id: "t1".into(),
-            name: "Write".into(),
-            kind: "edit".into(),
-            args_preview: args_preview.into(),
-            started_at: crate::time::Timestamp::now(),
-            parent_tool_call_id: None,
-            memory_recall: if recall.is_empty() {
-                None
-            } else {
-                Some(MemoryRecall {
-                    mode: "recall".into(),
-                    paths: recall.into_iter().map(String::from).collect(),
-                    synthesized_text: None,
-                })
-            },
-            diffs: diffs
-                .into_iter()
-                .map(|p| DiffPreview {
-                    path: p.into(),
-                    old_text: None,
-                    new_text: None,
-                    created_at: crate::time::Timestamp::now(),
-                })
-                .collect(),
-        }
-    }
 
     // Read a confined request end to end (confine then cap_std-backed read).
     fn read(

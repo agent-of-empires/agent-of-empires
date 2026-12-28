@@ -28,7 +28,7 @@ import {
 import { showMoreOptions } from "../helpers/wizard";
 
 recordedTest(
-  "Interrupted start shows Retry, Start fresh, and why messages cannot be sent",
+  "Interrupted saved-conversation start shows Retry same, Start fresh, and why messages cannot be sent",
   async ({ page, spawnServe }, info) => {
     const title = "Interrupted conversation start";
     const nativeId = "11111111-1111-4111-8111-111111111111";
@@ -69,11 +69,11 @@ recordedTest(
 
     await openSession(page, serve, sessionId);
     const recovery = page.getByTestId("conversation-recovery-line");
-    const retry = recovery.getByRole("button", { name: "Retry", exact: true });
+    const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
     const fresh = recovery.getByRole("button", { name: "Start fresh", exact: true });
     const reason = "Messages can't be sent until the conversation is ready.";
     await expect(recovery).toContainText(
-      "We could not confirm which conversation can receive messages. Your saved messages are still available.",
+      "The agent could not open this conversation. Your messages are saved. Retry same, or start fresh without the earlier context.",
       { timeout: 15_000 },
     );
     await expect(retry).toBeEnabled();
@@ -100,7 +100,9 @@ recordedTest(
     await retry.click();
     const response = await retried;
     expect(response.status(), await response.text()).toBe(200);
-    expect(response.request().postDataJSON()).toEqual({});
+    const request = response.request().postDataJSON();
+    expect(request).toMatchObject({ recovery: { action: "same", revision: expect.any(Array) } });
+    expect(request.recovery.revision).toHaveLength(32);
     await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
     await expect(recovery).toBeHidden();
     await expect(page.getByTestId("composer-reason")).toHaveCount(0);
@@ -137,11 +139,15 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   const recovery = page.getByTestId("conversation-recovery-line");
   const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
   const composer = page.locator('textarea[name="input"]');
+  const send = page.getByRole("button", { name: "Send message", exact: true });
+  const draft = "Continue only after the saved conversation opens.";
   await expect(retry).toBeEnabled({ timeout: 15_000 });
   await expect(recovery).toContainText("The agent could not open this conversation. Your messages are saved.");
   await expect(recovery.getByRole("button", { name: "Start fresh", exact: true })).toBeEnabled();
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
-  await expect(composer).toBeDisabled();
+  // Drafting does not grant prompt authority. A nonempty draft makes the send check meaningful.
+  await composer.fill(draft);
+  await expect(send).toBeDisabled();
   const refusedSid = await currentSid();
   expect(refusedSid).toBe(savedSid);
   await info.attach("refused-load-retry-same", { body: await page.screenshot(), contentType: "image/png" });
@@ -156,10 +162,11 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   expect(request).toMatchObject({ recovery: { action: "same", revision: expect.any(Array) } });
   expect(request.recovery.revision).toHaveLength(32);
   await expect(recovery).toBeHidden();
-  await expect(composer).toBeEnabled({ timeout: 15_000 });
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
 
   await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+  await expect(composer).toHaveValue(draft);
+  await expect(send).toBeEnabled();
   const loadedSid = await currentSid();
   expect(loadedSid).toBe(savedSid);
   const agentLog = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
@@ -174,7 +181,7 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
 
 recordedTest(
   "Restart on the startup line replaces a start stuck in session/new, again if the replacement stalls too",
-  async ({ page, spawnServe }) => {
+  async ({ page, spawnServe }, info) => {
     let marker = "";
     let debugLog = "";
     const serve = await spawnServe({
@@ -187,11 +194,11 @@ recordedTest(
     });
     const PROMPT = "typed during the stalled start";
     const stalls = () => (existsSync(marker) ? readFileSync(marker, "utf8").split("\n").length - 1 : 0);
-    const deliveries = () =>
+    const deliveries = (text = PROMPT) =>
       existsSync(debugLog)
         ? readFileSync(debugLog, "utf8")
             .split("\n")
-            .filter((l) => l.includes("session/prompt") && l.includes(PROMPT)).length
+            .filter((l) => l.includes("session/prompt") && l.includes(text)).length
         : 0;
     const snapshots = new Map<string, Record<string, unknown>>();
     page.on("websocket", (socket) => {
@@ -218,6 +225,13 @@ recordedTest(
       .then((ws) => ws.waitForEvent("framereceived"));
     await wizard.getByRole("button", { name: /Launch session/ }).click();
     const [session] = await waitForSessions(serve.baseUrl);
+    const queueUrl = `${serve.baseUrl}/api/sessions/${session!.id}/queue`;
+    const readQueue = async () => {
+      const response = await fetch(queueUrl);
+      const body = await response.text();
+      expect(response.status, body).toBe(200);
+      return JSON.parse(body);
+    };
     const registry = join(
       appDirFor(serve.home, serve.env.XDG_CONFIG_HOME!, resolveAoeBinary()),
       "acp-workers",
@@ -311,6 +325,20 @@ recordedTest(
     await expect(stopButton).toBeVisible();
     expect(deliveries()).toBe(0);
 
+    // The accepted Send is handed off with the worker, not stored in the visible queue.
+    expect(await readQueue()).toEqual([]);
+    const queued = { id: "stalled-start-follow-up", text: "Follow up after the stalled start." };
+    const enqueue = await fetch(queueUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(queued),
+    });
+    const queuedBody = await enqueue.text();
+    expect(enqueue.status, queuedBody).toBe(200);
+    expect(JSON.parse(queuedBody)).toMatchObject(queued);
+    const queueBeforeRestart = await readQueue();
+    expect(queueBeforeRestart).toMatchObject([queued]);
+
     await waitForRestartOffer();
     const res = await confirmFresh();
     const firstRecovery = res.request().postDataJSON();
@@ -329,6 +357,8 @@ recordedTest(
     // The replacement starts a new clock, even if reaching the next list poll advanced it a few seconds.
     await expect(line.getByTestId("startup-wait-elapsed")).toHaveText(/^0:[012]\d$/);
     expect(deliveries()).toBe(0);
+    const queueOnReplacement = await readQueue();
+    expect(queueOnReplacement).toMatchObject([queued]);
     await waitForRestartOffer();
     const second = await confirmFresh();
     await page.clock.resume();
@@ -379,5 +409,19 @@ recordedTest(
     expect(log.filter(isPromptSent)).toHaveLength(1);
     expect(log.slice(sent, done).map(stoppedReason)).not.toContain("user_stopped");
     expect(deliveries()).toBe(1);
+    await expect.poll(() => deliveries(queued.text), { timeout: 15_000 }).toBe(1);
+    await info.attach("repeated-stalled-start-prompt-proof", {
+      body: JSON.stringify(
+        {
+          queueBeforeRestart,
+          queueOnReplacement,
+          carriedPromptDeliveries: deliveries(),
+          queuedPromptDeliveries: deliveries(queued.text),
+        },
+        null,
+        2,
+      ),
+      contentType: "application/json",
+    });
   },
 );

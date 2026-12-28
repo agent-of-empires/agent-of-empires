@@ -248,7 +248,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 7;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 8;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -312,9 +312,14 @@ fn tool_sweep(event: &Event, metadata: &EventMetadata) -> Option<ToolSweep> {
     }
     if matches!(event, Event::Stopped { .. }) && metadata.native_autonomous.is_none() {
         let operation = metadata.operation?;
+        // A written window records when output arrived, not who produced it.
+        // An uncertain terminal can settle directly tagged tools, not tools
+        // whose only link to the operation is that same window.
+        let window = ToolOwner::written_window(metadata)
+            .filter(|window| metadata.output_uncertainty != Some(*window));
         return Some(ToolSweep::Operation(
             operation.correlation.operation_id,
-            ToolOwner::written_window(metadata),
+            window,
         ));
     }
     None
@@ -3441,9 +3446,16 @@ native_subject:None,
             live.apply_scoped_event(seq, &event, metadata);
             prefix.observe_prior(seq, &event, metadata);
         }
-        let first_terminal = first.historical();
+        let uncertain_window = ToolOwner::written_window(&notification);
+        let mut first_terminal = first.historical();
+        first_terminal.prompt_observation = written;
+        first_terminal.output_uncertainty = uncertain_window;
         let mut second_terminal = second.historical();
         second_terminal.prompt_observation = written;
+        let uncertain_second_terminal = EventMetadata {
+            output_uncertainty: uncertain_window,
+            ..second_terminal.clone()
+        };
 
         let mut page = TranscriptModel::from_prefix(prefix.prefix_state());
         page.hold_no_prior_rows();
@@ -3458,19 +3470,28 @@ native_subject:None,
             assert_eq!(count(m, TranscriptRowKind::ToolStopped), 1);
             assert_eq!(row(m, "stopped-first-8").text, "first partial output");
 
-            m.apply_scoped_event(9, &stopped("user_stopped"), &second_terminal);
+            m.apply_scoped_event(9, &stopped("user_stopped"), &uncertain_second_terminal);
+            assert_eq!(count(m, TranscriptRowKind::ToolStopped), 1);
+
             m.apply_scoped_event(10, &stopped("user_stopped"), &second_terminal);
+            m.apply_scoped_event(11, &stopped("user_stopped"), &second_terminal);
             assert_eq!(m.active_operation, None);
             assert_eq!(count(m, TranscriptRowKind::ToolStopped), 2);
-            assert_eq!(row(m, "stopped-second-9").text, "second partial output");
+            assert_eq!(row(m, "stopped-second-10").text, "second partial output");
             assert_eq!(count(m, TranscriptRowKind::Notice), 0);
         }
 
         prefix.observe_prior(8, &stopped("prompt_failed"), &first_terminal);
+        prefix.observe_prior(9, &stopped("user_stopped"), &uncertain_second_terminal);
         let mut resumed = TranscriptModel::from_prefix(prefix.prefix_state());
         assert!(resumed
-            .apply_scoped_event(9, &stopped("prompt_failed"), &first_terminal)
+            .apply_scoped_event(10, &stopped("prompt_failed"), &first_terminal)
             .is_empty());
+        resumed.apply_scoped_event(11, &stopped("user_stopped"), &second_terminal);
+        assert_eq!(
+            row(&resumed, "stopped-second-11").text,
+            "second partial output"
+        );
     }
 
     #[test]

@@ -108,7 +108,7 @@ test("cancelling preserves unattributed output without inventing a tool result",
 
   type ObservedFrame = {
     seq: number;
-    event?: { Stopped?: { reason: string } };
+    event?: { Stopped?: { reason: string }; ToolCallStarted?: { tool_call: { id: string } } };
     operation?: { outcome?: string };
     prompt_observation?: { state: string; window_id?: string };
     output_uncertainty?: string;
@@ -122,6 +122,11 @@ test("cancelling preserves unattributed output without inventing a tool result",
   expect(terminal.prompt_observation?.state).toBe("written");
   expect(terminal.prompt_observation?.window_id).toEqual(expect.any(String));
   expect(terminal.output_uncertainty).toBe(terminal.prompt_observation?.window_id);
+  const started = ((await replayFrames(serve.baseUrl, sessionId)) as ObservedFrame[]).find(
+    (frame) => frame.event?.ToolCallStarted?.tool_call.id === "tc-stop-tool-1",
+  );
+  expect(started?.prompt_observation).toEqual(terminal.prompt_observation);
+  expect(started?.operation).toBeUndefined();
   await expect(stopButton(page)).toBeHidden();
 
   const expectRetained = async () => {

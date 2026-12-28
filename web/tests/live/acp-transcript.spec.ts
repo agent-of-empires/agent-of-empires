@@ -3,6 +3,7 @@
 import type { Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import type { TranscriptRow } from "../../src/lib/acpTypes";
 import { test, expect } from "../helpers/liveTest";
 import { writeFileSync } from "node:fs";
 import { fakeAcpScriptPath, resolveAoeBinary } from "../helpers/aoeServe";
@@ -85,21 +86,32 @@ test("original Native partial tool output survives a correlated prompt failure u
   await expect
     .poll(async () => {
       const frames = JSON.stringify(await replayFrames(serve.baseUrl, sessionId));
-      return frames.includes(failure) && frames.includes("prompt_failed");
+      return (
+        frames.includes(failure) && frames.includes("prompt_failed") && frames.includes('"reason":"prompt_rejected"')
+      );
     })
     .toBe(true);
-  await expect(page.getByText(partial, { exact: true }).first()).toBeVisible();
-  const rows = (await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/replay?view=rows&since=0`).then(
-    (response) => response.json(),
-  )) as { rows: { kind: string; tool_call_id?: string }[] };
-  expect(rows.rows.filter((row) => row.tool_call_id === toolId).map((row) => row.kind)).toEqual(["tool_start"]);
+  const toolRows = async () => {
+    const response = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/replay?view=rows&since=0`);
+    expect2xx(response);
+    const replay = (await response.json()) as { rows: TranscriptRow[] };
+    return replay.rows.filter((row) => row.tool_call_id === toolId);
+  };
+  const expectPartial = async () => {
+    await expect(page.getByText(partial, { exact: true }).first()).toBeVisible();
+    const rows = await toolRows();
+    expect(rows.map((row) => row.kind)).toEqual(["tool_start"]);
+    expect(rows[0]?.output).toEqual([{ kind: "text", text: partial }]);
+  };
+  await expectPartial();
   await page.reload();
-  await expect(page.getByText(partial, { exact: true }).first()).toBeVisible();
+  await expectPartial();
   await page.screenshot({ path: testInfo.outputPath("native-partial-after-local-failure.png"), fullPage: true });
   await page.getByRole("button", { name: /printf native-stream/ }).click();
   await postPrompt(serve.baseUrl, sessionId, "finish the same original tool explicitly");
   await expect(page.getByText(final, { exact: true }).first()).toBeVisible();
   await expect(page.getByText(partial, { exact: true })).toHaveCount(0);
+  expect((await toolRows()).map((row) => row.kind)).toEqual(["tool_start", "tool_complete"]);
   await page.screenshot({ path: testInfo.outputPath("native-real-tool-terminal.png"), fullPage: true });
 });
 

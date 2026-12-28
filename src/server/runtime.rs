@@ -536,14 +536,6 @@ impl NativeRuntime {
         self.wake.notify_one();
     }
 
-    /// Consume a pending wake when the test owns the publisher.
-    #[cfg(test)]
-    pub(super) async fn take_publish_request(&self) -> bool {
-        tokio::time::timeout(Duration::ZERO, self.wake.notified())
-            .await
-            .is_ok()
-    }
-
     pub(super) async fn wait_for_terminal_subscriber(&self) {
         self.terminal_wake.notified().await;
     }
