@@ -325,6 +325,25 @@ async fn force_startup_exit(
     std::process::exit(0);
 }
 
+/// Runs `announce`, then drops `held` to let waiting Clients in. Returns `held` if a signal came
+/// first: they must wait for the next Daemon.
+async fn hand_off<T>(
+    shutdown: &CancellationToken,
+    held: T,
+    announce: impl Future<Output = ()>,
+) -> Option<T> {
+    if shutdown.is_cancelled() {
+        return Some(held);
+    }
+    announce.await;
+    // Nothing may await between this check and the release.
+    if shutdown.is_cancelled() {
+        return Some(held);
+    }
+    drop(held);
+    None
+}
+
 /// Post-signal shutdown: cancel the shared token, arm the force-exit
 /// deadline, then reap plugin workers within four fifths of the window,
 /// leaving the rest for the caller's own cleanup.
@@ -1733,8 +1752,12 @@ pub(crate) async fn start_server(
     let signal_tunnel = Arc::clone(&tunnel_handle);
     // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
+    let (handed_off, handoff) = tokio::sync::oneshot::channel::<()>();
     let shutdown_signal = async move {
         shutdown_state.shutdown.cancelled().await;
+        // So that STOPPING does not overtake READY. Bounded, because nothing else ends this
+        // process until the shutdown below arms its deadline.
+        let _ = tokio::time::timeout(STARTUP_STOP_GRACE, handoff).await;
         notify_stopping().await;
         let plugin_host = shutdown_state.plugin_host.clone();
         let sandbox_login = shutdown_state.session_service.sandbox_login.clone();
@@ -1771,9 +1794,7 @@ pub(crate) async fn start_server(
     let _ = forced_exit.await;
     // After a signal this Daemon answers no Client and keeps the lock through its shutdown, so a
     // waiting Client selects the next one.
-    let never_ready = if state.shutdown.is_cancelled() {
-        Some((transaction, progress))
-    } else {
+    let announce = async {
         tracing::info!(
             target: "serve.lifecycle",
             host,
@@ -1784,7 +1805,6 @@ pub(crate) async fn start_server(
             core_only,
             "daemon ready"
         );
-        drop(progress);
         notify_ready("daemon ready").await;
         // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
         // slow first install never holds the readiness deadline. The job waits out the auto-update
@@ -1807,10 +1827,16 @@ pub(crate) async fn start_server(
         }
         // Publish counts after readiness so its initial status cannot overwrite them.
         super::systemd_reconcile::push_status(&state).await;
-
-        drop(transaction);
-        None
     };
+    // In this order, so the report is gone before the next Daemon can write its own.
+    let retained = hand_off(&state.shutdown, (progress, transaction), announce)
+        .await
+        .map(|(progress, transaction)| {
+            // Only the process exit releases it, after the PID file is gone.
+            std::mem::forget(transaction);
+            progress
+        });
+    let _ = handed_off.send(());
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
     let tcp_app = app.clone();
@@ -1839,7 +1865,7 @@ pub(crate) async fn start_server(
             }
         )
     };
-    let serve_result = if never_ready.is_some() {
+    let serve_result = if retained.is_some() {
         // Closes the listeners, and with them a readiness probe that already waits there.
         drop(serve);
         Ok(((), ()))
@@ -2138,6 +2164,41 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_signal_during_the_ready_notice_keeps_waiting_clients_out() {
+        use crate::daemon::lifecycle::Transaction;
+        let _home = crate::session::test_support::isolate_app_dir();
+        for signalled in [true, false] {
+            let shutdown = CancellationToken::new();
+            let transaction = Transaction::try_acquire().unwrap();
+            let mut client = tokio::spawn(Transaction::acquire());
+            let (sending, notice) = tokio::sync::oneshot::channel();
+            let (sent, blocked) = tokio::sync::oneshot::channel::<()>();
+            let token = shutdown.clone();
+            let handoff = tokio::spawn(async move {
+                let announce = async {
+                    sending.send(()).unwrap();
+                    blocked.await.unwrap();
+                };
+                hand_off(&token, transaction, announce).await
+            });
+            notice.await.unwrap();
+            if signalled {
+                shutdown.cancel();
+            }
+            sent.send(()).unwrap();
+            let retained = handoff.await.unwrap();
+            assert_eq!(retained.is_some(), signalled);
+            if signalled {
+                let waited = tokio::time::timeout(Duration::from_millis(200), &mut client).await;
+                assert!(waited.is_err(), "a client got in before the daemon exited");
+            }
+            drop(retained);
+            client.await.unwrap().unwrap();
+        }
+    }
 
     #[test]
     fn dashboard_url_brackets_ipv6_hosts() {
