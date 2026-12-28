@@ -3502,8 +3502,8 @@ fn admit_restart(
     if let Some(tool) = &body.tool {
         if account_swap {
             row.swap_account_from(tool, launched);
-        } else if row.tool != *tool {
-            row.swap_tool(tool);
+        } else {
+            row.swap_tool_from(tool, launched);
         }
     }
     if let Some(pin) = body.account_pin {
@@ -3588,7 +3588,7 @@ pub(super) fn apply_restart_settings(
         if account_swap {
             row.swap_account_from(tool, launched);
         } else {
-            row.swap_tool(tool);
+            row.swap_tool_from(tool, launched);
         }
     }
     if let Some(command) = command {
@@ -5092,7 +5092,8 @@ async fn prepare_agent_session_inner(
                 );
                 // A tool swap parks this conversation and restores another, which a shared prefix
                 // with the outgoing launch does not show received those turns.
-                if probe.tool != outgoing.tool && !account_swap {
+                let repair = launched && body.tool.as_ref() == Some(&outgoing.tool);
+                if (probe.tool != outgoing.tool || repair) && !account_swap {
                     for turns in [
                         &mut replaced.delivered_extra_args,
                         &mut replaced.delivered_command,
@@ -6052,16 +6053,24 @@ mod restart_reason_tests {
     #[serial_test::serial]
     fn a_profile_move_keeps_the_repair_decided_before_it() {
         let _app = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("repair", "/tmp/x");
-        row.tool = "b".into();
-        row.agent_name = Some("a".into());
-        let body = crate::daemon::RestartSessionBody {
-            tool: Some("b".into()),
-            require_account_carry: true,
-            ..Default::default()
-        };
-        admit_restart(&mut row, &body, true, true, false).unwrap();
-        assert_eq!(row.agent_name, None);
+        // A kept repair leaves the id live; a parked one files it under the launched account.
+        for (account_swap, live, parked) in [(true, Some("sid"), None), (false, None, Some("sid"))]
+        {
+            let mut row = Instance::new("repair", "/tmp/x");
+            row.tool = "b".into();
+            row.agent_name = Some("a".into());
+            row.agent_session_id = Some("sid".into());
+            let body = crate::daemon::RestartSessionBody {
+                tool: Some("b".into()),
+                ..Default::default()
+            };
+            admit_restart(&mut row, &body, account_swap, true, false).unwrap();
+            assert_eq!(row.agent_name, None, "account_swap={account_swap}");
+            assert_eq!(row.agent_session_id.as_deref(), live);
+            assert_eq!(row.prior_tool_session_ids.contains_key("a"), !account_swap);
+            row.swap_tool("a");
+            assert_eq!(row.agent_session_id.as_deref(), parked);
+        }
     }
 }
 
