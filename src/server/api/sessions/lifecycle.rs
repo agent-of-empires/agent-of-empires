@@ -4970,6 +4970,20 @@ async fn prepare_agent_session_inner(
             return response;
         }
     }
+    // A failover stops the parked worker too, so it asks before any lock as well.
+    if matches!(restart_origin, RestartOrigin::Failover { .. }) {
+        let rows = state.instances.read().await;
+        let row = rows.iter().find(|row| row.id == id).cloned();
+        drop(rows);
+        if let Some(row) = row {
+            let checked =
+                tokio::task::spawn_blocking(move || row.ensure_local_sandbox_endpoint()).await;
+            if let Ok(Err(error)) = checked {
+                return launch_rejection(&state, &error, false)
+                    .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        }
+    }
     #[cfg(test)]
     launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeLocks).await;
     let namespace = state.profile_namespace.clone().read_owned().await;
