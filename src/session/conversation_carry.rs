@@ -127,26 +127,32 @@ pub fn is_account_swap(
     }
 }
 
-/// Whether this row has a conversation AoE could carry, independent of which
-/// tool the restart picks.
+/// Why this row has no conversation AoE could carry, whichever tool the restart picks.
 ///
 /// Sandboxed rows still on the shared store layout are excluded: their store
 /// moves to its private location during the next launch, after the point a
 /// restart could seed it, so a copy staged beforehand would land beside the
 /// move rather than in it.
-fn is_carry_eligible(instance: &Instance) -> bool {
+fn carry_ineligibility(instance: &Instance) -> Option<&'static str> {
     // Registry semantics, like `is_account_swap`: the carry moves a
     // transcript for any alias of a transcript-carrying agent, regardless of
     // how the launch command resolves. Native execution identity is a
     // launch-time contract, not a carry-time one.
-    carry_agent(
+    if !carry_agent(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
     )
     .is_some_and(|agent| transcript_layout(agent.name).is_some())
-        && !instance.sandbox_store_move_pending()
-        && !conversation_ids(instance).is_empty()
+    {
+        Some("the agent declares no transcript layout")
+    } else if instance.sandbox_store_move_pending() {
+        Some("the sandbox store move is pending")
+    } else if conversation_ids(instance).is_empty() {
+        Some("no conversation id is recorded")
+    } else {
+        None
+    }
 }
 
 /// What a restart does with the conversation when it changes the tool.
@@ -154,8 +160,9 @@ fn is_carry_eligible(instance: &Instance) -> bool {
 pub enum ToolSwap {
     /// Park the outgoing tool's ids under its name and pick up whatever was
     /// parked for the incoming one. Where a swap lands unless every part of a
-    /// carry holds, starting with the new tool running the same agent.
-    Park,
+    /// carry holds, starting with the new tool running the same agent. Carries the one
+    /// that didn't, for the log.
+    Park(&'static str),
     /// Keep the conversation: only the account changed. Carries the copy that
     /// puts the transcript where the incoming account looks for it, unless
     /// both accounts already share one config root.
@@ -207,24 +214,30 @@ pub fn classify_restart(
             new_profile,
             new_tool,
         ))
-        || !is_carry_eligible(instance)
-        // Only ACP resumes under a launch that declares no `resume`.
-        || (!instance.is_structured() && {
-            let mut swapped = instance.clone();
-            swapped.source_profile = new_profile.to_owned();
-            swapped.swap_account_from(new_tool, launched.is_some());
-            if let Some(command) = command {
-                command.clone_into(&mut swapped.command);
-            }
-            !swapped.declaration_resumes()
-        })
-        // An earlier sidecar launch recorded no store: refuse before the pane is stopped.
-        || known.iter().any(|binding| {
-            let execution = binding.execution.as_ref();
-            execution.is_some_and(|execution| execution.stores.is_empty())
-        })
     {
-        return ToolSwap::Park;
+        return ToolSwap::Park("the tools don't run the same agent");
+    }
+    if let Some(reason) = carry_ineligibility(instance) {
+        return ToolSwap::Park(reason);
+    }
+    // Only ACP resumes under a launch that declares no `resume`.
+    if !instance.is_structured() {
+        let mut swapped = instance.clone();
+        swapped.source_profile = new_profile.to_owned();
+        swapped.swap_account_from(new_tool, launched.is_some());
+        if let Some(command) = command {
+            command.clone_into(&mut swapped.command);
+        }
+        if !swapped.declaration_resumes() {
+            return ToolSwap::Park("the new launch can't resume");
+        }
+    }
+    // An earlier sidecar launch recorded no store: refuse before the pane is stopped.
+    if known.iter().any(|binding| {
+        let execution = binding.execution.as_ref();
+        execution.is_some_and(|execution| execution.stores.is_empty())
+    }) {
+        return ToolSwap::Park("the conversation was recorded without its store");
     }
     let (Some(agent), Some(home)) = (
         carry_agent(
@@ -234,10 +247,10 @@ pub fn classify_restart(
         ),
         dirs::home_dir(),
     ) else {
-        return ToolSwap::Park;
+        return ToolSwap::Park("the agent or home directory is unknown");
     };
     let Some(layout) = transcript_layout(agent.name) else {
-        return ToolSwap::Park;
+        return ToolSwap::Park("the agent declares no transcript layout");
     };
     let (Some(source_root), Some(target_root)) = (
         config_root(
@@ -249,7 +262,7 @@ pub fn classify_restart(
         ),
         config_root(instance, new_profile, new_tool, agent, &home),
     ) else {
-        return ToolSwap::Park;
+        return ToolSwap::Park("a config directory doesn't resolve");
     };
     if source_root == target_root && known.is_empty() {
         return ToolSwap::KeepConversation(None);
@@ -446,7 +459,10 @@ fn a_sidecar_takeover_of_claude_carries_account_swaps() {
     let mut instance = recorded.unwrap();
     let binding = instance.agent_session_binding.as_mut().unwrap();
     binding.execution.as_mut().unwrap().stores.clear();
-    assert_eq!(classify(&instance, &profile, "b"), ToolSwap::Park);
+    assert!(matches!(
+        classify(&instance, &profile, "b"),
+        ToolSwap::Park(_)
+    ));
 }
 
 #[cfg(test)]
@@ -463,11 +479,8 @@ fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
         instance.tool = tool.into();
         instance.detect_as = detect_as.into();
         instance.agent_name = agent_name.map(Into::into);
-        assert_eq!(
-            classify(&instance, &profile, "claude"),
-            ToolSwap::Park,
-            "{tool}"
-        );
+        let swap = classify(&instance, &profile, "claude");
+        assert!(matches!(swap, ToolSwap::Park(_)), "{tool}: {swap:?}");
     }
     // A stored command that is not the declared one launches the built-in, which resumes.
     instance.tool = "b".into();

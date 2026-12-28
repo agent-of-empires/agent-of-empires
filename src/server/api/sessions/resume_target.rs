@@ -353,7 +353,7 @@ fn set_resume_target_in(
             })
     {
         return Err(anyhow::anyhow!(
-            "ACP terminal handoff is supported only for an explicitly bound conversation of an agent with a declared transcript"
+            "This agent's conversation can't continue in Terminal view, so nothing was linked. The conversation stays in Structured view."
         )
         .context(ResumeRefused));
     }

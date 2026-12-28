@@ -228,11 +228,11 @@ fn ensure_claude_store_root(
     };
     match root_above(store).or_else(|| store.parent().and_then(root_above)) {
         Some(root) => anyhow::bail!(
-            "--store must be the agent's config root (the directory containing {directory}/), not a directory inside it; use {}",
+            "--store must be the agent's settings folder, the one that contains {directory}/, not a folder inside it. Nothing changed. Use {}.",
             root.display()
         ),
         None => anyhow::bail!(
-            "no transcript for this conversation under {}/{directory}; --store must be the agent's config root (the directory containing {directory}/)",
+            "No saved conversation was found under {}/{directory}. Nothing changed. Set --store to the folder that contains {directory}/.",
             store.display()
         ),
     }
@@ -3715,7 +3715,7 @@ impl Instance {
             let (declared_store, layout) =
                 crate::session::capture::store::declared_store(&execution.agent)
                     .and_then(|declared| Some((declared, declared.transcript_layout()?)))
-                    .context("--store routing needs an agent with a declared transcript; other agents resolve their store from configuration")?;
+                    .context("--store doesn't work with this agent. Nothing changed. For a session in Terminal view, run the command again without --store.")?;
             let primary = execution
                 .stores
                 .first_mut()
@@ -3880,7 +3880,7 @@ mod tests {
             |store: &std::path::Path| ensure_claude_store_root(layout, store, cwd.path(), sid);
 
         let missing = check(root.path()).unwrap_err().to_string();
-        assert!(missing.contains("no transcript"), "{missing}");
+        assert!(missing.contains("No saved conversation"), "{missing}");
 
         std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::write(project_dir.join(format!("{sid}.jsonl")), "{}\n").unwrap();
@@ -3889,7 +3889,7 @@ mod tests {
         for wrong in [&projects, &project_dir] {
             let err = check(wrong).unwrap_err().to_string();
             assert!(
-                err.contains(&format!("use {}", canonical.display())),
+                err.contains(&format!("Use {}", canonical.display())),
                 "{err}"
             );
         }
@@ -3901,7 +3901,7 @@ mod tests {
             std::os::unix::fs::symlink(&projects, &link).unwrap();
             let err = check(&link).unwrap_err().to_string();
             assert!(
-                err.contains(&format!("use {}", canonical.display())),
+                err.contains(&format!("Use {}", canonical.display())),
                 "{err}"
             );
         }
@@ -3940,7 +3940,7 @@ mod tests {
         ] {
             let err = check(&wrong).unwrap_err().to_string();
             assert!(
-                err.contains(&format!("use {}", canonical.display())),
+                err.contains(&format!("Use {}", canonical.display())),
                 "{err}"
             );
         }

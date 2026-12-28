@@ -3263,11 +3263,14 @@ fn tool_is_host_only(tool: &str, profile: &str) -> bool {
 }
 
 /// A plain tool swap would park the ids and start a fresh conversation instead.
-fn park_refusal(tool: &str) -> String {
+fn park_refusal(session: &str, tool: &str, reason: &str) -> String {
+    tracing::info!(target: "session.restart", %session, %tool, %reason, "account switch can't keep the conversation");
     format!(
-        "Cannot switch to '{tool}' without losing the conversation. Both tools must run the \
-         same agent with a declared transcript layout, the session needs a conversation \
-         that was not recorded without its store, the new tool must be able to resume it, and a sandboxed session must not have a store move pending. Nothing changed."
+        "Can't switch to '{tool}' and keep this conversation. Nothing changed. AoE can move a \
+         conversation only between two accounts of the same agent, and only for agents that \
+         support it (Claude does). The session also needs a saved conversation that '{tool}' can \
+         reopen. If the session is sandboxed, stop this agent's sandboxed sessions, run \
+         `aoe migrate`, then try again."
     )
 }
 
@@ -3299,13 +3302,17 @@ pub(super) fn account_swap_refusal(
                 None => swapped.attested_carry_destination(),
             };
             destination.err().map(|error| {
+                tracing::warn!(target: "session.restart", session = %row.id, %tool, error = %format_args!("{error:#}"), "account switch can't keep the conversation");
                 format!(
-                    "Cannot switch to '{tool}': this session's launch cannot carry the \
-                     conversation ({error:#}). Nothing changed."
+                    "Can't switch to '{tool}' and keep this conversation. Nothing changed. AoE \
+                     couldn't confirm that '{tool}' would start the same agent and reopen it. Check \
+                     this session's command and extra arguments. The Daemon's log says why."
                 )
             })
         }
-        crate::session::conversation_carry::ToolSwap::Park => Some(park_refusal(tool)),
+        crate::session::conversation_carry::ToolSwap::Park(reason) => {
+            Some(park_refusal(&row.id, tool, reason))
+        }
     }
 }
 
@@ -5067,6 +5074,7 @@ async fn prepare_agent_session_inner(
             }
         }
         let launched = crate::session::conversation_carry::launched_account(&outgoing).is_some();
+        let mut park_reason = "the tool doesn't change";
         let (account_swap, mut conversation_carry) = match worker_restart
             .as_ref()
             .and_then(|body| body.tool.as_deref())
@@ -5083,7 +5091,10 @@ async fn prepare_agent_session_inner(
                     crate::session::conversation_carry::ToolSwap::KeepConversation(carry) => {
                         (true, carry)
                     }
-                    crate::session::conversation_carry::ToolSwap::Park => (false, None),
+                    crate::session::conversation_carry::ToolSwap::Park(reason) => {
+                        park_reason = reason;
+                        (false, None)
+                    }
                 }
             }
             _ => (false, None),
@@ -5095,7 +5106,12 @@ async fn prepare_agent_session_inner(
         {
             if !account_swap {
                 let tool = body.tool.as_deref().unwrap_or_default();
-                return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(tool)).into());
+                return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(
+                    &outgoing.id,
+                    tool,
+                    park_reason,
+                ))
+                .into());
             }
             if let Some(carry) = conversation_carry.as_mut() {
                 carry.require();

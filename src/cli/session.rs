@@ -348,10 +348,10 @@ pub struct SetSessionIdArgs {
     /// Conversation to resume. An empty string requests a one-shot fresh
     /// start, which only a terminal session can take: a structured session
     /// keeps its ACP conversation and needs the native ID plus an explicit
-    /// `--store`, for an agent that declares where its transcripts sit.
+    /// `--store`, for an agent that supports it (Claude Code does).
     session_id: String,
-    /// Assert the native store: the agent's config root (for Claude, the
-    /// directory containing `projects/`), or a Pi/OMP transcript file.
+    /// Where the agent saved the conversation: its settings folder (for Claude,
+    /// the one that contains `projects/`), or a Pi/OMP transcript file.
     #[arg(long)]
     store: Option<std::path::PathBuf>,
 }

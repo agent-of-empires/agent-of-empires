@@ -14541,7 +14541,7 @@ fn a_required_account_swap_refuses_what_would_start_a_fresh_conversation() {
     // No recorded conversation: the swap would park and start fresh.
     assert!(refusal(&row, &account_swap_body(Some("claude-b")))
         .unwrap()
-        .contains("without losing the conversation"));
+        .contains("and keep this conversation"));
 
     let mut command = account_swap_body(Some("claude-b"));
     command.command_override = Some("codex".into());
@@ -14879,7 +14879,7 @@ fn a_required_carry_is_refused_where_the_launch_cannot_attest_it() {
         assert!(
             lifecycle::account_swap_refusal(&row, &with_args)
                 .expect("requested arguments are attested before anything stops")
-                .contains("cannot carry the conversation"),
+                .contains("would start the same agent"),
             "{label}"
         );
         drop((_a, _b, _c));
@@ -14892,7 +14892,7 @@ fn a_required_carry_is_refused_where_the_launch_cannot_attest_it() {
         assert!(
             lifecycle::account_swap_refusal(&row, &body)
                 .expect("a retained command naming another agent is refused up front")
-                .contains("cannot carry the conversation"),
+                .contains("would start the same agent"),
             "{label}"
         );
     }
@@ -15026,7 +15026,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         .await
         .unwrap_err();
     assert!(
-        error.message.contains("without losing the conversation"),
+        error.message.contains("and keep this conversation"),
         "{error:?}"
     );
     assert!(error.permanent, "a refused swap is not retried");
