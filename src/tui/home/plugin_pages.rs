@@ -1,4 +1,5 @@
-//! The rows above every session: the home terminal, and plugin pages with a terminal view.
+//! Rows that open a program of no session: plugin pages with a terminal view, above every
+//! session, and the home terminal, below them.
 
 use ratatui::prelude::Style;
 
@@ -86,11 +87,9 @@ pub(super) fn row_note(state: TerminalPageState, count: u64, theme: &Theme) -> (
 impl HomeView {
     pub(super) fn plugin_page_rows(&self) -> Vec<Item> {
         let snapshot = &self.plugin_ui.snapshot;
-        let mut pages: Vec<&TerminalPage> = snapshot.terminal_pages.iter().collect();
-        pages.sort_by_cached_key(|p| {
-            let home = p.is_home_terminal();
-            (!home, p.title.to_lowercase(), p.plugin_id.clone())
-        });
+        let pages = snapshot.terminal_pages.iter();
+        let mut pages: Vec<&TerminalPage> = pages.filter(|p| !p.is_home_terminal()).collect();
+        pages.sort_by_cached_key(|p| (p.title.to_lowercase(), p.plugin_id.clone()));
         pages
             .into_iter()
             .map(|page| Item::PluginPage {
@@ -98,6 +97,29 @@ impl HomeView {
                 count: snapshot.page_count(page),
             })
             .collect()
+    }
+
+    /// `None` while the Daemon offers none.
+    pub(super) fn home_terminal(&self) -> Option<&TerminalPage> {
+        let mut pages = self.plugin_ui.snapshot.terminal_pages.iter();
+        pages.find(|page| page.is_home_terminal())
+    }
+
+    pub(super) fn home_terminal_row(&self) -> Option<Item> {
+        let listed = self.show_terminal_row || self.home_terminal_kept;
+        let page = self.home_terminal().filter(|_| listed)?.clone();
+        Some(Item::PluginPage { page, count: 0 })
+    }
+
+    /// Keep a selected row listed while the setting hides it, and drop it once the selection
+    /// has left it.
+    pub(super) fn sync_home_terminal_kept(&mut self) {
+        let page = self.plugin_page_at_cursor();
+        let kept = page.is_some_and(TerminalPage::is_home_terminal);
+        let released = std::mem::replace(&mut self.home_terminal_kept, kept);
+        if released && !kept && !self.show_terminal_row {
+            self.rebuild_flat_items_keeping_cursor();
+        }
     }
 
     pub(super) fn plugin_page_at_cursor(&self) -> Option<&TerminalPage> {
@@ -136,8 +158,10 @@ impl HomeView {
         true
     }
 
-    /// Select the home terminal's row and open it.
+    /// Select the home terminal's row, also one the setting hides, and open it.
     pub(super) fn open_home_terminal(&mut self) {
+        self.home_terminal_kept = true;
+        self.rebuild_flat_items();
         let row = self.flat_items.iter().position(
             |item| matches!(item, Item::PluginPage { page, .. } if page.is_home_terminal()),
         );

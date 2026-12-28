@@ -2428,8 +2428,9 @@ async fn the_terminal_row_shows_a_shell_only_from_the_daemons_tmux_server() {
         .unwrap();
 
         env.view.plugin_ui.snapshot.terminal_pages = vec![row];
+        env.view.show_terminal_row = true;
         env.view.refresh_projection_presentation();
-        env.view.cursor = 0;
+        env.view.cursor = env.view.flat_items.len() - 1;
         env.view.update_selected();
         // The preview and the passive resize both take their target from here.
         let shown = env.view.displayed_pane_tmux_name();

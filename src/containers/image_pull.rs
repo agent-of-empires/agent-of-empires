@@ -17,12 +17,14 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Why a pull failed, read from the runtime's stderr. Only Docker's stderr has been captured
 /// (`tests/fixtures/pull-stderr`), so other runtimes' failures read as `Other` until they are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ordered as `classify` checks them, so the least of several is the one it would pick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullFailureReason {
     Timeout,
-    Network,
     DiskSpace,
+    Network,
     Auth,
     /// Also a reason a newer Daemon reports that this client doesn't know.
     #[serde(other)]
