@@ -139,6 +139,7 @@ export function TerminalComposeSheet({
       setRefused(notSentReason);
       return;
     }
+    dictation.sent(text);
     clearComposeDraftIfHeld(draftKey, text);
     // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
     if (!keepTyping) textRef.current?.blur();

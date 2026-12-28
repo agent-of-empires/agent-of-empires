@@ -161,6 +161,7 @@ impl Instance {
             acp_session_id: None,
             import_pending: None,
             fork_pending: None,
+            fork_source_store: None,
             terminal_rebind_pending: false,
             agent_switch_undo: None,
             acp_load_session_capable: None,
