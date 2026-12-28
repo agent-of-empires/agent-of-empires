@@ -1,8 +1,10 @@
 //! The rows of plugin pages with a terminal view.
 
 use super::pane_focus::{held_text, pane_running};
+use super::plugin_commands::open_palette_and_pick;
 use super::suggested_group::recorded_opens;
 use super::*;
+use crate::session::config::GroupByMode;
 use crate::session::{Item, LegacyToolObservation};
 use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
 use crate::tui::home::plugin_pages::{PageIntent, PageKey, PageOpened, PendingPluginPage};
@@ -148,6 +150,41 @@ async fn the_palette_opens_the_home_terminal_whose_row_is_hidden() {
     env.view.handle_key(key(KeyCode::Up), None);
     assert!(!lists_home_terminal(&env.view));
     assert!(env.view.home_terminal().is_some());
+}
+
+/// It is the last row, so the headers of another grouping move it.
+#[test]
+#[serial]
+fn a_selected_terminal_row_stays_selected_and_live() {
+    require_tmux!();
+    let mut env = create_test_env_with_sessions(2);
+    offer_home_terminal(&mut env.view);
+    env.view.show_terminal_row = true;
+    env.view.rebuild_flat_items();
+    let pane = running_program();
+    open_row(&mut env, "Terminal", PageIntent::Live, &pane);
+    assert!(env.view.take_plugin_page().is_some());
+
+    env.view.show_terminal_row = false;
+    env.view.rebuild_flat_items_keeping_cursor();
+    let rows = env.view.flat_items.len();
+    let sort = env.view.sort_order;
+    env.view.show_sidebar_view(GroupByMode::Project, sort);
+    assert!(env.view.flat_items.len() > rows);
+    let page = env.view.plugin_page_at_cursor();
+    assert!(page.is_some_and(|page| page.is_home_terminal()));
+    assert!(env.view.live_send.is_some());
+}
+
+#[test]
+#[serial]
+fn the_palette_finds_the_home_terminal_before_the_paired_one() {
+    for query in ["term", "terminal", "computer", "home"] {
+        let mut env = create_test_env_with_sessions(1);
+        offer_home_terminal(&mut env.view);
+        open_palette_and_pick(&mut env, query);
+        assert!(lists_home_terminal(&env.view), "{query}");
+    }
 }
 
 /// Enter on Desks, with the Daemon's answer already there.

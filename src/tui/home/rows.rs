@@ -1,6 +1,7 @@
 //! The rows on screen: reading instances and flattening them into the
 //! tree, project, and org groupings.
 
+use super::plugin_pages::PageKey;
 use super::*;
 use std::collections::HashSet;
 
@@ -352,7 +353,14 @@ impl HomeView {
 
     /// Rebuild the rows and, while stopped sessions are hidden, every group header's full count.
     pub(super) fn refresh_flat_items(&mut self) {
+        let left = self.plugin_page_at_cursor().map(PageKey::of);
         self.flat_items = self.build_flat_items();
+        // Unlike a session or group, a page has no selection to find its row by.
+        let row = self.flat_items.iter().position(|item| match item {
+            Item::PluginPage { page, .. } => left == Some(PageKey::of(page)),
+            _ => false,
+        });
+        self.cursor = row.unwrap_or(self.cursor);
         self.group_totals = if self.hide_stopped_in_groups {
             self.build_flat_items_hiding(false, self.needs_you_only, true)
                 .into_iter()

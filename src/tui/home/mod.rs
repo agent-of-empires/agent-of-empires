@@ -627,7 +627,7 @@ pub struct HomeView {
     pub(super) tool_preview_cache: PreviewCache,
     pub(super) plugin_page_cache: PreviewCache,
     pending_plugin_page: Option<plugin_pages::PendingPluginPage>,
-    /// Lists the home terminal that the palette opened until the selection leaves its row.
+    /// Lists the home terminal's row while it is selected, also when the setting hides it.
     home_terminal_kept: bool,
     /// The page whose restart is being confirmed.
     pub(super) pending_page_restart: Option<crate::plugin::ui_state::TerminalPage>,

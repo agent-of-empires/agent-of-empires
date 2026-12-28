@@ -4912,14 +4912,18 @@ impl HomeView {
         }
 
         if self.home_terminal().is_some() {
-            entries.push(PaletteCommand {
+            let command = PaletteCommand {
                 id: "home-terminal",
                 title: "Terminal: a shell on this computer".to_string(),
                 group: PaletteGroup::Actions,
                 keywords: vec!["shell", "home", "host"],
                 hotkey: String::new(),
                 payload: PaletteAction::OpenHomeTerminal,
-            });
+            };
+            // Equal matches keep this order, so "terminal" finds it before the paired one.
+            let paired = bindings::palette_id(ActionId::AttachTerminal);
+            let at = entries.iter().position(|entry| entry.id == paired);
+            entries.insert(at.unwrap_or(entries.len()), command);
         }
 
         // Dynamic session/group entries, one per flat_items row, so the user can

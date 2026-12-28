@@ -111,11 +111,13 @@ impl HomeView {
         Some(Item::PluginPage { page, count: 0 })
     }
 
-    /// Drop the row the palette added once the selection has left it.
+    /// Keep a selected row listed while the setting hides it, and drop it once the selection
+    /// has left it.
     pub(super) fn sync_home_terminal_kept(&mut self) {
         let page = self.plugin_page_at_cursor();
-        if self.home_terminal_kept && !page.is_some_and(TerminalPage::is_home_terminal) {
-            self.home_terminal_kept = false;
+        let kept = page.is_some_and(TerminalPage::is_home_terminal);
+        let released = std::mem::replace(&mut self.home_terminal_kept, kept);
+        if released && !kept && !self.show_terminal_row {
             self.rebuild_flat_items_keeping_cursor();
         }
     }
