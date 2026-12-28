@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 
-use crate::acp::agent_registry::AgentRegistry;
+use crate::acp::agent_registry::{pick_acp_agent_name, AgentRegistry};
 use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
@@ -460,6 +460,56 @@ fn may_run_another_copy(config: &crate::session::Config, row: &ResolvedAcpAgent)
     config_may_change_copy(config, row.paired_tool.as_deref()) || probe_lacks_session_env(&row.spec)
 }
 
+/// Whether `config` sends sessions of both `row`'s tool and its id to another agent.
+fn config_replaces_row(
+    registry: &AgentRegistry,
+    config: &crate::session::Config,
+    row: &ResolvedAcpAgent,
+) -> bool {
+    let session = &config.session;
+    !std::iter::once(&row.id)
+        .chain(&row.paired_tool)
+        .any(|name| {
+            let name = pick_acp_agent_name(registry, session, &config.acp, name, None);
+            registry
+                .launched_row(&name, session)
+                .is_some_and(|launched| launched.id == row.id)
+        })
+}
+
+/// [`version_verdict`] for `row` under `config`, probing the command when its version counts.
+async fn check_version(
+    registry: &AgentRegistry,
+    config: &crate::session::Config,
+    row: &ResolvedAcpAgent,
+    command_present: bool,
+    prebuilt: bool,
+) -> (Option<AgentVersionIssue>, Vec<String>) {
+    let required = required_version(row);
+    if config_replaces_row(registry, config, row) {
+        let note = required.map(|(min, _)| {
+            format!("your config's `agent_acp_cmd` or `agent_detect_as` replaces this agent, so doctor doesn't check >={min}")
+        });
+        return (None, note.into_iter().collect());
+    }
+    let probed = command_present
+        && row.spec.adapter_ref().is_none()
+        && required.is_some()
+        && !args_may_pick_adapter(row);
+    let probe = if probed {
+        Some(crate::acp::version_probe::probe_binary_version(&row.spec.command).await)
+    } else {
+        None
+    };
+    version_verdict(
+        row,
+        command_present,
+        prebuilt,
+        may_run_another_copy(config, row),
+        probe.as_ref(),
+    )
+}
+
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
 /// installs; a pinned copy is judged by its pin. `provisional` is
 /// [`may_run_another_copy`].
@@ -756,22 +806,8 @@ async fn doctor(
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(spec);
-        let probed = command_present
-            && spec.adapter_ref().is_none()
-            && required_version(row).is_some()
-            && !args_may_pick_adapter(row);
-        let probe = if probed {
-            Some(crate::acp::version_probe::probe_binary_version(&spec.command).await)
-        } else {
-            None
-        };
-        let (version_issue, notes) = version_verdict(
-            row,
-            command_present,
-            prebuilt,
-            may_run_another_copy(&config, row),
-            probe.as_ref(),
-        );
+        let (version_issue, notes) =
+            check_version(&registry, &config, row, command_present, prebuilt).await;
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
@@ -1760,7 +1796,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (host, session, too_old) in [("1.15.0", "1.16.0", true), ("1.16.0", "1.15.0", false)] {
             let sets = declaring(&[], &[("ACME_OPENCODE", session)]);
-            let wrapper = dir.path().join(format!("opencode-{host}"));
+            let wrapper = dir.path().join(host).join("opencode");
+            std::fs::create_dir(wrapper.parent().unwrap()).unwrap();
             let script =
                 format!("#!/bin/sh\necho \"${{GEMINI_API_KEY:-${{ACME_OPENCODE:-{host}}}}}\"\n");
             std::fs::write(&wrapper, script).unwrap();
@@ -1775,12 +1812,10 @@ mod tests {
                 let builtin = crate::acp::install_hints::env_allowlist_for("opencode");
                 let _env = crate::session::test_support::EnvGuard::unset(builtin)
                     .and_set(exported, session);
-                let probe =
-                    crate::acp::version_probe::probe_binary_version(wrapper.to_str().unwrap())
-                        .await;
-                let provisional = may_run_another_copy(&crate::session::Config::default(), row);
-                assert_eq!(provisional, deferred, "{exported}");
-                let (issue, notes) = version_verdict(row, true, false, provisional, Some(&probe));
+                let mut row = row.clone();
+                row.spec.command = wrapper.to_str().unwrap().into();
+                let config = crate::session::Config::default();
+                let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
                 assert_eq!(
                     issue.is_some(),
                     too_old && !deferred,
@@ -1789,6 +1824,41 @@ mod tests {
                 let noted = notes.iter().any(|note| note.contains(host));
                 assert_eq!(noted, deferred, "{exported}: {notes:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_skips_the_minimum_of_a_plugin_row_the_config_replaces() {
+        let mut reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let mut row = own_adapter_row(&base, "claude-agent-acp", "0.1.0");
+        row.source = AcpAgentSource::Plugin {
+            plugin_id: "acme".into(),
+        };
+        for (tool, commands, detect_as, replaced) in [
+            ("acme", &[][..], None, false),
+            ("acme", &["acme"], None, true),
+            ("acme", &[], Some("acme"), true),
+            ("acmetool", &["acmetool"], None, false),
+            ("acmetool", &["acme"], None, false),
+            ("acmetool", &["acme", "acmetool"], None, true),
+        ] {
+            row.paired_tool = Some(tool.into());
+            reg.agents.insert(row.id.clone(), row.clone());
+            let mut config = crate::session::Config::default();
+            config.session.agent_acp_cmd = commands
+                .iter()
+                .map(|name| (name.to_string(), "my-acme --acp".to_string()))
+                .collect();
+            config.session.agent_detect_as = detect_as
+                .iter()
+                .map(|name| (name.to_string(), "claude".to_string()))
+                .collect();
+            let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
+            let label = format!("{tool} {commands:?} {detect_as:?}: {issue:?} {notes:?}");
+            assert_eq!(issue.is_none(), replaced, "{label}");
+            assert_eq!(notes.len(), usize::from(replaced), "{label}");
         }
     }
 
