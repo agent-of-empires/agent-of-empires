@@ -288,25 +288,18 @@ Put specific states such as `waiting` and `error` before broad `running` matches
 
 #### OMP terminal status
 
-When no approved, enabled OMP status integration owns the session, the bundled
-OMP detector reads the visible pane and locates activity, pinned errors,
-and blocking dialogs relative to the current composer. Question dialogs remain
-waiting when paging hides the selected option; session pickers accept bracketed
-key legends. Extension status rows, including plugin badges, do not need
-agent-specific matching rules.
-Editable composer text is excluded from dialog controls, even without status segments.
-
-A recognized working terminal title supplements visible controls; it does not
-override a blocking dialog or pinned error. Visible retry and compaction controls
-can indicate activity even when the turn timer is stopped. Disabling OMP title
-updates or terminal program-status reports does not disable visible-control detection.
-
-Untimed interrupt hints must start in the native two-space key column; alignment
-padding alone does not supply activity evidence.
-Custom editors or widgets can hide or replace these controls. Without a recognizable
-turn timer or working title, passive text that exactly reproduces a loader row
-remains indistinguishable from that control. Use the explicit status rules above
-for such interfaces; they remain authoritative, including their no-match behavior.
+OMP status comes from an approved, enabled OMP status integration. The plugin's
+manifest declares pane rules for activity, pinned errors and blocking dialogs,
+including question dialogs that stay waiting while paging hides the selected
+option. Without that integration, AoE keeps OMP's launch contract but reads no
+pane-derived status for OMP, and the session shows the fallback definition's
+default status. A markerless OMP session can still launch without the plugin,
+but when the Daemon cannot obtain a detector result, an initial Prompt is
+recorded as `agent_waiting` and is not retried: submit the retained Prompt
+directly in the Terminal view once OMP is ready. Working state that appears only
+in the terminal title is not represented by declared pane rules, so it is not
+available while the plugin's report is missing or stale. Use the explicit status
+rules above when a custom OMP setup needs different matching.
 
 ### Running a custom agent in the structured view
 
@@ -590,8 +583,11 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. Turning the switch off clears the saved Web launch policy. It does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+
 ```toml
 [serve]
+enabled = false           # start the dashboard automatically with saved settings
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
 remote = false            # open a public tunnel when AoE autostarts the Daemon
@@ -604,7 +600,9 @@ no_tailscale = false      # use Cloudflare even when Tailscale is installed
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
 
-`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. A change applies the next time AoE autostarts the Daemon; `aoe serve --restart` replays the recorded launch and keeps the running exposure. `config.toml` never holds the passphrase: autostart reads it from `AOE_SERVE_PASSPHRASE`, a running Daemon keeps a plaintext copy in the app directory, and an autostart with `remote` on fails without a passphrase of at least 8 characters. Global only; saving them from the web dashboard needs the passphrase step-up.
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` configure Tunnel replay on CLI and TUI autostart. The Tunnel opens only if Web TCP serving is enabled, `remote` is on, and either MCP is enabled or the Tunnel was explicitly enabled through the Daemon. To enable replay through the Daemon, run `aoe serve --remote` against a running Daemon or save `serve.remote = true` through its settings API. Promoting a private Daemon with only `--port` does not enable a dormant Tunnel.
+
+An explicit fresh `aoe serve` uses its own flags. `aoe serve --restart` replays the recorded launch and keeps its exposure. Tunnel autostart requires `AOE_SERVE_PASSPHRASE` with at least 8 characters. `config.toml` never holds that passphrase, but a running Daemon keeps a plaintext copy in the app directory. These settings are global. Saving them from the web dashboard requires passphrase step-up.
 
 ## Tools
 

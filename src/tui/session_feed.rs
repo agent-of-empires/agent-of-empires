@@ -14,6 +14,7 @@ use crate::daemon::{
     StartSessionBody, TerminalSize, TerminalTarget,
 };
 use crate::daemon::{RuntimeConnection, RuntimeCursor, RuntimeSnapshot, SessionMutation};
+use crate::plugin::ui_state::TerminalPage;
 use crate::session::AuxiliaryTarget;
 
 #[derive(Debug, Clone)]
@@ -2187,12 +2188,11 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
-    /// Start a plugin page's terminal view, or find the running one. It belongs to no session, so
-    /// it doesn't wait in a session's queue.
+    /// Start the program of a row above the sessions, or find the running one. It belongs to no
+    /// session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
         &self,
-        plugin_id: String,
-        page_id: String,
+        page: TerminalPage,
         size: Option<(u16, u16)>,
         restart: bool,
         only_if_running: bool,
@@ -2217,22 +2217,33 @@ impl SessionFeed {
             })
         });
         let (ready, result) = tokio::sync::oneshot::channel();
-        let body = crate::daemon::PluginPageTerminalBody {
-            size,
-            restart,
-            only_if_running,
-        };
         tokio::spawn(crate::task_util::supervise(
             "tui.plugin_page",
             crate::task_util::PanicPolicy::Log,
             async move {
-                let opened = client
-                    .open_plugin_page_terminal(&plugin_id, &page_id, &body)
-                    .await
-                    .map(|view| PreparedTerminal {
-                        tmux_name: view.tmux_session,
+                let opened = if page.is_home_terminal() {
+                    let body = crate::daemon::HomeTerminalBody {
+                        size,
+                        only_if_running,
+                    };
+                    let shell = client.open_home_terminal(&body).await;
+                    shell.map(|shell| (shell.tmux_session, shell.input_pane))
+                } else {
+                    let body = crate::daemon::PluginPageTerminalBody {
+                        size,
+                        restart,
+                        only_if_running,
+                    };
+                    let view = client
+                        .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
+                        .await;
+                    view.map(|view| (view.tmux_session, view.input_pane))
+                };
+                let opened = opened
+                    .map(|(tmux_name, input_pane)| PreparedTerminal {
+                        tmux_name,
                         recovery: None,
-                        input_pane: view.input_pane,
+                        input_pane,
                     })
                     .map_err(|error| error.to_string());
                 let _ = ready.send(opened);

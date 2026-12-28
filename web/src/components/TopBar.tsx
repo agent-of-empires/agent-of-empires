@@ -13,7 +13,7 @@ import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./Overf
 import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
-import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
+import { PanelControl, TerminalToggle, type PanelControlProps, type TerminalToggleProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
@@ -34,7 +34,7 @@ interface Props {
   onToggleSidebar: () => void;
   onOpenPalette: () => void;
   /** The terminal toggle: the open Session's, or the page panel's. Omitted where none can open. */
-  terminal?: { open: boolean; onToggle: () => void };
+  terminal?: TerminalToggleProps;
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
   /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
@@ -69,7 +69,7 @@ interface Props {
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
   isDevBuild: boolean;
-  /** The app's own items, ending the ⋯ menu: Help, the symbol legend, Tips, About, Sign out. */
+  /** The app's own items, ending the ⋯ menu: Help, Docs, Tips, About, Sign out. */
   appMenu: OverflowItem[];
   onGoDashboard: () => void;
   /** Set in a focus-mode window: an "All Sessions" button replaces the sidebar toggle and the dashboard logo. */
@@ -170,6 +170,7 @@ export function TopBar({
             onClick={onToggleSidebar}
             aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
             data-testid="topbar-menu"
+            data-sidebar-toggle=""
             className="md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
@@ -191,6 +192,7 @@ export function TopBar({
           }`}
           title={toggleLabel}
           data-testid={onExitFocusMode ? "topbar-exit-focus" : undefined}
+          data-sidebar-toggle={onExitFocusMode ? undefined : ""}
           aria-label={badge > 0 ? `${toggleLabel}, ${needsYouText}` : toggleLabel}
         >
           {/* The badge is pinned to this icon box, not the button, so a labelled button keeps it on the icon. */}
@@ -383,6 +385,7 @@ export function TopBar({
       {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. Like
          the left zone it gives up that width, never its controls, when a wide panel leaves the center short. */}
       <div
+        data-topbar-controls=""
         className={`flex items-center justify-end gap-1.5 px-3 ${
           rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)]" : ""
         }`}
@@ -406,12 +409,7 @@ export function TopBar({
         {activeWorkspace && activeSession && panels && <PanelControl {...panels} />}
 
         <ErrorCount />
-        <OverflowMenu
-          items={menuItems}
-          appMenu
-          phoneFloating
-          openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined}
-        />
+        <OverflowMenu items={menuItems} phoneFloating openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined} />
       </div>
     </header>
   );

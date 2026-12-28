@@ -1,10 +1,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const gate = require('./macos-gate.cjs');
+const pick = require('./macos-runner.cjs');
 
 const queueRef = `refs/heads/gh-readonly-queue/main/pr-42-${'a'.repeat(40)}`;
 
-async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prChecks = [], contents = {} } = {}) {
+async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prChecks = [], checksHead = 'p'.repeat(40), checksFail = false, contents = {}, picked = {} } = {}) {
   const notices = [];
   let output;
   const payload = event === 'pr'
@@ -32,13 +33,14 @@ async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prCh
         listForRef: async ({ ref, check_name }) => {
           assert.equal(ref, 'p'.repeat(40));
           assert.equal(check_name, 'Cargo Test (macos)');
-          return { data: { check_runs: prChecks.map(conclusion => ({ conclusion, app: { slug: 'github-actions' } })) } };
+          if (checksFail) throw new Error('502');
+          return { data: { check_runs: (ref === checksHead ? prChecks : []).map(conclusion => ({ conclusion, app: { slug: 'github-actions' } })) } };
         },
       },
     },
   };
   const core = { notice: m => notices.push(m), setOutput: (k, v) => { output = v; } };
-  await gate({ github, context: { repo: {}, payload }, core, queueRef: event === 'pr' ? '' : queueRef });
+  await gate({ github, context: { repo: {}, payload }, core, queueRef: event === 'pr' ? '' : queueRef, ...picked });
   return { run: output, notice: notices.at(-1) };
 }
 
@@ -51,6 +53,9 @@ test('path and cfg rules', async () => {
     ['tmux module', [{ filename: 'src/tmux/vt.rs', patch: '+x' }], 'true'],
     ['ACP module', [{ filename: 'src/acp/client.rs', patch: '+x' }], 'true'],
     ['daemon module', [{ filename: 'src/daemon/mod.rs', patch: '+x' }], 'true'],
+    ['plugin module', [{ filename: 'src/plugin/fetch.rs', patch: '+x' }], 'true'],
+    ['update module', [{ filename: 'src/update/install.rs', patch: '+x' }], 'true'],
+    ['update command', [{ filename: 'src/cli/update.rs', patch: '+x' }], 'true'],
     ['serve command', [{ filename: 'src/cli/serve.rs', patch: '+x' }], 'true'],
     ['peer server', [{ filename: 'src/server/peer.rs', patch: '+x' }], 'true'],
     ['server startup', [{ filename: 'src/server/startup.rs', patch: '+x' }], 'true'],
@@ -60,6 +65,12 @@ test('path and cfg rules', async () => {
     ['session trash', [{ filename: 'src/session/trash.rs', patch: '+x' }], 'true'],
     ['purge owners', [{ filename: 'src/session/purge_owners.rs', patch: '+x' }], 'true'],
     ['session projects', [{ filename: 'src/session/projects.rs', patch: '+x' }], 'true'],
+    ['daemon read tests', [{ filename: 'tests/integration/cli_read_daemon.rs', patch: '+x' }], 'true'],
+    ['integration test helpers', [{ filename: 'tests/integration/common/mod.rs', patch: '+x' }], 'true'],
+    ['migration pipeline tests', [{ filename: 'tests/integration/migration_pipeline.rs', patch: '+x' }], 'true'],
+    ['plugin install tests', [{ filename: 'tests/integration/plugin_install.rs', patch: '+x' }], 'true'],
+    ['storage concurrency tests', [{ filename: 'tests/integration/storage_concurrency.rs', patch: '+x' }], 'true'],
+    ['update command tests', [{ filename: 'tests/integration/update_command.rs', patch: '+x' }], 'true'],
     ['shared link launcher body', [{ filename: 'src/util/open_url.rs', patch: '+x' }], 'true'],
     ['rename out of a sensitive path', [{ filename: 'src/a.rs', previous_filename: 'src/git/a.rs', patch: '+x' }], 'true'],
     ['added macOS cfg', [{ filename: 'src/a.rs', patch: '@@\n+#[cfg(target_os = "macos")]' }], 'true'],
@@ -127,6 +138,52 @@ test('the queue skips macOS only for a lone PR that passed it', async () => {
   ];
   for (const [name, opts, run] of cases) {
     assert.equal((await decide({ event: 'queue', files: sensitive, ...opts })).run, run, name);
+  }
+});
+
+test('an entry in a group with a fork PR does not repeat a macOS test its PR passed', async () => {
+  const sensitive = { filename: 'src/git/a.rs', patch: '+x' };
+  const many = Array.from({ length: 299 }, (_, i) => ({ filename: `web/${i}.ts`, patch: '+x' }));
+  const cases = [
+    ['green', {}, 'false'],
+    ['green, with the label', { labels: ['ci-macos'] }, 'true'],
+    ['red', { prChecks: ['failure'] }, 'true'],
+    ['skipped', { prChecks: ['skipped'] }, 'true'],
+    ['missing', { prChecks: [] }, 'true'],
+    ['still running', { prChecks: [null] }, 'true'],
+    ['green on an older head', { checksHead: 'o'.repeat(40) }, 'true'],
+    ['changes .github', { files: [sensitive, { filename: '.github/workflows/tests.yml', patch: '+x' }] }, 'true'],
+    ['moves a file out of .github', { files: [sensitive, { filename: 'a.cjs', previous_filename: '.github/scripts/a.cjs', patch: '+x' }] }, 'true'],
+    ['diff too large to inspect', { files: [sensitive, ...many] }, 'true'],
+    ['failing request', { checksFail: true }, 'true'],
+    ['failing request, nothing macOS-sensitive', { checksFail: true, files: [{ filename: 'web/a.ts', patch: '+x' }] }, 'false'],
+    ['group on the mini', { picked: { runner: 'aoe-mini' } }, 'true'],
+    ['mini switched off', { picked: { runner: '', untrusted: '' } }, 'true'],
+  ];
+  for (const [name, opts, run] of cases) {
+    const got = await decide({ event: 'queue', files: [sensitive], aheadBy: 3, prChecks: ['success'], picked: { runner: 'macos-latest', untrusted: 'true' }, ...opts });
+    assert.equal(got.run, run, name);
+  }
+  assert.equal((await decide({ files: [sensitive], prChecks: ['success'], picked: { untrusted: 'true' } })).run, 'true', 'a PR run');
+});
+
+test('only a known fork or Dependabot PR lets a stacked entry skip, not a failed lookup', async () => {
+  const queue = nodes => async () => ({ repository: { mergeQueue: { entries: { totalCount: nodes.length, nodes } } } });
+  const cases = [
+    ['lookup fails', { graphql: async () => { throw new Error('502'); } }, 'true'],
+    ['group not listed', { graphql: queue([]) }, 'true'],
+    ['queued by Dependabot', { actor: 'dependabot[bot]' }, 'false'],
+  ];
+  for (const [name, { graphql, actor = 'dev' }, run] of cases) {
+    const picked = {};
+    await pick({
+      github: { graphql },
+      context: { repo: {}, actor, payload: { merge_group: { base_ref: 'refs/heads/main', head_sha: 'h' } } },
+      core: { notice() {}, warning() {}, setOutput: (k, v) => { picked[k] = v; } },
+    });
+    assert.equal(picked.runner, 'macos-latest', name);
+    const files = [{ filename: 'src/git/a.rs', patch: '+x' }];
+    assert.equal((await decide({ event: 'queue', files, aheadBy: 3, prChecks: ['success'], picked })).run, run, name);
   }
 });
 

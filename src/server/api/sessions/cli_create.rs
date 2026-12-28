@@ -368,7 +368,7 @@ fn resolve_host_creation(
         )?
     };
     // Skipped when the agent and sandbox are already decided, so an unreadable registry
-    // cannot refuse the request. Forks keep their source's agent and the profile's sandbox default.
+    // cannot refuse the request. Forks inherit their source's agent and sandbox decision.
     let needs_project_agent = body.tool.trim().is_empty() && options.command.is_none();
     let needs_project_sandbox = !(body.sandbox || options.no_sandbox);
     let mut default_source = "session.default_tool".to_owned();
@@ -1048,11 +1048,7 @@ provider_versions = ["^18"]
     }
 
     #[cfg(unix)]
-    fn resolve_sandbox(
-        mut request: serde_json::Value,
-        no_sandbox: bool,
-        inherited_tool: Option<&str>,
-    ) -> Result<bool> {
+    fn resolve_sandbox(mut request: serde_json::Value, no_sandbox: bool) -> Result<bool> {
         if request["tool"].is_null() {
             request["tool"] = "".into();
         }
@@ -1061,14 +1057,7 @@ provider_versions = ["^18"]
             ..Default::default()
         };
         let body = serde_json::from_value(request).unwrap();
-        resolve_host_creation(
-            body,
-            options,
-            inherited_tool.map(str::to_owned),
-            None,
-            "default",
-        )
-        .map(|(body, _)| body.sandbox)
+        resolve_host_creation(body, options, None, None, "default").map(|(body, _)| body.sandbox)
     }
 
     /// Everything but a plain session in the project itself keeps the default.
@@ -1079,18 +1068,12 @@ provider_versions = ["^18"]
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let _runtime = crate::session::test_support::probing_container_runtime(home.path());
         let repo = project_with_sandbox(home.path(), default, Some(!default));
-        for (case, request, inherited_tool, expected) in [
-            ("no project", json!({ "path": home.path() }), None, default),
-            (
-                "scratch",
-                json!({ "path": repo, "scratch": true }),
-                None,
-                default,
-            ),
-            ("fork", json!({ "path": repo }), Some("claude"), default),
-            ("project", json!({ "path": repo }), None, !default),
+        for (case, request, expected) in [
+            ("no project", json!({ "path": home.path() }), default),
+            ("scratch", json!({ "path": repo, "scratch": true }), default),
+            ("project", json!({ "path": repo }), !default),
         ] {
-            let sandboxed = resolve_sandbox(request, false, inherited_tool).unwrap();
+            let sandboxed = resolve_sandbox(request, false).unwrap();
             assert_eq!(sandboxed, expected, "{case}");
         }
         crate::session::projects::update_overrides(
@@ -1100,7 +1083,7 @@ provider_versions = ["^18"]
             |overrides| overrides.sandbox_enabled = None,
         )
         .unwrap();
-        let sandboxed = resolve_sandbox(json!({ "path": repo }), false, None).unwrap();
+        let sandboxed = resolve_sandbox(json!({ "path": repo }), false).unwrap();
         assert_eq!(sandboxed, default, "project without a setting");
     }
 
@@ -1142,7 +1125,7 @@ provider_versions = ["^18"]
                 !expected,
                 Some(!expected)
             ));
-            let sandboxed = resolve_sandbox(request, no_sandbox, None).unwrap();
+            let sandboxed = resolve_sandbox(request, no_sandbox).unwrap();
             assert_eq!(sandboxed, expected, "{flag}");
         }
     }
@@ -1175,12 +1158,12 @@ provider_versions = ["^18"]
 
         let request = json!({ "path": repo, "tool": "explicit-agent" });
         let boxed = json!({ "path": repo, "tool": "explicit-agent", "sandbox": true });
-        assert!(resolve_sandbox(boxed, false, None).unwrap(), "-s");
+        assert!(resolve_sandbox(boxed, false).unwrap(), "-s");
         assert!(
-            !resolve_sandbox(request.clone(), true, None).unwrap(),
+            !resolve_sandbox(request.clone(), true).unwrap(),
             "--no-sandbox"
         );
-        let refused = resolve_sandbox(request, false, None).expect_err("no sandbox flag");
+        let refused = resolve_sandbox(request, false).expect_err("no sandbox flag");
         assert!(
             format!("{refused:#}").contains("projects.json"),
             "{refused:#}"
@@ -1251,6 +1234,73 @@ mod parent_sandbox_tests {
             resolve(Some(false)),
             Err(CliParentRefused::Sandboxed(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_fork_inherits_source_sandbox_over_project_and_profile_defaults() {
+        use serde_json::json;
+        for source_sandboxed in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+            let _runtime = crate::session::test_support::probing_container_runtime(home.path());
+            let repo = home.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            crate::session::update_config(|config| {
+                config.sandbox.enabled_by_default = !source_sandboxed;
+                config
+                    .session
+                    .custom_agents
+                    .insert("fork-agent".into(), "claude".into());
+            })
+            .unwrap();
+            let scope = crate::session::ProjectScope::Global;
+            let mut project = crate::session::Project::new("repo", repo.to_string_lossy(), scope);
+            project.overrides.sandbox_enabled = Some(!source_sandboxed);
+            crate::session::projects::add("default", scope, project, false).unwrap();
+
+            let mut source = Instance::new("source", repo.to_str().unwrap());
+            source.id = "source-id".into();
+            source.source_profile = "default".into();
+            source.tool = "fork-agent".into();
+            if source_sandboxed {
+                source.sandbox_info = Some(
+                    serde_json::from_value(json!({
+                        "enabled": true,
+                        "image": "source-image:1",
+                        "container_name": "source",
+                    }))
+                    .unwrap(),
+                );
+            }
+            let state = crate::server::test_support::build_test_app_state(vec![source]);
+            let plain: CreateSessionBody = serde_json::from_value(json!({
+                "path": repo,
+                "tool": "fork-agent",
+                "cli": {},
+            }))
+            .unwrap();
+            let (plain, _) = resolve_cli_creation(&state, plain, "default")
+                .await
+                .unwrap();
+            assert_eq!(plain.sandbox, !source_sandboxed);
+
+            let fork: CreateSessionBody = serde_json::from_value(json!({
+                "path": repo,
+                "tool": "",
+                "cli": { "fork_source": "source-id" },
+            }))
+            .unwrap();
+            let (fork, _) = resolve_cli_creation(&state, fork, "default").await.unwrap();
+            assert_eq!(fork.fork_session_id.as_deref(), Some("source-id"));
+            assert_eq!(fork.tool, "fork-agent");
+            assert_eq!(fork.sandbox, source_sandboxed);
+            assert_eq!(
+                fork.sandbox_image.as_deref(),
+                source_sandboxed.then_some("source-image:1")
+            );
+        }
     }
 
     #[tokio::test]

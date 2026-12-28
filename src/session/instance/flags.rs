@@ -584,6 +584,18 @@ impl Instance {
                 || (crate::session::unread_enabled() && self.is_unread()))
     }
 
+    /// Whether the row shows the unread dot: a live status outranks it, and a row that was put
+    /// away hides it until it is restored.
+    pub fn shows_unread(&self) -> bool {
+        crate::session::unread_enabled()
+            && self.is_unread()
+            && !self.is_dismissed()
+            && matches!(
+                self.status,
+                crate::session::Status::Idle | crate::session::Status::Unknown
+            )
+    }
+
     /// Combined "don't bother me" sink-state check: trashed, snoozed,
     /// archived, or ignored. Use this instead of the per-flag calls so a row
     /// in any sink state is uniformly excluded.

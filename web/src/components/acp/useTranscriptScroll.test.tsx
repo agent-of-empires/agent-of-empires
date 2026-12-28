@@ -56,7 +56,7 @@ function box(top: number, bottom: number): DOMRect {
 }
 
 function Harness({ metrics, sessionId, folded, closed, streamed }: HarnessProps) {
-  const { viewportRef, belowViewportRef, messagesContentRef } = useTranscriptScroll({
+  const { viewportRef, belowViewportRef, messagesContentRef, scrollToMessage } = useTranscriptScroll({
     sessionId,
     canLoadEarlierHistory: false,
     loadEarlierHistory: () => {},
@@ -104,7 +104,7 @@ function Harness({ metrics, sessionId, folded, closed, streamed }: HarnessProps)
       tool output
     </section>
   ) : (
-    <article ref={setCard} data-tool-id="tool-1">
+    <article ref={setCard} data-tool-id="tool-1" data-message-id="near-the-end">
       tool output
     </article>
   );
@@ -116,6 +116,9 @@ function Harness({ metrics, sessionId, folded, closed, streamed }: HarnessProps)
         {streamed && <p>Follow-up text</p>}
       </div>
       <div ref={belowViewportRef} />
+      <button type="button" onClick={() => scrollToMessage("near-the-end")}>
+        Go
+      </button>
     </div>
   );
 }
@@ -190,4 +193,23 @@ it("keeps the reader's place while an open file or a maximized dock hides the vi
   Object.assign(metrics, reading);
   act(() => observer.fire());
   expect(viewport.scrollTop).toBe(240);
+});
+
+it("keeps a phone's reader at a message they went to that is close to the end", () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  vi.stubGlobal("CSS", { escape: (id: string) => id });
+  const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 1100, cardPageTop: 1098 };
+  const view = render(<Harness metrics={metrics} sessionId="went" folded={false} closed={false} streamed={false} />);
+  const viewport = view.getByTestId("viewport") as HTMLDivElement;
+  const scrolled = () => act(() => viewport.dispatchEvent(new Event("scroll")));
+  scrolled();
+  // Their last swipe still counts as one.
+  act(() => viewport.dispatchEvent(new Event("touchmove")));
+  act(() => view.getByRole("button", { name: "Go" }).click());
+  scrolled();
+  for (const grown of [1205, 1400]) {
+    metrics.scrollHeight = grown;
+    act(() => contentObserver(view.getByTestId("content")).fire());
+    expect(viewport.scrollTop).toBe(1090);
+  }
 });
