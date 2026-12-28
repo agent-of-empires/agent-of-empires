@@ -32,6 +32,11 @@ pub enum ForkSeed {
 // Each sandbox has its own agent store, so a conversation is only copied from one into another.
 pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork runs in a sandbox only when the session it forks does, because otherwise the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
 
+pub const STRUCTURED_FORK_NEEDS_FORKING_AGENT: &str =
+    "A structured fork requires an ACP agent that supports forking";
+
+const SWITCHED_AGENT_SANDBOXED_FORK: &str = "This session was switched to another agent, and its sandbox has no folder for that agent's conversations, so it can't be forked. Nothing was created. Start a new session instead.";
+
 /// Why `store`'s agent can't fork from a sandbox, if it can't.
 pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
     store
@@ -41,16 +46,19 @@ pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'s
 }
 
 /// [`sandbox_fork_refusal`] for the store of the agent a structured fork of
-/// `tool`/`agent_name` runs.
+/// `tool`/`agent_name` runs, which the sandbox only has when `tool` is that agent.
 pub fn sandbox_fork_refusal_for(
     tool: &str,
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static str> {
-    sandbox_fork_refusal(
-        structured_fork_native_agent(tool, agent_name, session)
-            .and_then(|agent| agent.native_store),
-    )
+    let agent = structured_fork_native_agent(tool, agent_name, session);
+    let mounted =
+        crate::session::config::container_config::resolve_active_agent(tool, None, session);
+    if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
+        return Some(SWITCHED_AGENT_SANDBOXED_FORK);
+    }
+    sandbox_fork_refusal(agent.and_then(|agent| agent.native_store))
 }
 
 /// [`sandbox_fork_refusal_for`] for `profile` and the project at `project_path`.

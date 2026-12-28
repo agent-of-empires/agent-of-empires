@@ -165,7 +165,11 @@ fn a_sandboxed_structured_session_forks_without_asking_about_the_host() {
     let dir = tempfile::tempdir().unwrap();
     let (_runtime, _) = crate::session::test_support::probing_container_runtime(dir.path());
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::config::update_config(|c| c.sandbox.enabled_by_default = true).unwrap();
+    crate::session::config::update_config(|c| {
+        c.sandbox.enabled_by_default = true;
+        c.sandbox.environment = vec!["OWN=1".into()];
+    })
+    .unwrap();
     let mut inst = Instance::new("parent", dir.path().to_str().unwrap());
     inst.source_profile = "test".into();
     inst.tool = "claude".into();

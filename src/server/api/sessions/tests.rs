@@ -5117,7 +5117,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_refusal_body(refusal, "fork_unsupported").await;
-    let (seed, _) = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
+    let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
         .await
         .unwrap();
     assert_eq!(
@@ -5220,6 +5220,7 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
             && sandbox.extra_env == Some(vec!["FOO=bar".into()])
             && sandbox.before_start_hook_env == ["HOOK=1"]
     }) && row.fork_source_store == store.unwrap()
+        && row.mcp_toggles.is_empty()
 }
 
 #[cfg(unix)]
@@ -5237,16 +5238,21 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     );
     crate::session::config::update_config(|c| c.sandbox.enabled_by_default = true).unwrap();
     let project = tempfile::tempdir().unwrap();
-    let [boxed, host, shared, unmoved, resetting] =
-        ["1", "2", "3", "4", "5"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
+    let [boxed, host, shared, unmoved, resetting, switched] =
+        ["1", "2", "3", "4", "5", "7"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
     // The lowest id recording `boxed` has a store that never moved.
     let mut stale = fork_source("a-stale", &boxed, true);
     stale.sandbox_store_generation = 0;
     stale.sandbox_info.as_mut().unwrap().image = "stale:1".into();
+    stale.mcp_toggles.insert("stale".into(), false);
     let mut not_moved = fork_source("unmoved", &unmoved, true);
     not_moved.sandbox_store_generation = 0;
+    let mut was_codex = fork_source("switched", &switched, true);
+    was_codex.tool = "codex".into();
+    was_codex.agent_name = Some("claude".into());
     let rows = vec![
         stale,
+        was_codex,
         fork_source("b-boxed", &boxed, true),
         fork_source("host", &host, false),
         fork_source("shared-boxed", &shared, true),
@@ -5265,8 +5271,6 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     let from = |id: &str| ("fork_from", id.to_string());
     let row = |id: &str| ("fork_session_id", id.to_string());
     let env = || serde_json::json!(["OWN=1"]);
-    let default_refusal =
-        "This session runs in a sandbox, so its conversation can't be forked in Structured view yet.";
     // (source, what the request adds, `sandbox.required`, takeover, outcome)
     let cases = [
         (from(&boxed), none(), false, false, Boxed),
@@ -5286,33 +5290,52 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
             with("sandbox", false.into()),
             false,
             false,
-            Refused("sandbox"),
+            Refused("sets `sandbox: false`"),
         ),
         (
             row("b-boxed"),
             with("sandbox_image", "own:1".into()),
             false,
             false,
-            Refused("image"),
+            Refused("sets a sandbox image"),
         ),
         (
             from(&boxed),
             with("extra_env", env()),
             false,
             false,
-            Refused("env"),
+            Refused("sets extra env"),
         ),
         (
             row("b-boxed"),
             with("hook_env", env()),
             false,
             false,
-            Refused("env"),
+            Refused("sets hook env"),
         ),
-        (from(&unmoved), none(), false, false, Refused("")),
-        (row("unmoved"), none(), false, false, Refused("")),
-        (from(&resetting), none(), false, false, Refused("")),
-        (row("resetting"), none(), false, false, Refused("")),
+        (from(&unmoved), none(), false, false, Refused("aoe migrate")),
+        (row("unmoved"), none(), false, false, Refused("aoe migrate")),
+        (
+            from(&resetting),
+            none(),
+            false,
+            false,
+            Refused("waiting to be reset"),
+        ),
+        (
+            row("resetting"),
+            none(),
+            false,
+            false,
+            Refused("waiting to be reset"),
+        ),
+        (
+            from(&switched),
+            none(),
+            false,
+            false,
+            Refused("switched to another agent"),
+        ),
         (from(&host), none(), false, false, Host),
         (row("host"), none(), false, false, Host),
         (from(&shared), none(), false, false, Host),
@@ -5321,21 +5344,21 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
             with("sandbox", true.into()),
             false,
             false,
-            Refused(""),
+            Refused("Fork without a sandbox"),
         ),
         (
             row("host"),
             with("sandbox", true.into()),
             false,
             false,
-            Refused(""),
+            Refused("Fork without a sandbox"),
         ),
         (
             from("61111111-1111-4111-8111-111111111111"),
             with("sandbox", true.into()),
             false,
             false,
-            Refused(""),
+            Refused("Fork without a sandbox"),
         ),
     ];
     let mut problems = Vec::new();
@@ -5358,7 +5381,6 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
                 status == StatusCode::BAD_REQUEST
                     && body["error"] == "fork_unsupported"
                     && message.contains(says)
-                    && message != default_refusal
             }
             (Boxed | Host, [fork]) => {
                 let parent = match source.as_str() {
@@ -5417,11 +5439,15 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     terminal_wrapper.view = crate::session::View::Terminal;
     let mut builtin = mk("claude-builtin", None);
     builtin.tool = "claude".into();
-    let mut boxed_wrapper = mk("claude-wrapper-sandboxed", Some("claude-acct"));
+    let mut boxed_wrapper = mk("claude-wrapper-sandboxed", None);
+    boxed_wrapper.tool = "claude-acct".into();
     boxed_wrapper.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let mut boxed_builtin = mk("claude-builtin-sandboxed", None);
     boxed_builtin.tool = "claude".into();
     boxed_builtin.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+    let mut boxed_switched = mk("codex-switched-to-claude-sandboxed", Some("claude"));
+    boxed_switched.tool = "codex".into();
+    boxed_switched.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let state = crate::server::test_support::build_test_app_state(vec![
         mk("named-agent", Some("acp-helper")),
         mk("tool-only", None),
@@ -5430,6 +5456,7 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
         builtin,
         boxed_wrapper,
         boxed_builtin,
+        boxed_switched,
     ]);
 
     for taken_over in [false, true] {
@@ -5460,6 +5487,7 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
                 ("claude-builtin", true, true),
                 ("claude-wrapper-sandboxed", true, true),
                 ("claude-builtin-sandboxed", true, true),
+                ("codex-switched-to-claude-sandboxed", true, false),
             ],
             "taken over: {taken_over}"
         );

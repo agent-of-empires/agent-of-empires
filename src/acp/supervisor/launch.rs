@@ -811,10 +811,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                         "sandbox context handoff: {error}"
                     )))
                 })?;
-                if let (Some(source_store), Some(parent)) =
-                    (context.fork_source_store, context.fork_from.clone())
+                if let (Some((source_store, child)), Some(parent)) =
+                    (context.fork_copy, context.fork_from.clone())
                 {
-                    let child = context.instance;
                     tokio::task::spawn_blocking(move || {
                         crate::session::conversation_carry::copy_fork_conversation(
                             &source_store,
@@ -3093,6 +3092,10 @@ time.sleep(60)
         assert_eq!(read(child.join(&older)), None);
         assert_eq!(read(source.join(&newer)).as_deref(), Some("new\n"));
         assert_eq!(read(source.join(&older)).as_deref(), Some("old\n"));
+
+        std::fs::remove_dir_all(&source).unwrap();
+        supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
     }
 
     #[tokio::test]
@@ -3109,7 +3112,7 @@ time.sleep(60)
             .map(|error| error.to_string())
             .unwrap_or_default();
         assert!(
-            error.contains("conversation"),
+            error.contains("conversation folder no longer exists"),
             "the start must fail and say why, got {error:?}"
         );
         let rows = crate::session::Storage::new_unwatched("")

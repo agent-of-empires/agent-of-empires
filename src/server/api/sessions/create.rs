@@ -182,6 +182,8 @@ pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> b
 struct SandboxedForkSource {
     store: std::path::PathBuf,
     sandbox: super::cli_create::InheritedSandbox,
+    mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
+    workspace: Option<crate::session::WorkspaceInfo>,
 }
 
 /// The sandboxed session a Structured fork copies, or `None` when the source runs on the host
@@ -243,6 +245,8 @@ async fn sandboxed_fork_source(
                     Ok(store) => Some(SandboxedForkSource {
                         store,
                         sandbox: row.into(),
+                        mcp_toggles: row.mcp_toggles.clone(),
+                        workspace: row.workspace_info.clone(),
                     }),
                     Err(reason) => {
                         refusal.get_or_insert(reason);
@@ -274,21 +278,11 @@ async fn sandboxed_fork_source(
     }
 }
 
-/// The seed of a `fork_session_id` fork, with the source's MCP toggles and workspace.
 pub(super) async fn resolve_canonical_fork_seed(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
     source_id: &str,
-) -> Result<
-    (
-        crate::session::ForkSeed,
-        (
-            crate::session::mcp::mcp_toggle::McpToggles,
-            Option<crate::session::WorkspaceInfo>,
-        ),
-    ),
-    axum::response::Response,
-> {
+) -> Result<crate::session::ForkSeed, axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return Err(api_error(
@@ -397,12 +391,6 @@ pub(super) async fn resolve_canonical_fork_seed(
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
         )
-        .map(|seed| {
-            (
-                seed,
-                (source.mcp_toggles.clone(), source.workspace_info.clone()),
-            )
-        })
         .map_err(|denied| {
             api_error(
                 StatusCode::BAD_REQUEST,
@@ -478,12 +466,6 @@ pub(super) async fn resolve_canonical_fork_seed(
         source.is_structured(),
         std::slice::from_ref(source),
     )
-    .map(|seed| {
-        (
-            seed,
-            (source.mcp_toggles.clone(), source.workspace_info.clone()),
-        )
-    })
     .map_err(|(denied, _)| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -1981,14 +1963,14 @@ pub(crate) async fn create_session_with(
         .claim_creation_profile(body.profile.as_deref().unwrap_or(&default_profile));
     drop(namespace);
 
-    let fork_source_store = match sandboxed_fork_source(&state, &body).await {
+    let sandboxed_source = match sandboxed_fork_source(&state, &body).await {
         Ok(source) => source.map(|source| {
             let inherited = source.sandbox;
             body.sandbox = Some(true);
             body.sandbox_image = Some(inherited.image).filter(|image| !image.trim().is_empty());
             body.extra_env = inherited.extra_env;
             body.hook_env = inherited.hook_env;
-            source.store
+            (source.store, source.mcp_toggles, source.workspace)
         }),
         Err(response) => return response,
     };
@@ -2434,7 +2416,7 @@ pub(crate) async fn create_session_with(
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "fork_unsupported",
-                    "A structured fork requires an ACP agent that supports forking",
+                    crate::session::fork::STRUCTURED_FORK_NEEDS_FORKING_AGENT,
                 );
             }
             let parents = if structured {
@@ -2507,24 +2489,31 @@ pub(crate) async fn create_session_with(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        match resolve_canonical_fork_seed(&state, &body, source_id).await {
-            Ok((seed, inherited)) => {
-                fork_seed = Some(seed);
-                (fork_toggles, fork_workspace) = inherited;
-            }
+        fork_seed = match resolve_canonical_fork_seed(&state, &body, source_id).await {
+            Ok(seed) => Some(seed),
             Err(response) => return response,
-        }
+        };
+        (fork_toggles, fork_workspace) = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == source_id)
+            .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
+            .unwrap_or_default();
     }
 
     if let Some(crate::session::ForkSeed::Structured { source_store, .. }) = &mut fork_seed {
-        if sandbox && fork_source_store.is_none() {
+        if let Some((store, toggles, workspace)) = sandboxed_source {
+            *source_store = Some(store);
+            (fork_toggles, fork_workspace) = (toggles, workspace);
+        } else if sandbox {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "fork_unsupported",
                 crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK,
             );
         }
-        *source_store = fork_source_store;
     }
 
     let initial_turn = initial_turn.or(body
