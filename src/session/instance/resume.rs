@@ -1604,11 +1604,10 @@ impl Instance {
         }
         let outcome = container.discard();
         // Forgotten now, since the launch that follows can fail.
-        if !matches!(outcome, crate::containers::Teardown::Failed(_))
-            || crate::session::worktree_edit::confirmed_gone(&container)
-        {
-            let pin = self.sandbox_pin.as_ref().filter(|pin| !pin.is_elsewhere());
-            if let Some(id) = pin.map(|pin| pin.container_id.clone()) {
+        let failed = matches!(outcome, crate::containers::Teardown::Failed(_));
+        let pin = self.sandbox_pin.as_ref().filter(|pin| !pin.is_elsewhere());
+        if let Some(id) = pin.map(|pin| pin.container_id.clone()) {
+            if !failed || crate::session::worktree_edit::confirmed_gone(&container, &id) {
                 crate::session::worktree_edit::forget_deleted_pin(storage, &self.id, &id);
                 self.forget_sandbox_pin();
             }

@@ -653,6 +653,8 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                     super::Status::Error,
                 ) {
                     stored.last_error.set(errors.join("; "));
+                    // This error is newer than a failed stop on trash, which would hide it.
+                    stored.sandbox_stop_failed &= errors.is_empty();
                     if !errors.is_empty() && stored.same_trash_lifecycle(&self.request().instance) {
                         stored.record_failed_purge(forced);
                     }
@@ -1873,12 +1875,14 @@ fn stage_teardown_worktrees(
         container_gone = !failed;
         // A pin on another endpoint names a container this did not touch.
         let pin = request.instance.sandbox_pin.as_ref();
-        *pin_removed |= pin.is_some()
-            && crate::session::worktree_edit::pinned_elsewhere(pin).is_none()
-            && (container_gone
-                || crate::session::worktree_edit::confirmed_gone(
-                    &DockerContainer::from_session_id(&request.instance.id),
-                ));
+        *pin_removed |= crate::session::worktree_edit::pinned_elsewhere(pin).is_none()
+            && pin.is_some_and(|pin| {
+                container_gone
+                    || crate::session::worktree_edit::confirmed_gone(
+                        &DockerContainer::from_session_id(&request.instance.id),
+                        &pin.container_id,
+                    )
+            });
         deletion_messages_for(outcome, messages, errors);
         if failed {
             return (false, None);

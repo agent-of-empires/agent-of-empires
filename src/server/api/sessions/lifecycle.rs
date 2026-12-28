@@ -1078,6 +1078,7 @@ pub async fn trash_session(
                     .ok_or(LifecycleTargetError::Missing)?;
                 row.status = Status::Error;
                 row.last_error.set(reason.clone());
+                row.sandbox_stop_failed = false;
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
                 record_trash_stop(row, stop_failed);
             }

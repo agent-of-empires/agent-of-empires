@@ -197,9 +197,9 @@ pub fn release_sandbox_container(
     let set_aside = container.set_aside_for_new_mounts(remove);
     // The configured runtime removed the container a pin of its own names.
     *pin_removed |= remove
-        && pin.is_some()
         && elsewhere.is_none()
-        && (set_aside.is_ok() || confirmed_gone(&container));
+        && pin
+            .is_some_and(|pin| set_aside.is_ok() || confirmed_gone(&container, &pin.container_id));
     released.set_aside = set_aside.map_err(|error| release_refusal(session_id, error))?;
     released.container = Some(container);
     Ok(released)
@@ -429,10 +429,10 @@ pub(crate) fn stop_recorded_elsewhere(pin: Option<&SandboxPin>) -> anyhow::Resul
     })
 }
 
-/// Whether the configured runtime confirms that the container under this name is gone, after
-/// a removal that reported a failure, which can be a sidecar's.
-pub(crate) fn confirmed_gone(container: &DockerContainer) -> bool {
-    matches!(container.exists(), Ok(false))
+/// Whether the configured runtime confirms that container `id` is gone, under any name, after a
+/// removal that reported a failure, which can be a sidecar's.
+pub(crate) fn confirmed_gone(container: &DockerContainer, id: &str) -> bool {
+    matches!(container.runtime().does_container_exist(id), Ok(false))
 }
 
 fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
@@ -968,11 +968,14 @@ mod tests {
         let id = "0123456789abcdef";
         let name = DockerContainer::generate_name(id);
         // (the pin is on the configured endpoint, what the configured runtime does with `rm`,
-        // whether the release goes through). The last refuses only the sidecar's removal.
-        for (configured, rm, ok) in [
-            (false, "exit 1", false),
-            (true, ":", true),
-            (true, "case $target in old-*) exit 1;; esac", false),
+        // whether the release goes through, whether the pinned container is the sidecar). The
+        // last two refuse only the sidecar's removal.
+        let sidecar = "case $target in old-*) exit 1;; esac";
+        for (configured, rm, ok, parked) in [
+            (false, "exit 1", false, false),
+            (true, ":", true, false),
+            (true, sidecar, false, false),
+            (true, sidecar, false, true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
@@ -989,11 +992,14 @@ mod tests {
                 )
                 .unwrap();
             }
+            if parked {
+                pin.container_id = format!("old-{name}");
+            }
             let mut removed = false;
             let released =
                 release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut removed);
             assert_eq!(released.is_ok(), ok, "{rm}");
-            assert!(removed, "{rm}");
+            assert_eq!(removed, !parked, "{rm}");
         }
     }
 

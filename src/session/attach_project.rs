@@ -2384,7 +2384,8 @@ fn set_aside_sandbox_container(
     }
     let set_aside = container.set_aside_for_new_mounts(remove);
     if let (true, None, Some(pin)) = (remove, &elsewhere, &instance.sandbox_pin) {
-        if set_aside.is_ok() || super::worktree_edit::confirmed_gone(&container) {
+        if set_aside.is_ok() || super::worktree_edit::confirmed_gone(&container, &pin.container_id)
+        {
             super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
         }
     }
