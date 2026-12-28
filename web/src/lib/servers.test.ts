@@ -1,44 +1,78 @@
 // @vitest-environment jsdom
 
-import { afterEach, expect, it, vi } from "vitest";
-import { addServer, removeServer } from "./servers";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { UNCERTAIN_ERROR } from "./settingsStore";
 
 const work = { name: "Work", address: "https://work.example.com" };
-const listed = "Work=https://work.example.com";
+const lab = { name: "Lab", address: "https://lab.example.com" };
+const WORK = "Work=https://work.example.com";
+const LAB = "Lab=https://lab.example.com";
 
+let edits: { add: typeof import("./servers").addServer; remove: typeof import("./servers").removeServer };
+beforeEach(async () => {
+  vi.resetModules();
+  const { addServer, removeServer } = await import("./servers");
+  edits = { add: addServer, remove: removeServer };
+});
 afterEach(() => vi.unstubAllGlobals());
 
-it.each([
-  { first: "remove", then: "add", before: [listed] },
-  { first: "add", then: "remove", before: [] },
-] as const)("$then after an unconfirmed $first stays, when the $first lands late", async ({ first, then, before }) => {
-  let servers: string[] = [...before];
+/** As the Daemon does, it drops a write older than the newest one it has. A lost one waits in `late` until it lands. */
+function daemon(servers: string[]) {
   let newest = 0;
-  let answering = false;
   const late: (() => void)[] = [];
-  // As the Daemon does: a write older than the newest one it has is dropped.
+  const has = {
+    servers,
+    answer: "lost" as "lost" | "saved" | "refused",
+    landLate: () => late.splice(0).forEach((l) => l()),
+  };
+  const state = { ...has, writes: 0, beforeWrite: () => {} };
   vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
     if (init?.method === "PATCH") {
+      state.writes++;
+      state.beforeWrite();
       const seq = Number(new Headers(init.headers).get("X-Aoe-Write-Stamp")?.split(".")[1]);
       const next = JSON.parse(String(init.body)).web.servers;
       const land = () => {
-        if (seq > newest) [servers, newest] = [next, seq];
+        if (seq > newest) [state.servers, newest] = [next, seq];
       };
-      if (!answering) {
+      if (state.answer === "refused") return Response.json({}, { status: 403 });
+      if (state.answer === "lost") {
         late.push(land);
         throw new TypeError("connection lost");
       }
       land();
     }
-    return Response.json({ web: { servers } });
+    return Response.json({ web: { servers: state.servers } });
   });
-  const edits = { add: () => addServer(work), remove: () => removeServer(work) };
+  return state;
+}
 
-  expect(await edits[first]()).toEqual(expect.any(String));
-  answering = true;
-  expect(await edits[then]()).toBe(true);
-  expect(late).not.toHaveLength(0);
-  late.forEach((land) => land());
+it.each([
+  { first: "remove", then: "add", before: [WORK] },
+  { first: "add", then: "remove", before: [] },
+] as const)("$then after an unconfirmed $first stays, when the $first lands late", async ({ first, then, before }) => {
+  const has = daemon([...before]);
+  expect(await edits[first](work)).toBe(UNCERTAIN_ERROR);
+  has.answer = "saved";
+  expect(await edits[then](work)).toBe(true);
+  has.landLate();
+  expect(has.servers).toEqual(before);
+});
 
-  expect(servers).toEqual(before);
+it("an unconfirmed removal that lands between the next edit's read and write stays removed", async () => {
+  const has = daemon([WORK, LAB]);
+  expect(await edits.remove(work)).toBe(UNCERTAIN_ERROR);
+  has.answer = "saved";
+  has.beforeWrite = has.landLate;
+  expect(await edits.add(lab)).toBe(true);
+  has.landLate();
+  expect(has.servers).toEqual([LAB]);
+});
+
+it("a refused save is unconfirmed only while the same edit may have landed before", async () => {
+  const has = daemon([LAB]);
+  has.beforeWrite = () => void (has.answer = has.writes === 1 ? "lost" : "refused");
+  expect(await edits.add(work), "its own second write is refused").toBe(UNCERTAIN_ERROR);
+  expect(await edits.add(work), "pressed again").toBe(UNCERTAIN_ERROR);
+  expect(await edits.remove(lab), "never sent before").toBe(false);
 });

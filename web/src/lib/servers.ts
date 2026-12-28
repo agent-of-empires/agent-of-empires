@@ -49,20 +49,32 @@ const announceSaved = (others: SavedServer[]) =>
 
 const MAX_SENDS = 2;
 
-/** An unconfirmed save may still land and undo what a read shows. The Daemon drops it once it has a newer one. */
-let unsettled = false;
+/** The list after one change, or why it is refused. */
+type Edit = (now: SavedServer[]) => SavedServer[] | string;
+
+/** Edits whose save may still land, at any time. Each later save carries them too, and once one is committed the Daemon
+ *  drops theirs. */
+let unconfirmed: Edit[] = [];
+
+function withUnconfirmed(read: SavedServer[]): SavedServer[] {
+  return unconfirmed.reduce((list, edit) => {
+    const next = edit(list);
+    return typeof next === "string" ? list : next;
+  }, read);
+}
 
 /** Applies `edit` to the list as the Daemon has it now, which another window may have changed. After an unconfirmed
  *  save it reads the list again and sends once more, even when the edit is already there. */
-async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): Promise<ServerSave> {
+async function saveEdit(edit: Edit): Promise<ServerSave> {
   const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
   for (let sends = 0; ; sends++) {
     const settings = await fetchSettings(undefined, signal);
     if (!settings) return sends > 0 ? UNCERTAIN_ERROR : false;
-    const now = parseServers(settings).others;
+    const now = withUnconfirmed(parseServers(settings).others);
     const next = edit(now);
     if (typeof next === "string") return next;
-    if (next.length === now.length && !unsettled) {
+    const already = next.length === now.length;
+    if (already && unconfirmed.length === 0) {
       notifySettingsChanged();
       announceSaved(now);
       return true;
@@ -70,16 +82,21 @@ async function saveEdit(edit: (now: SavedServer[]) => SavedServer[] | string): P
     if (sends === MAX_SENDS) return UNCERTAIN_ERROR;
     const servers = next.map((s) => `${s.name}=${s.address}`);
     const outcome = await updateSettings({ web: { servers } }, undefined, signal);
-    if (outcome !== "rejected") unsettled = outcome === "uncertain";
-    if (outcome === "committed") announceSaved(next);
-    if (outcome !== "uncertain") return outcome === "committed";
+    if (outcome === "committed") {
+      unconfirmed = [];
+      announceSaved(next);
+      return true;
+    }
+    // Refused now, but an earlier save of the same edit may have landed.
+    if (outcome === "rejected") return already ? UNCERTAIN_ERROR : false;
+    if (!already) unconfirmed.push(edit);
   }
 }
 
 let lastEdit: Promise<unknown> = Promise.resolve();
 
 /** Edits run one at a time, so a quick second one starts from the first. */
-function editServers(edit: (now: SavedServer[]) => SavedServer[] | string): Promise<ServerSave> {
+function editServers(edit: Edit): Promise<ServerSave> {
   const run = lastEdit.then(() => saveEdit(edit));
   lastEdit = run.catch(() => undefined);
   return run;
