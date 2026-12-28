@@ -1686,7 +1686,7 @@ fn perform_deletion_core(
             &mut messages,
         )
     };
-    let (container_gone, deferred) = if lifecycle_locked && removes_managed_worktree {
+    let (container_gone, files_removed, moved) = if lifecycle_locked && removes_managed_worktree {
         with_paths_in_use_locked(&request.session_id, stage)
     } else {
         stage(&PathsInUse::Known(Vec::new()))
@@ -1708,7 +1708,7 @@ fn perform_deletion_core(
         };
     }
     // The claim keeps cleanup off the moved checkout until its removal is decided.
-    if let Some((moved, _claim)) = deferred {
+    if let Some((moved, _claim)) = moved {
         #[cfg(test)]
         if let Some(hook) = BEFORE_DEFERRED_REMOVAL.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -1718,7 +1718,7 @@ fn perform_deletion_core(
 
     stage_cleanup_scratch(request, protection, &mut errors, &mut messages);
     // Late, because a refused purge can leave the Session in use.
-    if errors.is_empty() {
+    if errors.is_empty() && !files_removed {
         remove_attached_files(request, &mut errors);
     }
     if container_gone && errors.is_empty() {
@@ -1758,8 +1758,8 @@ fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
 }
 
 /// Container and worktree teardown, which destroys checkout contents and so must run inside the
-/// same [`PathsInUse`] check that decides what to keep. Returns whether the container is gone and
-/// any worktree moved aside for removal with its purge claim.
+/// same [`PathsInUse`] check that decides what to keep. Returns whether the container is gone,
+/// whether the attached files are, and any worktree moved aside for removal with its purge claim.
 #[expect(
     clippy::too_many_arguments,
     reason = "teardown stages workspace paths, protection and runtime results under one lock"
@@ -1773,7 +1773,7 @@ fn stage_teardown_worktrees(
     teardown: impl FnOnce(&str) -> crate::containers::Teardown,
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
-) -> (bool, Option<(DeletionRequest, crate::git::PurgeClaim)>) {
+) -> (bool, bool, Option<(DeletionRequest, crate::git::PurgeClaim)>) {
     // A retry after an interrupted removal. A checkout another session adopted before it was
     // hidden is judged where it is; otherwise restore the path every guard below checks.
     let adopted = adopted_aside(request, paths_in_use);
@@ -1784,7 +1784,7 @@ fn stage_teardown_worktrees(
                 errors.push(format!(
                     "Worktree: could not recover moved-aside checkout: {error}"
                 ));
-                return (false, None);
+                return (false, false, None);
             }
             request
         }
@@ -1827,10 +1827,11 @@ fn stage_teardown_worktrees(
         &preclean,
         Some(crate::git::cleanup::SandboxCleanup::Blocked(_))
     );
+    let mut files_removed = false;
     let worktrees_removed_early = preclean_blocked && request.delete_sandbox;
     if worktrees_removed_early {
         // Keep the stopped container until host cleanup proves its worktree removable.
-        stage_remove_worktrees_and_branches(
+        files_removed = stage_remove_worktrees_and_branches(
             request,
             repos,
             &preserved_worktree_paths,
@@ -1845,7 +1846,7 @@ fn stage_teardown_worktrees(
                     errors.push(reason);
                 }
             }
-            return (false, None);
+            return (false, false, None);
         }
     }
 
@@ -1857,17 +1858,17 @@ fn stage_teardown_worktrees(
         container_gone = !failed;
         deletion_messages_for(outcome, messages, errors);
         if failed {
-            return (false, None);
+            return (false, false, None);
         }
     }
 
     if !worktrees_removed_early {
         if root_cleanup_allowed && !preclean_blocked {
             if let Some(moved) = move_worktree_aside(request, &preserved_worktree_paths) {
-                return (container_gone, Some(moved));
+                return (container_gone, false, Some(moved));
             }
         }
-        stage_remove_worktrees_and_branches(
+        files_removed = stage_remove_worktrees_and_branches(
             request,
             repos,
             &preserved_worktree_paths,
@@ -1890,7 +1891,7 @@ fn stage_teardown_worktrees(
             }
         }
     }
-    (container_gone, None)
+    (container_gone, files_removed, None)
 }
 
 /// The original and moved-aside paths of a single managed worktree.
@@ -2249,6 +2250,15 @@ fn stage_collect_preserved_worktrees(
                 preserved_worktree_paths.insert(path);
             }
         }
+        // No repository shows these, and the preclean would delete them. Without it they stay.
+        let workspace = request.instance.workspace_info.as_ref();
+        if let Some(workspace) = workspace.filter(|_| request.instance.is_sandboxed()) {
+            let root = Path::new(&workspace.workspace_dir);
+            if let Some(msg) = crate::git::cleanup::changed_attachments_message(root) {
+                errors.push(format!("Workspace: {msg}"));
+                preserved_worktree_paths.insert(root.into());
+            }
+        }
     }
 
     preserved_worktree_paths
@@ -2263,6 +2273,7 @@ fn cleanup_options(request: &DeletionRequest, allow_root_cleanup: bool) -> Workt
     }
 }
 
+/// Returns whether the attached files were removed too.
 fn stage_remove_worktrees_and_branches(
     request: &DeletionRequest,
     repos: &[super::WorkspaceRepo],
@@ -2271,7 +2282,7 @@ fn stage_remove_worktrees_and_branches(
     protection: &[&CleanupProtection],
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
-) {
+) -> bool {
     // Worktree removal must precede deleting its checked-out branch.
     tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "worktree_remove", "perform_deletion: stage");
     let branch_to_delete = if request.delete_branch {
@@ -2288,6 +2299,7 @@ fn stage_remove_worktrees_and_branches(
         tracing::debug!(target: "session.delete", branch = %b, main_repo = %r.display(), "perform_deletion: branch_to_delete resolved");
     }
 
+    let mut files_removed = false;
     // A branch is eligible only after its own checkout was removed.
     let mut main_worktree_removed = false;
     // Keyed by worktree path, not repo name: two workspace repos can share a
@@ -2389,6 +2401,7 @@ fn stage_remove_worktrees_and_branches(
                 } else if ws_path.exists() {
                     if errors.is_empty() {
                         remove_attached_files(request, errors);
+                        files_removed = errors.is_empty();
                     }
                     match std::fs::remove_dir(&ws_path) {
                         // Reached when files were attached here. prune_empty_parent_dirs, run after
@@ -2556,6 +2569,7 @@ fn stage_remove_worktrees_and_branches(
             }
         }
     }
+    files_removed
 }
 
 fn stage_cleanup_scratch(
@@ -6020,6 +6034,43 @@ mod tests {
             assert!(!worktree.exists());
         }
 
+        #[test]
+        #[serial_test::serial]
+        fn a_changed_attachment_at_a_sandboxed_workspaces_root_is_kept() {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (workspace, repos) = workspace_with_worktrees(tmp.path(), &["one"]);
+            let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
+            let sandbox = serde_json::json!({"enabled": true, "image": "", "container_name": ""});
+            instance.sandbox_info = serde_json::from_value(sandbox).unwrap();
+            instance.workspace_info = Some(crate::session::WorkspaceInfo {
+                branch: "work".into(),
+                workspace_dir: workspace.to_string_lossy().into_owned(),
+                repos,
+                created_at: Timestamp::now(),
+                cleanup_on_delete: true,
+            });
+            instance.attachment_roots = vec![AttachmentRoot::new(&workspace).unwrap()];
+            save_in(&workspace, &instance.id, Some("notes.txt"));
+            let changed = save_in(&workspace, &instance.id, Some("q3.xlsx"));
+            std::fs::write(&changed, "filled in").unwrap();
+
+            let mut request = test_request(instance);
+            request.delete_worktree = true;
+            // The second try finds it too.
+            for _ in 0..2 {
+                let stages = run_with_capture(|| {
+                    let errors = perform_deletion(&request).errors.join("; ");
+                    assert!(errors.contains("q3.xlsx"), "{errors}");
+                    assert!(!errors.contains("notes.txt"), "only what changed: {errors}");
+                });
+                assert!(!stages.contains(&"sandbox_worktree_preclean".into()));
+                assert_eq!(std::fs::read(&changed).unwrap(), b"filled in");
+            }
+        }
+
         /// Regression for the silent-data-destruction bug introduced by
         /// the preclean stage (#1023): if the user has uncommitted
         /// changes in a sandboxed worktree and asks for a normal (non-
@@ -6164,6 +6215,16 @@ mod tests {
             std::fs::write(&stray, "keep me").unwrap();
 
             let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
+            instance.attachment_roots = vec![AttachmentRoot::new(&workspace).unwrap()];
+            let attached = save_in(&workspace, &instance.id, None);
+            // Not this Session's own, since that one turned up.
+            let closed = attached.parent().unwrap().with_file_name("2");
+            std::fs::create_dir(&closed).unwrap();
+            let set_mode = |mode| {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(&closed, mode).unwrap();
+            };
+            set_mode(0);
             instance.workspace_info = Some(crate::session::WorkspaceInfo {
                 branch: "feature/ws-del".to_string(),
                 workspace_dir: workspace.to_string_lossy().to_string(),
@@ -6194,6 +6255,8 @@ mod tests {
             };
 
             let result = perform_deletion(&request);
+            set_mode(0o700);
+            assert!(!attached.exists());
             assert!(
                 result.success,
                 "a stray file must not wedge the purge: {:?}",
@@ -6225,6 +6288,7 @@ mod tests {
 
             // A retry that removes the directory deletes the now-stale records.
             std::fs::remove_file(&stray).unwrap();
+            std::fs::remove_dir_all(closed.parent().unwrap()).unwrap();
             let retry = perform_deletion(&request);
             assert!(retry.success, "{:?}", retry.errors);
             assert!(!workspace.exists(), "the empty workspace dir is removed");

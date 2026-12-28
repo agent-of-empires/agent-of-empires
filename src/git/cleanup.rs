@@ -269,7 +269,23 @@ fn describe_status(status: git2::Status) -> &'static str {
 /// and skips both preclean and host-side worktree removal for that
 /// path.
 pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
-    let dirty = list_dirty_files(worktree_path);
+    dirty_message(&list_dirty_files(worktree_path))
+}
+
+/// As [`dirty_worktree_message`], for the changed attached files at the root of a Workspace, which
+/// is no repository.
+pub fn changed_attachments_message(workspace_dir: &Path) -> Option<String> {
+    let changed = attached_files::changed(workspace_dir).map_or_else(
+        |_| vec![format!("unreadable {}", attached_files::DIR)],
+        |files| {
+            let files = files.iter();
+            files.map(|f| format!("modified {}", f.display())).collect()
+        },
+    );
+    dirty_message(&changed)
+}
+
+fn dirty_message(dirty: &[String]) -> Option<String> {
     if dirty.is_empty() {
         return None;
     }

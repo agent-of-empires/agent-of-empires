@@ -14,6 +14,7 @@ use std::time::Duration;
 use super::error::{GitError, Result};
 use super::open_repo_at;
 use super::template::{resolve_template, TemplateVars};
+use crate::session::AnchoredDir;
 
 /// Remote assumed when no candidate remote can be picked from local refs.
 const FETCH_REMOTE: &str = "origin";
@@ -203,8 +204,10 @@ impl GitWorktree {
 
     /// The `<workdir>/.git` that the admin dir's `gitdir` file names.
     fn worktree_git_file(admin: &Path) -> Option<PathBuf> {
-        let raw = std::fs::read_to_string(admin.join("gitdir")).ok()?;
-        Some(admin.join(raw.trim()))
+        // An agent can plant a pipe there, and opening that would wait forever.
+        let dir = AnchoredDir::open_traversal(admin).ok()?;
+        let raw = dir.read_regular(Path::new("gitdir"), 8192).ok()??;
+        Some(admin.join(std::str::from_utf8(&raw).ok()?.trim()))
     }
 
     /// The linked worktree that an admin dir belongs to, where that is now.
@@ -674,6 +677,11 @@ mod tests {
             !foreign(&resolved),
             "symlinked .git redirected: {resolved:?}"
         );
+
+        // Reading a pipe would wait for a writer.
+        std::fs::remove_file(admin.join("gitdir")).unwrap();
+        nix::unistd::mkfifo(&admin.join("gitdir"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(GitWorktree::worktree_of(&admin), None);
     }
 
     #[cfg(unix)]

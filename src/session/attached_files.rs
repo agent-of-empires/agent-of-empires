@@ -303,8 +303,17 @@ fn is_unchanged(
 /// Takes the marker from every file in `folder` that was changed, whichever Session saved it, so
 /// that git shows it as work that isn't committed.
 pub(crate) fn show_changed(folder: &Path) -> Result<()> {
+    for file in changed(folder)? {
+        discard(&AnchoredDir::open(folder)?, &file.with_file_name(MARKER))?;
+    }
+    Ok(())
+}
+
+/// The saved files in `folder` that were changed since, whichever Session saved them.
+pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
     let Some(worktree) = AnchoredDir::find(folder)? else {
-        return Ok(());
+        return Ok(files);
     };
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     for dir in numbered(&worktree)? {
@@ -313,13 +322,13 @@ pub(crate) fn show_changed(folder: &Path) -> Result<()> {
         let Some(session_id) = marked_session(&marker) else {
             continue;
         };
-        let changed = marked_file(&marker, session_id)
-            .is_some_and(|name| !is_unchanged(&worktree, &dir, session_id, &name, &marker));
-        if changed {
-            discard(&worktree, &dir.join(MARKER))?;
+        if let Some(name) = marked_file(&marker, session_id) {
+            if !is_unchanged(&worktree, &dir, session_id, &name, &marker) {
+                files.push(dir.join(name));
+            }
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 /// The directories in `worktree` that can hold a saved file, also another Session's or one that
