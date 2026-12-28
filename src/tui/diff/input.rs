@@ -169,9 +169,7 @@ impl DiffView {
 
             // Refresh
             (KeyCode::Char('r'), _) => {
-                if let Err(e) = self.refresh_files() {
-                    self.error_message = Some(format!("Failed to refresh: {}", e));
-                }
+                self.refresh_files();
                 DiffAction::Continue
             }
 

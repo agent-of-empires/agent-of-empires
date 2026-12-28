@@ -5,7 +5,9 @@ mod render;
 mod split;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::git::diff::{
     check_merge_base_status, compute_changed_files, compute_file_contents, compute_file_diff,
@@ -14,8 +16,12 @@ use crate::git::diff::{
 use crate::session::config::{update_app_state, update_config};
 use crate::session::{resolve_config_or_warn, update_profile_config, Config};
 use crate::tui::dialogs::InfoDialog;
+use crate::tui::worker::spawn_once;
 
 pub use input::DiffAction;
+
+// Opening and picking a base wait this long, so a fast scan draws only once.
+const SCAN_WAIT: Duration = Duration::from_millis(25);
 
 /// State for branch selection dialog
 #[derive(Debug, Clone, Default)]
@@ -51,6 +57,61 @@ pub(crate) struct ScanResult {
     pub(crate) warning: Option<String>,
     pub(crate) files: Vec<DiffFile>,
     pub(crate) selected_diff: Option<(PathBuf, FileDiff)>,
+}
+
+fn scan_changes(
+    repo_path: &Path,
+    base: Option<String>,
+    check_base: bool,
+    selected_path: Option<PathBuf>,
+    selected: usize,
+    context_lines: usize,
+) -> Result<ScanResult, String> {
+    let base = base
+        .or_else(|| get_default_base_ref(repo_path).ok())
+        .unwrap_or_else(|| "main".to_string());
+    let warning = check_base
+        .then(|| check_merge_base_status(repo_path, &base))
+        .flatten();
+    let files = compute_changed_files(repo_path, &base).map_err(|e| e.to_string())?;
+    let selected_diff = files
+        .get(reselect(&files, selected_path.as_deref(), selected))
+        .map(|file| {
+            let diff = diff_or_placeholder(repo_path, file, &base, context_lines);
+            (file.path.clone(), diff)
+        });
+    Ok(ScanResult {
+        base,
+        warning,
+        files,
+        selected_diff,
+    })
+}
+
+fn reselect(files: &[DiffFile], path: Option<&Path>, index: usize) -> usize {
+    path.and_then(|path| files.iter().position(|file| file.path == path))
+        .unwrap_or_else(|| index.min(files.len().saturating_sub(1)))
+}
+
+fn diff_or_placeholder(
+    repo_path: &Path,
+    file: &DiffFile,
+    base: &str,
+    context_lines: usize,
+) -> FileDiff {
+    let started = std::time::Instant::now();
+    let result = compute_file_diff(repo_path, &file.path, base, context_lines);
+    tracing::debug!(
+        target: "tui.diff",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "computed file diff"
+    );
+    result.unwrap_or_else(|e| FileDiff {
+        file: file.clone(),
+        hunks: Vec::new(),
+        is_binary: false,
+        placeholder: Some(format!("Failed to compute diff: {}", e)),
+    })
 }
 
 pub struct DiffView {
@@ -129,7 +190,7 @@ pub struct DiffView {
     /// taller than the visible panel.
     pub(crate) file_list_scroll_offset: usize,
 
-    pub(crate) scan: Option<std::sync::mpsc::Receiver<Result<ScanResult, String>>>,
+    pub(crate) scan: Option<mpsc::Receiver<Result<ScanResult, String>>>,
     pub(crate) rescan: bool,
     pub(crate) scan_failed: bool,
 }
@@ -139,7 +200,7 @@ impl DiffView {
     /// branch through the picker only mutates in-memory state. Callers
     /// that have a session id should use `new_for_session` so the
     /// override persists.
-    pub fn new(repo_path: PathBuf) -> anyhow::Result<Self> {
+    pub fn new(repo_path: PathBuf) -> Self {
         Self::new_for_session(repo_path, None, String::new(), None, None)
     }
 
@@ -154,7 +215,7 @@ impl DiffView {
         profile: String,
         base_override: Option<String>,
         worktree_base: Option<String>,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         // Use the profile-merged config so a per-profile Diff override (e.g.
         // split_view) is honored on open. The session-agnostic path (empty
         // profile) falls back to the global config.
@@ -177,14 +238,10 @@ impl DiffView {
                     .map(str::to_string)
             })
             .or_else(|| config.diff.default_branch.clone())
-            .or_else(|| get_default_base_ref(&repo_path).ok())
-            .unwrap_or_else(|| "main".to_string());
+            .unwrap_or_default();
 
         let context_lines = config.diff.context_lines;
         let split_view = config.diff.split_view;
-
-        let warning_dialog = check_merge_base_status(&repo_path, &base_branch)
-            .map(|msg| InfoDialog::new("Warning", &msg));
 
         let mut view = Self {
             repo_path,
@@ -207,7 +264,7 @@ impl DiffView {
             split_view,
             show_help: false,
             file_list_width: config.app_state.diff_file_list_width.unwrap_or(35),
-            warning_dialog,
+            warning_dialog: None,
             pending_override: None,
             saved_base_branch: base_branch,
             base_save_epoch: None,
@@ -221,31 +278,87 @@ impl DiffView {
             scan_failed: false,
         };
 
-        view.refresh_files()?;
-        Ok(view)
+        view.start_scan(true);
+        view.land_scan(SCAN_WAIT);
+        view
     }
 
-    pub fn refresh_files(&mut self) -> anyhow::Result<()> {
-        self.files = compute_changed_files(&self.repo_path, &self.base_branch)?;
-        self.diff_cache.clear();
-        self.file_contents_cache.clear();
-        if self.selected_file >= self.files.len() {
-            self.selected_file = self.files.len().saturating_sub(1);
-        }
-        if self.files.is_empty() {
-            self.file_list_scroll_offset = 0;
-        } else {
-            self.file_list_scroll_offset = self
-                .file_list_scroll_offset
-                .min(self.files.len().saturating_sub(1));
-        }
+    pub fn refresh_files(&mut self) {
         self.scroll_offset = 0;
-        Ok(())
+        if self.scan.is_some() {
+            self.rescan = true;
+        } else {
+            self.start_scan(false);
+        }
+    }
+
+    fn start_scan(&mut self, check_base: bool) {
+        let repo_path = self.repo_path.clone();
+        let base = (!self.base_branch.is_empty()).then(|| self.base_branch.clone());
+        let selected_path = self.selected_file().map(|file| file.path.clone());
+        let selected = self.selected_file;
+        let context_lines = self.context_lines;
+        self.error_message = None;
+        self.scan_failed = false;
+        self.scan = Some(spawn_once("aoe-diff-scan", move || {
+            scan_changes(
+                &repo_path,
+                base,
+                check_base,
+                selected_path,
+                selected,
+                context_lines,
+            )
+        }));
     }
 
     /// Applies a finished scan, waiting at most `wait`. True means redraw.
-    pub(crate) fn land_scan(&mut self, _wait: std::time::Duration) -> bool {
-        false
+    pub(crate) fn land_scan(&mut self, wait: Duration) -> bool {
+        let Some(scan) = &self.scan else {
+            return false;
+        };
+        let result = match scan.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the scan thread died".to_string()),
+        };
+        self.scan = None;
+        match result {
+            Ok(result) => self.apply_scan(result),
+            Err(error) => {
+                tracing::warn!(target: "tui.diff", %error, "could not list changes");
+                self.scan_failed = true;
+                self.error_message = Some(
+                    "Could not list the changes. Press r to try again, or b to pick another base."
+                        .to_string(),
+                );
+            }
+        }
+        if std::mem::take(&mut self.rescan) {
+            self.start_scan(false);
+        }
+        true
+    }
+
+    fn apply_scan(&mut self, scan: ScanResult) {
+        if self.base_branch.is_empty() {
+            self.base_branch = scan.base.clone();
+            self.saved_base_branch = scan.base;
+        }
+        let previous = self.selected_file().map(|file| file.path.clone());
+        self.files = scan.files;
+        self.selected_file = reselect(&self.files, previous.as_deref(), self.selected_file);
+        if self.selected_file().map(|file| &file.path) != previous.as_ref() {
+            self.scroll_offset = 0;
+        }
+        self.file_list_scroll_offset = self
+            .file_list_scroll_offset
+            .min(self.files.len().saturating_sub(1));
+        self.diff_cache = scan.selected_diff.into_iter().collect();
+        self.file_contents_cache.clear();
+        if self.warning_dialog.is_none() {
+            self.warning_dialog = scan.warning.map(|msg| InfoDialog::new("Warning", &msg));
+        }
     }
 
     pub fn selected_file(&self) -> Option<&DiffFile> {
@@ -268,39 +381,13 @@ impl DiffView {
     }
 
     pub fn get_current_diff(&mut self) -> Option<&FileDiff> {
-        let path = self.files.get(self.selected_file)?.path.clone();
+        let file = self.files.get(self.selected_file)?;
+        let path = file.path.clone();
 
         if !self.diff_cache.contains_key(&path) {
-            let started = std::time::Instant::now();
-            let result = compute_file_diff(
-                &self.repo_path,
-                &path,
-                &self.base_branch,
-                self.context_lines,
-            );
-            tracing::debug!(
-                target: "tui.diff",
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "computed file diff"
-            );
-            match result {
-                Ok(diff) => {
-                    self.diff_cache.insert(path.clone(), diff);
-                }
-                Err(e) => {
-                    let message = format!("Failed to compute diff: {}", e);
-                    let file = self.files[self.selected_file].clone();
-                    self.diff_cache.insert(
-                        path.clone(),
-                        FileDiff {
-                            file,
-                            hunks: Vec::new(),
-                            is_binary: false,
-                            placeholder: Some(message),
-                        },
-                    );
-                }
-            }
+            let diff =
+                diff_or_placeholder(&self.repo_path, file, &self.base_branch, self.context_lines);
+            self.diff_cache.insert(path.clone(), diff);
         }
 
         self.diff_cache.get(&path)
@@ -407,14 +494,19 @@ impl DiffView {
         self.base_unsaved = self.session_id.is_some();
         self.base_branch = branch;
         self.branch_select = None;
-        self.warning_dialog = check_merge_base_status(&self.repo_path, &self.base_branch)
-            .map(|msg| InfoDialog::new("Warning", &msg));
+        self.warning_dialog = None;
+        self.files.clear();
+        self.diff_cache.clear();
+        self.file_contents_cache.clear();
+        self.selected_file = 0;
+        self.scroll_offset = 0;
+        self.file_list_scroll_offset = 0;
+        self.rescan = false;
+        self.start_scan(true);
         if let Err(e) = self.stage_base_override() {
             self.error_message = Some(format!("Failed to stage base branch: {e}"));
         }
-        if let Err(e) = self.refresh_files() {
-            self.error_message = Some(format!("Failed to refresh: {}", e));
-        }
+        self.land_scan(SCAN_WAIT);
     }
 
     /// Stage a base branch for HomeView; this view never writes session storage.
