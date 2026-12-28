@@ -6,7 +6,7 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
-use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
+use super::plugin_pages::{PageIntent, PageKey};
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
@@ -4105,8 +4105,9 @@ impl HomeView {
     }
 
     /// Whether the session `id` can be forked, so the context menu shows "Fork session"
-    /// only when the palette action would succeed: a structured parent needs the host and an
-    /// agent advertising the ACP fork capability, a terminal parent a forkable terminal agent.
+    /// only when the palette action would succeed: a structured parent needs an agent
+    /// advertising the ACP fork capability, which in a sandbox must also name its conversation
+    /// file, and a terminal parent a forkable terminal agent.
     /// The captured-conversation precondition is deliberately not checked, so the row
     /// still shows for a not-yet-started session and the action explains "nothing to fork
     /// yet", as other rows do.
@@ -4115,13 +4116,19 @@ impl HomeView {
             return false;
         };
         if inst.is_structured() {
-            !inst.is_sandboxed()
-                && crate::session::fork::structured_fork_capable_in(
+            crate::session::fork::structured_fork_capable_in(
+                &inst.source_profile,
+                inst.repo_config_path(),
+                &inst.tool,
+                inst.agent_name.as_deref(),
+            ) && (!inst.is_sandboxed()
+                || crate::session::fork::sandbox_fork_refusal_in(
                     &inst.source_profile,
                     inst.repo_config_path(),
                     &inst.tool,
                     inst.agent_name.as_deref(),
                 )
+                .is_none())
         } else {
             crate::session::fork::terminal_session_can_fork(inst)
         }
@@ -4319,6 +4326,16 @@ impl HomeView {
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
+        let sandbox_refusal = (parent_is_structured && parent_sandboxed)
+            .then(|| {
+                crate::session::fork::sandbox_fork_refusal_in(
+                    &parent.source_profile,
+                    parent.repo_config_path(),
+                    &tool,
+                    parent.agent_name.as_deref(),
+                )
+            })
+            .flatten();
 
         let seed = if parent_is_structured {
             // A structured parent forks via the ACP `session/fork` handshake rather than
@@ -4338,11 +4355,8 @@ impl HomeView {
                     ));
                 return;
             }
-            if parent_sandboxed {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Fork not supported",
-                    crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK,
-                ));
+            if let Some(reason) = sandbox_refusal {
+                self.info_dialog = Some(InfoDialog::new("Fork not supported", reason));
                 return;
             }
             // Kept local to the structured path: an ACP parent never reaches
@@ -4357,6 +4371,7 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                source_store: None,
             }
         } else {
             let child_id = crate::session::capture::generate_session_uuid();
@@ -4421,6 +4436,9 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
+        if parent_is_structured && parent_sandboxed {
+            dialog.keep_fork_sandboxed();
+        }
         dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
@@ -4900,6 +4918,21 @@ impl HomeView {
             entries.retain(|entry| entry.id != login);
         }
 
+        if self.home_terminal().is_some() {
+            let command = PaletteCommand {
+                id: "home-terminal",
+                title: "Terminal: a shell on this computer".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["shell", "home", "host"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenHomeTerminal,
+            };
+            // Equal matches keep this order, so "terminal" finds it before the paired one.
+            let paired = bindings::palette_id(ActionId::AttachTerminal);
+            let at = entries.iter().position(|entry| entry.id == paired);
+            entries.insert(at.unwrap_or(entries.len()), command);
+        }
+
         // Dynamic session/group entries, one per flat_items row, so the user can
         // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
         // clear that Stop/Delete will be a no-op for them.
@@ -5129,6 +5162,10 @@ impl HomeView {
                 self.open_web_dashboard();
                 None
             }
+            PaletteAction::OpenHomeTerminal => {
+                self.open_home_terminal();
+                None
+            }
             PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
@@ -5342,6 +5379,7 @@ impl HomeView {
         if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
+        self.sync_home_terminal_kept();
     }
 
     /// Put the cursor back on `selected_session` after a `flat_items` rebuild. Mode flips
@@ -6041,9 +6079,15 @@ impl HomeView {
                 }
             }
             if let super::Item::PluginPage { page, .. } = &self.flat_items[idx] {
-                let approved = page.state != TerminalPageState::NeedsApproval;
+                let menu = if page.is_home_terminal() {
+                    ContextMenuDialog::for_home_terminal(anchor)
+                } else {
+                    let approved = page.state != TerminalPageState::NeedsApproval;
+                    ContextMenuDialog::for_plugin_page(anchor, approved)
+                };
+                self.unfocus_suggestions();
                 self.exit_live_send_if_active();
-                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor, approved));
+                self.context_menu = Some(menu);
                 return true;
             }
             // The Suggested row has no session or group actions to offer.
@@ -7756,7 +7800,7 @@ impl HomeView {
             let is_live = |item: &Item| matches!(item, Item::PluginPage { page, .. } if PageKey::of(page) == *live);
             !self.flat_items.iter().any(is_live)
         });
-        let page_message = page_gone.then_some("Live mode ended: the plugin page is gone");
+        let page_message = page_gone.then_some("Live mode ended: its row is gone");
         let Some(message) = page_message.or_else(|| {
             instance.and_then(|inst| {
                 if self.hidden_by_filter(inst) {
@@ -7881,8 +7925,8 @@ impl HomeView {
                 && crate::tmux::probe_session_existence(&state.tmux_name)
                     == crate::tmux::SessionExistence::Absent
         };
-        if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-            return pane_gone().then_some(PAGE_ENDED);
+        if let live_send::LiveSendTarget::Page(key) = &state.target {
+            return pane_gone().then_some(key.ended());
         }
         let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
@@ -7965,8 +8009,8 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-                    PAGE_ENDED
+                if let live_send::LiveSendTarget::Page(key) = &state.target {
+                    key.ended()
                 } else if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
                 } else {
@@ -8158,7 +8202,7 @@ impl HomeView {
             return;
         }
 
-        if let Some(agent) = inst.declared_agent() {
+        if let Some(agent) = inst.reply_declaration() {
             if let Some(dialog) = agent
                 .with_definition(|definition| {
                     definition.permission_response.map(|response| {
@@ -8179,13 +8223,18 @@ impl HomeView {
                 return;
             }
         }
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                super::send::UNREADABLE_REPLY_CONFIG,
+            ));
+            return;
+        }
         // A declared pane never takes the native keys of the agent it replaced.
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&tool)
-        } else {
-            crate::agents::execution_definition(&tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),

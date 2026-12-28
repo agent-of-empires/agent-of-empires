@@ -57,6 +57,8 @@ async function cancelDiffDrag(page: Page, target: { x: number; y: number }, mid?
     await mid?.();
     await page.keyboard.press("Escape");
     await expect(dragging).toHaveCount(0);
+    // Releasing over the pressed tab after cancellation can also activate it.
+    await page.mouse.move(0, 0);
   });
 }
 
@@ -89,7 +91,9 @@ async function terminalAfterPendingDiff(page: Page) {
   await page.goto(`/session/${SESSION}`);
   await terminalBelowDiff(page);
   const diff = await tabCenter(page, "diff");
-  await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y });
+  await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y }, async () => {
+    await expect(page.getByTestId("pane-insertion-marker")).toBeVisible();
+  });
   await expect.poll(() => dockGroupCount(page, "right")).toBe(1);
   await expect(page.getByTestId("pane-tab-terminal:pinch-test:0")).toHaveAttribute("aria-selected", "true");
   return {
@@ -413,6 +417,7 @@ test.describe("Dockable pane system", () => {
     const { x, y } = await tabCenter(page, "diff");
     await cancelDiffDrag(page, { x: x + 14, y });
     await expect(page.getByTestId("pane-tab-diff")).toBeFocused();
+    await expect(page.getByTestId("pane-tab-terminal:pinch-test:0")).toHaveAttribute("aria-selected", "true");
     await resolveDiff();
     await expectWithinStrip(strip, page.getByLabel("Close pinch-test · 1"));
   });

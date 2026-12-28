@@ -10,6 +10,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
@@ -118,6 +119,8 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
+  /** A durable Session stop from the list row. */
+  sessionStopped?: boolean;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -402,6 +405,7 @@ function AcpChrome({
           tool={view.tool}
           state={state}
           acpWorkerState={acpWorkerState}
+          sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}
@@ -731,6 +735,7 @@ function ComposerDock({
     <>
       <UsageLimitSection
         sessionId={sessionId}
+        sessionTitle={view.sessionTitle?.(sessionId)}
         currentTool={view.tool ?? ""}
         authStatus={state.authStatus}
         agent={state.agent ?? acpAgent}
@@ -740,7 +745,7 @@ function ComposerDock({
         poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
       />
 
       <QueuedPromptsStrip
@@ -905,6 +910,7 @@ function ComposerDock({
           pendingAttachments={ctx.pendingAttachments}
           composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
+          clearSentAttachments={ctx.clearSentAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}

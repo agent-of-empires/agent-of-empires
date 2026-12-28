@@ -374,6 +374,17 @@ impl ContextMenuDialog {
         Self::new(anchor, items)
     }
 
+    /// Menu for the home terminal's row.
+    pub fn for_home_terminal(anchor: (u16, u16)) -> Self {
+        Self::new(
+            anchor,
+            vec![
+                (ContextMenuAction::OpenPluginView, "Open"),
+                (ContextMenuAction::OpenPluginPage, "Open in browser"),
+            ],
+        )
+    }
+
     /// Menu for a project header. Project groups are automatic, so there is no
     /// Rename/Delete; the pin toggle lets the project persist with no sessions.
     pub fn for_project_group(anchor: (u16, u16), is_pinned: bool) -> Self {

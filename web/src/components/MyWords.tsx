@@ -3,6 +3,7 @@ import { Plus, Search } from "lucide-react";
 
 import { useBusy } from "../hooks/useBusy";
 import {
+  cleanSpeechWord,
   deleteSpeechWord,
   explainSpeech,
   fetchSpeechWords,
@@ -35,13 +36,13 @@ const contains = (text: string, part: string) => text.toLowerCase().includes(par
 /** Where the user was when the answer came: `gone` once the form was closed, `elsewhere` with the focus outside it. */
 type Left = "here" | "elsewhere" | "gone";
 
-/** What is typed in a row that is not saved yet. */
-type Draft = { word: string; heard: string };
+/** What is typed in a row that is not saved yet: only the fields typed in, since a save can still change the others. */
+type Draft = { word?: string; heard?: string };
 
 function Edit({
   entry,
   isNew,
-  draft = { word: entry.word, heard: entry.heard.join(", ") },
+  draft,
   onType,
   onSaved,
   onDeleted,
@@ -57,7 +58,7 @@ function Edit({
   onRestored: (list: SpeechWords) => void;
   onCancel: () => void;
 }) {
-  const { word, heard } = draft;
+  const { word = entry.word, heard = entry.heard.join(", ") } = draft ?? {};
   const [busy, setBusy] = useBusy();
   const [error, setError] = useState<string | null>(null);
   const first = useRef<HTMLInputElement>(null);
@@ -90,7 +91,7 @@ function Edit({
     const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).filter((text) => text.trim());
     const result = await saveSpeechWord({ word, heard: texts }, isNew ? undefined : entry.word);
     setBusy(false);
-    if (result.ok) onSaved(result, left(), word.trim().replace(/\s+/g, " "));
+    if (result.ok) onSaved(result, left(), cleanSpeechWord(word));
     else refused(explainSpeech(result));
   };
   const remove = async () => {
@@ -129,7 +130,7 @@ function Edit({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => onType({ word: e.target.value, heard })}
+              onChange={(e) => onType({ ...draft, word: e.target.value })}
             />
           </label>
           <label>
@@ -141,7 +142,7 @@ function Edit({
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              onChange={(e) => onType({ word, heard: e.target.value })}
+              onChange={(e) => onType({ ...draft, heard: e.target.value })}
             />
           </label>
         </div>
@@ -219,11 +220,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   /** Takes what was typed since a word was sent to the name it was saved under. */
   const follow = (word: string) => {
     const from = added?.word ?? editing ?? typed;
-    setDrafts(({ [key]: draft, ...rest }) => ({
-      ...rest,
-      // A draft begun after Cancel still has the old name, and saving it would undo the rename.
-      [`edit ${word}`]: draft?.word === from ? { ...draft, word } : draft,
-    }));
+    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft }));
     setOpen((now) => {
       if (now && "word" in now) return now.word === editing ? { ...now, word } : now;
       return now && (now.added ?? now.adding) === from ? { ...now, added: word } : now;

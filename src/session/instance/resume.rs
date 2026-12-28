@@ -1104,6 +1104,7 @@ impl Instance {
         .map(|(outcome, _)| outcome)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_reserved_terminal_start(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -1112,6 +1113,7 @@ impl Instance {
         reservation: PreparedLaunchReservation,
         hook_result: Result<()>,
         prior_session_id: &mut Option<String>,
+        check_admission: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<StartOutcome> {
         self.finish_reserved_launch_inner(
             storage,
@@ -1120,7 +1122,7 @@ impl Instance {
             reservation,
             hook_result,
             Some(prior_session_id),
-            |_| Ok(()),
+            check_admission,
         )
         .map(|(outcome, _)| outcome)
     }
