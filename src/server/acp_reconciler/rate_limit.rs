@@ -842,7 +842,7 @@ pub(super) fn schedule_quota_release(
                 tracing::warn!(target: "acp.supervisor", session = %id, %error,
                     "quota continuation remains held");
             } else if login_release {
-                state.session_service.sandbox_login.release(&id);
+                super::release_sandbox_login(&state, &id);
             }
         },
     );

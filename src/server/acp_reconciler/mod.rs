@@ -594,7 +594,7 @@ pub async fn reconcile_acp_workers(
                 Ok(Indeterminate) | Err(_) => continue,
             }
         }
-        login.release(&id);
+        release_sandbox_login(state, &id);
         forget_session_budget(&id, attempted, parked, respawn_history, resume_deferred);
     }
 
@@ -1042,6 +1042,18 @@ pub async fn reconcile_acp_workers(
             }
         }
     }
+}
+
+fn release_sandbox_login(state: &Arc<AppState>, id: &str) {
+    state.session_service.sandbox_login.release(id);
+    let seq = crate::time::Timestamp::now().as_millis();
+    let (push_state, held_id) = (Arc::clone(state), id.to_owned());
+    state
+        .runtime
+        .work
+        .spawn("server.push_clear_login", async move {
+            crate::server::push::clear_sandbox_login_push(&push_state, &held_id, seq).await;
+        });
 }
 
 /// Held ids whose launch would now pass the login gate, or whose row is gone or

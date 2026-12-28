@@ -697,6 +697,7 @@ pub async fn update_session_archive(
                     };
                     if owned {
                         if let Some(binding) = &binding { binding.activate(); }
+                        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
                         if let Some(binding) = &binding {
                             drop(lifecycle.take());
                             drop(_title);
@@ -722,6 +723,8 @@ pub async fn update_session_archive(
             return Ok(());
         };
         if let Some(binding) = &binding { binding.activate(); }
+        // Withdraw once archive commits, even if a later step fails.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         let mut physical_retired = false;
         let mut release = ArchiveReservationRelease {
             native: Some(native), id: worker_id.clone(), generation: Some(generation),
@@ -812,12 +815,7 @@ pub async fn update_session_archive(
     }
     if archived {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session archived");
-        let state = state.clone();
-        let id = id.clone();
-        let work = state.runtime.work.clone();
-        work.spawn("server.push_clear_session", async move {
-            crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
-        });
+        crate::server::push::clear_session_pushes(&state, &id);
     } else {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session unarchived");
     }
@@ -982,6 +980,7 @@ pub async fn trash_session(
             Err(error) => {
                 if error.is::<crate::session::SessionCommitApplied>() {
                     if let Some(binding) = &binding { binding.activate(); }
+                    crate::server::push::clear_session_pushes(&worker_state, &worker_id);
                     if let Some(binding) = &binding {
                         drop(lifecycle.take());
                         drop(title);
@@ -1001,6 +1000,8 @@ pub async fn trash_session(
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
         if let Some(binding) = &binding { binding.activate(); }
+        // Withdraw once trash commits, even if a later step fails.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         let mut physical_retired = false;
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
@@ -1127,6 +1128,7 @@ pub async fn trash_session(
     }).await.map_err(anyhow::Error::from).and_then(|result| result);
     if result.is_ok() {
         tracing::info!(target: "session.trash", session = %id, "session trashed");
+        crate::server::push::clear_session_pushes(&state, &id);
     }
     let relocation = match result {
         Ok((_, Some(reason))) => {
