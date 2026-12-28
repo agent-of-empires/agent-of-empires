@@ -5229,6 +5229,7 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
 #[serial_test::serial]
 async fn a_structured_fork_follows_the_sources_sandbox() {
     use ForkOutcome::{Boxed, Host, Refused};
+    const OPAQUE: &str = "conversation:42/a ";
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
@@ -5258,6 +5259,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         was_codex,
         source,
         fork_source("host", &host, false),
+        fork_source("opaque", OPAQUE, false),
         fork_source("shared-boxed", &shared, true),
         fork_source("shared-host", &shared, false),
         not_moved,
@@ -5348,6 +5350,9 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         ),
         (from(&host), none(), false, false, Host),
         (row("host"), none(), false, false, Host),
+        // ACP ids are opaque on both routes.
+        (from(OPAQUE), none(), false, false, Host),
+        (row("opaque"), none(), false, false, Host),
         (from(&shared), none(), false, false, Host),
         (
             from(&host),
@@ -5398,6 +5403,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
                 let parent = match source.as_str() {
                     "b-boxed" => &boxed,
                     "host" => &host,
+                    "opaque" => OPAQUE,
                     id => id,
                 };
                 status == StatusCode::CREATED && created_fork_is(fork, want, parent)
