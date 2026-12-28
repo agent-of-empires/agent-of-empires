@@ -239,17 +239,6 @@ export function UserMessage() {
     >
       {menu}
       <MessageTime />
-      {!labelled && promptActions && (
-        // Mounted with the row, so a Send again starting is announced.
-        <div
-          id={resendingId}
-          data-testid="user-message-sending-again"
-          role="status"
-          className={resending ? "text-meta text-text-secondary text-right" : "sr-only"}
-        >
-          {resending && "Sending again"}
-        </div>
-      )}
       {labelled && (
         // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
         // its line wraps Dismiss under it, still at the right.
@@ -358,6 +347,17 @@ export function UserMessage() {
         </div>
       ) : (
         parts
+      )}
+      {!labelled && promptActions && (
+        // Below the message it belongs to. Mounted with the row, so a Send again starting is announced.
+        <div
+          id={resendingId}
+          data-testid="user-message-sending-again"
+          role="status"
+          className={resending ? "text-meta text-text-secondary text-right" : "sr-only"}
+        >
+          {resending && "Sending again"}
+        </div>
       )}
     </MessagePrimitive.Root>
   );

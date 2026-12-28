@@ -244,7 +244,10 @@ describe("UserMessage send labels", () => {
       ["", "status"],
       ["Sending again", "status"],
     ]);
-    expect(document.querySelector(`[aria-describedby="${marks[1]!.id}"]`)?.textContent).toContain("Check the config");
+    const root = document.querySelector(`[aria-describedby="${marks[1]!.id}"]`);
+    expect(root?.textContent).toContain("Check the config");
+    // At the message's bottom, below its text.
+    expect(root?.lastElementChild).toBe(marks[1]);
     fireEvent.contextMenu(screen.getByText("Check the config"));
     await screen.findByTestId("message-menu-edit");
     expect(screen.queryByTestId("message-menu-resend")).toBeNull();
