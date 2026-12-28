@@ -197,6 +197,7 @@ struct Construction {
     unsettled_admissions: std::sync::atomic::AtomicU64,
     /// A rate limit rejecting this launch belongs to its caller, which reads it from the error.
     defers_rate_limit_rejection: std::sync::atomic::AtomicBool,
+    switched_from: Mutex<Option<crate::process::worker_registry::SwitchedFrom>>,
 }
 
 impl Default for Construction {
@@ -225,6 +226,7 @@ impl Default for Construction {
             admissions: std::sync::atomic::AtomicU64::new(0),
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
+            switched_from: Mutex::default(),
         }
     }
 }
@@ -734,6 +736,24 @@ impl Lease {
         self.construction
             .defers_rate_limit_rejection
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks this launch as a switch of `row`, which is saved only once the agent runs.
+    pub fn note_switch(&self, row: &crate::session::Instance) {
+        *self
+            .construction
+            .switched_from
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some(crate::process::worker_registry::SwitchedFrom::of(row));
+    }
+
+    pub fn switched_from(&self) -> Option<crate::process::worker_registry::SwitchedFrom> {
+        self.construction
+            .switched_from
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {

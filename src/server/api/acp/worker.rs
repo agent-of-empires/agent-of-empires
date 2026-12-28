@@ -1460,6 +1460,38 @@ fn provider_change(
     }
 }
 
+/// Runs a switch in a task of its own. A client that disconnects drops its request, which must
+/// not leave the switch between two agents.
+async fn run_to_the_end<Answer: IntoResponse + Send + 'static>(
+    switch: impl std::future::Future<Output = Result<Answer, SwitchRefused>> + Send + 'static,
+) -> Response {
+    match tokio::spawn(switch).await {
+        Ok(answer) => answer.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// A switch in the caller's own future, which the end of the Daemon is told by dropping.
+#[cfg(test)]
+pub(crate) async fn switch_for_test(
+    state: Arc<AppState>,
+    id: String,
+    what: &str,
+    pick: &str,
+) -> Response {
+    if what == "agent" {
+        let body = serde_json::from_value(serde_json::json!({ "target": pick })).unwrap();
+        switch_agent(state, id, Ok(Json(body)))
+            .await
+            .into_response()
+    } else {
+        let body = serde_json::from_value(serde_json::json!({ "provider": pick })).unwrap();
+        switch_provider(state, id, Ok(Json(body)))
+            .await
+            .into_response()
+    }
+}
+
 /// Move a structured session to another ACP backend, keeping the transcript.
 /// `before_seq` lets the client's context primer exclude the handoff event.
 pub async fn switch_acp_agent(
@@ -1473,7 +1505,7 @@ pub async fn switch_acp_agent(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
-    switch_agent(state, id, req).await.into_response()
+    run_to_the_end(switch_agent(state, id, req)).await
 }
 
 async fn switch_agent(
@@ -1616,6 +1648,7 @@ async fn switch_agent(
         let launch_epoch = reservation.lease().epoch();
         // The limit is the target's: parking the session on it would hold the old agent back.
         reservation.lease().defer_rate_limit_rejection();
+        reservation.lease().note_switch(&instance);
         drop(exclusion);
         state
             .acp_supervisor
@@ -1931,7 +1964,7 @@ pub async fn switch_acp_provider(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
-    switch_provider(state, id, req).await.into_response()
+    run_to_the_end(switch_provider(state, id, req)).await
 }
 
 async fn switch_provider(
@@ -2080,6 +2113,7 @@ async fn switch_provider_checked(
     let launch_epoch = reservation.lease().epoch();
     // The limit is the new provider's: parking the session on it would hold the old one back.
     reservation.lease().defer_rate_limit_rejection();
+    reservation.lease().note_switch(&instance);
     drop(exclusion);
     state
         .acp_supervisor

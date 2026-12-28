@@ -1233,7 +1233,7 @@ impl Instance {
         let store = self.test_store();
         self.ensure_sandbox_launchable_for(
             &store,
-            launch_agent,
+            (launch_agent, None),
             request_env,
             &mut Self::mint_before_start_env,
         )
@@ -1274,19 +1274,19 @@ impl Instance {
     /// The whole admission of a sandbox launch (see the module doc): the hold decision of
     /// `Self::ensure_sandbox_login_for` and the refusal of a login the runtime cannot
     /// perform ([`SandboxLoginUnsupported`]). The error downcasts to one of the two, or is a
-    /// [`BeforeStartHookError`]. The target agent and request environment stay on the row for
-    /// the come-up of the same launch.
+    /// [`BeforeStartHookError`]. The target agent, the provider of a switch the row does not name
+    /// yet, and the request environment stay on the row for the come-up of the same launch.
     pub fn ensure_sandbox_launchable_for(
         &mut self,
         store: &dyn SessionStore,
-        launch_agent: Option<&str>,
+        (launch_agent, provider): (Option<&str>, Option<&str>),
         request_env: &[(String, String)],
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
-            provider: None,
+            provider: provider.map(str::to_string),
             request_env: request_env.to_vec(),
         });
         let gate = self.resolve_before_start_if_refused(
@@ -1621,7 +1621,12 @@ impl Instance {
 
     /// [`Self::ensure_sandbox_launchable_for`] for a launch without a request.
     pub fn ensure_sandbox_launchable(&mut self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        self.ensure_sandbox_launchable_for(store, None, &[], &mut Self::mint_before_start_env)
+        self.ensure_sandbox_launchable_for(
+            store,
+            (None, None),
+            &[],
+            &mut Self::mint_before_start_env,
+        )
     }
 
     /// The gate decision for this launch with the target it is gated on; `None` when the
@@ -1699,7 +1704,7 @@ impl Instance {
     }
 
     /// The auth route this launch runs with: the sandbox environment for the session's own
-    /// provider pick, which a container built for an earlier pick does not reflect yet.
+    /// provider pick, or the one it switches to, which its container may not reflect yet.
     fn launch_auth(
         &self,
         launch_config: &crate::session::LaunchConfig,
@@ -1715,7 +1720,10 @@ impl Instance {
         // Only a resolved, fresh hook environment counts as an auth route: a cache an earlier
         // come-up left on the row says nothing about what the hook emits now.
         let sandbox = SandboxInfo {
-            provider: self.agent_provider.clone(),
+            provider: self
+                .switch_provider()
+                .or(self.agent_provider.as_deref())
+                .map(str::to_string),
             before_start_env: hook_env,
             ..sandbox.clone()
         };
@@ -1937,34 +1945,23 @@ impl Instance {
         )
     }
 
-    /// Plans the admitted launch for `provider`, which a switch saves only once its agent runs.
-    pub fn plan_switch_provider(&mut self, provider: &str) {
-        if let Some(admission) = &mut self.launch_admission {
-            admission.provider = Some(provider.to_owned());
-        }
-        self.apply_switch_provider();
+    fn switch_provider(&self) -> Option<&str> {
+        self.launch_admission.as_ref()?.provider.as_deref()
     }
 
-    /// Again after each reload of the row, which still names the old provider.
-    pub(super) fn apply_switch_provider(&mut self) {
-        let planned = self.launch_admission.as_ref();
-        let planned = planned.and_then(|admission| admission.provider.clone());
+    /// Plans the container for the provider of an admitted switch. Again after each reload of
+    /// the row, which still names the old one.
+    pub fn apply_switch_provider(&mut self) {
+        let planned = self.switch_provider().map(str::to_string);
         if let (Some(provider), Some(sandbox)) = (planned, &mut self.sandbox_info) {
             sandbox.provider = Some(provider);
         }
     }
 
-    /// Forgets an admission of `target` for a switch the row never adopted, so a container
-    /// built later follows the stored agent and provider again. Another launch's is kept.
+    /// Forgets an admission for a switch to `target` that the row never adopted, so a container
+    /// built later follows the stored agent again. Another launch's admission is kept.
     pub fn forget_switch_admission(&mut self, target: &str) {
-        let Some(admission) = &self.launch_admission else {
-            return;
-        };
-        let switches_provider =
-            admission.provider.is_some() && admission.provider != self.agent_provider;
-        if admission.agent.as_deref() == Some(target)
-            && (self.agent_name.as_deref() != Some(target) || switches_provider)
-        {
+        if self.admitted_agent() == Some(target) && self.agent_name.as_deref() != Some(target) {
             self.launch_admission = None;
         }
     }
@@ -2457,14 +2454,6 @@ mod tests {
         // #7726: a failed switch gives the container back to the stored agent.
         stored.forget_switch_admission("claude");
         assert!(!granted(&stored));
-        // The same for a failed provider switch, which admits the stored agent.
-        stored.launch_admission = Some(LaunchAdmission {
-            agent: Some("codex".to_string()),
-            provider: Some("bedrock".to_string()),
-            request_env: Vec::new(),
-        });
-        stored.forget_switch_admission("codex");
-        assert!(stored.launch_admission.is_none());
     }
 
     /// #7723: a switch's container gets the providers of the agent it was admitted for.

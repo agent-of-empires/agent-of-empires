@@ -192,7 +192,7 @@ fn admit_sandbox_launch_blocking(
     if instance.is_sandboxed() {
         instance.ensure_sandbox_launchable_for(
             &**store,
-            launch_agent,
+            (launch_agent, None),
             request_env,
             &mut exclusion.before_start_hook(store),
         )?;
@@ -375,9 +375,10 @@ fn ensure_container_blocking(
     if !instance.is_sandboxed() {
         return Ok(None);
     }
+    let provider = switch.as_ref().and_then(|(provider, _)| *provider);
     instance.ensure_sandbox_launchable_for(
         &**store,
-        launch_agent,
+        (launch_agent, provider),
         request_env,
         &mut exclusion.before_start_hook(store),
     )?;
@@ -415,10 +416,10 @@ fn ensure_container_blocking(
         return Err(crate::session::DestinationContainerDeferred.into());
     }
     instance.ensure_workspace_mount_is_project(&**store, false)?;
-    let provider = switch.as_ref().and_then(|(provider, _)| *provider);
-    match provider {
-        Some(provider) => instance.plan_switch_provider(provider),
-        None => record_provider_pick(instance, &**store)?,
+    if provider.is_some() {
+        instance.apply_switch_provider();
+    } else {
+        record_provider_pick(instance, &**store)?;
     }
     if undoes {
         current
@@ -1415,7 +1416,7 @@ mod tests {
             std::fs::write(runtime.path().join("next-id"), "replacement").unwrap();
             let launched = tokio::task::spawn_blocking(move || {
                 let hook = &mut Instance::mint_before_start_env;
-                built.ensure_sandbox_launchable_for(&*store, Some(agent), &[], hook)?;
+                built.ensure_sandbox_launchable_for(&*store, (Some(agent), None), &[], hook)?;
                 built.ensure_structured_agent_container_in(&*store, hook)
             })
             .await
@@ -2094,7 +2095,9 @@ mod tests {
             "no start, stopped",
             "no start, terminal",
             "unsaved",
+            "disconnected",
             "cut off",
+            "cut off, started",
             "cut off, terminal",
             "cut off, container stopped, terminal",
             "cut off, provider",
@@ -2140,10 +2143,14 @@ mod tests {
             let launching = Arc::new(tokio::sync::Notify::new());
             let opened = Arc::new(tokio::sync::Notify::new());
             let (held, started) = (failure.clone(), launching.clone());
+            let save_waits = Arc::new(std::sync::Mutex::new(None));
+            let saving = save_waits.clone();
             let go_on = opened.clone();
             let start = support::succeeding_launcher();
             let old = resource("built-original");
             let launches = std::sync::atomic::AtomicUsize::new(0);
+            let seat = Arc::new(std::sync::OnceLock::<std::sync::Weak<_>>::new());
+            let at = seat.clone();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, session| {
                 assert!(old.exists(), "{what}, {end}: kept while the target starts");
                 match end {
@@ -2151,6 +2158,28 @@ mod tests {
                         start(config, session)
                     }
                     "saved" => start(config, session),
+                    "disconnected" => {
+                        let go_on = go_on.clone();
+                        started.notify_one();
+                        let start = start(config, session);
+                        Box::pin(async move {
+                            go_on.notified().await;
+                            start.await
+                        })
+                    }
+                    "cut off, started" => {
+                        let state: Arc<crate::server::AppState> =
+                            at.get().unwrap().upgrade().unwrap();
+                        let (held, started) = (saving.clone(), started.clone());
+                        let start = start(config, session.clone());
+                        Box::pin(async move {
+                            // The save waits for this, so the agent runs and the row is the old one.
+                            let exclusion = LaunchExclusion::acquire(state, &session.0, true).await;
+                            *held.lock().unwrap() = Some(exclusion.unwrap());
+                            started.notify_one();
+                            start.await
+                        })
+                    }
                     "unsaved" => {
                         let fails = support::fail_session_writes_for_test("default");
                         *held.lock().unwrap() = Some(fails);
@@ -2193,19 +2222,24 @@ mod tests {
                     .await;
             }
 
+            seat.set(Arc::downgrade(&state)).unwrap();
             let request = |what: &'static str| {
-                let (at, path) = (State(state.clone()), Path(id.clone()));
+                let (state, id) = (state.clone(), id.clone());
                 async move {
-                    let answer = if what == "agent" {
+                    // The endpoint outlives its request. Only the end of the Daemon cuts it off.
+                    let answer = if end.starts_with("cut off") {
+                        let pick = if what == "agent" { "codex" } else { "api" };
+                        crate::server::api::switch_for_test(state, id, what, pick).await
+                    } else if what == "agent" {
                         let body = serde_json::from_value(serde_json::json!({"target": "codex"}));
                         let body = Ok(Json(body.unwrap()));
-                        crate::server::api::switch_acp_agent(at, path, body)
+                        crate::server::api::switch_acp_agent(State(state), Path(id), body)
                             .await
                             .into_response()
                     } else {
                         let body = serde_json::from_value(serde_json::json!({"provider": "api"}));
                         let body = Ok(Json(body.unwrap()));
-                        crate::server::api::switch_acp_provider(at, path, body)
+                        crate::server::api::switch_acp_provider(State(state), Path(id), body)
                             .await
                             .into_response()
                     };
@@ -2250,11 +2284,41 @@ mod tests {
                 opened.notify_one();
                 answer = switch.await;
             } else {
+                if end == "cut off, started" {
+                    let running = async {
+                        while state.acp_supervisor.running_lease(&id).is_none() {
+                            tokio::task::yield_now().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = &mut switch => panic!("{what}: the save waits"),
+                        () = running => {}
+                    }
+                }
                 drop(switch);
+            }
+            if end == "disconnected" {
+                opened.notify_one();
+                let done = async {
+                    while state.acp_supervisor.is_switching(&id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                };
+                let limit = std::time::Duration::from_secs(20);
+                tokio::time::timeout(limit, done).await.expect(what);
             }
             drop(failure.lock().unwrap().take());
             let succeeded = answer.contains("switch_seq") || answer.contains("model_cleared");
             assert_eq!(succeeded, end == "saved", "{what}, {end}: {answer}");
+            if end == "cut off, started" {
+                // The runner keeps what the row had, and the next Daemon stops it for that.
+                let lease = state.acp_supervisor.running_lease(&id).unwrap();
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                let from = crate::process::worker_registry::SwitchedFrom::of(&row);
+                assert_eq!(lease.switched_from(), Some(from), "{what}, {end}");
+                state.acp_supervisor.test_remove_worker(&id).await;
+                drop(save_waits.lock().unwrap().take());
+            }
             if end.starts_with("cut off") {
                 assert!(resource("built-target").exists(), "precondition");
                 assert_eq!(recorded(), "built-original", "{what}, {end}");
@@ -2299,22 +2363,24 @@ mod tests {
                         .await;
                 assert!(ensured.is_ok(), "{what}, {end}");
             }
-            let (kept, gone) = match end {
-                "saved" => ("built-target", "built-original"),
-                _ => ("built-original", "built-target"),
+            let saved = matches!(end, "saved" | "disconnected");
+            let (kept, gone) = if saved {
+                ("built-target", "built-original")
+            } else {
+                ("built-original", "built-target")
             };
             assert!(!resource(gone).exists(), "{what}, {end}");
             let named = std::fs::read_to_string(resource(kept).join("name")).unwrap();
             assert_eq!(named, name, "{what}, {end}");
             assert_eq!(recorded(), kept, "{what}, {end}");
             let row = support::load_instances_from_disk_for_test("default").remove(0);
-            let moved = |to, from| if end == "saved" { to } else { from };
+            let moved = |to, from| if saved { to } else { from };
             let (agent, provider) = match what {
                 "agent" => (moved("codex", "claude"), "vertex"),
                 _ => ("claude", moved("api", "vertex")),
             };
             assert_eq!(row.agent_name.as_deref(), Some(agent), "{what}, {end}");
-            if end == "saved" {
+            if saved {
                 // A restart after a crash loads the row through the store of the switch.
                 let lease = state.acp_supervisor.running_lease(&id).unwrap();
                 let admission = lease.admission();
@@ -2328,6 +2394,70 @@ mod tests {
                 Some(provider),
                 "{what}, {end}"
             );
+            // The plan of the launch stays with it: the shared row takes the stored provider.
+            let mut live = state.instances.read().await[0].clone();
+            let stored = crate::session::Storage::new_unwatched("default").unwrap();
+            live.reconcile_from_store(&stored).unwrap();
+            let planned = live.sandbox_info.unwrap().provider;
+            assert_eq!(planned.as_deref(), Some(provider), "{what}, {end}");
+        }
+    }
+
+    /// A provider switch is judged on the login its target needs, not on the one the row names.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_provider_switch_needs_the_login_of_its_target() {
+        let _env = crate::session::test_support::unset_claude_auth_routes();
+        for (from, to, held) in [("vertex", "api", true), ("api", "vertex", false)] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
+            instance.agent_provider = Some(from.into());
+            instance.sandbox_info.as_mut().unwrap().provider = Some(from.into());
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let id = instance.id.clone();
+            let (state, store) = native(&instance).await;
+            let (built, container, created) = construct_for_test(store.clone(), instance).await;
+            let publish = move || publish_built_sandbox(&store, &built, &container, created);
+            tokio::task::spawn_blocking(publish).await.unwrap().unwrap();
+            let old = runtime.path().join("resources/built-original");
+            std::fs::write(old.join("shared"), "/root/.claude/.credentials.json").unwrap();
+            std::fs::write(runtime.path().join("next-id"), "built-target").unwrap();
+            crate::session::config::update_config(|config| {
+                config.sandbox.shared_credential =
+                    crate::session::config::SharedCredentialMode::SeparateLogin;
+            })
+            .unwrap();
+
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
+            let opened =
+                NativeSessionStore::open_for_launch(state.clone(), &row, exclusion.unwrap());
+            let (store, exclusion) = opened.await.unwrap();
+            let store = store.switching_to(to);
+            let agent = "claude".to_string();
+            let ensured =
+                ensure_container_for_switch(store, row, exclusion, agent, Some(to.into())).await;
+            let refused = ensured.as_ref().err().map(|error| {
+                assert!(
+                    error.is::<crate::session::SandboxLoginRequired>(),
+                    "{to}: {error:#}"
+                );
+            });
+            assert_eq!(refused.is_some(), held, "{from} to {to}");
+            assert!(old.exists(), "{from} to {to}");
+            let built = runtime.path().join("resources/built-target").exists();
+            assert_eq!(built, !held, "{from} to {to}");
         }
     }
 
@@ -2474,7 +2604,7 @@ mod tests {
         std::fs::write(resource.join("layer"), "").unwrap();
         let error = tokio::task::spawn_blocking(move || {
             let run = &mut Instance::mint_before_start_env;
-            built.ensure_sandbox_launchable_for(&*store, None, &[], run)?;
+            built.ensure_sandbox_launchable_for(&*store, (None, None), &[], run)?;
             // A changed hook drops the admitted result, as its expiry would.
             hook("FOO=bar");
             built.ensure_structured_agent_container_in(&*store, run)
