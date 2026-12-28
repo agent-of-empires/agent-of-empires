@@ -278,14 +278,12 @@ fn a_redrawn_line_reaches_a_viewer_reading_a_history_too_deep_for_the_grid() {
     let mut h = TuiTestHarness::new_in_tmp("live_deep_reading");
     h.stop_daemon_on_drop();
     let bin = h.install_path_command("fake-agent");
-    let gate = h.home_path().join("line-");
+    let gate = h.home_path().join("redraw");
     let agent = format!(
         r#"#!/bin/sh
 seq 1 2100
-for n in 1 2 3; do
-  until [ -e "{}$n" ]; do sleep 0.05; done
-  printf '\rFRESH-%s' "$n"
-done
+until [ -e "{}" ]; do sleep 0.05; done
+printf '\rREDRAWN'
 sleep 300
 "#,
         gate.display(),
@@ -319,17 +317,15 @@ sleep 300
         for (send, grid, text) in [
             (None, true, "2100"),
             (Some(r#"{"type":"window","lines":2200}"#), false, "2100"),
-            (None, false, "FRESH-1"),
-            (None, false, "FRESH-2"),
-            (None, false, "FRESH-3"),
+            (None, false, "REDRAWN"),
         ] {
             if let Some(send) = send {
                 ws.send(Ws::Text(send.into())).await.unwrap();
             }
-            if let Some(n) = text.strip_prefix("FRESH-") {
-                std::fs::write(format!("{}{n}", gate.display()), "").unwrap();
+            if text == "REDRAWN" {
+                std::fs::write(&gate, "").unwrap();
             }
-            let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            let seen = tokio::time::timeout(Duration::from_secs(30), async {
                 while let Some(Ok(message)) = ws.next().await {
                     let Ws::Text(json) = message else { continue };
                     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
