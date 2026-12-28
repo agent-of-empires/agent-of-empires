@@ -431,8 +431,8 @@ pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
     .map_err(|error| {
         tracing::warn!(target: "session.trash", session = %inst.id,
             "stopping the sandbox container of a trashed session failed: {error}");
-        "AoE could not stop the session's sandbox container, so it may still run. AoE did not \
-         move the session's files. Check its container runtime."
+        "AoE could not stop the session's sandbox container, so it may still run. Check its \
+         container runtime."
             .to_string()
     })
 }

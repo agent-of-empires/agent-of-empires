@@ -613,7 +613,7 @@ impl Instance {
             crate::session::worktree_edit::pinned_elsewhere(self.sandbox_pin.as_ref())
                 .filter(|_| self.is_sandboxed())
         {
-            if let Err(error) = pin.runtime.stop_container(&pin.container_id) {
+            if let Err(error) = pin.runtime.stop_container_elsewhere(&pin.container_id) {
                 tracing::warn!(target: "containers.runtime", session = %self.id, %error,
                     "could not stop the pinned sandbox container; it may still run");
             }

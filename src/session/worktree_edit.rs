@@ -208,7 +208,7 @@ pub(crate) fn purge_pinned_sandbox_container(
     let name = DockerContainer::generate_name(&row.id);
     let removed = pin
         .runtime
-        .stop_container(&pin.container_id)
+        .stop_container_elsewhere(&pin.container_id)
         .and_then(|()| {
             if !remove {
                 return Ok(false);
@@ -369,8 +369,9 @@ pub fn stop_sandbox_container(
     if !is_sandboxed {
         return Ok(());
     }
-    let pinned =
-        pinned_elsewhere(pin).map_or(Ok(()), |pin| pin.runtime.stop_container(&pin.container_id));
+    let pinned = pinned_elsewhere(pin).map_or(Ok(()), |pin| {
+        pin.runtime.stop_container_elsewhere(&pin.container_id)
+    });
     stop_configured_container(session_id).and(pinned)
 }
 
@@ -912,6 +913,8 @@ mod tests {
             ("CONTAINERS_CONF", "default", false),
             ("CONTAINERS_STORAGE_CONF", "other", true),
         ] {
+            // Only this row's store has the container.
+            let _ = std::fs::remove_file(root.path().join("default").join(&name));
             std::fs::create_dir_all(root.path().join(store)).unwrap();
             std::fs::write(root.path().join(store).join(&name), "true").unwrap();
             let pin = SandboxPin {

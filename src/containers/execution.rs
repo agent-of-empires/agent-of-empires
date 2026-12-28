@@ -205,14 +205,23 @@ impl RuntimeExecutionSnapshot {
         command
     }
 
-    /// Stops container `id` on this endpoint; an absent container is already stopped. An
-    /// endpoint that does not answer the first question is not asked to stop.
+    /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
+        self.stop(id, None)
+    }
+
+    /// [`Self::stop_container`] for an endpoint the configured runtime does not reach, which may
+    /// be gone: one that does not answer the first question in time is not asked to stop.
+    pub(crate) fn stop_container_elsewhere(&self, id: &str) -> anyhow::Result<()> {
+        self.stop(id, Some(RECORDED_PROBE_LIMIT))
+    }
+
+    fn stop(&self, id: &str, reach: Option<std::time::Duration>) -> anyhow::Result<()> {
         let runtime = self.runtime();
         let mut answered = None;
         let args = super::runtime_base::stop_args_for(id, |args, timeout| {
             let timeout = match answered {
-                None => RECORDED_PROBE_LIMIT,
+                None => reach.unwrap_or(timeout),
                 Some(_) => timeout,
             };
             let output = runtime
@@ -222,7 +231,7 @@ impl RuntimeExecutionSnapshot {
             output.ok()
         });
         anyhow::ensure!(
-            answered != Some(false),
+            reach.is_none() || answered != Some(false),
             "stop not sent: the runtime did not answer"
         );
         let output = runtime.base.probe_output(&mut self.command(&args))?;
