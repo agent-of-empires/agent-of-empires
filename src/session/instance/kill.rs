@@ -608,11 +608,7 @@ impl Instance {
 
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(
-            &self.id,
-            self.is_sandboxed(),
-            self.sandbox_pin.as_ref(),
-        )?;
+        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed(), None)?;
         anyhow::ensure!(
             !publication_failed,
             "could not persist final conversation publication; hook evidence retained"

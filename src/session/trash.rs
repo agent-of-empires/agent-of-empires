@@ -1809,7 +1809,9 @@ mod tests {
         }
         let _tmux = no_tmux_server();
         for moved in [false, true] {
-            let (_tmp, mut inst) = sandboxed_trashed_instance();
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let (_path, _containers) =
+                crate::session::test_support::container_files_runtime(tmp.path(), ":");
             let original = PathBuf::from(&inst.project_path);
             let mut checkout = original.clone();
             if moved {

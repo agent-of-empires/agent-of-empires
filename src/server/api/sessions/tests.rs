@@ -1271,6 +1271,68 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
     Ok(())
 }
 
+/// An interrupted Trash of a session that keeps its container, then another branch in it.
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_retry_finishes_after_a_branch_switch_beside_a_kept_container() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    let root = tempfile::tempdir()?;
+    let main = root.path().join("repo");
+    let checkout = root.path().join("recorded");
+    let repo = git2::Repository::init(&main)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    crate::git::GitWorktree::new(main.clone())?
+        .create_worktree("recorded", &checkout, true, None)?;
+    let mut row = Instance::new("Managed checkout", checkout.to_str().unwrap());
+    row.source_profile = "default".into();
+    row.worktree_info = Some(worktree("recorded", main.to_string_lossy(), None));
+    let (_path, containers) =
+        crate::session::test_support::container_files_runtime(root.path(), ":");
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    std::fs::write(containers.join(&name), "false")?;
+    let (dev, ino) = crate::process::metadata_identity(&std::fs::metadata(&checkout)?);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+        "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    row.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Trash,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now()
+            - Instance::LIFECYCLE_RESERVATION_TTL
+            - crate::time::Duration::seconds(1),
+    )?;
+    row.trash();
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    git2::Repository::open(&checkout)?
+        .find_branch("recorded", git2::BranchType::Local)?
+        .rename("elsewhere", false)?;
+
+    let response = trash_session(State(state), Path(id.clone()), None)
+        .await
+        .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(body["outcome"]["relocation"]["status"], "skipped");
+    let stored = storage
+        .load()?
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap();
+    assert!(!stored.has_pending_trash());
+    assert!(checkout.is_dir() && containers.join(name).exists());
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Result<()> {
