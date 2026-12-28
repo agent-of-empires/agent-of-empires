@@ -398,6 +398,24 @@ pub fn validate_env_format(entry: &str) -> Result<(), String> {
     }
 }
 
+/// Validate a `web.servers` entry: a name, `=`, then a bare `http(s)` origin. Refusing a path or
+/// a query keeps an access link's token out of the config. A name may itself hold a `=`.
+pub fn validate_server_format(entry: &str) -> Result<(), String> {
+    let valid = entry.rsplit_once('=').is_some_and(|(name, address)| {
+        !name.trim().is_empty()
+            && !name.chars().any(char::is_control)
+            && reqwest::Url::parse(address).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == address
+            })
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err("Must be a name and an address (e.g. Mac mini=https://mini.example.com)".to_string())
+    }
+}
+
 /// Validate a `host:container` port mapping (digits only on both sides, each a valid port).
 pub fn validate_port_mapping_format(mapping: &str) -> Result<(), String> {
     let re = regex::Regex::new(r"^\d+:\d+$").unwrap();

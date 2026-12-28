@@ -160,6 +160,9 @@ pub(crate) fn instance() -> Value {
     });
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
+        "attachment_roots": [
+            {"checkout": "/w", "path": "app", "admin": "/repo/.git/worktrees/w"}
+        ],
         "account_pinned": true,
         "pending_initial_turn": {
             "text": "go",
@@ -289,9 +292,6 @@ pub(crate) fn instance() -> Value {
         "notify_on_error": true,
         "callback_url": "https://example.com/hook",
         "idempotency_key": "key",
-        "attachment_roots": [
-            {"checkout": "/w", "path": "app", "admin": "/repo/.git/worktrees/w"}
-        ],
         "base_branch_override": "dev",
         "diff_base_generation": 5_000_000_000_u64,
         "view": "structured",
@@ -303,6 +303,7 @@ pub(crate) fn instance() -> Value {
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
+        "fork_source_store": "/store",
         "terminal_rebind_pending": true,
         "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
         "pi_session_path": "/pi",

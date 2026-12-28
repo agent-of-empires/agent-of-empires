@@ -1547,6 +1547,26 @@ describe("createSession errors", () => {
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
+  it("preserves the failed image-pull stage from the Daemon", async () => {
+    const message = "Couldn't download the sandbox image: no network connection.";
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "sandbox_image_update_failed",
+          message,
+          stage: "pulling_image",
+          reference: "creation-ref",
+        }),
+        { status: 400 },
+      ),
+    );
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: message,
+      failure: { code: "sandbox_image_update_failed", message, stage: "pulling_image", reference: "creation-ref" },
+    });
+  });
+
   it("maps plain JSON, text, and network errors", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: "create_failed", message: "nope", stage: "__proto__" }), { status: 400 }),
@@ -2240,6 +2260,25 @@ it.each([
   fetchSpy.mockResolvedValueOnce(json({ words, hinted: words.length }));
   const [word, ...heard] = sent;
   expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
+});
+
+it.each([
+  ["beside one added elsewhere", ["old", "new", "theirs"], true],
+  ["without one taken out elsewhere", ["new"], true],
+  ["not saved", ["old", "gone"], false],
+  ["with the text it took out", ["old", "gone", "new"], false],
+])("judges an edit of My words without an answer by its own changes: %s", async (_, heard, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("alpha", ...heard)], hinted: 1 }));
+  expect((await api.saveSpeechWord(speechWord("alpha", "old", "new"), "alpha", ["old", "gone"])).ok).toBe(ok);
+});
+
+it("asks once more for an Undo without an answer", async () => {
+  const undo = ["one", "two"];
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [], hinted: 0 }));
+  expect((await api.undoSpeechWord(undo)).ok).toBe(true);
+  expect(fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ undo }, { undo }]);
 });
 
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {

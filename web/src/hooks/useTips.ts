@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchTips, markTipSeen, setShowTips, type TipDto } from "../lib/api";
+import { isNativeApp } from "../lib/platform";
 
 /** Sessions a user must have created before a tip opens on its own, so early visits stay uninterrupted. */
 const TIPS_AUTO_POP_MIN_SESSIONS = 5;
+
+/** The tip in `src/tips.rs` that says to install the dashboard from a browser, which the native app can't do. */
+const INSTALL_TIP_ID = "install-dashboard-pwa";
 
 export interface TipsAutoPopGate {
   loaded: boolean;
@@ -47,7 +51,7 @@ export function useTips(): UseTipsResult {
       if (!active) return;
       if (resp) {
         setEnabledState(resp.enabled);
-        setTips(resp.tips);
+        setTips(isNativeApp() ? resp.tips.filter((t) => t.id !== INSTALL_TIP_ID) : resp.tips);
         setSessionsCreated(resp.sessions_created);
       }
       setLoaded(true);
