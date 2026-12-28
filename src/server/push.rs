@@ -1605,6 +1605,11 @@ async fn fire_due_pushes(
         return;
     }
 
+    // Comparable with clear seqs so a delayed clear cannot close a newer alert
+    // and a delayed status push cannot resurrect a cleared one. Before the snapshot, so the clear
+    // of a session archived or trashed after it covers this.
+    let seq = crate::time::Timestamp::now().as_millis();
+
     // Snapshot instances once; fire_due_pushes holds no locks across
     // the tokio::spawn boundary below.
     let instances = app_state.instances.read().await.clone();
@@ -1666,9 +1671,6 @@ async fn fire_due_pushes(
         };
         let path = format!("/session/{}", instance_id);
         let tag = session_tag(&instance_id);
-        // Comparable with clear seqs so a delayed clear cannot close a newer alert
-        // and a delayed status push cannot resurrect a cleared one.
-        let seq = crate::time::Timestamp::now().as_millis();
         if let Some(state) = dwell.get_mut(&instance_id) {
             state.shown = Some((event, seq));
         }
@@ -1764,6 +1766,8 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
+    // Before the wait, so a clear made meanwhile covers it.
+    let seq = wake_seq();
     let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
@@ -1779,7 +1783,6 @@ pub async fn fire_wake_fired_push(
         }
     };
 
-    let seq = wake_seq();
     if !push.note_shown(&session_tag(session_id), seq, &subs) {
         return;
     }

@@ -701,6 +701,8 @@ pub async fn update_session_archive(
         let Some((generation, mut instance)) = reserved else {
             return Ok(());
         };
+        // Here too, since a later step can fail.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         let mut release = ArchiveReservationRelease {
             native: Some(native), id: worker_id.clone(), generation: Some(generation),
         };
@@ -925,6 +927,8 @@ pub async fn trash_session(
         let Some((mut instance, retrying)) = instance else {
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
+        // Here too, since a later step can fail.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
         let generation = instance.lifecycle_generation;
