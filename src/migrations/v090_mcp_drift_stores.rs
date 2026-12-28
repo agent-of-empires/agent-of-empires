@@ -94,8 +94,8 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
         // fail before anything is written.
         let key = try_store_key(&file).with_context(|| {
             format!(
-                "AoE could not look up {}. Nothing was changed. \
-                 Fix that path or the link it points through, then start AoE again.",
+                "AoE cannot use {} as a config file. Nothing was changed. Make sure it is \
+                 not a folder and that any link there works, then start AoE again.",
                 file.display()
             )
         })?;
@@ -148,7 +148,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_a_config_path_that_cannot_be_looked_up_blocks() {
+    fn only_an_unusable_config_path_blocks() {
         let dir = tempfile::tempdir().unwrap();
         // macOS links /var, which would change the expected keys.
         let root = dir.path().canonicalize().unwrap();
@@ -165,6 +165,7 @@ mod tests {
             ("f", Some("../file/."), None),
             ("d", Some("../away/x"), Some("away/x")),
             ("g", Some("../away/x/"), None),
+            ("h", Some("."), None),
             ("missing", None, Some("missing/.claude.json")),
         ]
         .into_iter()

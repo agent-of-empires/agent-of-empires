@@ -751,11 +751,17 @@ pub(crate) fn try_store_key(path: &Path) -> std::io::Result<String> {
 fn resolve_config_path(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
     // Ask the OS about the path as written: following and the fallback below
     // drop a trailing `/` or `.` and climb past errors. `NotFound` alone can hide
-    // that requirement.
-    if let Err(error) = path.metadata() {
-        if error.kind() != std::io::ErrorKind::NotFound || links_to_a_directory(path) {
-            return Err(error);
+    // that requirement. A folder is never a config file, so none gets persisted.
+    match path.metadata() {
+        Ok(found) if strict && found.is_dir() => {
+            return Err(std::io::ErrorKind::IsADirectory.into())
         }
+        Err(error)
+            if error.kind() != std::io::ErrorKind::NotFound || links_to_a_directory(path) =>
+        {
+            return Err(error)
+        }
+        _ => {}
     }
     let followed = follow_links(path, strict)?;
     Ok(crate::session::capture::canonicalize_allowing_missing_leaf(&followed).unwrap_or(followed))
