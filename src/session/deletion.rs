@@ -1311,7 +1311,7 @@ pub fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
             .is_some_and(|sandbox| sandbox.enabled)
     {
         // It logs what it could not remove.
-        crate::session::worktree_edit::purge_pinned_sandbox_container(&instance);
+        crate::session::worktree_edit::purge_pinned_sandbox_container(&instance, true);
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
             tracing::warn!(target: "session.delete", session_id = %instance.id, %error,
@@ -1790,13 +1790,6 @@ fn stage_teardown_worktrees(
                     .any(|owner| owner.references_path(Path::new(&workspace.workspace_dir)))
             });
 
-    // Before any folder it mounts is removed.
-    if request.delete_sandbox {
-        messages.extend(
-            crate::session::worktree_edit::purge_pinned_sandbox_container(&request.instance),
-        );
-    }
-
     let preclean = if request.delete_worktree
         && is_sandboxed
         && request.instance.has_managed_worktree_or_workspace()
@@ -1815,6 +1808,10 @@ fn stage_teardown_worktrees(
     );
     let worktrees_removed_early = preclean_blocked && request.delete_sandbox;
     if worktrees_removed_early {
+        // Stopped before the folder it mounts is removed; deleted below, with the other one.
+        messages.extend(
+            crate::session::worktree_edit::purge_pinned_sandbox_container(&request.instance, false),
+        );
         // Keep the stopped container until host cleanup proves its worktree removable.
         stage_remove_worktrees_and_branches(
             request,
@@ -1838,6 +1835,9 @@ fn stage_teardown_worktrees(
     let mut container_gone = false;
     if request.delete_sandbox && is_sandboxed {
         tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "container_remove", "perform_deletion: stage");
+        messages.extend(
+            crate::session::worktree_edit::purge_pinned_sandbox_container(&request.instance, true),
+        );
         let outcome = teardown(&request.instance.id);
         let failed = matches!(&outcome, crate::containers::Teardown::Failed(_));
         container_gone = !failed;

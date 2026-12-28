@@ -198,15 +198,21 @@ pub fn release_sandbox_container(
     Ok(released)
 }
 
-/// Removes, for a purge, the container on the pinned endpoint. It never fails the purge: what it
-/// returns is for the user, and says where a container may remain.
-pub(crate) fn purge_pinned_sandbox_container(row: &super::Instance) -> Option<String> {
+/// Stops, and with `remove` deletes, the container on the pinned endpoint for a purge. It never
+/// fails the purge: what it returns is for the user, and says where a container may remain.
+pub(crate) fn purge_pinned_sandbox_container(
+    row: &super::Instance,
+    remove: bool,
+) -> Option<String> {
     let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
     let name = DockerContainer::generate_name(&row.id);
     let removed = pin
         .runtime
         .stop_container(&pin.container_id)
         .and_then(|()| {
+            if !remove {
+                return Ok(false);
+            }
             pin.runtime
                 .release_stopped_slot(&name, &pin.container_id, true, true)
         });
@@ -214,10 +220,10 @@ pub(crate) fn purge_pinned_sandbox_container(row: &super::Instance) -> Option<St
         Ok(removed) => removed.then(|| "Container removed".to_string()),
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %row.id, %error,
-                "could not remove the pinned sandbox container");
+                "could not stop or remove the pinned sandbox container");
             Some(format!(
                 "AoE could not remove this session's sandbox container from {}, so it may still \
-                 be there. Remove the container {name} once it is reachable.",
+                 be there. Remove the container {name} there.",
                 pin.runtime.place()
             ))
         }
@@ -790,7 +796,7 @@ mod tests {
                 .unwrap(),
             );
             row.sandbox_pin = Some(pin);
-            let message = purge_pinned_sandbox_container(&row).unwrap();
+            let message = purge_pinned_sandbox_container(&row, true).unwrap();
             assert_eq!(message == "Container removed", reachable, "{message}");
             assert_eq!(container_file_names(&pinned).is_empty(), reachable);
         }
