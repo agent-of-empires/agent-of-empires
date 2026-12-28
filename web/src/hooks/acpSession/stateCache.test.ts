@@ -373,6 +373,17 @@ describe("pending queued rows", () => {
     expect(loadedIds("pr-full")).toEqual(["a"]);
   });
 
+  it("keeps no outdated text of a row when storage refuses its edit, and stores the edit once it fits", () => {
+    cacheSet("pr-old", withRows(row("a", { text: "deploy" })));
+    leaveRoom(0);
+    const edited = row("a", { text: "do not deploy", pendingEdit: true });
+    cacheSet("pr-old", withRows(edited));
+    expect(pendingKeys("pr-old")).toEqual([]);
+    vi.restoreAllMocks();
+    cacheSet("pr-old", withRows(edited));
+    expect(loadedPending("pr-old")).toEqual([{ id: "a", text: "do not deploy" }]);
+  });
+
   it("migrates pending rows from an older transcript before a flush strips them", () => {
     writeEntry("pr-up", withRows(row("a")), T);
     expect(loadedIds("pr-up")).toEqual(["a"]);

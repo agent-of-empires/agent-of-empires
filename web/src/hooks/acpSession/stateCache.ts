@@ -329,7 +329,10 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      writePendingRow(sessionId, row);
+      if (writePendingRow(sessionId, row) || stored === undefined) continue;
+      // Rather no copy of an edited row than its old text, which a reload would send. The next sync tries again.
+      window.localStorage.removeItem(pendingPrefix(sessionId) + row.id);
+      written?.delete(row.id);
     }
   } catch {
     // Storage unavailable.
