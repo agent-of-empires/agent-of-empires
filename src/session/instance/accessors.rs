@@ -520,11 +520,14 @@ impl Instance {
         registry: &crate::acp::AgentRegistry,
         acp_agent: &str,
     ) -> bool {
-        self.acp_transcript_cli_resumable(registry, acp_agent)
-            // A declaration with no `resume` cannot reopen it.
-            && self.declared_agent().and_then(|declared| {
-                declared.with_definition(|agent| agent.session_support.is_none())
-            }) != Some(true)
+        self.acp_transcript_cli_resumable(registry, acp_agent) && self.declaration_resumes()
+    }
+
+    /// False under a declaration with no `resume`, whose launch cannot reopen anything.
+    pub fn declaration_resumes(&self) -> bool {
+        self.declared_agent()
+            .and_then(|declared| declared.with_definition(|agent| agent.session_support.is_none()))
+            != Some(true)
     }
 
     fn tool_declaration_in(

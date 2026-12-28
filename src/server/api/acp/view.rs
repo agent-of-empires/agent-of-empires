@@ -1430,7 +1430,7 @@ fn record_retired_handoff_in(
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
-                Some(if chosen_fresh {
+                Some(if chosen_fresh || !row.declaration_resumes() {
                     fresh_terminal_target(terminal)
                 } else {
                     terminal
@@ -4035,6 +4035,41 @@ mod tests {
             .expect("the committed handoff is still owed");
         assert_eq!(retired.stage, HandoffStage::TerminalLaunchOwed);
         Ok((state, [reserved, handoff_outcome(&retired)]))
+    }
+
+    /// The check promises a fresh start for such a launch, so the commit must not keep a resume.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn a_discard_onto_a_resume_less_launch_drops_the_asserted_resume() -> anyhow::Result<()> {
+        let root = tempfile::TempDir::with_prefix_in("aoe-", "/tmp")?;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let plugin = crate::plugin::registry::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
+                 api_version = 75\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+                 [agent_integrations.launch]\n",
+            )?,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        let mut source = Instance::new("resume-less", root.path().to_str().unwrap());
+        source.source_profile = "default".into();
+        source.view = View::Structured;
+        source.command = "claude".into();
+        source.resume_intent = ResumeIntent::Use("11111111-2222-3333-4444-555555555555".into());
+        let events =
+            crate::acp::event_store::EventStore::open(&root.path().join("events.db"), 100)?;
+        retired_native_handoff_with_event_store(&source, Arc::new(events)).await?;
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        assert_eq!(stored[0].resume_intent, ResumeIntent::Cleared);
+        Ok(())
     }
 
     #[tokio::test]
