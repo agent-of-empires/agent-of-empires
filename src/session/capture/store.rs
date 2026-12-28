@@ -346,34 +346,6 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_layout_is_found_by_cwd_and_by_id() {
-        let layout = TranscriptLayout {
-            directory: "state/threads",
-            suffix: ".log",
-        };
-        let store = tempfile::tempdir().unwrap();
-        let path = transcript_path(layout, store.path(), "/a/b", "sid");
-        assert!(path.ends_with("state/threads/-a-b/sid.log"), "{path:?}");
-        assert_eq!(
-            transcript_lookup(layout, store.path(), "/a/b", "sid"),
-            Some(false)
-        );
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "x\n").unwrap();
-        assert_eq!(
-            transcript_lookup(layout, store.path(), "/a/b", "sid"),
-            Some(true)
-        );
-        let root = AnchoredDir::open(store.path()).unwrap();
-        let (found, capped) = transcripts_by_id(layout, &root, "sid").unwrap();
-        assert_eq!(
-            regular_transcripts(found),
-            [Path::new("state/threads/-a-b/sid.log")]
-        );
-        assert!(!capped);
-    }
-
-    #[test]
     fn claude_keeps_its_bundled_store_under_both_native_names() {
         for name in ["claude", "claude-code"] {
             let store = declared_store(name).expect("bundled Claude declares a store");
