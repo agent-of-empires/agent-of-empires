@@ -772,6 +772,13 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route(
+            "/api/speech/suggestions",
+            get(api::get_speech_suggestions)
+                .post(api::post_speech_suggestions)
+                .patch(api::patch_speech_suggestions)
+                .layer(read_only.clone()),
+        )
+        .route(
             "/api/speech/transcriptions",
             post(api::transcribe_speech)
                 .layer(axum::extract::DefaultBodyLimit::max(

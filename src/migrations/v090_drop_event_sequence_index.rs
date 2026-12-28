@@ -1,4 +1,4 @@
-//! Migration v089: drop the `(session_id, seq)` index on ACP history. It repeats the primary
+//! Migration v090: drop the `(session_id, seq)` index on ACP history. It repeats the primary
 //! key's index, so SQLite can reuse its pages and each append writes one index fewer.
 
 use anyhow::{Context, Result};
@@ -17,7 +17,7 @@ fn migrate_database(path: &Path) -> Result<()> {
         .with_context(|| format!("open event store {}", path.display()))?;
     conn.execute_batch("DROP INDEX IF EXISTS idx_acp_events_session_seq")
         .context("drop the duplicate event sequence index")?;
-    info!(target: "migrations.v089", "Dropped the duplicate event sequence index");
+    info!(target: "migrations.v090", "Dropped the duplicate event sequence index");
     Ok(())
 }
 

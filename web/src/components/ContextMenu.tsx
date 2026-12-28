@@ -146,6 +146,7 @@ export function ContextMenu({
  *  the current one; icons take the menu's size whatever their own. */
 export function MenuItem({
   onClick,
+  href,
   testId,
   ariaLabel,
   icon,
@@ -163,7 +164,10 @@ export function MenuItem({
   className = "",
   children,
 }: {
-  onClick: (e: MouseEvent<HTMLButtonElement>) => void;
+  onClick: (e: MouseEvent<HTMLElement>) => void;
+  /** Makes the item a real link, which Back returns from and the browser can open in a new tab. Not while it is
+   *  unavailable. */
+  href?: string;
   testId?: string;
   /** Where the visible text leaves out what an icon shows. */
   ariaLabel?: string;
@@ -193,22 +197,22 @@ export function MenuItem({
   const base = danger ? MENU_ITEM_DANGER : MENU_ITEM;
   const look = indent ? base.replace("px-3", "pl-6 pr-3") : base;
   const describedBy = [disabledBy, detail ? detailId : undefined].filter(Boolean).join(" ");
-  return (
-    <button
-      type="button"
-      onClick={disabledBy ? undefined : onClick}
-      data-testid={testId}
-      aria-label={ariaLabel}
-      role={role}
-      aria-checked={checked}
-      disabled={disabled}
-      aria-disabled={disabledBy ? true : undefined}
-      tabIndex={tabIndex}
-      aria-expanded={ariaExpanded}
-      aria-controls={ariaControls}
-      aria-describedby={describedBy || undefined}
-      className={`${disabledBy ? `${look.replace("cursor-pointer", "cursor-not-allowed")} opacity-40` : look} ${className}`.trimEnd()}
-    >
+  const props = {
+    onClick: disabledBy ? undefined : onClick,
+    "data-testid": testId,
+    "aria-label": ariaLabel,
+    role,
+    "aria-checked": checked,
+    "aria-disabled": disabledBy ? true : undefined,
+    tabIndex,
+    "aria-expanded": ariaExpanded,
+    "aria-controls": ariaControls,
+    "aria-describedby": describedBy || undefined,
+    className:
+      `${disabledBy ? `${look.replace("cursor-pointer", "cursor-not-allowed")} opacity-40` : look} ${className}`.trimEnd(),
+  };
+  const content = (
+    <>
       {icon != null && (
         <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
           {icon}
@@ -227,7 +231,27 @@ export function MenuItem({
         <span className="shrink-0 font-mono text-[11px] md:text-meta text-text-dim">{trailing}</span>
       )}
       {checked && <Check className="size-4 shrink-0 text-text-primary" strokeWidth={2} aria-hidden />}
+    </>
+  );
+  return href === undefined || disabled || disabledBy ? (
+    <button type="button" disabled={disabled} {...props}>
+      {content}
     </button>
+  ) : (
+    // The browser's own link menu, with "open in new tab", stays available inside a sheet.
+    <a
+      href={href}
+      onContextMenu={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        // A menu item answers Space too, which a link does not.
+        if (e.key !== " ") return;
+        e.preventDefault();
+        e.currentTarget.click();
+      }}
+      {...props}
+    >
+      {content}
+    </a>
   );
 }
 

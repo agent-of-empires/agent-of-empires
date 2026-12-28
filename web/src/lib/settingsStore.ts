@@ -334,6 +334,24 @@ export async function saveField(
   return outcome !== "rejected";
 }
 
+/** Runs a save that writes by itself and resolves to its error, or null: "Saving…" while it is out, then what the
+ *  Daemon has now and the error. */
+export async function trackSave(profile: string, save: () => Promise<string | null>): Promise<void> {
+  const e = entry(profile);
+  e.gen++;
+  e.pending++;
+  publish(e, {});
+  const error = await save().catch(() => UNCERTAIN_ERROR);
+  const gen = ++e.gen;
+  e.pending--;
+  publish(e, { error: error ?? (e.unconfirmed.size > 0 ? e.view.error : null) });
+  const loaded = loadSettings(profile);
+  if (e.pending === 0) for (const resolve of e.afterDrain.splice(0)) resolve();
+  await loaded;
+  // The refresh can replace the error; once a newer save has started, that one's result counts.
+  if (error && gen === e.gen) publish(e, { error });
+}
+
 export function resetSettingsStore(): void {
   entries.clear();
   switched.clear();

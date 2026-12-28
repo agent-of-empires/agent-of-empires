@@ -7,7 +7,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Semaphore;
 
-use super::push::{build_push_url, deliver, PushState, Subscription};
+use super::push::{build_push_url, deliver, live_subscriptions, PushState, Subscription};
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
 use super::state::WebWatch;
 use super::AppState;
@@ -174,7 +174,16 @@ async fn send(
         tracing::debug!(target: "push.plugin", plugin = %request.plugin_id, "not sent: {reason}");
         return;
     }
-    deliver(push, client, sub, &body(sub, message), PUSH_TTL_SECS).await;
+    let body = body(sub, message);
+    deliver(
+        push,
+        &state.login_manager,
+        client,
+        sub,
+        &body,
+        PUSH_TTL_SECS,
+    )
+    .await;
 }
 
 /// One message per subscribed device.
@@ -185,19 +194,20 @@ async fn messages(
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     if request.clear {
-        return clear_messages(push, request, seq).await;
+        return clear_messages(state, push, request, seq).await;
     }
     notify_messages(state, push, request, seq).await
 }
 
 /// Build the retraction messages for a clear request: all subscribers, Apple excluded.
 async fn clear_messages(
+    state: &AppState,
     push: &PushState,
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
     let session_id = request.session_id.clone().unwrap_or_default();
-    let subs = push.store.snapshot().await;
+    let subs = live_subscriptions(push, &state.login_manager, push.store.snapshot().await).await;
     subs.into_iter()
         .filter(crate::server::push::accepts_silent_push)
         .map(|sub| {
@@ -248,7 +258,7 @@ async fn notify_messages(
         .map_or(request.plugin_id.as_str(), |p| p.manifest.name.as_str());
     let title = request.device_title(name);
     let subs = if session_id.is_empty() {
-        push.store.snapshot().await
+        live_subscriptions(push, &state.login_manager, push.store.snapshot().await).await
     } else {
         crate::server::push::subscriptions_for_session(state, push).await
     };
@@ -336,6 +346,7 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::login::LoginManager;
     use crate::server::state::WebPresenceKey;
     use crate::server::test_support::{build_test_app_state, build_test_app_state_configured};
     use crate::session::test_support::{isolate_app_dir, AppDirGuard};
@@ -378,7 +389,7 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example".into(),
-            login_session: None,
+            login: None,
             registration: "reg-1".into(),
             client: None,
         }
@@ -399,7 +410,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example".into(),
-                login_session: None,
+                login: None,
                 registration: "reg-1".into(),
                 client: None,
             })
@@ -511,6 +522,40 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_ne!(sent[0].0.endpoint, "https://web.push.apple.com/Q");
         assert_eq!(sent[0].1.payload.kind.as_deref(), Some("clear"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_device_whose_login_ended_gets_no_message_and_no_retraction() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _guard = isolate_app_dir();
+        install(r#"["notifications"]"#);
+        let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
+        let state = build_test_app_state_configured(Vec::new(), |state| {
+            state.login_manager = Arc::new(LoginManager::new(Some("example")));
+        });
+        let logins = &state.login_manager;
+        let login = logins.create_session(&[1; 32], "203.0.113.7", "UA").await;
+        let mut device = sub("https://push.example/a");
+        device.login = Some(crate::server::push::login_binding(&login));
+        push.store.upsert(device.clone()).await.unwrap();
+        let clear = PhonePush {
+            clear: true,
+            ..page()
+        };
+        assert_eq!(messages(&state, &push, &clear, 7).await.len(), 1);
+        let waiting = messages(&state, &push, &page(), 7).await.remove(0);
+        assert_eq!(held_back(&state, &page()).await, None);
+
+        logins.invalidate_session(&login).await;
+        let (client, limit) = (build_client().unwrap(), Semaphore::new(1));
+        send(&state, &push, &client, &limit, &page(), &waiting).await;
+        assert_eq!(push.store.delivery(&device.endpoint), None);
+        for request in [page(), clear] {
+            // The first look removes the device.
+            push.store.upsert(device.clone()).await.unwrap();
+            assert!(messages(&state, &push, &request, 8).await.is_empty());
+        }
     }
 
     #[test]

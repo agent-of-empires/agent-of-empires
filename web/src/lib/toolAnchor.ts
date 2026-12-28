@@ -12,22 +12,25 @@ export interface ToolAnchor {
 
 const CARD = "[data-tool-id]";
 
+/** Index of the first element that ends below `top`, among elements in document order that do not nest. */
+export function firstReaching(elements: ArrayLike<Element>, top: number): number {
+  let lo = 0;
+  let hi = elements.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (elements[mid]!.getBoundingClientRect().bottom <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** Every tool card reaching into the viewport, top to bottom. A fold can swallow
  *  the first of them, so a later one has to be able to take over. */
 export function sampleToolAnchors(viewport: HTMLElement): ToolAnchor[] {
   const { top, bottom } = viewport.getBoundingClientRect();
   const cards = viewport.querySelectorAll(CARD);
-  // Cards do not nest and sit in document order, so a binary search finds the
-  // first one below the viewport top without measuring every card above it.
-  let lo = 0;
-  let hi = cards.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (cards[mid]!.getBoundingClientRect().bottom <= top) lo = mid + 1;
-    else hi = mid;
-  }
   const anchors: ToolAnchor[] = [];
-  for (let i = lo; i < cards.length; i++) {
+  for (let i = firstReaching(cards, top); i < cards.length; i++) {
     const el = cards[i]!;
     const rect = el.getBoundingClientRect();
     if (rect.top >= bottom) break;
