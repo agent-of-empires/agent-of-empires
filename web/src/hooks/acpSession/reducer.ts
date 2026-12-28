@@ -668,9 +668,9 @@ export function reducer(state: AcpState, action: Action): AcpState {
         }),
       };
     case "restart_failed":
-      // A failure answered after the replacement's own startup error still failed the restart.
+      // Only a startup error that ended this restart can claim its late failure.
       if (action.epoch !== state.restartEpoch)
-        return state.startupError !== null && state.retriedError === null
+        return action.epoch + 1 === state.restartEpoch && state.startupError !== null && state.retriedError === null
           ? { ...state, restartFailedStart: true }
           : state;
       // A refused Retry fails like the start it retried.

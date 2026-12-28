@@ -809,7 +809,7 @@ export interface AcpState {
   sessionAssigned: boolean;
   /** This dashboard restarted a start still in progress; its own stop doesn't read as a stopped Worker. Not persisted. */
   restartInFlight: boolean;
-  /** Counts restarts ended by a current receipt, startup error or another stop. */
+  /** Advances at current readiness and other startup boundaries so late acknowledgements cannot affect a new start. */
   restartEpoch: number;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
@@ -1925,8 +1925,12 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
       next.rateLimit = null;
     }
     next.promptFailed ||= event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
-    // A restart stops the old Worker as `user_stopped`; any other stop ends the restart.
-    if (event.Stopped.reason !== "user_stopped") endRestart(next);
+    // A restart stops its old Worker as `user_stopped`. Force-end before current native
+    // readiness drops the turn, not the ongoing start.
+    const stillStarting = !nativeInputAvailable(state);
+    if (event.Stopped.reason !== "user_stopped" && !(event.Stopped.reason === "user_forced" && stillStarting)) {
+      endRestart(next);
+    }
     if (event.Stopped.reason === "user_stopped") {
       next.workerStopped = !state.restartInFlight;
       next.workerRestarting = false;
@@ -2131,7 +2135,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     if (state.integrationLostSnapshotSeq == null || frame.seq > state.integrationLostSnapshotSeq) {
       next.integrationLost = null;
     }
-    next.retriedError = null;
+    endRestart(next);
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
     next.workerStopped = false;

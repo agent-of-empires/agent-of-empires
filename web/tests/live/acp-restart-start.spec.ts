@@ -159,6 +159,7 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   await expect(composer).toBeEnabled({ timeout: 15_000 });
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
 
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
   const loadedSid = await currentSid();
   expect(loadedSid).toBe(savedSid);
   const agentLog = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
@@ -241,8 +242,31 @@ recordedTest(
     await expect(restart).toHaveCount(0);
     await hello;
 
-    // The line is hidden while the page's session list is behind the Worker, and its count starts again when it is
-    // back. Once the page has read "running", only another restart hides it, so cross the threshold after that.
+    // A transient list row can hide the line without resetting its elapsed time.
+    // Keep polling while the page clock is paused.
+    const whilePolling = async (check: () => Promise<void>) => {
+      await expect(async () => {
+        await page.clock.runFor(1_000);
+        await check();
+      }).toPass({ timeout: 15_000 });
+    };
+    const confirmFresh = async () => {
+      // Let list polling continue while the action waits for the line to reappear.
+      await page.clock.resume();
+      await restart.click();
+      await expect(page.getByRole("dialog", { name: "Start fresh?" })).toContainText("Unsent messages stay queued.");
+      const [response] = await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().endsWith(`/api/sessions/${session!.id}/acp/restart`) && r.request().method() === "POST",
+        ),
+        (async () => {
+          await page.getByTestId("startup-fresh-confirm").click();
+          // Freeze before waiting for the response so the replacement cannot age past 0:30.
+          await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+        })(),
+      ]);
+      return response;
+    };
     const waitForRestartOffer = async () => {
       await expect(async () => {
         const [list] = await Promise.all([
@@ -252,10 +276,9 @@ recordedTest(
         const { sessions } = (await list.json()) as { sessions: { id: string; acp_worker_state?: string }[] };
         expect(sessions.find((s) => s.id === session!.id)?.acp_worker_state).toBe("running");
       }).toPass({ timeout: 15_000 });
-      await expect(line).toBeVisible();
+      await whilePolling(() => expect(line).toBeVisible({ timeout: 500 }));
       await page.clock.fastForward(31_000);
-      await expect(restart).toBeVisible();
-      await expect(restart).toBeEnabled();
+      await whilePolling(() => expect(restart).toBeEnabled({ timeout: 500 }));
     };
 
     // The daemon can admit a prompt to this start without granting native input yet.
@@ -286,15 +309,10 @@ recordedTest(
     expect(owner()).toEqual(originalOwner);
     const stopButton = page.getByRole("button", { name: "Stop", exact: true });
     await expect(stopButton).toBeVisible();
+    expect(deliveries()).toBe(0);
 
     await waitForRestartOffer();
-    // Freeze the page clock so the replacement's line cannot reach 30 s on its own before the checks below.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
-    const restarted = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
-    await restart.click();
-    await expect(page.getByRole("dialog")).toContainText("Unsent messages stay queued.");
-    await page.getByTestId("startup-fresh-confirm").click();
-    const res = await restarted;
+    const res = await confirmFresh();
     const firstRecovery = res.request().postDataJSON();
     expect(firstRecovery).toMatchObject({ recovery: { action: "fresh", revision: expect.any(Array) } });
     expect(firstRecovery.recovery.revision).toHaveLength(32);
@@ -305,16 +323,15 @@ recordedTest(
     const replacementOwner = owner();
     expect(replacementOwner.process).not.toEqual(originalOwner.process);
     expect(replacementOwner.generation).not.toEqual(originalOwner.generation);
-    await expect(line).toBeVisible();
+    await whilePolling(() => expect(line).toBeVisible({ timeout: 500 }));
     await expect(page.locator('[data-testid="state-card"][data-state="stopped"]')).toHaveCount(0);
     await expect(restart).toHaveCount(0);
-    // The page clock is frozen past 0:30, so 0:00 means the browser has handled the restart answer.
-    await expect(line.getByTestId("startup-wait-elapsed")).toHaveText("0:00");
+    // The replacement starts a new clock, even if reaching the next list poll advanced it a few seconds.
+    await expect(line.getByTestId("startup-wait-elapsed")).toHaveText(/^0:[012]\d$/);
+    expect(deliveries()).toBe(0);
     await waitForRestartOffer();
-    const again = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
-    await restart.click();
-    await page.getByTestId("startup-fresh-confirm").click();
-    const second = await again;
+    const second = await confirmFresh();
+    await page.clock.resume();
     expect(second.status(), await second.text()).toBe(200);
     const secondRecovery = second.request().postDataJSON();
     expect(secondRecovery).toMatchObject({ recovery: { action: "fresh", revision: expect.any(Array) } });
