@@ -1027,10 +1027,15 @@ impl NewSessionDialog {
     /// An agent refresh drops whatever waited on an answer, so it is asked again.
     pub(crate) fn interrupt_submit(&mut self) {
         self.waiting_message = None;
-        self.error_message = Some(
-            "The list of agents was refreshed, so nothing was created. Press Enter to try again."
-                .into(),
-        );
+        let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
+        let retry = if gone {
+            ""
+        } else {
+            " Press Enter to try again."
+        };
+        self.error_message = Some(format!(
+            "The list of agents was refreshed, so nothing was created.{retry}"
+        ));
     }
 
     /// Preselect a tool by name. No-op when the tool is not available.
@@ -2318,31 +2323,11 @@ impl NewSessionDialog {
             }
             KeyCode::Enter => {
                 self.error_message = None;
-                let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
-                if gone || self.available_tools.is_empty() {
-                    let others = self.available_tools.len() > 1 && !self.structured_fork();
-                    self.error_message = Some(if gone {
-                        let next = if others {
-                            "Pick another agent, or set it up again."
-                        } else {
-                            "Set it up again to create the session."
-                        };
-                        format!("{} is not available any more. {next}", self.selected_tool())
-                    } else {
-                        super::no_agent_error(self.selected_profile())
-                    });
-                    let row = if gone && others {
-                        fields.tool
-                    } else {
-                        fields.profile
-                    };
-                    if row != FieldIndices::ABSENT {
-                        self.focused_field = row;
-                    }
-                    return DialogResult::Continue;
-                }
                 if self.focused_field == self.path_field() {
                     self.seed_defaults_for_path();
+                }
+                if self.refuses_agent() {
+                    return DialogResult::Continue;
                 }
                 if self.path_required && !self.scratch && self.path.value().trim().is_empty() {
                     self.error_message = Some("Pick a project path before starting.".into());
@@ -3164,6 +3149,35 @@ impl NewSessionDialog {
         true
     }
 
+    /// Refuses a form with no agent, or whose picked agent a refresh no longer found.
+    fn refuses_agent(&mut self) -> bool {
+        let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
+        if !gone && !self.available_tools.is_empty() {
+            return false;
+        }
+        let others = self.available_tools.len() > 1 && !self.structured_fork();
+        self.error_message = Some(if gone {
+            let next = if others {
+                "Pick another agent, or set it up again."
+            } else {
+                "Set it up again to create the session."
+            };
+            format!("{} is not available any more. {next}", self.selected_tool())
+        } else {
+            super::no_agent_error(self.selected_profile())
+        });
+        let fields = self.field_indices();
+        let row = if gone && others {
+            fields.tool
+        } else {
+            fields.profile
+        };
+        if row != FieldIndices::ABSENT {
+            self.focused_field = row;
+        }
+        true
+    }
+
     fn build_submit_result(&self) -> DialogResult<NewSessionData> {
         let title_value = self.title.value().trim();
         let final_title = title_value.to_string();
@@ -3260,7 +3274,10 @@ impl NewSessionDialog {
     }
 
     fn try_create_dir_and_submit(&mut self) -> DialogResult<NewSessionData> {
-        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+        if self.refuses_agent()
+            || !self.validate_structured()
+            || self.submission_blocked_by_unresolved_overrides()
+        {
             return DialogResult::Continue;
         }
         let path_str = self.path.value().trim().to_string();
