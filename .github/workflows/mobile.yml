@@ -1,13 +1,13 @@
 name: Mobile
 
-# Types and tests of the phone app. Path filters keep it off every other change,
-# so don't make it a required check: GitHub would wait for it forever.
+# Types and tests of the phone app; the tests also read web/src. Path filters keep it off
+# every other change, so don't make it a required check: GitHub would wait for it forever.
 on:
   push:
     branches: [main]
-    paths: ['mobile/**', '.github/workflows/mobile.yml']
+    paths: ['mobile/**', 'web/src/**', '.github/workflows/mobile.yml']
   pull_request:
-    paths: ['mobile/**', '.github/workflows/mobile.yml']
+    paths: ['mobile/**', 'web/src/**', '.github/workflows/mobile.yml']
 
 concurrency:
   group: mobile-${{ github.event.pull_request.number || github.sha }}
