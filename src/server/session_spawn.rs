@@ -1094,6 +1094,7 @@ pub(crate) async fn spawn_structured_session(
                 let spawn_state = state.clone();
                 let claude_store_pin = response_instance.selected_claude_store_pin();
                 let account = crate::server::acp_reconciler::launch_account(&response_instance);
+                let minted_host_env = Some(response_instance.minted_host_env());
                 service.work.spawn("acp.create_spawn", async move {
                     let Some((namespace, submission, guard)) = acquire_spawn_guards(
                         &service_for_check,
@@ -1200,6 +1201,7 @@ pub(crate) async fn spawn_structured_session(
                                     proxy: None,
                                     prior_conversation: false,
                                     account,
+                                    minted_host_env,
                                 },
                                 reservation,
                             )

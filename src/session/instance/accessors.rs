@@ -1370,6 +1370,11 @@ impl Instance {
             .then_some((sid, execution))
     }
 
+    /// What `before_session` printed for the launch in progress.
+    pub fn minted_host_env(&self) -> crate::acp::mcp_rewrite::McpCredentialEnv {
+        self.pending_host_env.clone().into()
+    }
+
     /// Legacy route markers follow current launch configuration so alias changes stay visible.
     pub fn selected_claude_store_pin(&self) -> Option<crate::session::capture::ClaudeStorePin> {
         let (_, execution) = self.selected_claude_conversation()?;
