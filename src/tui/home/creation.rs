@@ -723,7 +723,8 @@ pub(super) fn wizard_create_body(
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
 ) -> crate::daemon::CreateSessionBody {
-    // The Daemon gives a Structured fork its source's sandbox, so it takes none from here.
+    // The Daemon gives a Structured fork its source's sandbox. `true` only keeps the fork off
+    // the host when the source is gone by now.
     let structured_fork = matches!(
         data.fork_seed,
         Some(crate::session::ForkSeed::Structured { .. })
@@ -740,7 +741,7 @@ pub(super) fn wizard_create_body(
         worktree_branch: data.worktree_branch.clone(),
         create_new_branch: data.create_new_branch,
         base_branch: data.base_branch.clone(),
-        sandbox: (!structured_fork).then_some(data.sandbox),
+        sandbox: (!structured_fork || data.sandbox).then_some(data.sandbox),
         extra_args: data.extra_args.clone(),
         sandbox_image: (!structured_fork && !data.sandbox_image.is_empty())
             .then(|| data.sandbox_image.clone()),

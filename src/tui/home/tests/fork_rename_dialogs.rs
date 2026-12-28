@@ -192,7 +192,7 @@ fn a_sandboxed_structured_session_forks_without_asking_about_the_host() {
     let body = serde_json::to_value(body).unwrap();
     assert_eq!(body["fork_from"], "acp-parent");
     assert!(
-        body["sandbox"].is_null() && body["sandbox_image"].is_null(),
+        body["sandbox"] == true && body["sandbox_image"].is_null(),
         "{body}"
     );
     for field in ["extra_env", "hook_env"] {

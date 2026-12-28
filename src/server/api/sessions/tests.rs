@@ -5220,7 +5220,8 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
             && sandbox.extra_env == Some(vec!["FOO=bar".into()])
             && sandbox.before_start_hook_env == ["HOOK=1"]
     }) && row.fork_source_store == store.unwrap()
-        && row.mcp_toggles.is_empty()
+        && row.mcp_toggles.get("kept") == Some(&false)
+        && row.mcp_toggles.len() == 1
 }
 
 #[cfg(unix)]
@@ -5245,6 +5246,8 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     stale.sandbox_store_generation = 0;
     stale.sandbox_info.as_mut().unwrap().image = "stale:1".into();
     stale.mcp_toggles.insert("stale".into(), false);
+    let mut source = fork_source("b-boxed", &boxed, true);
+    source.mcp_toggles.insert("kept".into(), false);
     let mut not_moved = fork_source("unmoved", &unmoved, true);
     not_moved.sandbox_store_generation = 0;
     let mut was_codex = fork_source("switched", &switched, true);
@@ -5253,7 +5256,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     let rows = vec![
         stale,
         was_codex,
-        fork_source("b-boxed", &boxed, true),
+        source,
         fork_source("host", &host, false),
         fork_source("shared-boxed", &shared, true),
         fork_source("shared-host", &shared, false),
@@ -5313,6 +5316,13 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
             false,
             Refused("sets hook env"),
         ),
+        (
+            from(&boxed),
+            serde_json::json!({"tool": "codex", "agent_name": "claude"}),
+            false,
+            false,
+            Refused("must run the agent"),
+        ),
         (from(&unmoved), none(), false, false, Refused("aoe migrate")),
         (row("unmoved"), none(), false, false, Refused("aoe migrate")),
         (
@@ -5358,7 +5368,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
             with("sandbox", true.into()),
             false,
             false,
-            Refused("Fork without a sandbox"),
+            Refused("no session has this conversation"),
         ),
     ];
     let mut problems = Vec::new();
@@ -5367,7 +5377,9 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         let _takeover = taken_over.then(claude_takeover);
         let mut request = extra.clone();
         request["path"] = project.path().to_str().unwrap().into();
-        request["tool"] = "claude".into();
+        if request["tool"].is_null() {
+            request["tool"] = "claude".into();
+        }
         request["view"] = "structured".into();
         request[field] = source.clone().into();
         let ids = || storage.load().unwrap().into_iter().map(|row| row.id);
@@ -5388,7 +5400,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
                     "host" => &host,
                     id => id,
                 };
-                created_fork_is(fork, want, parent)
+                status == StatusCode::CREATED && created_fork_is(fork, want, parent)
             }
             _ => false,
         };

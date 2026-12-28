@@ -214,6 +214,13 @@ async fn sandboxed_fork_source(
         })
         .cloned()
         .collect();
+    if rows.is_empty() && source_id.is_none() && parent_id.is_some() && body.sandbox == Some(true) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "This fork wasn't created, because no session has this conversation any more, so it can't be copied into a sandbox. Start a new session instead.",
+        ));
+    }
     if rows.is_empty() || rows.iter().any(|row| !row.is_sandboxed()) {
         return Ok(None);
     }
@@ -237,11 +244,17 @@ async fn sandboxed_fork_source(
         ));
     }
     rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let tool = body.tool.clone();
     let picked = tokio::task::spawn_blocking(move || {
         let mut refusal = None;
         let source =
             rows.iter().find_map(
                 |row| match crate::session::conversation_carry::fork_source_store(row) {
+                    // The fork's sandbox has the store of its own tool.
+                    Ok(_) if row.tool != tool => {
+                        refusal = Some(FORK_AGENT_MISMATCH);
+                        None
+                    }
                     Ok(store) => Some(SandboxedForkSource {
                         store,
                         sandbox: row.into(),

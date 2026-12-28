@@ -1187,9 +1187,9 @@ sandboxed, with the source's image, extra env and hook env, and gets the
 source's conversation when its agent first starts. Leave `sandbox`,
 `sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
 while `"sandbox": false` or any of the other three returns `400
-fork_unsupported`. So do a source whose sandbox store hasn't moved to its own
-folder yet or whose conversation is waiting to be reset, and an agent whose
-integration names no conversation file. A fork of a host session runs on the
+fork_unsupported`. So do a `tool` other than the source's, a source whose
+sandbox store hasn't moved to its own folder yet or whose conversation is
+waiting to be reset, and an agent whose integration names no conversation file. A fork of a host session runs on the
 host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
 conversation, and otherwise it is the recording session with the lowest ID whose
