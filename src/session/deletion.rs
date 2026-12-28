@@ -2166,11 +2166,17 @@ fn stage_collect_preserved_worktrees(
         let instance = &request.instance;
         let path = PathBuf::from(&instance.project_path);
         let kept = if let Some(holding) = crate::session::trash::unsaved_move(instance) {
-            Some(format!(
+            let mut kept = format!(
                 "Files at {} kept: {}",
                 path.display(),
                 crate::session::trash::unproven_checkout(instance, &holding)
-            ))
+            );
+            // The commands would remove a checkout that is still in the trash.
+            if !holding.exists() {
+                kept.push_str(". ");
+                kept.push_str(&crate::session::trash::settle_record(instance, &holding));
+            }
+            Some(kept)
         } else {
             // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
             crate::session::trash::left_holding_without_git(instance).map(|holding| {

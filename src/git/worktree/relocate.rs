@@ -666,15 +666,12 @@ impl GitWorktree {
         .map(drop)
     }
 
-    /// Repoints the submodules of a checkout that something other than git moved from `from` to `to`,
-    /// once the checkout's own link works. Both paths must be canonical. Git cannot list these
+    /// Repoints the submodules of a checkout, whose admin directory is `admin`, that something other
+    /// than git moved from `from` to `to`. All paths must be canonical. Git cannot list these
     /// submodules, since their relative links still count from `from`, so their git dirs are read.
-    pub(crate) fn repair_moved_submodules(from: &Path, to: &Path) -> Result<()> {
-        let Some(admin) = crate::git::cleanup::read_linked_worktree_gitdir(to) else {
-            return Ok(());
-        };
+    pub(crate) fn repair_moved_submodules(admin: &Path, from: &Path, to: &Path) -> Result<()> {
         let mut gitdirs = Vec::new();
-        collect_submodule_gitdirs(&admin.canonicalize()?.join("modules"), &mut gitdirs)?;
+        collect_submodule_gitdirs(&admin.join("modules"), &mut gitdirs)?;
         for gitdir in gitdirs {
             let recorded =
                 match git2::Config::open(&gitdir.join("config"))?.get_path("core.worktree") {
@@ -775,8 +772,9 @@ impl GitWorktree {
         let core_worktree =
             Self::diff_paths(&canonical, gitdir).unwrap_or_else(|| canonical.clone());
         let config = gitdir.join("config");
+        // Not in the checkout: its own `.git` link can be stale, and git then refuses to start.
         run_bounded(
-            worktree_path,
+            Path::new("/"),
             [
                 OsStr::new("config"),
                 OsStr::new("--file"),

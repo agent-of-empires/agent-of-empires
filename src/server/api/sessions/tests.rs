@@ -12657,6 +12657,11 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         assert!(storage.load()?.is_empty(), "{case}");
         assert!(original.exists(), "{case}");
         let kept_in_trash = matches!(case, "repair fails" | "unsaved move");
+        if kept_in_trash {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let body = String::from_utf8_lossy(&body);
+            assert!(!body.contains("worktree remove"), "{case}: {body}");
+        }
         assert_eq!(holding.exists(), kept_in_trash, "{case}");
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
         assert!(git.branch_exists(branch)?, "{case}");

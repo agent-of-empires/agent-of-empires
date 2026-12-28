@@ -205,7 +205,7 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     // In the holding area, a purge would take the other files for this session's checkout.
     if let Some(holding) = unsaved_move(inst) {
         return RelocateOutcome::Failed {
-            reason: unproven_checkout(inst, &holding),
+            reason: unproven_checkout_advice(inst, &holding, "retry Trash"),
         };
     }
     // Moving the checkout would pull the directory out from under the other session.
@@ -352,7 +352,9 @@ fn is_own_checkout(inst: &Instance, original: &Path) -> bool {
 /// The checkout path that the admin directory `admin` records.
 fn recorded_path(admin: &Path) -> Option<PathBuf> {
     let recorded = std::fs::read_to_string(admin.join("gitdir")).ok()?;
-    Some(Path::new(recorded.trim()).parent()?.to_path_buf())
+    // Git can record it relative to the admin directory.
+    let recorded = crate::git::template::lexical_normalize(&admin.join(recorded.trim()));
+    Some(recorded.parent()?.to_path_buf())
 }
 
 /// The session's admin directory while git records its checkout in the holding area.
@@ -383,7 +385,7 @@ pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     (checkout_record(inst, original) != Some(moved)).then_some(holding)
 }
 
-/// Says that the files at `project_path` are not proven to be the checkout, and how to settle it.
+/// Says why the files at `project_path` do not count as the checkout.
 pub(crate) fn unproven_checkout(inst: &Instance, holding: &Path) -> String {
     let original = &inst.project_path;
     if holding.exists() {
@@ -394,25 +396,49 @@ pub(crate) fn unproven_checkout(inst: &Instance, holding: &Path) -> String {
     }
     format!(
         "git still records this session's checkout at {}, so the files at {original} may be another \
-         one. {}. After that, a worktree at {original} counts as this session's, so move it away \
-         first to keep it",
-        holding.display(),
-        settle_record(inst, holding)
+         one",
+        holding.display()
     )
+}
+
+/// [`unproven_checkout`] for a session that stays, with what to do before `retry`.
+fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry: &str) -> String {
+    let original = &inst.project_path;
+    let why = unproven_checkout(inst, holding);
+    if holding.exists() {
+        return format!(
+            "{why}; move those files somewhere else (a worktree with `git worktree move`) and {retry}"
+        );
+    }
+    format!(
+        "{why}. Move those files somewhere else (a worktree with `git worktree move`). Then, if you \
+         moved the session's checkout, move it to {original}; if you deleted it, run `{}`. Then {retry}",
+        remove_record(inst, holding)
+    )
+}
+
+fn remove_record(inst: &Instance, holding: &Path) -> String {
+    use crate::session::environment::shell_escape;
+    format!(
+        "git -C {} worktree remove -f -f {}",
+        main_repo_arg(inst),
+        shell_escape(&holding.to_string_lossy())
+    )
+}
+
+fn main_repo_arg(inst: &Instance) -> String {
+    let info = inst.worktree_info.as_ref();
+    info.map(|info| crate::session::environment::shell_escape(&info.main_repo_path))
+        .unwrap_or_default()
 }
 
 /// The git commands that update the record of a checkout that left `holding` without git.
 pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
-    use crate::session::environment::shell_escape;
-    let repo = inst
-        .worktree_info
-        .as_ref()
-        .map(|info| shell_escape(&info.main_repo_path))
-        .unwrap_or_default();
     format!(
-        "If you moved the checkout, run `git -C {repo} worktree repair '<new path>'`. If you \
-         deleted it, run `git -C {repo} worktree remove -f -f {}` to free the branch",
-        shell_escape(&holding.to_string_lossy())
+        "If you moved the checkout, run `git -C {} worktree repair '<new path>'`. If you deleted \
+         it, run `{}` to free the branch",
+        main_repo_arg(inst),
+        remove_record(inst, holding)
     )
 }
 
@@ -459,6 +485,14 @@ fn at_path(inst: &Instance, path: &Path) -> Instance {
 /// checkout that was moved by hand, or to its submodules, cannot be repaired.
 fn point_at_original(inst: &mut Instance, original: &Path) -> crate::git::error::Result<()> {
     let restored = at_path(inst, original);
+    // Before git's record of the checkout changes: that record keeps a purge away from the checkout
+    // if this fails, and lets the next restore find it.
+    if let Some(admin) = checkout_record(inst, original) {
+        let original = original.canonicalize()?;
+        if let Some(holding) = trash_holding_path(&original, &inst.id) {
+            GitWorktree::repair_moved_submodules(&admin, &holding, &original)?;
+        }
+    }
     if !trashed_worktree_location_is_verified(&restored) {
         let main_repo = inst
             .worktree_info
@@ -466,11 +500,6 @@ fn point_at_original(inst: &mut Instance, original: &Path) -> crate::git::error:
             .map(|info| PathBuf::from(&info.main_repo_path))
             .unwrap_or_default();
         GitWorktree::new(main_repo)?.repair_worktree(original)?;
-    }
-    // Also when the checkout itself is fine: an earlier restore can have failed here.
-    let original = original.canonicalize()?;
-    if let Some(holding) = trash_holding_path(&original, &inst.id) {
-        GitWorktree::repair_moved_submodules(&holding, &original)?;
     }
     *inst = restored;
     Ok(())
@@ -481,8 +510,8 @@ fn accept_at_original(inst: &mut Instance, original: &Path) -> RestoreOutcome {
         Ok(()) => RestoreOutcome::NoChange,
         Err(error) => RestoreOutcome::Failed {
             reason: format!(
-                "the checkout is back at {}, but git could not repair its link to the \
-                 repository. The session is still in the trash; restore it again. Detail: \
+                "the checkout is back at {}, but git could not repair its links to the \
+                 repository or to its submodules. The session is still in the trash; restore it again. Detail: \
                  {error}",
                 original.display()
             ),
@@ -612,14 +641,7 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
         inst.pre_trash_project_path = Some(inst.project_path.clone());
         inst.project_path = holding.to_string_lossy().into_owned();
     } else if original.exists() && unsaved_move(inst).is_some() {
-        return Err(if holding.exists() {
-            format!(
-                "{}; move those files somewhere else and restore again",
-                unproven_checkout(inst, &holding)
-            )
-        } else {
-            format!("{}. Then restore again", unproven_checkout(inst, &holding))
-        });
+        return Err(unproven_checkout_advice(inst, &holding, "restore again"));
     } else if holding.exists() && !original.exists() {
         return Err(format!(
             "the checkout is in {0}, but git could not confirm that it belongs to this session; \
@@ -670,10 +692,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             let at_original = at_path(inst, &original);
             if let Some(holding) = unsaved_move(&at_original) {
                 return RestoreOutcome::Failed {
-                    reason: format!(
-                        "{}. Then restore again",
-                        unproven_checkout(&at_original, &holding)
-                    ),
+                    reason: unproven_checkout_advice(&at_original, &holding, "restore again"),
                 };
             }
             let branch = inst.worktree_info.as_ref().map_or("", |info| &info.branch);
@@ -1672,7 +1691,8 @@ mod tests {
                 let output = command.output().unwrap();
                 assert!(output.status.success(), "{args:?}: {output:?}");
             };
-            std::fs::rename(&holding, format!("{original}-moved")).unwrap();
+            let (moved, other) = (format!("{original}-moved"), format!("{original}-other"));
+            std::fs::rename(&holding, &moved).unwrap();
             git(&["worktree", "add", "-f", &original, &info.branch]);
             if !path_saved {
                 inst.project_path = inst.pre_trash_project_path.take().unwrap();
@@ -1683,21 +1703,23 @@ mod tests {
                 else {
                     panic!("Trash took over another checkout");
                 };
-                assert!(reason.contains("worktree repair"), "{reason}");
+                assert!(reason.contains("worktree remove"), "{reason}");
             }
             assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
             let RestoreOutcome::Failed { reason } = restore_worktree_location(&mut inst.clone())
             else {
                 panic!("restore took over another checkout (path_saved={path_saved})");
             };
-            assert!(reason.contains("worktree repair"), "{reason}");
+            assert!(reason.contains("worktree remove"), "{reason}");
             assert!(Path::new(&original).join(".git").exists() && !Path::new(&holding).exists());
 
-            // The command that the message gives for a deleted checkout settles it.
-            git(&["worktree", "remove", "-f", "-f", &holding]);
+            // What the message says for a checkout that was moved.
+            git(&["worktree", "move", &original, &other]);
+            std::fs::rename(&moved, &original).unwrap();
             let restored = restore_worktree_location(&mut inst);
             assert!(matches!(restored, RestoreOutcome::NoChange), "{restored:?}");
             assert_eq!(inst.project_path, original);
+            assert!(trashed_worktree_location_is_verified(&inst) && Path::new(&other).exists());
         }
     }
 
@@ -1731,6 +1753,9 @@ mod tests {
                 matches!(moved, RelocateOutcome::Relocated { .. }),
                 "{moved:?}"
             );
+            let outer = Path::new(&inst.project_path).join("libs/outer");
+            let gitdir = run_git(&outer, &["rev-parse", "--absolute-git-dir"]);
+            let lock = Path::new(gitdir.trim()).join("config.lock");
             std::fs::rename(&inst.project_path, &original).unwrap();
             if !path_saved {
                 inst.project_path = inst.pre_trash_project_path.take().unwrap();
@@ -1739,6 +1764,16 @@ mod tests {
             for (dir, file) in levels {
                 std::fs::write(original.join(dir).join(file), "uncommitted").unwrap();
             }
+
+            // A repair that fails half way must neither expose the checkout to a purge nor be lost.
+            std::fs::write(&lock, "").unwrap();
+            let refused = restore_worktree_location(&mut inst);
+            assert!(
+                matches!(refused, RestoreOutcome::Failed { .. }),
+                "{refused:?}"
+            );
+            assert!(left_holding_without_git(&inst).is_some());
+            std::fs::remove_file(&lock).unwrap();
 
             let back = restore_worktree_location(&mut inst);
             assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
