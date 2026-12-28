@@ -520,6 +520,11 @@ impl DeclaredAgent {
         self.plugin_id() == plugin && self.contribution().session_id.is_some()
     }
 
+    /// Whether the plugin's worker can report on a launch of this agent.
+    pub(crate) fn captures_launches(&self) -> bool {
+        self.contribution().session_id.is_some() && self.has_capability("session.write")
+    }
+
     /// Whether the declaration mints the conversation id itself on a fresh launch in this context.
     pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
         self.with_definition(|definition| {

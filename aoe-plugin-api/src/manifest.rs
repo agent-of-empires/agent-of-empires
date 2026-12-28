@@ -3273,6 +3273,25 @@ impl PluginManifest {
                             "agent_integrations[{i}].launch.fork.args with {{child}} requires session_id"
                         ),
                     );
+                    // The worker reports the child through `session.capture.*`.
+                    check(
+                        integration.session_id.is_none()
+                            || self.capabilities.iter().any(|c| c.as_str() == "session.write"),
+                        format!(
+                            "agent_integrations[{i}].launch.fork with session_id requires the session.write capability"
+                        ),
+                    );
+                    // The agent creates this child id, and a declared fork runs on the host only.
+                    check(
+                        fork.args.contains("{child}")
+                            || launch.capture.as_ref().is_none_or(|capture| {
+                                capture.host
+                                    == crate::agent_integration::AgentCaptureContext::PaneScoped
+                            }),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args without {{child}} requires launch.capture.host = \"pane_scoped\""
+                        ),
+                    );
                     check(
                         fork_args_ok(&fork.args),
                         format!(

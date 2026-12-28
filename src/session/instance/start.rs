@@ -1255,7 +1255,7 @@ impl Instance {
             let launch_id = execution.inputs.launch_id.clone();
             let capture_plugin = match &execution.agent {
                 super::execution::NativeAgent::Declared(declared)
-                    if declared.contribution().session_id.is_some() =>
+                    if declared.captures_launches() =>
                 {
                     Some(declared.plugin_id().to_string())
                 }
@@ -1861,7 +1861,7 @@ mod tests {
 name = "Fork"
 version = "1.0.0"
 api_version = 75
-capabilities = ["runtime.worker"]
+capabilities = ["runtime.worker", "session.write"]
 [runtime]
 kind = "command"
 system = true
@@ -2241,6 +2241,30 @@ sandbox = "unsupported"
             assert_eq!(minted.session_id, sid);
             assert_eq!(minted.launch_id == launch_id, !resumes);
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_without_session_write_records_no_capture_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.capture/aoe-plugin.toml");
+        let manifest = std::fs::read_to_string(path).unwrap();
+        crate::plugin::host_api::tests::install_plugin_manifest(
+            "aoe.capture",
+            &manifest.replace(", \"session.write\"", ""),
+        );
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert!(inst.launch_declaration.is_some());
+        assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
     }
 
     /// Launches recorded before the takeover's store was routed carry none. An accepted

@@ -2615,7 +2615,7 @@ pub(crate) mod tests {
 name = "Capture"
 version = "1.0.0"
 api_version = {api_version}
-capabilities = ["runtime.worker"]
+capabilities = ["runtime.worker", "session.write"]
 
 [runtime]
 kind = "command"
@@ -2639,6 +2639,12 @@ method = "{tool}.session_id"
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        let parsed: aoe_plugin_api::PluginManifest = toml::from_str(manifest).unwrap();
+        let capabilities: Vec<String> = parsed
+            .capabilities
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
         // Only a dev install may use the reserved namespace here.
         let reserved = aoe_plugin_api::PluginId::new(plugin_id)
             .unwrap()
@@ -2653,7 +2659,7 @@ method = "{tool}.session_id"
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: vec!["runtime.worker".into()],
+                        capabilities: capabilities.clone(),
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
@@ -3095,6 +3101,19 @@ sandbox = "pane_scoped"
             .unwrap();
     }
 
+    /// A context holding what the installed `acme.capture` manifest declares.
+    fn capture_ctx() -> PluginRpcContext {
+        let registry = crate::plugin::registry();
+        let plugin = registry.get("acme.capture").unwrap();
+        let caps: Vec<&str> = plugin
+            .manifest
+            .capabilities
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        ctx_for("acme.capture", &caps)
+    }
+
     pub(crate) fn report(
         state: &HostApiState,
         id: &str,
@@ -3103,7 +3122,7 @@ sandbox = "pane_scoped"
     ) -> Result<Value, DispatchError> {
         dispatch(
             state,
-            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            &capture_ctx(),
             "session.capture.exists",
             &json!({
                 "session_id": id,
@@ -3121,7 +3140,7 @@ sandbox = "pane_scoped"
     ) -> Result<Value, DispatchError> {
         dispatch(
             state,
-            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            &capture_ctx(),
             "session.capture.set",
             &json!({ "session_id": id, "agent_session_id": "minted", "launch_id": launch }),
         )

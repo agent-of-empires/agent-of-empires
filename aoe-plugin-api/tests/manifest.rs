@@ -2463,14 +2463,44 @@ fn fork_requires_api_75_and_a_flag_only_template() {
         )
     };
     parse(75, &declaration("--fork {parent}"));
-    // `{child}` needs the worker that reports the child.
-    parse(
-        75,
-        &format!(
-            "capabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
-             {}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n",
-            declaration("--resume {parent} --fork-session --session-id {child}")
-        ),
+    // `{child}` needs the worker that reports the child, which needs `session.write`.
+    let captured = |caps: &str, body: String| {
+        format!(
+            "capabilities = [{caps}]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
+             {body}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n"
+        )
+    };
+    let granted = "\"runtime.worker\", \"session.write\"";
+    let minting = "--resume {parent} --fork-session --session-id {child}";
+    let takeover = |body: String| body.replace("\"example\"", "\"claude\"");
+    let unsupported = |args: &str| {
+        declaration(args).replace(
+            "host = \"pane_scoped\"\nsandbox = \"unsupported\"",
+            "host = \"unsupported\"\nsandbox = \"pane_scoped\"",
+        )
+    };
+    parse(75, &captured(granted, declaration(minting)));
+    parse(75, &captured(granted, unsupported(minting)));
+    parse(75, &takeover(declaration(minting)));
+    for body in [
+        declaration("--fork {parent}"),
+        declaration(minting),
+        takeover(declaration(minting)),
+    ] {
+        let errors = invalid(75, &captured("\"runtime.worker\"", body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("session.write capability")),
+            "{errors:?}"
+        );
+    }
+    let errors = invalid(75, &unsupported("--fork {parent}"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("without {child} requires")),
+        "{errors:?}"
     );
     let long = format!("--{} {{parent}}", "a".repeat(130));
     for (version, args, want) in [
