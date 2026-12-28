@@ -180,7 +180,8 @@ pub fn release_sandbox_container(
     }
     // First, so a refusal there loses nothing here. Never set aside, since no launch would find
     // it: deleted on consent, or refused.
-    if let Some(pin) = pinned_elsewhere(pin) {
+    let elsewhere = pinned_elsewhere(pin);
+    if let Some(pin) = elsewhere {
         *pin_removed = pin
             .route()
             .release_stopped_slot(&container.name, &pin.container_id, true, remove)
@@ -196,6 +197,8 @@ pub fn release_sandbox_container(
     released.set_aside = container
         .set_aside_for_new_mounts(remove)
         .map_err(|error| release_refusal(session_id, error))?;
+    // The configured runtime just removed the container a pin of its own names.
+    *pin_removed |= remove && pin.is_some() && elsewhere.is_none();
     released.container = Some(container);
     Ok(released)
 }
@@ -937,6 +940,38 @@ mod tests {
                 );
             }
             assert_eq!(container_file_names(&pinned).is_empty(), reachable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_release_reports_the_pinned_container_it_deleted() {
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let id = "0123456789abcdef";
+        let name = DockerContainer::generate_name(id);
+        // (the pin is on the configured endpoint, what the configured runtime does with `rm`)
+        for (configured, rm) in [(false, "exit 1"), (true, ":")] {
+            let root = tempfile::tempdir().unwrap();
+            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+            let (path, containers) = container_files_runtime(root.path(), rm);
+            let _path = path.and_set("DOCKER_HOST", "unix:///configured.sock");
+            std::fs::write(pinned.join(&name), "false").unwrap();
+            std::fs::write(containers.join(&name), "false").unwrap();
+            let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+            pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+            if configured {
+                pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+                    &crate::containers::get_container_runtime(),
+                )
+                .unwrap();
+            }
+            let mut removed = false;
+            let released =
+                release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut removed);
+            assert_eq!(released.is_ok(), configured, "{rm}");
+            assert!(removed, "{rm}");
         }
     }
 

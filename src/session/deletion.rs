@@ -1871,6 +1871,11 @@ fn stage_teardown_worktrees(
         let outcome = teardown(&request.instance.id);
         let failed = matches!(&outcome, crate::containers::Teardown::Failed(_));
         container_gone = !failed;
+        // A pin on another endpoint names a container this did not touch.
+        let pin = request.instance.sandbox_pin.as_ref();
+        *pin_removed |= container_gone
+            && pin.is_some()
+            && crate::session::worktree_edit::pinned_elsewhere(pin).is_none();
         deletion_messages_for(outcome, messages, errors);
         if failed {
             return (false, None);

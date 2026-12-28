@@ -1026,7 +1026,7 @@ pub async fn trash_session(
                 })
             }
         };
-        // Saved on the row too: the client may have given up on this request.
+        // Kept on the Daemon's row too: the client may have given up on this request.
         let stop_failed = match &outcome {
             crate::session::trash::RelocateOutcome::Failed { reason }
             | crate::session::trash::RelocateOutcome::Relocated { warning: Some(reason), .. } => {
