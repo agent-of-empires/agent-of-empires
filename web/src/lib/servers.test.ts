@@ -25,7 +25,7 @@ function daemon(servers: string[]) {
     answer: "lost" as "lost" | "saved" | "refused",
     landLate: () => late.splice(0).forEach((l) => l()),
   };
-  const state = { ...has, writes: 0, beforeWrite: () => {} };
+  const state = { ...has, writes: 0, unreadable: false, beforeWrite: () => {} };
   vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
     if (init?.method === "PATCH") {
       state.writes++;
@@ -42,7 +42,7 @@ function daemon(servers: string[]) {
       }
       land();
     }
-    return Response.json({ web: { servers: state.servers } });
+    return state.unreadable ? Response.error() : Response.json({ web: { servers: state.servers } });
   });
   return state;
 }
@@ -59,21 +59,14 @@ it.each([
   expect(has.servers).toEqual(before);
 });
 
-it("an unconfirmed removal that lands between the next edit's read and write stays removed", async () => {
-  const has = daemon([WORK, LAB]);
-  expect(await edits.remove(work)).toBe(UNCERTAIN_ERROR);
-  has.answer = "saved";
-  has.beforeWrite = has.landLate;
-  expect(await edits.add(lab)).toBe(true);
-  has.landLate();
-  expect(has.servers).toEqual([LAB]);
-});
-
-it("a refused save is unconfirmed only while the same edit may have landed before", async () => {
+it("a refused save or a failed read is unconfirmed only while the same edit may have landed before", async () => {
   const has = daemon([LAB]);
   has.beforeWrite = () => void (has.answer = has.writes === 1 ? "lost" : "refused");
   expect(await edits.add(work), "its own second write is refused").toBe(UNCERTAIN_ERROR);
   expect(await edits.add(work), "pressed again").toBe(UNCERTAIN_ERROR);
+  expect(await edits.remove(lab), "never sent before").toBe(false);
+  has.unreadable = true;
+  expect(await edits.add(work), "the list can't be read").toBe(UNCERTAIN_ERROR);
   expect(await edits.remove(lab), "never sent before").toBe(false);
 });
 
@@ -98,6 +91,16 @@ it("an unconfirmed add that never landed doesn't refuse its address under anothe
   expect(await edits.add({ ...work, name: "Wrok" })).toBe(UNCERTAIN_ERROR);
   has.answer = "saved";
   expect(await edits.add(work)).toBe(true);
+  has.landLate();
+  expect(has.servers).toEqual([WORK]);
+});
+
+it("a removal another window made first is confirmed only once no save of this window can undo it", async () => {
+  const has = daemon([WORK, LAB]);
+  expect(await edits.remove(work)).toBe(UNCERTAIN_ERROR);
+  has.servers = [WORK];
+  has.answer = "saved";
+  expect(await edits.remove(lab)).toBe(true);
   has.landLate();
   expect(has.servers).toEqual([WORK]);
 });

@@ -56,17 +56,18 @@ type Edit = (now: SavedServer[]) => SavedServer[] | string;
 let inDoubt: SavedServer[] = [];
 
 /** Applies `edit`, a change of `server` alone, to the list as the Daemon has it now, which another window may have
- *  changed. While that server is in doubt only a committed save counts, even when the edit is already there. */
+ *  changed. While any server is in doubt only a committed save counts, even when the edit is already there. */
 async function saveEdit(server: SavedServer, edit: Edit): Promise<ServerSave> {
   const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
   for (let sends = 0; ; sends++) {
     const settings = await fetchSettings(undefined, signal);
-    if (!settings) return sends > 0 ? UNCERTAIN_ERROR : false;
+    // Not saved now, but an earlier save of the same server may have landed.
+    const notSaved = inDoubt.some(sameServer(server)) && UNCERTAIN_ERROR;
+    if (!settings) return notSaved;
     const now = parseServers(settings).others;
     const next = edit(now);
     if (typeof next === "string") return next;
-    const doubted = inDoubt.some(sameServer(server));
-    if (next.length === now.length && !doubted) {
+    if (next.length === now.length && inDoubt.length === 0) {
       notifySettingsChanged();
       announceSaved(now);
       return true;
@@ -79,8 +80,7 @@ async function saveEdit(server: SavedServer, edit: Edit): Promise<ServerSave> {
       announceSaved(next);
       return true;
     }
-    // Refused now, but an earlier save of the same server may have landed.
-    if (outcome === "rejected") return doubted ? UNCERTAIN_ERROR : false;
+    if (outcome === "rejected") return notSaved;
     inDoubt.push(server);
   }
 }
