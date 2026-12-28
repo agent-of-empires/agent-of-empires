@@ -1732,8 +1732,8 @@ impl LocalAutostartDisabled {
 pub(crate) struct ServiceDown(String);
 
 /// How long auto-start leaves a service manager to bring its Daemon back. launchd waits 10 s
-/// between two starts of a job. The wait for the lifecycle lock is separate and can add to this:
-/// a replacement holds that lock while it starts.
+/// between two starts of a job. Includes the wait for the lifecycle lock, which a replacement
+/// holds while it starts.
 const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Takes the lifecycle lock, first giving a service manager the time to replace its Daemon.
@@ -1741,10 +1741,20 @@ const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_s
 async fn acquire_for_autostart(
     announce_wait: bool,
 ) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
-    use crate::daemon::serve_files::{not_restarted, recorded_service};
+    use crate::daemon::serve_files::{not_restarted, recorded_service, still_busy};
+    let mut announced = false;
     let mut deadline = None;
     loop {
-        let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+        if deadline.is_none() && recorded_service().is_some() {
+            deadline = Some(tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
+        }
+        let acquire = crate::daemon::lifecycle::Transaction::acquire();
+        let transaction = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+                .await
+                .map_err(|_| ServiceDown(still_busy(SUPERVISED_RESTART_WAIT)))??,
+            None => acquire.await?,
+        };
         let status = daemon_status();
         let Some(service) = recorded_service() else {
             return Ok((transaction, status));
@@ -1760,7 +1770,8 @@ async fn acquire_for_autostart(
         }
         // The replacement needs the lock to start.
         drop(transaction);
-        if deadline.is_none() {
+        if !announced {
+            announced = true;
             tracing::info!(target: "serve.lifecycle", ?service, "waiting for the service manager to replace its Daemon");
             if announce_wait {
                 eprintln!(
@@ -1770,10 +1781,7 @@ async fn acquire_for_autostart(
                 );
             }
         }
-        // From here, because the lock can be busy for longer than the whole wait.
-        let deadline =
-            *deadline.get_or_insert_with(|| tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
-        if tokio::time::Instant::now() >= deadline {
+        if expired {
             let text = tokio::task::spawn_blocking(move || {
                 not_restarted(&service, SUPERVISED_RESTART_WAIT)
             });
@@ -4064,6 +4072,35 @@ mod tests {
         let started = std::time::Instant::now();
         stop_child_within(&mut child, std::time::Duration::from_secs(30)).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_lifecycle_lock_does_not_extend_the_wait_for_the_service() {
+        use crate::process::{Service, ServiceManager};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::daemon::serve_files::record_service(Some(Service {
+            manager: if cfg!(target_os = "macos") {
+                ServiceManager::Launchd
+            } else {
+                ServiceManager::SystemdUser
+            },
+            name: None,
+        }))
+        .unwrap();
+        let _held = crate::daemon::lifecycle::Transaction::try_acquire().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let error = acquire_for_autostart(false)
+            .await
+            .err()
+            .expect("lock is held");
+
+        assert!(error.is::<ServiceDown>(), "{error:#}");
+        assert!(!error.to_string().contains("not running"), "{error:#}");
+        let waited = started.elapsed();
+        let limit = SUPERVISED_RESTART_WAIT;
+        assert!(waited >= limit && waited < limit * 3 / 2, "{waited:?}");
     }
 
     #[tokio::test]
