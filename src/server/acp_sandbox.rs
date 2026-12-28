@@ -879,22 +879,23 @@ mod tests {
             fork.tool = "claude".into();
             fork.fork_pending = Some(PARENT.into());
             fork.fork_source_store = Some(source);
-            crate::session::test_support::admit_sandbox_store(&fork);
             let home = dirs::home_dir().unwrap();
             let child = crate::session::config::container_config::sandbox_store_dir(
                 "claude", &home, None, &fork.id,
             );
             let child = child.unwrap().unwrap();
             let _hooks = ConstructionHookCleanup(fork.id.clone());
-            let name = fork.sandbox_info.as_ref().unwrap().container_name.clone();
-            let _ = std::fs::remove_dir_all(runtime.path().join("resources/built-original"));
-            let old = runtime.path().join("resources/old");
-            let _ = std::fs::remove_dir_all(&old);
-            seed_running_resource(runtime.path(), "old", &name);
-            std::fs::write(old.join("agent"), "another-tool").unwrap();
-            let (state, store) = native(&fork).await;
-            fork.launches_fresh = fresh;
+            let next_id = |id: String| std::fs::write(runtime.path().join("next-id"), id).unwrap();
             let id = fork.id.clone();
+            next_id(format!("old-{id}"));
+            let (state, store) = native(&fork).await;
+            // A first come-up, which leaves the copy to the agent's start.
+            let (mut fork, _, created) = construct_for_test(store.clone(), fork).await;
+            assert!(created && !child.join("projects").exists());
+            let old = runtime.path().join(format!("resources/old-{id}"));
+            std::fs::write(old.join("agent"), "another-tool").unwrap();
+            next_id(format!("new-{id}"));
+            fork.launches_fresh = fresh;
             let exclusion = LaunchExclusion::acquire(state, &id, false).await.unwrap();
             let launched = ensure_container_for_session(store, fork, exclusion).await;
 
