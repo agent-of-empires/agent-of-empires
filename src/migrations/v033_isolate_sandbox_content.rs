@@ -1079,31 +1079,24 @@ fn recorded_agent(
         .map(|ran| (ran.name, paths)))
 }
 
-/// The agent `receipt` ran, and whether that is proven rather than read from the
-/// settings. A custom agent may run another agent by now, so the conversation in
-/// the store comes first.
+/// The agent that ran `receipt`'s tool, when its plan names several. Only history
+/// tells: the conversation in the store, or a built-in tool, which runs itself. No
+/// setting does, as a custom agent may have run another agent then.
 fn receipt_agent(
     row: &Value,
     receipt: &Receipt,
     launched: &[ContentRoot],
-    home: &Path,
-    config: &crate::session::Config,
-) -> Result<(Option<&'static str>, bool)> {
+) -> Result<Option<&'static str>> {
     if let Some((ran, _)) = recorded_agent(row, &receipt.tool, launched)? {
-        return Ok((Some(ran), true));
+        return Ok(Some(ran));
     }
-    let planned = &receipt.retired_identity;
-    let mut then = config.clone();
-    if let Some(detected) = planned.get("detect_as").and_then(Value::as_str) {
-        if planned.get("tool").and_then(Value::as_str) == Some(&receipt.tool) {
-            let detect_as = &mut then.session.agent_detect_as;
-            detect_as.insert(receipt.tool.clone(), detected.to_owned());
-        }
-    }
-    let roots = row_roots(planned, &receipt.tool, home, &then)?;
-    let resolved = roots.first().and_then(container_config::root_agent);
-    let native = crate::agents::native_definition(&receipt.tool).is_some();
-    Ok((resolved, native))
+    let detected = receipt
+        .retired_identity
+        .get("detect_as")
+        .and_then(Value::as_str);
+    let native = crate::agents::native_definition(&receipt.tool).map(|agent| agent.name);
+    Ok(native
+        .filter(|name| detected.is_none_or(|detected| detected.is_empty() || detected == *name)))
 }
 
 /// Refuse `launched`, the roots of one agent, when the session `row` already
@@ -1115,9 +1108,9 @@ fn receipt_agent(
 /// An agent with its own transaction in a store may stay: v1.31.0 let two share
 /// one, and an agent refused here never gets a transaction.
 ///
-/// What was recorded decides: the agent a transaction names, else
-/// [`receipt_agent`]. A transaction of v1.31.0 can name several, which proves
-/// none of them.
+/// A transaction of v1.31.0 can name several agents. Unless [`receipt_agent`]
+/// knows which one ran, its store may hold the files of any of them, so it
+/// refuses every agent without its own transaction.
 fn refuse_second_agent(
     app: &Path,
     row: &Value,
@@ -1136,7 +1129,7 @@ fn refuse_second_agent(
     let mut own = Vec::new();
     let id = row.get("id").and_then(Value::as_str);
     for receipt in committed_receipts(app, id.context("sandbox row has no id")?)? {
-        let (resolved, certain) = receipt_agent(row, &receipt, launched, home, config)?;
+        let resolved = receipt_agent(row, &receipt, launched)?;
         for part in receipt.roots {
             if part.published.is_none() {
                 continue;
@@ -1146,22 +1139,21 @@ fn refuse_second_agent(
                 .filter_map(|role| container_config::content_role_agent(role))
                 .collect();
             let single = named.first().filter(|_| named.len() == 1).copied();
-            let Some(ran) = single.or(resolved) else {
-                continue;
-            };
+            let ran = single.or(resolved);
             if identity(&part.root.path)? == part.published {
-                earlier.push((ran, part.root.path.clone()));
-                if ran == agent && (single.is_some() || certain) {
+                let agents = ran.map_or_else(|| named.into_iter().collect(), |ran| vec![ran]);
+                earlier.push((agents, part.root.path.clone()));
+                if ran == Some(agent) {
                     own.push(part.root.path.clone());
                 }
             }
-            published.push((ran, part.root.path));
+            published.extend(ran.map(|ran| (ran, part.root.path)));
             finished.insert(receipt.tool.clone());
         }
     }
     for tool in row_tools(row) {
         if let Some((ran, paths)) = recorded_agent(row, &tool, launched)? {
-            earlier.extend(paths.into_iter().map(|path| (ran, path)));
+            earlier.extend(paths.into_iter().map(|path| (vec![ran], path)));
             continue;
         }
         let roots = row_roots(row, &tool, home, config)?;
@@ -1172,16 +1164,18 @@ fn refuse_second_agent(
         for root in roots {
             let used = (agent, root.path);
             if !known || published.contains(&used) {
-                earlier.push(used);
+                earlier.push((vec![used.0], used.1));
             }
         }
     }
     for root in launched.iter().filter(|root| !own.contains(&root.path)) {
-        let other = |(other, path): &&(&str, PathBuf)| *other != agent && *path == root.path;
+        let other = |(agents, path): &&(Vec<&str>, PathBuf)| {
+            *path == root.path && agents.iter().any(|other| *other != agent)
+        };
         if let Some((earlier, _)) = earlier.iter().find(other) {
             return Err(container_config::SharedConfigDir {
                 folder: root.host.clone(),
-                earlier,
+                earlier: earlier.clone(),
                 launched: agent,
                 tool: tool.to_owned(),
             }
@@ -5902,8 +5896,8 @@ mod tests {
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
     /// directory, `=` the shared one again, `~` has the custom agents run Codex,
-    /// `*` launches as v1.31.0 did, `!` marks a refusal. `work` records its
-    /// conversation, and `view` only the agent it was detected as.
+    /// `*` launches as v1.31.0 did, `!` marks a refusal. Only `work` has
+    /// a recorded conversation.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
@@ -5916,7 +5910,7 @@ mod tests {
             "-codex *claude =*codex claude codex",
             "work ~work! claude codex!",
             "*work work codex! ~work! claude",
-            "*view view codex! ~view! claude",
+            "*view view! ~view! claude! -view",
             "~*work *claude work claude!",
         ] {
             let temporary = tempfile::tempdir().unwrap();
@@ -5937,13 +5931,10 @@ mod tests {
             };
             let work_runs = |agent: &str| {
                 crate::session::config::update_config(|config| {
-                    let session = &mut config.session;
-                    let (work, view) = (
-                        &mut session.agent_execution_as,
-                        &mut session.agent_detect_as,
-                    );
-                    work.insert("work".into(), agent.into());
-                    view.insert("view".into(), agent.into());
+                    for custom in ["work", "view"] {
+                        let runs = &mut config.session.agent_execution_as;
+                        runs.insert(custom.into(), agent.into());
+                    }
                 })
                 .unwrap();
             };
@@ -5967,9 +5958,6 @@ mod tests {
                 let mut next = instance.clone();
                 next.swap_tool(tool);
                 let config = crate::session::Config::load().unwrap();
-                if tool == "view" && instance.tool != tool {
-                    next.detect_as = config.session.agent_detect_as[tool].clone();
-                }
                 let selection = container_config::ContainerAgentSelection::new(tool, None);
                 let admitted = if launch.contains('*') {
                     admit_as_v1_31(&next, &config);
@@ -5995,12 +5983,14 @@ mod tests {
                     let named = format!("(`{tool}`) cannot use the folder");
                     let fix = format!("Give `{tool}` its own folder");
                     assert!(error.contains(&named) && error.contains(&fix), "{error}");
+                    let unknown = error.contains("set it up for Claude Code and Codex");
+                    assert_eq!(unknown, tool == "view", "{error}");
                 }
                 // A refused switch changes nothing.
                 if !refused {
                     next.agent_session_id = Some(tool.to_owned());
                     let root = instance_roots(&next).unwrap().remove(0);
-                    next.agent_session_binding = (tool != "view").then(|| {
+                    next.agent_session_binding = (tool == "work").then(|| {
                         serde_json::from_value(serde_json::json!({
                             "session_id": tool,
                             "execution": {

@@ -1775,7 +1775,8 @@ pub(crate) fn root_agent(
 #[error("{} {}. {}", self.problem(), self.fix(), self.cost())]
 pub(crate) struct SharedConfigDir {
     pub(crate) folder: PathBuf,
-    pub(crate) earlier: &'static str,
+    /// Several when nothing recorded which of them ran.
+    pub(crate) earlier: Vec<&'static str>,
     pub(crate) launched: &'static str,
     pub(crate) tool: String,
 }
@@ -1800,12 +1801,22 @@ impl SharedConfigDir {
         if !self.runs_by_name() {
             launched = format!("{launched} (`{}`)", self.tool);
         }
+        let earlier: Vec<_> = self
+            .earlier
+            .iter()
+            .copied()
+            .map(agent_display_name)
+            .collect();
+        let reason = match earlier.as_slice() {
+            [one] => format!("the session keeps {one}'s files there"),
+            several => format!(
+                "an earlier version of AoE set it up for {} and did not record which one ran",
+                several.join(" and ")
+            ),
+        };
         format!(
-            "{} cannot use the folder `{}` in this session, because the session keeps {}'s \
-             files there.",
-            launched,
+            "{launched} cannot use the folder `{}` in this session, because {reason}.",
             self.folder.display(),
-            agent_display_name(self.earlier),
         )
     }
 
