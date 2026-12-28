@@ -599,61 +599,6 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true)
     }
 
-    /// Refuses a start that would leave the pinned container behind on another endpoint and
-    /// build a second one. Changes nothing.
-    fn check_sandbox_endpoint(
-        &self,
-        config: &crate::session::LaunchConfig,
-    ) -> Result<containers::PinMove> {
-        let sandbox = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled);
-        let (Some(pin), Some(sandbox)) = (&self.sandbox_pin, sandbox) else {
-            return Ok(containers::PinMove::Keep);
-        };
-        // What a create would route by, as `DockerContainer::pin` records it.
-        let environment =
-            crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
-        let inherit = containers::container_interface::docker_env_args(&environment).inherit;
-        Ok(pin.runtime.ensure_start_reaches(
-            &config.global.sandbox.container_runtime.into(),
-            &inherit,
-            &DockerContainer::generate_name(&self.id),
-            &pin.container_id,
-        )?)
-    }
-
-    /// Runs the recorded endpoint check for a caller that only needs it to pass.
-    pub fn ensure_local_sandbox_endpoint(&self) -> Result<()> {
-        self.check_sandbox_endpoint(&crate::session::storage::local_launch_configuration(
-            &self.effective_profile(),
-            self.repo_config_path(),
-        ))
-        .map(drop)
-    }
-
-    /// Decides it before anything is removed, renamed or built, and saves the decision, so no
-    /// later step of this launch can be refused for what an earlier one took away.
-    pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<()> {
-        let config = store.launch_configuration(self.repo_config_path())?;
-        let moved = match self.check_sandbox_endpoint(&config)? {
-            containers::PinMove::Keep => return Ok(()),
-            containers::PinMove::Forget => None,
-            containers::PinMove::Repoint(runtime) => (self.sandbox_pin.clone()).map(|mut pin| {
-                pin.runtime = *runtime;
-                pin
-            }),
-        };
-        let before = std::mem::replace(&mut self.sandbox_pin, moved.clone());
-        store.update(|rows, _| {
-            if let Some(row) = rows
-                .iter_mut()
-                .find(|row| row.id == self.id && row.sandbox_pin == before)
-            {
-                row.sandbox_pin.clone_from(&moved);
-            }
-            Ok(())
-        })
-    }
-
     /// `agent_launch` starts the agent, so a running container that does not hold its
     /// provider inputs is replaced; without it a running container is always reused.
     fn ensure_container_guarded(
@@ -665,8 +610,6 @@ impl Instance {
         agent_launch: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
         let acp_workspace_guard = self.is_structured();
-        // Before anything is recovered, removed or built, on every path into a container.
-        self.settle_sandbox_endpoint(store)?;
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
@@ -1218,7 +1161,6 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         );
-        self.check_sandbox_endpoint(&config)?;
         if !config.profile.host_hooks.before_start.is_empty() || self.sandbox_store_move_pending() {
             return Ok(());
         }

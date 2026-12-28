@@ -356,10 +356,7 @@ pub(crate) fn api_error(
 pub(crate) fn container_kept_response(error: &anyhow::Error) -> Option<axum::response::Response> {
     use crate::containers::error::DockerError::*;
     match error.downcast_ref()? {
-        cause @ (ContainerKept(_)
-        | CannotReplace(_)
-        | ProviderInputUnknown { .. }
-        | PinnedElsewhere(_)) => {
+        cause @ (ContainerKept(_) | CannotReplace(_) | ProviderInputUnknown { .. }) => {
             let code = crate::daemon::ApiErrorCode::StartFailed;
             Some(api_error_with_code_header(code, cause.to_string()))
         }
@@ -386,9 +383,7 @@ pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) ->
             text.replace("try again", "switch again")
                 .replace("Try again", "Switch again"),
         ),
-        Some(cause @ (NotInstalled | PermissionDenied | PinnedElsewhere(_))) => {
-            Some(cause.to_string())
-        }
+        Some(cause @ (NotInstalled | PermissionDenied)) => Some(cause.to_string()),
         Some(cause @ (DaemonNotRunning | ProviderInputUnknown { .. })) => {
             Some(format!("{cause}. Then switch again"))
         }

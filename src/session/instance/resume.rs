@@ -881,10 +881,6 @@ impl Instance {
             Ok(())
         };
         planned
-            .and_then(|()| match old_container {
-                OldContainer::Keep => Ok(()),
-                _ => self.settle_sandbox_endpoint(storage),
-            })
             .and_then(|()| self.clear_old_sandbox_container(old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
@@ -914,10 +910,7 @@ impl Instance {
             && self.is_sandboxed()
             && !self.is_structured()
         {
-            // Settled before the pane is killed.
-            let result = self
-                .settle_sandbox_endpoint(storage)
-                .and_then(|()| self.retire_terminal_sandbox(revival.as_ref(), old_container));
+            let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
             match result {
                 Ok((publication, aside)) => {
                     set_aside = aside;

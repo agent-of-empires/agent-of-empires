@@ -482,16 +482,6 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         return response;
     }
 
-    // Before the worker is stopped: it may still run on the pinned endpoint.
-    let row = preflight_instance.clone();
-    let reachable = tokio::task::spawn_blocking(move || row.ensure_local_sandbox_endpoint()).await;
-    if let Err(error) = reachable
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result)
-    {
-        return launch_error_response("sandbox container check", &error);
-    }
-
     let stop_request = state
         .acp_supervisor
         .begin_restart_stop_request(&id, &restart)
@@ -1919,7 +1909,6 @@ async fn refuse_switch_before_stop(
                 | ContainerKept(_)
                 | CannotReplace(_)
                 | ProviderInputUnknown { .. }
-                | PinnedElsewhere(_)
         )
     ) {
         let what = provider.map_or("agent", |_| "provider");
