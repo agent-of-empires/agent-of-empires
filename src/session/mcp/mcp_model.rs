@@ -4,6 +4,7 @@
 //! wins per server name. Display must go through [`ResolvedMcpServer::redacted`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
 
@@ -605,7 +606,8 @@ pub struct NativeRead {
     pub servers: Vec<ProjectMcpServer>,
     pub disabled_names: BTreeSet<String>,
     pub skipped: Vec<String>,
-    /// The config file read, which keys drift state. Empty for an unknown agent.
+    /// The config file read, which keys drift state. Empty for an unknown agent
+    /// or a path that kept changing during the read; nothing is reconciled then.
     pub store: String,
 }
 
@@ -635,11 +637,25 @@ fn read_native(
 
 /// Parses the file `native_config_path` or [`served_native_path`] named.
 pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Result<NativeRead> {
+    read_native_bound(agent_key, path, cwd, |_| {})
+}
+
+/// `around_open` lets a test change the path before (`false`) and after (`true`) each open.
+fn read_native_bound(
+    agent_key: &str,
+    path: PathBuf,
+    cwd: Option<&Path>,
+    around_open: impl FnMut(bool),
+) -> Result<NativeRead> {
     let Some(config) = native_config_for(agent_key) else {
         return Ok(NativeRead::default());
     };
-    let mut read = match config {
-        NativeMcpConfig::StandardJson(_) => read_json::<ClaudeConfigFile, _>(
+    let (file, store) = open_native(&path, around_open)
+        .with_context(|| format!("opening native MCP config at {}", path.display()))?;
+    let mut read = match (file, config) {
+        (None, _) => NativeRead::default(),
+        (Some(file), NativeMcpConfig::StandardJson(_)) => read_json::<ClaudeConfigFile, _>(
+            file,
             &path,
             |f| {
                 let disabled = cwd
@@ -651,16 +667,71 @@ pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Res
                 (f.mcp_servers, disabled)
             },
             convert_standard,
-        ),
-        NativeMcpConfig::GeminiJson(_) => read_json::<GeminiConfigFile, _>(
+        )?,
+        (Some(file), NativeMcpConfig::GeminiJson(_)) => read_json::<GeminiConfigFile, _>(
+            file,
             &path,
             |f| (f.mcp_servers, BTreeSet::new()),
             convert_gemini,
-        ),
-        NativeMcpConfig::CodexToml(_) => read_codex_toml(&path),
-    }?;
-    read.store = store_key(&path);
+        )?,
+        (Some(file), NativeMcpConfig::CodexToml(_)) => read_codex_toml(file, &path)?,
+    };
+    read.store = store;
     Ok(read)
+}
+
+/// Opens the configured path and names the store of the file that was opened;
+/// `None` is a missing file. Agents replace their config by rename, so a mismatch
+/// is retried. A path that never settles gets no store but can still be launched.
+fn open_native(
+    path: &Path,
+    mut around_open: impl FnMut(bool),
+) -> std::io::Result<(Option<File>, String)> {
+    let mut tries = 5;
+    loop {
+        let key = resolve_config_path(path, false).ok();
+        around_open(false);
+        let file = match File::open(path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        around_open(true);
+        let bound = match (&file, &key) {
+            (Some(file), Some(key)) => names_file(key, file),
+            (Some(_), None) => false,
+            (None, Some(key)) => matches!(
+                key.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            // An unopenable path does not resolve, and is keyed as written.
+            (None, None) => true,
+        };
+        if bound && resolve_config_path(path, false).ok() == key {
+            return Ok((file, encode_key(key.as_deref().unwrap_or(path))));
+        }
+        tries -= 1;
+        if tries == 0 {
+            warn!(target: "acp.mcp", path = %path.display(), "native MCP config kept changing; not reconciling it");
+            return Ok((file, String::new()));
+        }
+    }
+}
+
+/// Whether `key` itself is the opened file, which a later switch back cannot fake.
+#[cfg(unix)]
+fn names_file(key: &Path, file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (key.symlink_metadata(), file.metadata()),
+        (Ok(named), Ok(open)) if (named.dev(), named.ino()) == (open.dev(), open.ino())
+    )
+}
+
+/// Stable std has no file identity here, so the key comparison is the only check.
+#[cfg(not(unix))]
+fn names_file(_key: &Path, _file: &File) -> bool {
+    true
 }
 
 /// The drift-store identity of a native config file, lossless for any path.
@@ -875,18 +946,11 @@ fn convert_tolerant<R>(
 
 /// Streams the file so a large `~/.claude.json` is parsed without materializing history.
 fn read_json<F: serde::de::DeserializeOwned, R>(
+    file: File,
     path: &Path,
     split: impl FnOnce(F) -> (BTreeMap<String, R>, BTreeSet<String>),
     convert: impl Fn(String, R) -> Result<ProjectMcpServer>,
 ) -> Result<NativeRead> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NativeRead::default()),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("opening native MCP config at {}", path.display()))
-        }
-    };
     let parsed: F = serde_json::from_reader(BufReader::new(file))
         .with_context(|| format!("parsing native MCP config at {}", path.display()))?;
     let (servers, disabled_names) = split(parsed);
@@ -1010,15 +1074,9 @@ fn convert_codex(name: String, raw: CodexRawServer) -> Result<ProjectMcpServer> 
     Ok(ProjectMcpServer { name, transport })
 }
 
-fn read_codex_toml(path: &Path) -> Result<NativeRead> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NativeRead::default()),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("reading native MCP config at {}", path.display()))
-        }
-    };
+fn read_codex_toml(file: File, path: &Path) -> Result<NativeRead> {
+    let text = std::io::read_to_string(file)
+        .with_context(|| format!("reading native MCP config at {}", path.display()))?;
     let parsed: CodexConfigFile = toml::from_str(&text)
         .with_context(|| format!("parsing native MCP config at {}", path.display()))?;
     let disabled_names = parsed
@@ -1399,6 +1457,46 @@ mod tests {
         let read = read_native("claude", tmp.path(), None, None).unwrap();
         assert!(read.servers.is_empty());
         assert_ne!(read.store, store_key(&tmp.path().join("real.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_path_switched_during_a_read_never_crosses_stores() {
+        let app = crate::session::test_support::isolate_app_dir();
+        let root = app.path().canonicalize().unwrap();
+        for name in ["a", "b"] {
+            let native = format!(r#"{{"mcpServers":{{"{name}":{{"command":"c"}}}}}}"#);
+            write(&root, name, &native);
+        }
+        let link = root.join(".claude.json");
+        let point = |target: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+        };
+        let read = |hook: &mut dyn FnMut(bool)| {
+            point("a");
+            read_native_bound("claude", link.clone(), None, hook).unwrap()
+        };
+        // Away and back around every open, to another file and to none.
+        for away in ["b", "gone"] {
+            let unbound = read(&mut |opened| point(if opened { "a" } else { away }));
+            assert_eq!(unbound.store, "", "{away}");
+            crate::session::mcp::mcp_state::reconcile_agent("claude", &unbound).unwrap();
+        }
+        let state = crate::session::get_app_dir()
+            .unwrap()
+            .join("mcp_state.json");
+        assert!(!state.exists());
+
+        let mut once = true;
+        let bound = read(&mut |opened| {
+            if opened && std::mem::take(&mut once) {
+                point("b");
+            }
+        });
+        assert_eq!(bound.store, store_key(&root.join("b")));
+        assert_eq!(names(&bound.servers), ["b"]);
     }
 
     #[test]

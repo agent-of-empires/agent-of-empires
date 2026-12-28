@@ -223,6 +223,10 @@ pub async fn resolve_mcp_conflict(
                 return Ok(mcp_state::ResolveStatus::Stale);
             };
             let read = mcp_model::read_native_at(&body.agent, path, None)?;
+            // The path can change between the check above and this read.
+            if read.store != body.store {
+                return Ok(mcp_state::ResolveStatus::Stale);
+            }
             let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
             let Some(conflict) = reconcile
                 .conflicts

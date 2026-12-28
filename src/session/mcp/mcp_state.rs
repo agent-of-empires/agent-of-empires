@@ -168,6 +168,11 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
         });
     }
 
+    // No file to key the definitions by.
+    if read.store.is_empty() {
+        return Ok(McpReconcile::default());
+    }
+
     let current: BTreeMap<String, ProjectMcpServer> = read
         .servers
         .iter()
