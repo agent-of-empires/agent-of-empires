@@ -11,6 +11,7 @@ use crate::tui::styles::Theme;
 pub struct PluginLinkPickerDialog {
     links: Vec<(String, String)>,
     cursor: usize,
+    scroll_offset: usize,
     dialog_area: Rect,
     list_area: Rect,
     footer: HintButtons,
@@ -21,6 +22,7 @@ impl PluginLinkPickerDialog {
         Self {
             links,
             cursor: 0,
+            scroll_offset: 0,
             dialog_area: Rect::default(),
             list_area: Rect::default(),
             footer: HintButtons::default(),
@@ -34,7 +36,9 @@ impl PluginLinkPickerDialog {
         if let Some(key) = self.footer.key_at(col, row) {
             return self.handle_key(key);
         }
-        let Some(idx) = super::row_index(self.list_area, col, row, self.links.len()) else {
+        let Some(idx) = (super::contains(self.list_area, col, row)
+            .then(|| (row - self.list_area.y) as usize + self.scroll_offset))
+        .filter(|idx| *idx < self.links.len()) else {
             return DialogResult::Continue;
         };
         self.cursor = idx;
@@ -42,7 +46,9 @@ impl PluginLinkPickerDialog {
     }
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let hovered = super::row_index(self.list_area, col, row, self.links.len());
+        let hovered = super::contains(self.list_area, col, row)
+            .then(|| (row - self.list_area.y) as usize + self.scroll_offset)
+            .filter(|idx| *idx < self.links.len());
         self.footer.handle_hover(col, row) | super::hover_select(&mut self.cursor, hovered)
     }
 
@@ -116,6 +122,7 @@ impl PluginLinkPickerDialog {
         let mut state = ListState::default();
         state.select(Some(self.cursor));
         frame.render_stateful_widget(list, list_area, &mut state);
+        self.scroll_offset = state.offset();
 
         self.footer.render(
             frame,

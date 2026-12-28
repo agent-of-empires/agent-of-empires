@@ -5245,12 +5245,38 @@ impl HomeView {
                     self.plugin_ui
                         .snapshot
                         .links_for(&command.plugin_id, slot, &id, &session_id);
-                match links.len() {
-                    0 => self.flash_status("No link for this session yet"),
-                    1 => self.open_plugin_link(&links[0].0),
+                // Resolve relative links against the dashboard origin captured
+                // now, so a later poll that changes the origin cannot retarget a
+                // link the user opens from the picker.
+                let origin = self.plugin_ui.dashboard_url.clone();
+                let mut resolved = Vec::new();
+                let mut resolve_error = None;
+                for (href, label) in links {
+                    match crate::tui::structured_view::dashboard_href::resolve_href(
+                        origin.as_deref(),
+                        &href,
+                    ) {
+                        Ok(url) => resolved.push((url, label)),
+                        Err(error) if resolve_error.is_none() => {
+                            resolve_error = Some(error);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if resolved.is_empty() {
+                    if let Some(error) = resolve_error {
+                        self.flash_status(format!("Could not open the link: {error}"));
+                    } else {
+                        self.flash_status("No link for this session yet");
+                    }
+                    return None;
+                }
+                match resolved.len() {
+                    1 => self.open_plugin_link(&resolved[0].0),
                     _ => {
-                        self.plugin_link_picker_dialog =
-                            Some(crate::tui::dialogs::PluginLinkPickerDialog::new(links));
+                        self.plugin_link_picker_dialog = Some(
+                            crate::tui::dialogs::PluginLinkPickerDialog::new(resolved),
+                        );
                     }
                 }
             }
