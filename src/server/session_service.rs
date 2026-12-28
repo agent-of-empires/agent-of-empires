@@ -4723,6 +4723,8 @@ impl SessionService {
                 && row.source_profile == *profile
                 && row.created_at == *created_at
                 && row.lifecycle_generation == *generation
+                && (row.require_resolved_acp_selection().is_ok()
+                    || self.admitted_queue_start(row, None))
         });
         known
             && matches!(

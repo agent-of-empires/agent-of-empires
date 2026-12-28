@@ -131,23 +131,32 @@ recordedTest("Retry same reopens the saved conversation after a refused Load", a
   expect(prompt.status, await prompt.text()).toBe(202);
   await waitForReplayContains(serve.baseUrl, sessionId, [savedReply, "prompt_complete"], { mode: "all" });
 
-  const stopped = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
-  expect(stopped.status, await stopped.text()).toBe(204);
-  await spawnAcpAgent(serve.baseUrl, sessionId);
   await openSession(page, serve, sessionId);
-
-  const recovery = page.getByTestId("conversation-recovery-line");
-  const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
   const composer = page.locator('textarea[name="input"]');
   const send = page.getByRole("button", { name: "Send message", exact: true });
   const draft = "Continue only after the saved conversation opens.";
+  await composer.fill(draft);
+  await expect(send).toBeEnabled();
+
+  const stopped = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
+  expect(stopped.status, await stopped.text()).toBe(204);
+  await spawnAcpAgent(serve.baseUrl, sessionId);
+
+  const recovery = page.getByTestId("conversation-recovery-line");
+  const retry = recovery.getByRole("button", { name: "Retry same", exact: true });
   await expect(retry).toBeEnabled({ timeout: 15_000 });
   await expect(recovery).toContainText("The agent could not open this conversation. Your messages are saved.");
   await expect(recovery.getByRole("button", { name: "Start fresh", exact: true })).toBeEnabled();
   await expect(page.getByText(savedReply, { exact: true })).toBeVisible();
-  // Drafting does not grant prompt authority. A nonempty draft makes the send check meaningful.
-  await composer.fill(draft);
-  await expect(send).toBeDisabled();
+  await expect(composer).toHaveValue(draft);
+  await expect(
+    page.getByRole("button", { name: "Messages can't be sent until the conversation is ready.", exact: true }),
+  ).toBeDisabled();
+  const refused = await postAcp(serve.baseUrl, sessionId, "/prompt", { text: draft });
+  expect(refused.status, await refused.text()).toBe(409);
+  const queue = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/queue`);
+  expect(queue.status).toBe(200);
+  expect(await queue.json()).toEqual([]);
   const refusedSid = await currentSid();
   expect(refusedSid).toBe(savedSid);
   await info.attach("refused-load-retry-same", { body: await page.screenshot(), contentType: "image/png" });
@@ -325,20 +334,8 @@ recordedTest(
     await expect(stopButton).toBeVisible();
     expect(deliveries()).toBe(0);
 
-    // The accepted Send is handed off with the worker, not stored in the visible queue.
+    // Initial Creation has only the host-intent slot, not durable queue admission.
     expect(await readQueue()).toEqual([]);
-    const queued = { id: "stalled-start-follow-up", text: "Follow up after the stalled start." };
-    const enqueue = await fetch(queueUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(queued),
-    });
-    const queuedBody = await enqueue.text();
-    expect(enqueue.status, queuedBody).toBe(200);
-    expect(JSON.parse(queuedBody)).toMatchObject(queued);
-    const queueBeforeRestart = await readQueue();
-    expect(queueBeforeRestart).toMatchObject([queued]);
-
     await waitForRestartOffer();
     const res = await confirmFresh();
     const firstRecovery = res.request().postDataJSON();
@@ -357,6 +354,18 @@ recordedTest(
     // The replacement starts a new clock, even if reaching the next list poll advanced it a few seconds.
     await expect(line.getByTestId("startup-wait-elapsed")).toHaveText(/^0:[012]\d$/);
     expect(deliveries()).toBe(0);
+    // The carried Send still is not a queue row. The admitted replacement can
+    // independently accept a durable follow-up while its native New is in flight.
+    expect(await readQueue()).toEqual([]);
+    const queued = { id: "stalled-start-follow-up", text: "Follow up after the stalled start." };
+    const enqueue = await fetch(queueUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(queued),
+    });
+    const queuedBody = await enqueue.text();
+    expect(enqueue.status, queuedBody).toBe(200);
+    expect(JSON.parse(queuedBody)).toMatchObject(queued);
     const queueOnReplacement = await readQueue();
     expect(queueOnReplacement).toMatchObject([queued]);
     await waitForRestartOffer();
@@ -413,7 +422,6 @@ recordedTest(
     await info.attach("repeated-stalled-start-prompt-proof", {
       body: JSON.stringify(
         {
-          queueBeforeRestart,
           queueOnReplacement,
           carriedPromptDeliveries: deliveries(),
           queuedPromptDeliveries: deliveries(queued.text),
