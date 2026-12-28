@@ -365,35 +365,12 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-edit")).toEqual([]);
   });
 
-  it.each([
-    [300, ["a"]],
-    // Too little for the mark of its removal, without which a reload would send the dropped row.
-    [20, []],
-  ])("takes its own transcript's place in full storage when that leaves %i characters", (left, stored) => {
+  it("stores a row in place of its own transcript when storage is full", () => {
     persistState("pr-full", withRows());
-    const freed = (key("pr-full") + localStorage.getItem(key("pr-full"))).length;
-    const edit = (text: string) => row("a", { text, pendingEdit: true });
-    const entry = `${PENDING_KEY_PREFIX}pr-full:a${JSON.stringify({ savedAt: Date.now(), row: edit("") })}`;
     leaveRoom(0);
-    const long = edit("x".repeat(freed - entry.length - left));
-    cacheSet("pr-full", withRows(long));
+    cacheSet("pr-full", withRows(row("a", { text: "x".repeat(400) })));
     expect(localStorage.getItem(key("pr-full"))).toBeNull();
-    // Nor does the retry on the next change take that room.
-    cacheSet("pr-full", withRows(long));
-    expect(pendingKeys("pr-full")).toEqual(stored);
-    cacheSet("pr-full", withRows());
-    expect(pendingKeys("pr-full")).toEqual([]);
-  });
-
-  it("writes a row that fits, and edits a stored one, without evicting its own transcript", () => {
-    persistState("pr-own", withRows());
-    const entry = `${PENDING_KEY_PREFIX}pr-own:a${JSON.stringify({ savedAt: Date.now(), row: row("a") })}`;
-    leaveRoom(entry.length);
-    cacheSet("pr-own", withRows(row("a")));
-    expect(loadedIds("pr-own")).toEqual(["a"]);
-    cacheSet("pr-own", withRows(row("a", { text: "x".repeat(50) })));
-    expect(loadedPending("pr-own")).toEqual([{ id: "a", text: row("a").text }]);
-    expect(localStorage.getItem(key("pr-own"))).not.toBeNull();
+    expect(loadedIds("pr-full")).toEqual(["a"]);
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
@@ -444,14 +421,14 @@ describe("pending queued rows", () => {
   });
 
   it("retries a pending write that failed on quota", () => {
-    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
       throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
     });
     cacheSet("pr-quota", withRows(row("a")));
     expect(pendingKeys("pr-quota")).toEqual([]);
-    spy.mockRestore();
     cacheSet("pr-quota", withRows(row("a")));
     expect(pendingKeys("pr-quota")).toEqual(["a"]);
+    spy.mockRestore();
   });
 
   const rejection = { id: "rejected-7", text: "again", reason: "", rejectedAt: "" };

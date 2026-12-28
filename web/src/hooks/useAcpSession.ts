@@ -34,6 +34,7 @@ import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection
 import {
   cacheGet,
   cacheSet,
+  dropPendingRow,
   flushPersist,
   isQueuedReplayBlocked,
   onQueueClearRelease,
@@ -414,7 +415,9 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
   if (order.clear) return;
   const ids = new Set(visibleIds);
   for (const id of ids) {
-    if (order.waiting.delete(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+    if (!order.waiting.delete(id)) continue;
+    dropPendingRow(sessionId, id);
+    dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
   }
   const deferred = new Set<string>();
   let release!: (allow: boolean) => void;
@@ -1410,6 +1413,7 @@ export function useAcpSession(
     (id: string) => {
       const row = queuedPromptsRef.current.find((q) => q.id === id);
       const held = row?.held;
+      if (sessionId && !held) dropPendingRow(sessionId, id);
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {

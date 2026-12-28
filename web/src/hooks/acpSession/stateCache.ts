@@ -280,17 +280,8 @@ const writtenPendingText = new Map<string, Map<string, string>>();
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
-  const save = () => safeSetItem(key, body);
-  let ok: boolean;
-  if (hasStored(key)) {
-    ok = save() || (evictOldestPersistedAcpState(storageKey(sessionId)) && save());
-  } else {
-    // In full storage also in place of this Session's own transcript: with an entry, no tab that evicts one can take
-    // the row along. The spaces keep room for the mark of its removal, without which a reload would send a dropped row.
-    const room = " ".repeat(doneMark(sessionId, row.id).join("").length);
-    const refused = knownPendingIds.get(sessionId)?.has(row.id);
-    ok = (!refused && save()) || (storeWithEviction(key, body + room) && save());
-  }
+  // Also in place of this Session's own transcript: with an entry, no tab that evicts one can take the row along.
+  const ok = storeWithEviction(key, body);
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
@@ -299,12 +290,17 @@ function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   return ok;
 }
 
-const doneMark = (sessionId: string, id: string) =>
-  [donePrefix(sessionId) + id, JSON.stringify({ savedAt: Date.now() })] as const;
-
 function writeDoneMark(sessionId: string, id: string): boolean {
-  const [key, body] = doneMark(sessionId, id);
+  const key = donePrefix(sessionId) + id;
+  const body = JSON.stringify({ savedAt: Date.now() });
   return safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
+}
+
+/** Empties the entry of a row the user drops, before the row goes. That always fits and makes room for its terminal
+ *  mark, so a reload can't send it. A send keeps the entry until then: a refusal queues the row again. */
+export function dropPendingRow(sessionId: string, id: string): void {
+  const key = pendingPrefix(sessionId) + id;
+  if (hasStored(key)) safeSetItem(key, JSON.stringify({ savedAt: Date.now() }));
 }
 
 function syncPendingRows(sessionId: string, state: AcpState): void {
