@@ -424,19 +424,12 @@ fn pinned_version(
     }
 }
 
-/// Whether `config` gives a session of `tool` variables the version probe doesn't use, so
-/// the session may run another copy.
-fn config_may_change_copy(config: &crate::session::Config, tool: Option<&str>) -> bool {
-    let session = &config.session;
-    session.inherit_host_environment
+/// Whether `config` gives every session variables the version probe doesn't use, so the
+/// session may run another copy.
+fn config_may_change_copy(config: &crate::session::Config) -> bool {
+    config.session.inherit_host_environment
         || !config.host_hooks.before_session.is_empty()
         || !config.environment.is_empty()
-        || tool.is_some_and(|tool| {
-            session
-                .agent_config_dir
-                .get(tool)
-                .is_some_and(|dir| crate::session::config::is_resolvable_agent_config_dir(dir))
-        })
 }
 
 /// Whether a session of `spec` gets a variable the version probe doesn't: a plugin's
@@ -451,33 +444,45 @@ fn probe_lacks_session_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool
             .any(|(key, _)| !forwards_env_key(key.as_ref()))
 }
 
-/// What `row` runs for each agent name `config` still sends to it, in a session of its tool.
-/// Empty when the config replaces them all.
-fn launched_specs(
+/// What `row` runs for each agent name `config` still sends to it, and whether that launch has
+/// a usable `agent_config_dir`. Empty when the config replaces every name.
+fn launches(
     registry: &AgentRegistry,
     config: &crate::session::Config,
     row: &ResolvedAcpAgent,
-) -> Vec<crate::acp::agent_registry::AgentSpec> {
-    use crate::acp::supervisor::{apply_agent_command_override, command_override_for_spawn};
+) -> Vec<(crate::acp::agent_registry::AgentSpec, bool)> {
+    use crate::acp::supervisor::{
+        apply_agent_command_override, command_override_for_spawn, declared_config_key,
+    };
+    use crate::session::config::is_resolvable_agent_config_dir;
     let session = &config.session;
     let command_override = row
         .paired_tool
         .as_deref()
         .and_then(|tool| command_override_for_spawn(tool, &session.resolve_tool_command(tool)));
-    row.launch_names()
-        .chain(session.agent_detect_as.keys().map(String::as_str))
-        .filter(|name| {
+    let tool = row.paired_tool.as_deref().unwrap_or(&row.id);
+    let own = row.launch_names().map(|name| (tool, name, name));
+    let custom = session
+        .agent_detect_as
+        .iter()
+        .map(|(name, base)| (name.as_str(), name.as_str(), base.as_str()));
+    own.chain(custom)
+        .filter(|(_, name, _)| {
             registry
                 .launched_row(name, session)
                 .is_some_and(|launched| launched.id == row.id)
         })
-        .map(|name| {
+        .map(|(tool, name, native)| {
+            let config_dir = session
+                .agent_config_dir
+                .get(declared_config_key(session, tool, name, native));
             let mut spec = row.spec.clone();
             if let Some(command_override) = &command_override {
                 // A malformed command leaves the spec as it is; the session reports it.
                 let _ = apply_agent_command_override(name, true, command_override, &mut spec);
             }
-            spec
+            let has_config_dir = config_dir.is_some_and(|dir| is_resolvable_agent_config_dir(dir));
+            (spec, has_config_dir)
         })
         .collect()
 }
@@ -491,7 +496,7 @@ async fn check_version(
     prebuilt: bool,
 ) -> (Option<AgentVersionIssue>, Vec<String>) {
     let required = required_version(row);
-    let launched = launched_specs(registry, config, row);
+    let launched = launches(registry, config, row);
     if launched.is_empty() {
         let note = required.map(|(min, _)| {
             format!("your config's `agent_acp_cmd` or `agent_detect_as` replaces this agent, so doctor doesn't check >={min}")
@@ -505,13 +510,12 @@ async fn check_version(
     } else {
         None
     };
-    let runs_checked_copy = launched
-        .iter()
-        .any(|spec| spec.command == row.spec.command && (pinned || spec.args == row.spec.args));
+    let runs_checked_copy = launched.iter().any(|(spec, has_config_dir)| {
+        spec.command == row.spec.command
+            && (pinned || spec.args == row.spec.args && !has_config_dir)
+    });
     let provisional = !runs_checked_copy
-        || !pinned
-            && (config_may_change_copy(config, row.paired_tool.as_deref())
-                || probe_lacks_session_env(&row.spec));
+        || !pinned && (config_may_change_copy(config) || probe_lacks_session_env(&row.spec));
     version_verdict(row, command_present, prebuilt, provisional, probe.as_ref())
 }
 
@@ -1763,20 +1767,12 @@ mod tests {
         let adds = |edit: fn(&mut crate::session::Config)| {
             let mut config = crate::session::Config::default();
             edit(&mut config);
-            config_may_change_copy(&config, Some("opencode"))
+            config_may_change_copy(&config)
         };
         assert!(!adds(|_| ()));
         assert!(adds(|c| c.environment = vec!["ACME_OPENCODE=1".into()]));
         assert!(adds(|c| c.session.inherit_host_environment = true));
         assert!(adds(|c| c.host_hooks.before_session = vec!["mint".into()]));
-        let named = |tool: &str| [(tool.to_string(), "/opt/oc".to_string())].into();
-        for (tool, changes) in [("opencode", true), ("claude", false)] {
-            let mut config = crate::session::Config::default();
-            config.session.agent_config_dir = named(tool);
-            assert_eq!(config_may_change_copy(&config, Some("opencode")), changes);
-            config.session.agent_config_dir = [(tool.to_string(), "rel/dir".to_string())].into();
-            assert!(!config_may_change_copy(&config, Some("opencode")));
-        }
     }
 
     #[cfg(unix)]
@@ -1853,6 +1849,54 @@ mod tests {
             let config = crate::session::Config::default();
             let (issue, _) = check_version(&reg, &config, &row, true, false).await;
             assert_eq!(issue.is_some(), too_old, "wraptool {host}: {issue:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_defers_a_path_tool_only_when_every_launch_has_its_own_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir.path().join("wraptool");
+        std::fs::write(&command, "#!/bin/sh\necho 1.0.0\n").unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let mut row = proxied(base, Some(Some("2.0.0")));
+        row.source = AcpAgentSource::Plugin {
+            plugin_id: "acme".into(),
+        };
+        row.id = "acme".into();
+        row.aliases.clear();
+        row.paired_tool = Some("acme".into());
+        row.spec.command = command.to_str().unwrap().into();
+        row.spec.env_allowlist = None;
+        reg.agents.insert(row.id.clone(), row.clone());
+        for (replaced, wrapped, (name, config_dir), deferred) in [
+            (false, false, ("acme", "/opt/acme"), true),
+            (false, false, ("acme", "rel/dir"), false),
+            (false, false, ("claude", "/opt/acme"), false),
+            (true, true, ("wrapper", "/opt/acme"), true),
+            (true, true, ("acme", "/opt/acme"), false),
+            (false, true, ("wrapper", "/opt/acme"), false),
+            (false, true, ("acme", "/opt/acme"), false),
+        ] {
+            let mut config = crate::session::Config::default();
+            let session = &mut config.session;
+            if replaced {
+                session.agent_acp_cmd = [("acme".into(), "my-acme --acp".into())].into();
+            }
+            if wrapped {
+                session.agent_detect_as = [("wrapper".into(), "acme".into())].into();
+            }
+            session.agent_config_dir = [(name.into(), config_dir.into())].into();
+            let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
+            let label = format!("{replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
+            assert_eq!(issue.is_none(), deferred, "{label}");
+            assert_eq!(notes.len(), usize::from(deferred), "{label}");
         }
     }
 
