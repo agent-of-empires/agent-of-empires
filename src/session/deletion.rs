@@ -2166,11 +2166,12 @@ fn stage_collect_preserved_worktrees(
         let instance = &request.instance;
         let path = PathBuf::from(&instance.project_path);
         let kept = if let Some(holding) = crate::session::trash::unsaved_move(instance) {
-            let mut kept = format!(
-                "Files at {} kept: {}",
-                path.display(),
-                crate::session::trash::unproven_checkout(instance, &holding)
-            );
+            let why = crate::session::trash::unproven_checkout(instance, &holding);
+            let mut kept = if path.exists() {
+                format!("Files at {} kept: {why}", path.display())
+            } else {
+                format!("The branch was kept: {why}")
+            };
             // The commands would remove a checkout that is still in the trash.
             if !holding.exists() {
                 kept.push_str(". ");

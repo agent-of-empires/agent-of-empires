@@ -205,7 +205,7 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     // In the holding area, a purge would take the other files for this session's checkout.
     if let Some(holding) = unsaved_move(inst) {
         return RelocateOutcome::Failed {
-            reason: unproven_checkout_advice(inst, &holding, "retry Trash"),
+            reason: unproven_checkout_advice(inst, &holding, Retry::Trash),
         };
     }
     // Moving the checkout would pull the directory out from under the other session.
@@ -227,6 +227,13 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
         return RelocateOutcome::Failed {
             reason: format!("trash holding path {} already exists", target.display()),
         };
+    }
+    // The move below makes git record this path, after which nothing repairs the submodule links.
+    // Only without a holding path: next to one, `current` can be a copy of the checkout.
+    if is_moved_back_by_hand(inst, &current) {
+        if let RestoreOutcome::Failed { reason } = accept_at_original(inst, &current) {
+            return RelocateOutcome::Failed { reason };
+        }
     }
     if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
         return RelocateOutcome::Failed {
@@ -385,9 +392,23 @@ pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     (checkout_record(inst, original) != Some(moved)).then_some(holding)
 }
 
-/// Says why the files at `project_path` do not count as the checkout.
+/// Says why the files at `project_path`, if any, do not count as the checkout.
 pub(crate) fn unproven_checkout(inst: &Instance, holding: &Path) -> String {
     let original = &inst.project_path;
+    if !Path::new(original).exists() {
+        let holding_path = holding.display();
+        return if holding.exists() {
+            format!(
+                "the checkout is in {holding_path}, but git could not confirm that it belongs to \
+                 this session"
+            )
+        } else {
+            format!(
+                "the checkout is not at {original}, and not at {holding_path}, where git still \
+                 records it"
+            )
+        };
+    }
     if holding.exists() {
         return format!(
             "the checkout was moved to {}, and the files at {original} are not it",
@@ -401,19 +422,59 @@ pub(crate) fn unproven_checkout(inst: &Instance, holding: &Path) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+enum Retry {
+    Trash,
+    Restore,
+}
+
 /// [`unproven_checkout`] for a session that stays, with what to do before `retry`.
-fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry: &str) -> String {
+fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) -> String {
+    use crate::session::environment::shell_escape;
     let original = &inst.project_path;
     let why = unproven_checkout(inst, holding);
+    let retry = match retry_with {
+        Retry::Trash => "retry Trash",
+        Retry::Restore => "restore again",
+    };
+    let occupied = Path::new(original).exists();
+    if holding.exists() && !occupied {
+        return format!(
+            // Not `git worktree move`, which refuses a checkout with submodules.
+            "{why}; try again, or run `mv {} {}` and {retry}",
+            shell_escape(&holding.to_string_lossy()),
+            shell_escape(original)
+        );
+    }
     if holding.exists() {
         return format!(
             "{why}; move those files somewhere else (a worktree with `git worktree move`) and {retry}"
         );
     }
+    let remove_record = remove_record(inst, holding);
+    if !occupied {
+        return format!(
+            "{why}. If you moved it, move it to {original} and {retry}. If you deleted it, run \
+             `{remove_record}` to free the branch"
+        );
+    }
+    if matches!(retry_with, Retry::Trash) {
+        return format!(
+            "{why}. Move those files somewhere else (a worktree with `git worktree move`). Then, if \
+             you moved the session's checkout, move it to {original}; if you deleted it, run \
+             `{remove_record}`. Then {retry}"
+        );
+    }
+    let branch = inst.worktree_info.as_ref().map_or("", |info| &info.branch);
     format!(
-        "{why}. Move those files somewhere else (a worktree with `git worktree move`). Then, if you \
-         moved the session's checkout, move it to {original}; if you deleted it, run `{}`. Then {retry}",
-        remove_record(inst, holding)
+        "{why}. If you moved the session's checkout, move those files somewhere else (a worktree \
+         with `git worktree move`), move the checkout to {original} and {retry}. If you deleted it, \
+         run `{remove_record}`. Restore then uses a worktree of branch '{branch}' at {original}; if \
+         there is none, move those files away and make one with `git -C {} worktree add {} {}`, then \
+         {retry}",
+        main_repo_arg(inst),
+        shell_escape(original),
+        shell_escape(branch)
     )
 }
 
@@ -640,15 +701,10 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     if holding_matches_registered_worktree(inst, &holding, &original) {
         inst.pre_trash_project_path = Some(inst.project_path.clone());
         inst.project_path = holding.to_string_lossy().into_owned();
-    } else if original.exists() && unsaved_move(inst).is_some() {
-        return Err(unproven_checkout_advice(inst, &holding, "restore again"));
-    } else if holding.exists() && !original.exists() {
-        return Err(format!(
-            "the checkout is in {0}, but git could not confirm that it belongs to this session; \
-             try again, or run `git worktree move -f -f '{0}' '{1}'` in its repository and restore again",
-            holding.display(),
-            original.display()
-        ));
+    } else if (original.exists() && unsaved_move(inst).is_some())
+        || (holding.exists() && !original.exists())
+    {
+        return Err(unproven_checkout_advice(inst, &holding, Retry::Restore));
     }
     Ok(())
 }
@@ -692,7 +748,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
             let at_original = at_path(inst, &original);
             if let Some(holding) = unsaved_move(&at_original) {
                 return RestoreOutcome::Failed {
-                    reason: unproven_checkout_advice(&at_original, &holding, "restore again"),
+                    reason: unproven_checkout_advice(&at_original, &holding, Retry::Restore),
                 };
             }
             let branch = inst.worktree_info.as_ref().map_or("", |info| &info.branch);
@@ -1678,7 +1734,7 @@ mod tests {
         if !git_available() {
             return;
         }
-        for path_saved in [true, false] {
+        for (path_saved, deleted) in [(true, false), (false, false), (true, true), (false, true)] {
             let (_tmp, mut inst) = real_worktree_instance();
             inst.trash();
             let original = inst.project_path.clone();
@@ -1713,6 +1769,17 @@ mod tests {
             assert!(reason.contains("worktree remove"), "{reason}");
             assert!(Path::new(&original).join(".git").exists() && !Path::new(&holding).exists());
 
+            // What the message says for a checkout that was deleted.
+            if deleted {
+                std::fs::remove_dir_all(&moved).unwrap();
+                git(&["worktree", "remove", "-f", "-f", &holding]);
+                let restored = restore_worktree_location(&mut inst);
+                assert!(matches!(restored, RestoreOutcome::NoChange), "{restored:?}");
+                assert_eq!(inst.project_path, original);
+                assert!(trashed_worktree_location_is_verified(&inst));
+                continue;
+            }
+
             // What the message says for a checkout that was moved.
             git(&["worktree", "move", &original, &other]);
             std::fs::rename(&moved, &original).unwrap();
@@ -1729,7 +1796,8 @@ mod tests {
         use crate::git::test_support::{repo_with_nested_submodules, run_git};
         let home = tempfile::TempDir::new().unwrap();
         let _home = crate::session::test_support::isolate_home(home.path());
-        for path_saved in [true, false] {
+        // A crash can lose the path, and Trash can then run again before the restore.
+        for (path_saved, trash_again) in [(true, false), (false, false), (false, true)] {
             let dirs = repo_with_nested_submodules("feature", Path::new("libs/outer"));
             let repo = dirs[0].path().to_path_buf();
             let parent = tempfile::TempDir::new().unwrap();
@@ -1767,6 +1835,13 @@ mod tests {
 
             // A repair that fails half way must neither expose the checkout to a purge nor be lost.
             std::fs::write(&lock, "").unwrap();
+            if trash_again {
+                let refused = relocate_worktree_to_trash(&mut inst);
+                assert!(
+                    matches!(refused, RelocateOutcome::Failed { .. }),
+                    "{refused:?}"
+                );
+            }
             let refused = restore_worktree_location(&mut inst);
             assert!(
                 matches!(refused, RestoreOutcome::Failed { .. }),
@@ -1775,8 +1850,26 @@ mod tests {
             assert!(left_holding_without_git(&inst).is_some());
             std::fs::remove_file(&lock).unwrap();
 
+            if trash_again {
+                // Next to a holding path it can be a copy, so git's record must stay.
+                let holding = trash_holding_path(&original, &inst.id).unwrap();
+                std::fs::create_dir(&holding).unwrap();
+                let refused = relocate_worktree_to_trash(&mut inst);
+                assert!(
+                    matches!(refused, RelocateOutcome::Failed { .. }),
+                    "{refused:?}"
+                );
+                assert!(is_moved_back_by_hand(&inst, &original));
+                std::fs::remove_dir(&holding).unwrap();
+
+                let moved = relocate_worktree_to_trash(&mut inst);
+                assert!(
+                    matches!(moved, RelocateOutcome::Relocated { .. }),
+                    "{moved:?}"
+                );
+            }
             let back = restore_worktree_location(&mut inst);
-            assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
+            assert!(!matches!(back, RestoreOutcome::Failed { .. }), "{back:?}");
             assert_eq!(Path::new(&inst.project_path), original);
             run_git(&original, &["submodule", "status", "--recursive"]);
             for (dir, file) in levels {
