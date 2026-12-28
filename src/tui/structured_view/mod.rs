@@ -3909,8 +3909,9 @@ mod tests {
         assert_eq!(row_ids(state), ["p1"]);
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
-        let told = [heard.recv().await, heard.recv().await];
-        assert_eq!(told, [Some(true), Some(false)], "the visit meanwhile");
+        let told = async { [heard.recv().await, heard.recv().await] };
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        assert_eq!(told, Ok([Some(true), Some(false)]), "the visit meanwhile");
         server.abort();
     }
 
