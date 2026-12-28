@@ -867,6 +867,7 @@ impl Instance {
                 }
                 replacement_image = Some(ready_image.take().map_or_else(ensure_image, Ok)?);
                 admitted = true;
+                self.copy_pending_fork(replacement_image.as_deref().unwrap_or(&image))?;
                 // Read again: the hook ran unlocked, and only a container this
                 // launch must replace may be running here.
                 let force = wrong_tool && self.must_replace(&container)?;
@@ -2040,6 +2041,35 @@ impl Instance {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Copy the conversation this launch forks while a refusal still keeps the container it
+    /// replaces. `image` is one the runtime has. A launch that may drop the fork leaves the
+    /// copy to `prepare_acp_context`, which decides that.
+    fn copy_pending_fork(&self, image: &str) -> Result<()> {
+        use crate::session::conversation_carry::{copy_fork_conversation, ForkCopyRefusal};
+        let (Some(parent), Some(source)) = (&self.fork_pending, &self.fork_source_store) else {
+            return Ok(());
+        };
+        let resets = &self.sandbox_content_resets;
+        if !self.is_structured()
+            || self.launches_fresh
+            || resets.iter().any(|reset| reset.tool == self.tool)
+        {
+            return Ok(());
+        }
+        let mut child = self.clone();
+        if let Some(sandbox) = child.sandbox_info.as_mut() {
+            sandbox.image = image.to_owned();
+        }
+        copy_fork_conversation(source, &child, parent).map_err(|error| {
+            tracing::warn!(target: "session.store", session = %self.id,
+                error = %format_args!("{error:#}"), "could not copy the forked conversation");
+            match error.downcast::<ForkCopyRefusal>() {
+                Ok(refusal) => refusal.into(),
+                Err(error) => error,
+            }
+        })
     }
 
     /// Whether `container` cannot serve this launch even while it runs.

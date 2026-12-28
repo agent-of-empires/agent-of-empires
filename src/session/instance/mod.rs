@@ -1405,6 +1405,9 @@ pub struct Instance {
     /// it is left for retirement ([`container::DestinationContainerDeferred`]).
     #[serde(skip)]
     pub terminal_destination_preflight: bool,
+    /// This launch starts a fresh conversation, so it does not use a pending fork.
+    #[serde(skip)]
+    pub launches_fresh: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_started_at: Option<std::time::SystemTime>,

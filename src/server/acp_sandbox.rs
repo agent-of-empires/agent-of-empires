@@ -1,6 +1,7 @@
 //! Sandbox container lifecycle for structured view sessions.
 
 use crate::server::session_store::NativeSessionStore;
+use crate::session::conversation_carry::ForkCopyRefusal;
 use crate::session::{BeforeStartHook, Instance, Releasing, SessionStore};
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -126,6 +127,9 @@ pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
     if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
         return refused.to_string();
     }
+    if let Some(refused) = error.downcast_ref::<ForkCopyRefusal>() {
+        return refused.to_string();
+    }
     let mut parts = Vec::new();
     for cause in error.chain() {
         if cause.is::<toml::de::Error>() {
@@ -143,7 +147,7 @@ pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
 /// [`launch_error_text`] after `step`, unless it already says what became of the Session.
 pub(crate) fn launch_failure_text(step: &str, error: &anyhow::Error) -> String {
     let text = launch_error_text(error);
-    if error.is::<crate::session::LaunchSettingsRefused>() {
+    if error.is::<crate::session::LaunchSettingsRefused>() || error.is::<ForkCopyRefusal>() {
         text
     } else {
         format!("{step}: {text}")
@@ -842,6 +846,75 @@ mod tests {
         let (_built, _container, created) = construct_for_test(store, terminal).await;
         assert!(created, "a Terminal launch still replaces it");
         assert!(!runtime.path().join("resources/old").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_fork_that_cannot_copy_keeps_the_container_it_would_replace() {
+        const PARENT: &str = "11111111-2222-3333-4444-555555555555";
+        let app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let transcript = format!("projects/real/{PARENT}.jsonl");
+        // (the source has the conversation, the launch starts fresh, the container is replaced)
+        for (readable, fresh, replaced) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            let source = app.path().join(format!("source-{readable}"));
+            if readable {
+                let file = source.join(&transcript);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "said\n").unwrap();
+            }
+            let mut fork = construction_instance(&project);
+            fork.tool = "claude".into();
+            fork.fork_pending = Some(PARENT.into());
+            fork.fork_source_store = Some(source);
+            crate::session::test_support::admit_sandbox_store(&fork);
+            let home = dirs::home_dir().unwrap();
+            let child = crate::session::config::container_config::sandbox_store_dir(
+                "claude", &home, None, &fork.id,
+            );
+            let child = child.unwrap().unwrap();
+            let _hooks = ConstructionHookCleanup(fork.id.clone());
+            let name = fork.sandbox_info.as_ref().unwrap().container_name.clone();
+            let _ = std::fs::remove_dir_all(runtime.path().join("resources/built-original"));
+            let old = runtime.path().join("resources/old");
+            let _ = std::fs::remove_dir_all(&old);
+            seed_running_resource(runtime.path(), "old", &name);
+            std::fs::write(old.join("agent"), "another-tool").unwrap();
+            let (state, store) = native(&fork).await;
+            fork.launches_fresh = fresh;
+            let id = fork.id.clone();
+            let exclusion = LaunchExclusion::acquire(state, &id, false).await.unwrap();
+            let launched = ensure_container_for_session(store, fork, exclusion).await;
+
+            let case = format!("readable={readable} fresh={fresh}");
+            let refusal = launched
+                .err()
+                .map(|error| launch_failure_text("step", &error));
+            assert_eq!(refusal.is_none(), replaced, "{case}: {refusal:?}");
+            if let Some(refusal) = refusal {
+                assert!(refusal.starts_with("This fork didn't start"), "{refusal}");
+            }
+            assert_eq!(old.exists(), !replaced, "{case}");
+            let copied = std::fs::read_to_string(child.join(&transcript)).ok();
+            assert_eq!(copied.as_deref(), readable.then_some("said\n"), "{case}");
+            let rows = crate::session::Storage::new_unwatched("default")
+                .unwrap()
+                .load();
+            let row = rows.unwrap().remove(0);
+            assert_eq!(row.fork_pending.as_deref(), Some(PARENT), "{case}");
+        }
     }
 
     #[cfg(unix)]

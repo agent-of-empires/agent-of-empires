@@ -809,7 +809,7 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
 
 /// Why a sandboxed fork did not get its parent's conversation, in the user's words.
 #[derive(Debug, thiserror::Error)]
-enum ForkCopyRefusal {
+pub enum ForkCopyRefusal {
     #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
     StoreGone,
     #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
