@@ -733,37 +733,6 @@ impl SubscriptionStore {
         Ok(removed)
     }
 
-    /// Drop any subscriptions whose owner hash is not in `valid`.
-    async fn retain_owners(&self, valid: &[[u8; 32]]) -> anyhow::Result<usize> {
-        let removed = {
-            let mut guard = self.subs.write().await;
-            let dropped: Vec<String> = guard
-                .values()
-                .filter(|s| !valid.iter().any(|v| v == &s.owner_token_hash))
-                .map(|s| s.endpoint.clone())
-                .collect();
-            for endpoint in &dropped {
-                guard.remove(endpoint);
-            }
-            self.forget_deliveries(&dropped);
-            self.mark_dirty(&dropped);
-            dropped.len()
-        };
-        if removed > 0 {
-            self.persist().await?;
-        }
-        Ok(removed)
-    }
-
-    /// Hold the store's lock, stalling every store operation until the guard
-    /// drops.
-    #[cfg(test)]
-    pub(crate) async fn hold_for_test(
-        &self,
-    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<String, Subscription>> {
-        self.subs.write().await
-    }
-
     async fn persist(&self) -> anyhow::Result<()> {
         // Mark pending before waiting for the lock so a writer cancelled while queued still
         // leaves its mutation recorded for a later retry.
@@ -1798,33 +1767,6 @@ pub(crate) async fn live_subscriptions(
         }
     }
     live
-}
-
-/// Drop the subscriptions a changed access token leaves without an owner; `tokens` are the ones
-/// still accepted. On a passphrase daemon the logins decide instead, as they do for a send.
-pub(crate) async fn drop_unowned_subscriptions(
-    push: &PushState,
-    login: &super::login::LoginManager,
-    tokens: &[Option<String>],
-) {
-    if login.is_enabled() {
-        live_subscriptions(push, login, push.store.snapshot().await).await;
-        return;
-    }
-    let mut valid: Vec<[u8; 32]> = tokens.iter().flatten().map(|t| sha256_token(t)).collect();
-    // Without a token gate every row carries the zero hash.
-    if valid.is_empty() {
-        valid.push([0u8; 32]);
-    }
-    match push.store.retain_owners(&valid).await {
-        Ok(0) => {}
-        Ok(removed) => {
-            tracing::info!(target: "push", removed, "dropped subscriptions of a retired token")
-        }
-        Err(error) => {
-            tracing::warn!(target: "push", error = %error, "drop subscriptions of a retired token")
-        }
-    }
 }
 
 /// Whether the recipient observed before a queue wait is still the stored row and, on a
@@ -3762,87 +3704,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retain_owners_keeps_grace_token_drops_rest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("push.subscriptions.json");
-        let store = SubscriptionStore::load_or_empty(path);
-
-        let mk = |hash: [u8; 32], endpoint: &str| Subscription {
-            endpoint: endpoint.to_string(),
-            p256dh: "pk".into(),
-            auth: "auth".into(),
-            owner_token_hash: hash,
-            user_agent: "UA".into(),
-            created_at: Timestamp::now(),
-            generation: 0,
-            origin: "http://localhost:8080".into(),
-            login: None,
-            registration: String::new(),
-            client: None,
-        };
-        store.upsert(mk([1u8; 32], "https://x/1")).await.unwrap();
-        store.upsert(mk([2u8; 32], "https://x/2")).await.unwrap();
-        store.upsert(mk([3u8; 32], "https://x/3")).await.unwrap();
-        assert_eq!(store.snapshot().await.len(), 3);
-
-        // Keep current (hash 2) and grace (hash 1); drop hash 3.
-        let removed = store.retain_owners(&[[1u8; 32], [2u8; 32]]).await.unwrap();
-        assert_eq!(removed, 1);
-        let remaining: Vec<_> = store
-            .snapshot()
-            .await
-            .into_iter()
-            .map(|s| s.endpoint)
-            .collect();
-        assert_eq!(remaining.len(), 2);
-        assert!(remaining.contains(&"https://x/1".to_string()));
-        assert!(remaining.contains(&"https://x/2".to_string()));
-
-        // After grace expires, only hash 2 remains valid. hash 1 drops.
-        let removed = store.retain_owners(&[[2u8; 32]]).await.unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(store.snapshot().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_token_change_leaves_the_devices_of_live_logins_alone() {
-        let passphrase = crate::server::login::LoginManager::new(Some("pass"));
-        let live = passphrase.create_session(&[1; 32], "203.0.113.7", "UA");
-        let live = live.await;
-        let open = crate::server::login::LoginManager::new(None);
-        let cases = [
-            (&passphrase, vec!["https://p/live"]),
-            (&open, vec!["https://p/current"]),
-        ];
-        for (login, left) in cases {
-            let (_dir, push) = push_state();
-            for (endpoint, bound, token) in [
-                ("https://p/live", Some(live.as_str()), "old"),
-                ("https://p/ended", Some("ended"), "old"),
-                ("https://p/current", None, "new"),
-            ] {
-                let mut row = subscription(endpoint, bound);
-                row.owner_token_hash = sha256_token(token);
-                push.store.upsert(row).await.unwrap();
-            }
-            drop_unowned_subscriptions(&push, login, &[Some("new".into())]).await;
-            let rows = push.store.snapshot().await;
-            let rows: Vec<_> = rows.iter().map(|row| row.endpoint.as_str()).collect();
-            assert_eq!(rows, left);
-        }
-    }
-
-    #[tokio::test]
     async fn delivery_records_drop_with_removed_subscriptions_but_outlive_gc() {
         use crate::server::push_send::SendOutcome;
         let tmp = tempfile::tempdir().unwrap();
         let push = PushState::init(tmp.path()).unwrap();
         let store = &push.store;
-        let sub = |endpoint: &str, owner: u8| Subscription {
+        let sub = |endpoint: &str| Subscription {
             endpoint: endpoint.into(),
             p256dh: "pk".into(),
             auth: "auth".into(),
-            owner_token_hash: [owner; 32],
+            owner_token_hash: [1; 32],
             user_agent: "UA".into(),
             created_at: Timestamp::now(),
             generation: 0,
@@ -3851,12 +3722,8 @@ mod tests {
             registration: String::new(),
             client: None,
         };
-        for (endpoint, owner) in [
-            ("https://p/unsub", 1),
-            ("https://p/rotated", 2),
-            ("https://p/dead", 1),
-        ] {
-            store.upsert(sub(endpoint, owner)).await.unwrap();
+        for endpoint in ["https://p/unsub", "https://p/dead"] {
+            store.upsert(sub(endpoint)).await.unwrap();
             store.record_delivery(endpoint, SendOutcome::Failed);
         }
 
@@ -3865,7 +3732,6 @@ mod tests {
             .remove_if_owner("https://p/unsub", &[1u8; 32], None)
             .await
             .unwrap());
-        assert_eq!(store.retain_owners(&[[1u8; 32]]).await.unwrap(), 1);
         assert!(store
             .gc_stale("https://p/dead", dead_generation)
             .await
@@ -3874,11 +3740,10 @@ mod tests {
         // A send that waited while its device was removed; the key is no key, so it can't go out.
         let client = super::super::push_send::build_client().unwrap();
         let login = crate::server::login::LoginManager::new(None);
-        let late = deliver(&push, &login, &client, &sub("https://p/unsub", 1), &"x", 60).await;
+        let late = deliver(&push, &login, &client, &sub("https://p/unsub"), &"x", 60).await;
         assert_eq!(late, SendOutcome::Gone);
 
         assert_eq!(store.delivery("https://p/unsub"), None);
-        assert_eq!(store.delivery("https://p/rotated"), None);
         assert!(store.delivery("https://p/dead").is_some());
     }
 
