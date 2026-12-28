@@ -7,7 +7,7 @@
 //! transition-detection logic is decoupled from tmux polling and can be
 //! unit-tested by feeding events directly.
 //!
-//! Who a subscription belongs to is decided in [`Subscription::belongs_to`].
+//! Who a subscription belongs to is decided in `Subscription::belongs_to`.
 
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::session::Status;
