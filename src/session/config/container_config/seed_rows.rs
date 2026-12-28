@@ -39,6 +39,27 @@ pub(crate) struct SeedConflict {
     second_policy: String,
 }
 
+impl SeedConflict {
+    pub(super) fn explain(&self) -> (String, String) {
+        // A role is spelled `tool (directory)`.
+        let agent = |role: &str| match role.split_once(" (") {
+            Some((tool, _)) => crate::agents::get_agent(tool)
+                .map_or(tool, |agent| agent.display_name)
+                .to_owned(),
+            None => role.to_owned(),
+        };
+        (
+            format!(
+                "{} and {} share the folder `{}` but need different files in it.",
+                agent(&self.first),
+                agent(&self.second),
+                self.root
+            ),
+            "Give one of them its own folder in `session.agent_config_dir`".to_owned(),
+        )
+    }
+}
+
 /// What a role writes at a path and when it writes it again.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum SeedKind {

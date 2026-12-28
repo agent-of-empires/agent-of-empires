@@ -531,7 +531,7 @@ impl Instance {
         );
         self.launch_plan = outer;
         self.replace_sandbox_container = false;
-        result
+        result.map_err(|error| super::LaunchSettingsRefused::name(&self.id, error))
     }
 
     fn ensure_planned_container(
@@ -1197,6 +1197,15 @@ impl Instance {
         }
     }
 
+    fn admission_config(
+        &self,
+        store: &dyn SessionStore,
+    ) -> anyhow::Result<crate::session::LaunchConfig> {
+        store
+            .launch_configuration(Path::new(&self.project_path))
+            .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
+    }
+
     /// The whole admission of a sandbox launch (see the module doc): the hold decision of
     /// `Self::ensure_sandbox_login_for` and the refusal of a login the runtime cannot
     /// perform ([`SandboxLoginUnsupported`]). The error downcasts to one of the two, or is a
@@ -1209,7 +1218,7 @@ impl Instance {
         request_env: &[(String, String)],
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = self.admission_config(store)?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
             request_env: request_env.to_vec(),
@@ -1293,7 +1302,7 @@ impl Instance {
     /// lifecycle locks, immediately before it stops or discards anything (hooks may call
     /// `aoe` on the session, so none runs there).
     pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = self.admission_config(store)?;
         let gate = self.sandbox_login_gate_with(
             &config,
             None,
@@ -1313,7 +1322,7 @@ impl Instance {
         store: &dyn SessionStore,
         reconcile: bool,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = self.admission_config(store)?;
         self.resolve_before_start_if_refused(
             reconcile.then_some(store),
             &config,
@@ -1977,7 +1986,13 @@ impl Instance {
 
     /// Refuse what this launch's settings would refuse later, while the agent it
     /// stops still runs. `replaces` says its container goes too.
+    /// Its error is a [`LaunchSettingsRefused`](super::LaunchSettingsRefused).
     pub fn ensure_launch_resolves(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
+        self.check_launch_settings(store, replaces)
+            .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
+    }
+
+    fn check_launch_settings(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
         let (sandboxed, structured) = (self.is_sandboxed(), self.is_structured());
         if structured && !sandboxed {
             return Ok(());
@@ -3905,7 +3920,7 @@ sandbox = "always"
                 "{case}"
             );
             if case.contains(" credential ") {
-                assert!(error.to_string().contains("byte cap"), "{case}");
+                assert!(error.to_string().contains("too large"), "{case}");
                 assert_eq!(std::fs::read_to_string(&copy).unwrap(), login);
                 // Refused before the move stages or journals anything.
                 let app = crate::session::get_app_dir().unwrap();

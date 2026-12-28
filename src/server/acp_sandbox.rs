@@ -123,6 +123,9 @@ impl LaunchExclusion {
 /// source lines a config parse error quotes.
 pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
     use crate::containers::error::DockerError;
+    if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+        return refused.to_string();
+    }
     let mut parts = Vec::new();
     for cause in error.chain() {
         if cause.is::<toml::de::Error>() {
@@ -135,6 +138,16 @@ pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
         parts.push(cause.to_string());
     }
     parts.join(": ")
+}
+
+/// [`launch_error_text`] after `step`, unless it already says what became of the Session.
+pub(crate) fn launch_failure_text(step: &str, error: &anyhow::Error) -> String {
+    let text = launch_error_text(error);
+    if error.is::<crate::session::LaunchSettingsRefused>() {
+        text
+    } else {
+        format!("{step}: {text}")
+    }
 }
 
 /// The sandbox login admission of a launch, without bringing anything up: a refusal leaves

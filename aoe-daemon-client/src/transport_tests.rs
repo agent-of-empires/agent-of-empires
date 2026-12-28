@@ -191,6 +191,10 @@ async fn local_start_refusals_keep_the_specific_safe_message() {
             ApiErrorCode::SandboxLoginUnsupported,
             "use host_seed or Docker/Podman",
         ),
+        (
+            ApiErrorCode::LaunchSettingsRefused,
+            "The session was not started. Fix that file, then start the session.",
+        ),
     ] {
         let mut response = hyper::Response::builder()
             .status(code.status())

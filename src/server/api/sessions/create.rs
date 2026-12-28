@@ -2587,6 +2587,12 @@ pub(crate) async fn create_session_with(
             if let Some(required) = sandbox_refusal(&e) {
                 return crate::server::api::sandbox_required_response(required);
             }
+            if let Some(refused) = settings_refusal(&e) {
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::LaunchSettingsRefused,
+                    refused.explain("The session was not created.", "create the session again"),
+                );
+            }
             if e.is::<CreationTrustChanged>() {
                 return crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::CreationTrustChanged,
@@ -2713,6 +2719,11 @@ fn sandbox_refusal(e: &anyhow::Error) -> Option<&crate::session::config::Sandbox
     e.chain().find_map(|cause| cause.downcast_ref())
 }
 
+fn settings_refusal(e: &anyhow::Error) -> Option<&crate::session::LaunchSettingsRefused> {
+    e.downcast_ref()
+        .or_else(|| create_cause(e).0.downcast_ref())
+}
+
 /// The response for a failed create; `None` for a refusal the caller corrects and
 /// resubmits with the same key.
 pub(super) fn create_failure(
@@ -2760,6 +2771,7 @@ pub(super) fn create_failure(
     if e.downcast_ref::<HooksNeedTrust>().is_some()
         || e.downcast_ref::<CreationTrustChanged>().is_some()
         || sandbox_refusal(e).is_some()
+        || settings_refusal(e).is_some()
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()

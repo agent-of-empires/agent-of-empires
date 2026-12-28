@@ -484,9 +484,9 @@ async fn deferred_enable_request(
                 return Some(Err(EnableFailure::LoginRequired(login.clone())));
             }
             return Some(Err(EnableFailure::Other {
-                message: format!(
-                    "container start failed: {}",
-                    crate::server::acp_sandbox::launch_error_text(&e)
+                message: crate::server::acp_sandbox::launch_failure_text(
+                    "container start failed",
+                    &e,
                 ),
                 cause: StartupCause::of_launch_error(&e),
             }));
@@ -751,7 +751,10 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(
             TerminalSwitchReason::SandboxStartFailed,
         ),
-        format!("The sandbox container did not start: {error:#}"),
+        match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+            Some(refused) => refused.explain("The view was not switched.", "switch the view again"),
+            None => format!("The sandbox container did not start: {error:#}"),
+        },
     )
 }
 

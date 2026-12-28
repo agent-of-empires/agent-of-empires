@@ -216,6 +216,7 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
         | ApiErrorCode::BeforeStartHookFailed
         | ApiErrorCode::SandboxLoginRequired
         | ApiErrorCode::SandboxLoginUnsupported
+        | ApiErrorCode::LaunchSettingsRefused
         | ApiErrorCode::AgentHooksNotApproved
         | ApiErrorCode::HostOnlyAgentInSandbox
         | ApiErrorCode::ManagedResumeRefused(_)),

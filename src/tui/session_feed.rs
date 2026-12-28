@@ -1019,6 +1019,7 @@ async fn run_queued_command(
                                 error @ crate::daemon::DaemonClientError::Committed {
                                     code:
                                         crate::daemon::ApiErrorCode::ManagedResumeRefused(_)
+                                        | crate::daemon::ApiErrorCode::LaunchSettingsRefused
                                         | crate::daemon::ApiErrorCode::SandboxMigrationDeferred
                                         | crate::daemon::ApiErrorCode::LaunchIndeterminate
                                         | crate::daemon::ApiErrorCode::SandboxMigrationFailed,
@@ -1058,6 +1059,7 @@ async fn run_queued_command(
                     code,
                     crate::daemon::ApiErrorCode::PurgeFailed
                         | crate::daemon::ApiErrorCode::ManagedResumeRefused(_)
+                        | crate::daemon::ApiErrorCode::LaunchSettingsRefused
                         | crate::daemon::ApiErrorCode::SandboxMigrationDeferred
                         | crate::daemon::ApiErrorCode::LaunchIndeterminate
                         | crate::daemon::ApiErrorCode::SandboxMigrationFailed

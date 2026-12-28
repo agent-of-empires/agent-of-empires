@@ -14056,6 +14056,150 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     Ok(())
 }
 
+/// A launch the settings rule out tells every client so, with a code and what became of the
+/// session.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)?;
+    let bin = tempfile::tempdir()?;
+    let (_runtime, calls) =
+        crate::session::test_support::removable_container_runtime(bin.path(), "claude");
+    let project = tempfile::tempdir()?;
+    let shared = home.path().join("shared").display().to_string();
+    std::fs::create_dir(project.path().join(".agent-of-empires"))?;
+    let config = project.path().join(".agent-of-empires/config.toml");
+    let file = format!(
+        "AoE could not read the project settings in `{}`. Fix that file, then",
+        config.display()
+    );
+    let root = format!(
+        "Claude Code and Antigravity CLI share the folder `{shared}` but need different files in it. \
+         Give one of them its own folder in `session.agent_config_dir`, then"
+    );
+    let login = "is too large for AoE to read, and there is no usable shared login. \
+                 Delete that file, then";
+    let unchanged = "The session was not restarted, and nothing changed. ";
+    let not_started = "The session was not started. ";
+    // A `before_start` hook could have brought another login, so this one refuses late.
+    let stopped = "The session was not restarted. ";
+    for (structured, action, cause, outcome, reason, next) in [
+        (true, "restart", "root", unchanged, &*root, "restart"),
+        (true, "restart", "login", unchanged, login, "restart"),
+        (true, "spawn", "root", not_started, &*root, "start"),
+        (false, "restart", "file", unchanged, &*file, "restart"),
+        (false, "restart", "root", unchanged, &*root, "restart"),
+        (false, "restart", "hook login", stopped, login, "restart"),
+        (false, "restart all", "file", "", "", ""),
+        (false, "start", "file", not_started, &*file, "start"),
+        (false, "ensure", "root", not_started, &*root, "start"),
+    ] {
+        let case = format!("structured={structured} {action} {cause}");
+        let mut row = Instance::new("refused", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "claude".into();
+        row.status = Status::Stopped;
+        row.sandbox_store_generation = 2;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
+        }))?);
+        if structured {
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+        }
+        std::fs::write(&config, if cause == "file" { "[session" } else { "" })?;
+        crate::session::config::update_config(|config| {
+            config.session.agent_config_dir.clear();
+            let hook = (cause == "hook login").then(|| "echo FOO=bar".to_owned());
+            config.host_hooks.before_start = hook.into_iter().collect();
+            for tool in ["claude", "antigravity"].iter().filter(|_| cause == "root") {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.to_string(), shared.clone());
+            }
+        })?;
+        if cause.ends_with("login") {
+            let store = home.path().join(".claude/sandbox-v2").join(&row.id);
+            std::fs::create_dir_all(&store)?;
+            std::fs::write(store.join(".credentials.json"), "x".repeat((1 << 20) + 1))?;
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let snapshot = state.runtime.snapshot(&state).await?;
+        let mut headers = HeaderMap::new();
+        let epoch = snapshot.value.cursor.epoch.parse()?;
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, epoch);
+
+        let profile = Some("default".to_owned());
+        let (app, id) = (State(state.clone()), Path(row.id.clone()));
+        let body = match (action, structured) {
+            ("restart", true) => serde_json::json!({"discard_sandbox_container": true}),
+            ("restart all", _) => serde_json::json!({"profile": profile, "parallel": 1}),
+            ("restart" | "start", false) => {
+                serde_json::json!({"expected_terminal_profile": profile})
+            }
+            _ => serde_json::json!({}),
+        };
+        let response = match action {
+            "restart" => {
+                let body = serde_json::from_value(body)?;
+                restart_session(app, id, headers, Ok(Some(Json(body)))).await
+            }
+            "restart all" => {
+                let body = serde_json::from_value(body)?;
+                restart_all::restart_all_sessions(app, None, headers, Ok(Json(body))).await
+            }
+            "start" => {
+                let body = serde_json::from_value(body)?;
+                start_session(app, id, headers, None, Ok(Some(Json(body))))
+                    .await
+                    .into_response()
+            }
+            "ensure" => ensure_session(app, id, Ok(None)).await.into_response(),
+            _ => {
+                let body = serde_json::from_value(body)?;
+                crate::server::api::spawn_acp(app, id, Ok(Json(body)))
+                    .await
+                    .into_response()
+            }
+        };
+
+        let code = response.headers().get(crate::daemon::ERROR_CODE_HEADER);
+        let code = code.map(|code| code.to_str().unwrap().to_owned());
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let refused = "launch_settings_refused";
+        if action == "restart all" {
+            let outcome = &body["targets"][0]["outcome"];
+            assert!(outcome.to_string().contains(refused), "{case}: {body}");
+            continue;
+        }
+        let (expected, refused) = if outcome == stopped {
+            (StatusCode::INTERNAL_SERVER_ERROR, "start_failed")
+        } else {
+            (StatusCode::CONFLICT, refused)
+        };
+        assert_eq!(status, expected, "{case}: {body}");
+        assert_eq!(code.as_deref(), Some(refused), "{case}");
+        assert_eq!(body["error"], refused, "{case}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.starts_with(outcome), "{case}: {message}");
+        let end = format!("{reason} {next} the session.");
+        assert!(message.ends_with(&end), "{case}: {message}");
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(!log.contains("rm "), "{case}: {log}");
+        if matches!(action, "start" | "ensure") {
+            let rows = state.instances.read().await;
+            assert_eq!(rows[0].status, Status::Error, "{case}");
+            assert_eq!(rows[0].last_error.as_deref(), Some(message), "{case}");
+        }
+    }
+    Ok(())
+}
+
 /// A restart that changes the tool is admitted on the launch it makes, not on the row it
 /// leaves: the hook runs for the incoming tool, and a restart into a tool without a sandbox
 /// login is not held by the outgoing tool's login.

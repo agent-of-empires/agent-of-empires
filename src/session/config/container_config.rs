@@ -1363,6 +1363,33 @@ impl std::fmt::Display for OversizedCredentialCopy {
 
 impl std::error::Error for OversizedCredentialCopy {}
 
+/// What is wrong and how to fix it, in words for the user, when what a store seeds caused
+/// `error`.
+pub(crate) fn refused_seeds(error: &anyhow::Error) -> Option<(String, String)> {
+    if let Some(conflict) = error.downcast_ref::<SeedConflict>() {
+        return Some(conflict.explain());
+    }
+    let OversizedCredentialCopy { copy, shared } = error.downcast_ref()?;
+    let copy = copy.display();
+    Some(match shared {
+        None => (
+            format!(
+                "Its saved login file `{copy}` is too large for AoE to read, and there is no \
+                 usable shared login."
+            ),
+            "Delete that file".to_owned(),
+        ),
+        Some((shared, _)) => (
+            format!(
+                "Its saved login file `{copy}` is too large for AoE to read, and the shared \
+                 login file `{}` is not usable.",
+                shared.display()
+            ),
+            "Delete both files".to_owned(),
+        ),
+    })
+}
+
 /// Each candidate `fold` lets [`sync_shared_credential`] read, with whether it
 /// is a sandbox chain of its own.
 fn credential_candidates(

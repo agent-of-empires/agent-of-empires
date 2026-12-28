@@ -1911,9 +1911,9 @@ impl RetryStartingGuard {
         tracing::warn!(target: "acp.retry_starting", session = %self.id,
             "sandbox preparation failed: {error:#}");
         self.failure = Some(RetryFailure {
-            message: format!(
-                "Failed to prepare the sandbox for structured view agent {agent:?}: {}",
-                crate::server::acp_sandbox::launch_error_text(error)
+            message: crate::server::acp_sandbox::launch_failure_text(
+                &format!("Failed to prepare the sandbox for structured view agent {agent:?}"),
+                error,
             ),
             cause: crate::acp::state::StartupCause::of_launch_error(error),
             exclusion,

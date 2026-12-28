@@ -13,6 +13,7 @@ const MAY_HAVE_APPLIED = "The switch may already have applied.";
 // Daemon refusals that changed nothing, so the switch cannot have applied.
 const NOTHING_CHANGED = new Set([
   "host_only_agent_in_sandbox",
+  "launch_settings_refused",
   "lifecycle_locked",
   "session_archived",
   "session_trashed",

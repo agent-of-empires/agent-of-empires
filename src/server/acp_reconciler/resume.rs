@@ -600,9 +600,9 @@ async fn build_spawn_request(
             {
                 return Err(PrepFailure::Raced);
             }
-            let message = format!(
-                "sandbox container ensure failed: {}",
-                crate::server::acp_sandbox::launch_error_text(&e)
+            let message = crate::server::acp_sandbox::launch_failure_text(
+                "sandbox container ensure failed",
+                &e,
             );
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {e:#}");
             // The failed start gave the guards up, so this waits for them again.

@@ -104,6 +104,27 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByRole("dialog").textContent).not.toContain("(current)");
   });
 
+  it("trusts a settings refusal that nothing changed", async () => {
+    const message = "The session was not restarted, and nothing changed. Fix that file, then restart the session.";
+    const refusal = jsonResponse({ error: "launch_settings_refused", message }, 409);
+    refusal.headers.set("AoE-Error-Code", "launch_settings_refused");
+    stubApi(refusal);
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="work-profile"
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
+    fireEvent.click(screen.getByTestId("switch-tool-confirm"));
+    expect((await screen.findByRole("alert")).textContent).toBe(`Couldn't switch the agent: ${message}`);
+  });
+
   it("warns about container loss only for a sandboxed session", async () => {
     stubApi(jsonResponse({}, 200));
     const props = {

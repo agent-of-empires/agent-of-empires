@@ -235,6 +235,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Sandbox login required; run `aoe sandbox login` on the Daemon host".into()),
         Some(ApiErrorCode::SandboxLoginUnsupported) => rejection_message(body)
             .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
+        Some(ApiErrorCode::LaunchSettingsRefused) => rejection_message(body)
+            .unwrap_or_else(|| "The session's settings rule its launch out, and nothing was started; check the Daemon logs".into()),
         Some(ApiErrorCode::SandboxRequired) => rejection_message(body)
             .unwrap_or_else(|| "`sandbox.required` is on, so the session cannot run outside a sandbox".into()),
         Some(ApiErrorCode::SandboxConfigUnreadable) => rejection_message(body)
@@ -1466,6 +1468,7 @@ impl DaemonClient {
                             | ApiErrorCode::StartFailed
                             | ApiErrorCode::SandboxLoginRequired
                             | ApiErrorCode::SandboxLoginUnsupported
+                            | ApiErrorCode::LaunchSettingsRefused
                             | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused

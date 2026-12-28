@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
+use crate::session::{LaunchSettingsRefused, RefusedLaunch};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -1599,6 +1600,11 @@ pub(crate) fn lifecycle_rejection(
     }
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         return Some(crate::server::api::before_start_hook_failed_response(hook));
+    }
+    if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+        return Some(crate::server::api::launch_settings_refused_response(
+            refused,
+        ));
     }
     // A row a peer purged between the memory check and this write: the caller
     // is talking to a session that no longer exists, not to a busy one.
@@ -3710,6 +3716,7 @@ async fn admit_restart_sandbox_login(
     match checked {
         Ok(Ok(())) => None,
         Ok(Err(error)) => {
+            let error = LaunchSettingsRefused::of_restart(error, RefusedLaunch::NothingChanged);
             if batch_generation.is_some() && error.is::<LifecycleTargetError>() {
                 return lifecycle_rejection(state, &error);
             }
@@ -3805,8 +3812,14 @@ fn reserve_structured_restart(
         let store = target_native
             .as_ref()
             .map_or(&native as &dyn SessionStore, |target| target);
-        gated.ensure_sandbox_launchable_strict(store)?;
-        gated.ensure_launch_resolves(store, restart_replaces_container(body, instance))?;
+        gated
+            .ensure_sandbox_launchable_strict(store)
+            .and_then(|()| {
+                gated.ensure_launch_resolves(store, restart_replaces_container(body, instance))
+            })
+            .map_err(|error| {
+                LaunchSettingsRefused::of_restart(error, RefusedLaunch::NothingChanged)
+            })?;
     }
     if let Some(target) = body
         .profile
@@ -4081,6 +4094,7 @@ async fn finish_structured_restart(
             .await
         }
         Err(error) => {
+            let error = LaunchSettingsRefused::of_restart(error, RefusedLaunch::NotRestarted);
             if let Some(response) = lifecycle_rejection(state, &error) {
                 return response;
             }
@@ -5028,10 +5042,19 @@ async fn prepare_agent_session_inner(
                     .map_or(&native as &dyn crate::session::SessionStore, |target| {
                         target
                     });
-                if probe.is_sandboxed() {
-                    probe.ensure_sandbox_launchable_strict(store)?;
-                }
-                probe.ensure_launch_resolves(store, restart_replaces_container(body, &instance))?;
+                let login = if probe.is_sandboxed() {
+                    probe.ensure_sandbox_launchable_strict(store)
+                } else {
+                    Ok(())
+                };
+                login
+                    .and_then(|()| {
+                        let replaces = restart_replaces_container(body, &instance);
+                        probe.ensure_launch_resolves(store, replaces)
+                    })
+                    .map_err(|error| {
+                        LaunchSettingsRefused::of_restart(error, RefusedLaunch::NothingChanged)
+                    })?;
             }
             if let Some(target_native) = &target_native {
                 let rows = target_native.storage().load()?;
@@ -5340,6 +5363,13 @@ async fn prepare_agent_session_inner(
                     }
                 }
                 restore_replaced_arguments(&mut started, reservation_generation, store);
+                // The row is not adopted after a failed preparation, so its reason goes alone.
+                if let Some(refused) = error.downcast_ref::<LaunchSettingsRefused>() {
+                    if let Err(error) = native.adopt_last_error(&started, refused.to_string()) {
+                        tracing::warn!(target: "http.api.sessions", session = %started.id, %error,
+                            "refused launch reason not published");
+                    }
+                }
                 return Err(error);
             }
         };
@@ -5631,6 +5661,16 @@ async fn prepare_agent_session_inner(
         Ok(Err(error)) => Err(error),
         Err(error) => Err(error.into()),
     };
+    let outcome = outcome.map_err(|error| match error.downcast_ref() {
+        // A restart's own check refuses before it changes anything, and says so.
+        Some(LaunchSettingsRefused {
+            outcome: RefusedLaunch::NotStarted,
+            ..
+        }) if preparation == AgentPreparation::Restart => {
+            LaunchSettingsRefused::of_restart(error, RefusedLaunch::NotRestarted)
+        }
+        _ => error,
+    });
     let migration_failure = outcome
         .as_ref()
         .err()
