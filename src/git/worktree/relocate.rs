@@ -202,6 +202,41 @@ fn parse_nul_delimited_paths(output: &[u8]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// The git dir that a submodule's `.git` file names, without a check that it exists. `None` when the
+/// submodule is not populated, or is a repository of its own.
+fn submodule_pointer(checkout: &Path) -> Result<Option<PathBuf>> {
+    let gitfile = checkout.join(".git");
+    let unread = |reason: String| {
+        GitError::WorktreeCommandFailed(format!(
+            "could not read the submodule link {}: {reason}",
+            gitfile.display()
+        ))
+    };
+    match std::fs::metadata(&gitfile) {
+        Ok(metadata) if metadata.is_dir() => return Ok(None),
+        Ok(_) => {}
+        // Also `NotFound` for a dangling symlink, which is not an absent link.
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    if std::fs::symlink_metadata(&gitfile).is_err() =>
+                {
+                    Ok(None)
+                }
+                _ => Err(unread(error.to_string())),
+            }
+        }
+    }
+    let contents = std::fs::read(&gitfile).map_err(|error| unread(error.to_string()))?;
+    let named = contents
+        .strip_prefix(b"gitdir:")
+        .map(<[u8]>::trim_ascii)
+        .filter(|named| !named.is_empty())
+        .ok_or_else(|| unread("it names no git directory".to_string()))?;
+    let named = path_from_git_bytes(named, "submodule git directory")?;
+    Ok(Some(checkout.join(named)))
+}
+
 fn submodule_gitdir(checkout: &Path) -> Result<PathBuf> {
     let output = run_bounded(
         checkout,
@@ -694,8 +729,7 @@ impl GitWorktree {
                 continue;
             };
             let checkout = to.join(relative);
-            // Not populated, or a repository of its own.
-            let Some(pointer) = crate::git::cleanup::read_linked_worktree_gitdir(&checkout) else {
+            let Some(pointer) = submodule_pointer(&checkout)? else {
                 continue;
             };
             let names_gitdir = |pointer: &Path| {

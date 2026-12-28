@@ -1998,6 +1998,27 @@ mod tests {
             assert!(left_holding_without_git(&inst).is_some());
             std::fs::remove_file(&lock).unwrap();
 
+            // Neither does a link that cannot be read count as a submodule that is not there.
+            let link = original.join("libs/outer/nested/.git");
+            let linked = std::fs::read(&link).unwrap();
+            for unreadable in [true, false] {
+                std::fs::remove_file(&link).unwrap();
+                if unreadable {
+                    std::os::unix::fs::symlink(&link, &link).unwrap();
+                } else {
+                    std::fs::write(&link, "malformed").unwrap();
+                }
+                let before = serde_json::to_value(&inst).unwrap();
+                let refused = restore_worktree_location(&mut inst);
+                assert!(
+                    matches!(refused, RestoreOutcome::Failed { .. }),
+                    "{refused:?}"
+                );
+                assert_eq!(serde_json::to_value(&inst).unwrap(), before);
+                assert!(left_holding_without_git(&inst).is_some());
+            }
+            std::fs::write(&link, &linked).unwrap();
+
             if trash_again {
                 // Next to a holding path it can be a copy, so git's record must stay.
                 let holding = trash_holding_path(&original, &inst.id).unwrap();
