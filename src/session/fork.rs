@@ -60,7 +60,7 @@ pub fn sandbox_fork_refusal_for(
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
     // Only the bundled adapter or the user's own wrapper says which store a fork reads.
     if !session.agent_acp_cmd.contains_key(resolved) {
-        if crate::agents::terminal_tool_for_acp_agent(resolved).is_none() {
+        if adapter_native_tool(registry, resolved, session).is_none() {
             return sandbox_fork_refusal(None);
         }
         if registry
@@ -297,6 +297,27 @@ fn native_structured_fork(agent: &str) -> bool {
         .is_some_and(|def| def.structured_fork)
 }
 
+/// The built-in tool behind adapter `name`: its own, or the one the registry row it launches
+/// takes over under another id.
+fn adapter_native_tool(
+    registry: &crate::acp::AgentRegistry,
+    name: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    use crate::agents::terminal_tool_for_acp_agent;
+    terminal_tool_for_acp_agent(name).or_else(|| {
+        // `agent_detect_as` proves nothing about what a custom agent runs.
+        if registry
+            .inherited_base(name, &session.agent_detect_as)
+            .is_some()
+        {
+            return None;
+        }
+        let row = registry.launched_row(name, session)?;
+        terminal_tool_for_acp_agent(row.paired_tool.as_deref()?)
+    })
+}
+
 /// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
 /// behind the adapter, or the one a custom agent or the user's own wrapper declares it executes
 /// as. A plugin's own adapter borrows none.
@@ -307,14 +328,14 @@ pub fn structured_fork_native_agent(
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    let base = if crate::agents::terminal_tool_for_acp_agent(resolved).is_some()
+    let native = if crate::agents::terminal_tool_for_acp_agent(resolved).is_some()
         || (registry.get(resolved).is_some() && !session.agent_acp_cmd.contains_key(resolved))
     {
-        resolved
+        adapter_native_tool(registry, resolved, session)
     } else {
-        session.agent_execution_as.get(resolved)?
+        crate::agents::terminal_tool_for_acp_agent(session.agent_execution_as.get(resolved)?)
     };
-    crate::agents::terminal_tool_for_acp_agent(base).and_then(native_definition)
+    native.and_then(native_definition)
 }
 
 /// The structured fork capability of an agent with no built-in row, under the config its
@@ -835,19 +856,27 @@ mod tests {
             assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
         }
         // An id that differs from its tool: the sandbox is mounted for the tool.
-        let zeta = registry("zzzeta", "");
-        let renamed = crate::acp::AgentRegistry {
-            agents: zeta
-                .agents
-                .into_values()
-                .map(|mut row| {
-                    if row.id == "zzzeta" {
-                        row.id = "zeta-acp".into();
-                    }
-                    (row.id.clone(), row)
-                })
-                .collect(),
+        let rename = |registry: crate::acp::AgentRegistry, from: &str, to: &str| {
+            let agents = registry.agents.into_values().map(|mut row| {
+                if row.id == from {
+                    row.id = to.into();
+                }
+                (row.id.clone(), row)
+            });
+            crate::acp::AgentRegistry {
+                agents: agents.collect(),
+            }
         };
+        for (tool, extra, forks) in [
+            ("claude", "", true),
+            ("claude", adapter, false),
+            ("codex", "", false),
+        ] {
+            let aliased = rename(registry("claude", extra), "claude", "claude-acp");
+            let reason = sandbox_fork_refusal_for(&aliased, tool, Some("claude-acp"), &plain);
+            assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
+        }
+        let renamed = rename(registry("zzzeta", ""), "zzzeta", "zeta-acp");
         let mut by_id = crate::session::config::SessionConfig::default();
         by_id
             .agent_acp_cmd

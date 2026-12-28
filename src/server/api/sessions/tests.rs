@@ -5230,6 +5230,7 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
 async fn a_structured_fork_follows_the_sources_sandbox() {
     use ForkOutcome::{Boxed, Host, Refused};
     const OPAQUE: &str = "conversation:42/a ";
+    const BLANK: &str = " \t ";
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
@@ -5260,6 +5261,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         source,
         fork_source("host", &host, false),
         fork_source("opaque", OPAQUE, false),
+        fork_source("blank", BLANK, false),
         fork_source("shared-boxed", &shared, true),
         fork_source("shared-host", &shared, false),
         not_moved,
@@ -5353,6 +5355,8 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         // ACP ids are opaque on both routes.
         (from(OPAQUE), none(), false, false, Host),
         (row("opaque"), none(), false, false, Host),
+        (from(BLANK), none(), false, false, Host),
+        (row("blank"), none(), false, false, Host),
         (from(&shared), none(), false, false, Host),
         (
             from(&host),
@@ -5404,6 +5408,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
                     "b-boxed" => &boxed,
                     "host" => &host,
                     "opaque" => OPAQUE,
+                    "blank" => BLANK,
                     id => id,
                 };
                 status == StatusCode::CREATED && created_fork_is(fork, want, parent)
@@ -6176,15 +6181,18 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
 
 #[test]
 fn create_sources_are_mutually_exclusive() {
-    for (import, raw_fork, row_fork, conflicts) in [
-        (Some("import"), Some("parent"), None, true),
-        (Some("import"), None, Some("row"), true),
-        (None, Some("parent"), Some("row"), true),
-        (None, None, Some("row"), false),
-        (Some("import"), Some(" "), Some(" "), false),
+    for (view, import, raw_fork, row_fork, conflicts) in [
+        ("structured", Some("import"), Some("parent"), None, true),
+        ("structured", Some("import"), None, Some("row"), true),
+        ("structured", None, Some("parent"), Some("row"), true),
+        ("structured", None, None, Some("row"), false),
+        ("structured", None, Some(" "), Some("row"), true),
+        ("structured", Some(" "), None, Some("row"), true),
+        ("structured", Some("import"), Some(""), Some(" "), false),
+        ("terminal", Some("import"), Some(" "), None, false),
     ] {
         let body = create_body_from_json(serde_json::json!({
-            "path": "/tmp/p", "tool": "claude", "import_acp_session_id": import,
+            "path": "/tmp/p", "tool": "claude", "view": view, "import_acp_session_id": import,
             "fork_from": raw_fork, "fork_session_id": row_fork,
         }));
         assert_eq!(create_body_has_conflicting_sources(&body), conflicts);

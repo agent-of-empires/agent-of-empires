@@ -161,21 +161,29 @@ fn elect_fork_parent<'a>(
     Ok((index, parent))
 }
 
+/// The `fork_from` parent a create names. An ACP session id is opaque, so any non-empty one is
+/// present as sent; only the terminal view reads a blank one as none.
+fn fork_from_id(body: &CreateSessionBody) -> Option<&str> {
+    body.fork_from.as_deref().filter(|id| match body.view {
+        Some(crate::session::View::Terminal) => !id.trim().is_empty(),
+        _ => !id.is_empty(),
+    })
+}
+
 pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> bool {
     [
-        &body.import_acp_session_id,
-        &body.fork_from,
-        &body.fork_session_id,
+        body.import_acp_session_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty()),
+        fork_from_id(body).is_some(),
+        body.fork_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty()),
     ]
     .into_iter()
-    .filter(|value| {
-        value
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-    })
-    .take(2)
+    .filter(|named| *named)
     .count()
-        == 2
+        > 1
 }
 
 /// What a Structured fork takes from a sandboxed source.
@@ -201,8 +209,7 @@ async fn sandboxed_fork_source(
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
     };
-    // An ACP session id is opaque, so `fork_from` stays as sent.
-    let parent_id = body.fork_from.clone().filter(|id| !id.trim().is_empty());
+    let parent_id = fork_from_id(body).map(str::to_owned);
     let source_id = named(&body.fork_session_id);
     let mut rows: Vec<Instance> = state
         .instances
@@ -471,7 +478,7 @@ pub(super) async fn resolve_canonical_fork_seed(
     }
     // ACP ids are opaque; the Terminal grammar guards the agent's fork flag.
     .filter(|id| match structured {
-        true => !id.trim().is_empty(),
+        true => !id.is_empty(),
         false => crate::session::capture::is_valid_session_id(id),
     })
     .ok_or_else(|| {
@@ -599,9 +606,7 @@ pub(crate) async fn default_view_for(
 /// Whether a create names a fork source, which picks its own view rather than the Agent's
 /// configured default.
 pub(super) fn names_a_fork_source(body: &CreateSessionBody) -> bool {
-    body.fork_from
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
+    fork_from_id(body).is_some()
         || body
             .fork_session_id
             .as_deref()
@@ -2226,7 +2231,7 @@ pub(crate) async fn create_session_with(
     // A structured fork runs the agent that recorded the conversation, so the
     // policy and capability checks below judge that agent.
     if body.view == Some(crate::session::View::Structured) {
-        if let Some(parent_id) = body.fork_from.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(parent_id) = fork_from_id(&body) {
             let instances = state.instances.read().await;
             match structured_fork_agent_name(
                 &instances,
@@ -2247,7 +2252,7 @@ pub(crate) async fn create_session_with(
     let importing = body
         .import_acp_session_id
         .as_deref()
-        .is_some_and(|id| !id.trim().is_empty());
+        .is_some_and(|id| !id.is_empty());
     // A defaulted view is a preference, not a request: an Agent whose adapter is missing
     // opens terminal. Judged here, before the policy refusal below, because the policy only
     // governs Sessions that actually run ACP.
@@ -2359,7 +2364,6 @@ pub(crate) async fn create_session_with(
     if let Some(import_id) = body
         .import_acp_session_id
         .as_deref()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         let bad = |msg: &str| api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
@@ -2408,12 +2412,9 @@ pub(crate) async fn create_session_with(
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
     let mut fork_workspace = None;
     let structured = body.view == Some(crate::session::View::Structured);
-    let mut fork_seed = match body
-        .fork_from
-        .as_deref()
+    let mut fork_seed = match fork_from_id(&body)
         // An ACP session id is opaque and reaches the adapter unchanged.
         .map(|id| if structured { id } else { id.trim() })
-        .filter(|s| !s.trim().is_empty())
     {
         Some(parent_id) => {
             // `build_fork_flags` fails closed on an invalid id, which would
