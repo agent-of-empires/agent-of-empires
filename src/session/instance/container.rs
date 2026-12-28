@@ -740,6 +740,11 @@ impl Instance {
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
             if self.built_for_other_tool(&container)? {
+                // Only a preflight has a deferral of its own to report first.
+                anyhow::ensure!(
+                    !attach_only || self.terminal_destination_preflight,
+                    ContainerNotAttachable
+                );
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;

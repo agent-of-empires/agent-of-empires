@@ -537,8 +537,13 @@ fn ensure_container_blocking(
         });
         return Ok(instance.sandbox_info.clone());
     }
-    publish_built_sandbox(store, instance, &container, created)
-        .context("recording the sandbox container")?;
+    // Under a coming worker even a leftover set-aside container stays.
+    let recorded = if coming_up {
+        record_built_sandbox(store, instance)
+    } else {
+        publish_built_sandbox(store, instance, &container, created)
+    };
+    recorded.context("recording the sandbox container")?;
     Ok(instance.sandbox_info.clone())
 }
 
@@ -3291,14 +3296,15 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_leaves_another_workers_container() {
         use crate::session::DestinationContainerDeferred;
-        // (the worker is Running, else Starting; the pick changed; the container exits)
-        for (running, swap, exits) in [
-            (true, true, false),
-            (false, true, false),
-            (false, false, false),
-            (false, false, true),
+        // (the worker is Running, else Starting; the pick changed; the container)
+        for (running, swap, container) in [
+            (true, true, "other-tool"),
+            (false, true, "other-tool"),
+            (false, false, "other-tool"),
+            (false, false, "exits"),
+            (false, false, "leftover"),
         ] {
-            let case = format!("running={running} swap={swap} exits={exits}");
+            let case = format!("running={running} swap={swap} container={container}");
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -3312,10 +3318,17 @@ mod tests {
             let name = &instance.sandbox_info.as_ref().unwrap().container_name;
             seed_running_resource(runtime.path(), "old", name);
             let old = runtime.path().join("resources/old");
-            if exits {
+            let leftover = runtime.path().join("resources/leftover");
+            if container != "other-tool" {
                 let identity = instance.container_agent_identity().unwrap();
                 std::fs::write(old.join("agent"), identity).unwrap();
-                std::fs::write(old.join("stops"), "").unwrap();
+                if container == "exits" {
+                    std::fs::write(old.join("stops"), "").unwrap();
+                } else {
+                    std::fs::create_dir(&leftover).unwrap();
+                    std::fs::write(leftover.join("name"), format!("old-{name}")).unwrap();
+                    std::fs::write(leftover.join("running"), "false").unwrap();
+                }
             } else {
                 std::fs::write(old.join("agent"), "another-tool").unwrap();
                 std::fs::write(old.join("running"), "false").unwrap();
@@ -3344,10 +3357,13 @@ mod tests {
                 .unwrap();
             instance.view = crate::session::View::Terminal;
             instance.terminal_destination_preflight = true;
-            let error = ensure_container_for_session(store.clone(), instance, exclusion)
-                .await
-                .err()
-                .expect("the replacement is refused");
+            let ensured = ensure_container_for_session(store.clone(), instance, exclusion).await;
+            if container == "leftover" {
+                ensured.expect(&case);
+                assert!(leftover.exists(), "{case}");
+                continue;
+            }
+            let error = ensured.err().expect("the replacement is refused");
             assert!(old.join("layer").exists(), "{case}");
             if running {
                 assert!(
