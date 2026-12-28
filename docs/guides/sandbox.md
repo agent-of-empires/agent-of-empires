@@ -43,7 +43,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from`, which inherits the source session's sandbox, and the TUI's Structured view fork, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from` and a Structured view fork of a sandboxed session, which inherit the source session's sandbox, and the TUI's Structured view fork of a host session, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
 | `required` | `false` | Refuse to create or start a session outside a sandbox (see [Requiring a sandbox](#requiring-a-sandbox)). Global only, and the dashboard can't change it |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
@@ -75,7 +75,7 @@ AoE creates containers with `--init`, so PID 1 is a small init that cleans up or
 required = true
 ```
 
-With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. Two requests still have to ask for one: `POST /api/sessions` needs `"sandbox": true`, and `aoe add --fork-from` follows its source session, so forking a host session is refused. The dashboard's Fork always asks for a host session, so it is refused. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. `POST /api/sessions` still has to ask for one with `"sandbox": true`, except for a Structured view fork of a sandboxed session. `aoe add --fork-from`, and Structured view Fork in the dashboard and the TUI, follow their source session, so forking a host session is refused. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
 
 Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
 
@@ -238,21 +238,34 @@ Publication is certified only after that declared projection has been staged,
 synced and atomically installed. The resulting physical-root certificate binds
 the store to its instance; an unproven store is never treated as disposable.
 
-When `session.agent_config_dir` points several agents at one directory, they
-share each session's store, so they must seed it the same way. An agent you never start counts when its
-default directory is the one you chose. If two of them
-treat a path differently (for example Claude keeps the sandbox's
-`settings.json` while another agent refreshes it at every start), AoE refuses
-to start the session. A file or directory that only an agent's configuration
-names, such as an import in `CLAUDE.md`, is copied once, so AoE also refuses
-when another agent refreshes that file at every start (for example Claude
-importing `AGENTS.md` from a directory Codex uses too). An agent added to an
-existing store is also compared with what agents that used the store before
-left in it. The error, which a remote dashboard leaves to the Daemon
-log, names both agents, the directory and the path. Give one of them its own
-directory. A store that already exists is left as it is,
-and a stopped one is still carried forward, but it does not start until the
-directories are separated.
+One config directory serves one agent. When `session.agent_config_dir` points two
+different agents at the same directory, only one of them can use it in a sandbox:
+the agent that used it there first. AoE records that agent in its own app
+directory when a sandbox launch takes the directory. It refuses to start, restart
+or switch to the other agent in a sandbox before it stops or removes anything,
+and the message names both agents and the directory. Give the other agent its own
+directory in
+`session.agent_config_dir`. Two names for one agent, such as `claude` and a
+custom agent that runs Claude, can share a directory. A refused session keeps its
+files: AoE does not move, refresh or delete its store, and `aoe migrate` leaves
+it pending until the directories are separate.
+
+A directory with no record belongs to the agent whose default directory it is,
+unless every profile points that agent elsewhere: `~/.claude` is Claude's, and AoE
+refuses Codex there even if Codex launches first or you never start Claude. If no
+agent has it as its default, the next agent to launch there in a sandbox takes it.
+Both rules also cover a directory where two agents already have stores from an
+earlier version. `aoe migrate` moves stores but takes no directory.
+
+To hand a directory to another agent, point the first agent somewhere else in
+`session.agent_config_dir`, in every profile that points it there. An agent with
+no entry uses its default directory, so `~/.claude` stays with Claude until
+Claude has an entry of its own. The directory then has no record that counts, and
+the rule above decides who gets it.
+
+An agent given a new directory starts with a fresh store there, and its old store
+stays in the shared directory. To keep using the old store, give the first agent
+its own directory instead.
 
 A session keeps the store it was given for as long as AoE can still prove it
 wrote that store. When it cannot, each of its content roots is moved intact

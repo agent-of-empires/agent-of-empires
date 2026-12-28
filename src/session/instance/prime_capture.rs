@@ -702,6 +702,11 @@ mod tests {
         inst.sandbox_info = Some(test_sandbox("prime-resident", Some("/workspace/project")));
         admit_sandbox_fixture(&inst);
         let config = inst.build_container_config_for_test().unwrap();
+        // The capture poller builds this config too, and launches nothing.
+        use crate::migrations::v033_isolate_sandbox_content as content;
+        let host = content::instance_roots(&inst).unwrap().remove(0).host;
+        let app = crate::session::get_app_dir().unwrap();
+        assert_eq!(content::first_user(&app, &host).unwrap(), None);
         let _transport = install_container_transport(tmp.path(), "prime-resident", &config.volumes);
         let parent = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
         let newer = "018f47a6-7b80-7cc3-98a2-37b5f486b2a3";

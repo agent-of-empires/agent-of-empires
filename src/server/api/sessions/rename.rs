@@ -627,6 +627,7 @@ async fn edit_session(
     let mut deadline = None;
     let mut contention_deadline =
         || *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+    state.session_service.wait_for_receipt_save(id).await;
     let mut namespace = state.profile_namespace.clone().write_owned().await;
     let (namespace, submission, guard) = loop {
         // Wait on a contended gate alone, then retry namespace -> submission -> instance.

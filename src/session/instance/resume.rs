@@ -2058,7 +2058,7 @@ command = "prime-agent"
             ),
             ("start", "my-agent", "sleep 60", true, "Failed to parse"),
             ("discard", "my-agent", "sleep 60", true, "Failed to parse"),
-            ("discard root", "claude", "", true, "antigravity"),
+            ("discard root", "claude", "", true, "Antigravity CLI"),
             ("discard login", "claude", "", true, "byte cap"),
             ("discard hook login", "claude", "", true, "byte cap"),
             (
@@ -2132,14 +2132,16 @@ command = "prime-agent"
                 (pane, pid)
             });
             match case {
-                "discard root" => crate::session::config::update_config(|config| {
-                    // Bundled Claude and Antigravity seed one root differently.
-                    for tool in ["claude", "antigravity"] {
-                        let shared = path("shared").to_str().unwrap().to_owned();
-                        config.session.agent_config_dir.insert(tool.into(), shared);
-                    }
-                })
-                .unwrap(),
+                "discard root" => {
+                    crate::session::config::update_config(|config| {
+                        for tool in ["claude", "antigravity"] {
+                            let shared = path("shared").to_str().unwrap().to_owned();
+                            config.session.agent_config_dir.insert(tool.into(), shared);
+                        }
+                    })
+                    .unwrap();
+                    crate::session::test_support::use_config_dir_first("antigravity");
+                }
                 "discard admission" | "discard move" => {
                     if case == "discard move" {
                         let store = path(".claude/sandbox-v2").join(&inst.id);

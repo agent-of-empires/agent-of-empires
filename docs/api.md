@@ -1179,12 +1179,22 @@ ACP agent. This field is mutually exclusive with `fork_from` (a provider ID)
 and `import_acp_session_id`. A missing row returns `404`, an active lifecycle
 reservation returns `409`, and a missing conversation or incompatible provider
 returns `400`. CityHall mode refuses canonical forks with `403`. An idempotent
-replay still succeeds when the parent row has since been removed. A Structured
-view fork through `fork_from` or `fork_session_id` returns `400 fork_unsupported`
-when its source or the new session is sandboxed. For a Structured `fork_from`,
-the source counts as sandboxed when every session that records the conversation
-is. An ID no session records does not count as sandboxed, so forking it on the
-host is accepted, and fails when the agent starts if the host does not have that
+replay still succeeds when the parent row has since been removed.
+
+A Structured view fork (`"view": "structured"` with `fork_from` or
+`fork_session_id`) runs where its source does. A fork of a sandboxed session is
+sandboxed, with the source's image, extra env and hook env, and gets the
+source's conversation when its agent first starts. Leave `sandbox`,
+`sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
+while `"sandbox": false` or any of the other three returns `400
+fork_unsupported`. So do a `tool` other than the source's, a source whose
+sandbox store hasn't moved to its own folder yet or whose conversation is
+waiting to be reset, and an agent whose integration names no conversation file. A fork of a host session runs on the
+host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
+`fork_from`, the source is on the host when any session on the host records the
+conversation, and otherwise it is the recording session with the lowest ID whose
+store is ready. An ID no session records counts as on the host, so the fork is
+accepted and fails when the agent starts if the host does not have that
 conversation.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
@@ -1605,11 +1615,11 @@ A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would reviv
 
 If the session's `host_hooks.before_start` hook fails while that launch is admitted, the prompt is kept the same way and the answer is `502` with `{"error": "before_start_hook_failed", "message", "queued_id"}`. Nothing is held: the next launch that works delivers the queue. `message` is fixed text and never carries the hook's command or output.
 
-`/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
+`/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. `/acp/enable` answers the same `502`, before it stops the terminal. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
-Those endpoints, a terminal send that revives a session and `POST /api/sessions` answer `409` `{"error": "launch_settings_refused", "message"}` when the session's settings rule the launch out: two agents that share a config directory but seed it differently, a saved login too large to read, or a project config that cannot be read. `message` names the file or directory to fix. The agent and provider switches, the switch to structured view and a project attachment that restarts the session answer it too. A restart, switch or attachment refused with this code changed nothing; a restart or switch refused after it stopped the agent answers `500` `start_failed` with the same kind of message, which says what did change.
+Those endpoints, a terminal send that revives a session and `POST /api/sessions` answer `409` `{"error": "launch_settings_refused", "message"}` when the session's settings rule the launch out: an agent set to use a config directory that belongs to another agent, a saved login too large to read, or a project config that cannot be read. `message` names the file or directory to fix. A restart, a switch or a project attachment that would stop the agent answers it too when the container runtime is not installed, not running or not open to AoE, and a restart or switch also when the sandbox would mount another directory over the project of a structured session. The agent and provider switches, the switch to structured view and a project attachment that restarts the session answer it too. A restart, switch or attachment refused with this code changed nothing; a restart or switch refused after it stopped the agent answers `500` `start_failed` with the same kind of message, which says what did change.
 
-While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`, except for a Structured view fork of a sandboxed session, which follows its source.
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
@@ -1974,7 +1984,8 @@ Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitt
 
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
-between attempts. If the Session stays busy, it returns `409` with
+between attempts. If the Session is only saving a prompt's receipt, the edit
+waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
@@ -2177,10 +2188,10 @@ with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 
-Once the worker accepts the prompt, the Daemon returns `202` even if saving
-the receipt fails. It retries the write in the background. A retry with the
+Once the worker accepts the prompt, the Daemon returns `202` and saves the
+receipt in the background, retrying if the write fails. A retry with the
 same ID can still report `delivered` while the write is pending. If the Daemon
-restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+stops unexpectedly before the write succeeds, the ID stays reserved as `delivery_unknown`.
 If a handoff write returns `500`, retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:

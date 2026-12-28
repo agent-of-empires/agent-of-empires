@@ -204,12 +204,21 @@ fn claim_context_reset(
     ))
 }
 
+/// Whether a Structured launch of `agent` would still reset `instance`'s conversation.
+pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance.sandbox_content_resets.iter().any(|reset| {
+        reset.tool == instance.tool && reset.agent == agent && reset.structured.pending
+    })
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,
     pub(crate) fork_from: Option<String>,
     pub(crate) seed_history_replay: bool,
     pub(crate) notice: Option<(String, Vec<String>)>,
+    /// The store a pending sandboxed fork copies from, and the fork.
+    pub(crate) fork_copy: Option<(PathBuf, Box<crate::session::Instance>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +305,10 @@ pub(crate) fn prepare_acp_context(
             fork_from,
             seed_history_replay,
             notice,
+            fork_copy: instance
+                .fork_source_store
+                .clone()
+                .map(|store| (store, Box::new(instance.clone()))),
         })
     })
 }
@@ -657,11 +670,14 @@ fn receipt_matches(receipt: &Receipt, instance: &str, tool: &str, roots: &[Conte
         && receipt.instance == instance
         && receipt.tool == tool
         && receipt.roots.len() == roots.len()
-        && receipt
-            .roots
-            .iter()
-            .zip(roots)
-            .all(|(part, root)| part.root == *root)
+        && receipt.roots.iter().zip(roots).all(|(part, root)| {
+            // A plan can also list agents that shared the directory before
+            // only one could; their roles do not make it another plan.
+            let planned = &part.root;
+            planned.path == root.path
+                && planned.host == root.host
+                && root.roles.iter().all(|role| planned.roles.contains(role))
+        })
 }
 
 fn roots_are_current(receipt: &Receipt) -> Result<bool> {
@@ -705,6 +721,48 @@ fn owned_root(app: &Path, instance: &str, path: &Path) -> Result<Option<RootCert
         return Ok(None);
     }
     Ok(Some(certificate))
+}
+
+/// The agent that used a config directory first. Kept beside the certificates,
+/// outside every store a container mounts. A directory without one goes to the
+/// agent whose default it is, else to the next that launches there.
+#[derive(Serialize, Deserialize)]
+struct FirstUse {
+    host: PathBuf,
+    agent: String,
+}
+
+fn first_use_path(app: &Path, host: &Path) -> Result<PathBuf> {
+    let key = receipt_key(&host)?;
+    Ok(app.join(RECEIPTS).join(format!("first-use-{key}.json")))
+}
+
+pub(crate) fn first_user(app: &Path, host: &Path) -> Result<Option<String>> {
+    let path = first_use_path(app, host)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let first: FirstUse =
+        serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(first.agent))
+}
+
+pub(crate) fn record_first_user(app: &Path, host: &Path, agent: &str) -> Result<()> {
+    let first = FirstUse {
+        host: host.to_owned(),
+        agent: agent.to_owned(),
+    };
+    write_receipt(&first_use_path(app, host)?, &first)
+}
+
+#[cfg(test)]
+pub(crate) fn forget_first_users(app: &Path) {
+    let records = glob::glob(app.join(RECEIPTS).join("first-use-*").to_str().unwrap());
+    for record in records.unwrap() {
+        fs::remove_file(record.unwrap()).unwrap();
+    }
 }
 
 /// Prove ownership of the pinned directory, independently of role readiness.
@@ -1581,13 +1639,7 @@ fn stage_receipt_with(
     if receipt.phase != Phase::Planned {
         return Ok(());
     }
-    let staged = stage_parts(app, receipt, home, config, workspace, pinned);
-    if let Err(error) = staged {
-        if error.is::<container_config::SeedConflict>() {
-            drop_planned_receipt(receipt, path)?;
-        }
-        return Err(error);
-    }
+    stage_parts(app, receipt, home, config, workspace, pinned)?;
     receipt.phase = Phase::Staged;
     write_receipt(path, receipt)
 }
@@ -1619,35 +1671,12 @@ fn stage_parts(
     let declarations =
         receipt_declarations(&receipt.tool, &receipt.retired_identity, config, pinned);
     let declarations: Vec<_> = declarations.iter().map(|entry| &**entry).collect();
-    let mut seeds = Vec::with_capacity(receipt.roots.len());
-    for part in &receipt.roots {
-        // A stopped original is carried with the bundled rows, never refused.
-        if part.original.is_some() {
-            seeds.push(None);
-            continue;
-        }
-        let certified = owned_root(app, &receipt.instance, &part.root.path)?
-            .map(|certificate| certificate.root.roles);
-        seeds.push(Some(container_config::SeedRows::resolve(
-            &part.root,
-            &declarations,
-            certified.as_deref(),
-            home,
-            &config.session,
-        )?));
-    }
-    for (part, seeds) in receipt.roots.iter().zip(&seeds) {
-        let Some(seeds) = seeds else { continue };
-        container_config::check_configured_resources(
-            seeds,
-            &part.root.host,
-            &part.root.path,
-            home,
-            &config.session,
-            workspace,
-        )?;
-    }
-    for (part, seeds) in receipt.roots.iter_mut().zip(&seeds) {
+    for part in &mut receipt.roots {
+        // A stopped original is carried with the bundled rows.
+        let rows = part
+            .original
+            .is_none()
+            .then(|| container_config::content_rows(&part.root, &declarations, &config.session));
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
                 "owned native content lost its physical certificate before role preparation",
@@ -1661,7 +1690,7 @@ fn stage_parts(
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
                 container_config::extend_owned_content(
-                    seeds.as_ref(),
+                    rows.as_ref(),
                     &missing,
                     home,
                     &config.session,
@@ -1700,7 +1729,7 @@ fn stage_parts(
             anchor.remove_staged_dir(leaf)?;
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
-                seeds.as_ref(),
+                rows.as_ref(),
                 &capability,
                 &part.root,
                 stage.path(),
@@ -1810,16 +1839,23 @@ fn forget_unnamed_journals(
         .and_then(Value::as_str)
         .context("sandbox row has no id")?;
     for other in journals_over(app, id, tool, roots)?.difference(&row_tools(row)) {
-        let path = receipt_path(app, id, other)?;
-        let Some(mut receipt) = read_receipt(&path)? else {
-            continue;
-        };
-        discard_stage(app, &mut receipt, &path)?;
-        if receipt.phase == Phase::Planned {
-            drop_planned_receipt(&receipt, &path)?;
-        }
+        forget_journal(app, id, other)?;
     }
     Ok(())
+}
+
+/// Forget `tool`'s journal unless it began publishing. Whether one stays.
+fn forget_journal(app: &Path, id: &str, tool: &str) -> Result<bool> {
+    let path = receipt_path(app, id, tool)?;
+    let Some(mut receipt) = read_receipt(&path)? else {
+        return Ok(false);
+    };
+    discard_stage(app, &mut receipt, &path)?;
+    if receipt.phase != Phase::Planned {
+        return Ok(true);
+    }
+    drop_planned_receipt(&receipt, &path)?;
+    Ok(false)
 }
 
 /// Drop a stage that was built while a writer could still appear and return the
@@ -2297,16 +2333,34 @@ fn content_deferral(
 }
 
 /// What would defer [`migrate_instance`] for `tool` once `id`'s own container
-/// is stopped, and its structured runner too when `worker_stops`; or refuse the
-/// launch's own admission. Changes nothing.
-pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Result<Option<String>> {
+/// is stopped; or refuse the launch's own admission. `launched` is the row that launch will
+/// save, when it is not stored yet; its structured runner is then stopped too. Changes
+/// nothing.
+pub(crate) fn launch_deferral(
+    id: &str,
+    tool: &str,
+    launched: Option<&crate::session::Instance>,
+) -> Result<Option<String>> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
+    let mut rows = Vec::new();
     for path in layout::registry_paths(&app)? {
-        let Some(row) = read_row(&path, id)? else {
-            continue;
-        };
-        let profile = layout::profile_for_registry(&app, &path);
+        if let Some(row) = read_row(&path, id)? {
+            rows.push((layout::profile_for_registry(&app, &path), row));
+        }
+    }
+    let mut outgoing = None;
+    if let (Some(launched), Some((_, stored))) = (launched, rows.first()) {
+        outgoing = stored
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        rows = vec![(
+            launched.effective_profile(),
+            serde_json::to_value(launched)?,
+        )];
+    }
+    for (profile, row) in rows {
         let config = crate::session::config::profile_config::resolve_config(&profile)?;
         let mut roots = row_roots(&row, tool, &home, &config)?;
         if roots.is_empty() || roots_ready(&app, id, tool, &roots)? {
@@ -2338,7 +2392,10 @@ pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Resul
             let Some(journal) = read_receipt(&receipt_path(&app, id, other)?)? else {
                 continue;
             };
-            if journal.phase == Phase::Planned
+            // The stop may still find the outgoing tool's conversation, and so park that tool
+            // on the row, whose move then finishes its journal.
+            if outgoing.as_ref() == Some(other)
+                || journal.phase == Phase::Planned
                 || (journal.phase == Phase::Staged && !mid_publication(&app, &journal)?)
             {
                 cleared.insert(other.clone());
@@ -2360,9 +2417,11 @@ pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Resul
                 private_recovery_root(&root.host)?;
             }
         }
-        let writes = |_: &str| Ok(!worker_stops && detached_writer_live(&app, id)?);
+        // An attachment removes the container before the launch.
+        let attaching = launched.is_some_and(|row| row.moves_to.is_some());
+        let writes = |_: &str| Ok(launched.is_none() && detached_writer_live(&app, id)?);
         let exposure = |member: &str| match member == id {
-            true if legacy => Ok(Vec::new()),
+            true if legacy || attaching => Ok(Vec::new()),
             true => declared_bind_sources(id),
             false => live_bind_sources(member),
         };
@@ -2535,6 +2594,15 @@ fn migrate_target_with(
         < 2
     {
         return Ok(false);
+    }
+    if let Err(refused) =
+        container_config::refuse_shared_config_dirs(app, &roots, home, &config.session)
+    {
+        // A journal kept here would refuse the separate directory too. One that
+        // began publishing is finished instead.
+        if !forget_journal(app, id, tool)? {
+            return Err(refused);
+        }
     }
     let writes = |id: &str| Ok(running(id)? || detached_writer_live(app, id)?);
     if let Some(message) = content_deferral(app, id, &roots, &writes, exposure)? {
@@ -2770,11 +2838,11 @@ fn reconcile_in_with(
                     refused.insert(id);
                     continue;
                 }
-                // A launch of another tool, and a sweep a conflict stops, leave
-                // this store pending.
-                if !needed(&tool)
-                    && (planned.is_some() || error.is::<container_config::SeedConflict>())
-                {
+                // A launch of another tool, and any agent but the launched one that
+                // shares another's directory, leave this store pending. The latter
+                // has no journal left to block the launch.
+                let shared = error.is::<container_config::SharedConfigDir>();
+                if (shared && !launched(&tool)) || (planned.is_some() && !needed(&tool)) {
                     progress::sandbox_deferred(&id, format_args!("{error:#}"));
                     continue;
                 }
@@ -2860,7 +2928,8 @@ pub(super) fn reap_unlaunched_container(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
 ) -> Result<bool> {
-    match move_refusal(id) {
+    // The move checked the config directory before it started.
+    match refusal_of(id, unlaunched_refusal(id, false)) {
         Some(refusal) => Err(refusal.into()),
         None => layout::reap_migrated_container(id, runtime),
     }
@@ -2868,7 +2937,11 @@ pub(super) fn reap_unlaunched_container(
 
 /// Why no launch-independent move of `id` may start.
 pub(super) fn move_refusal(id: &str) -> Option<LaunchRefused> {
-    unlaunched_refusal(id)
+    refusal_of(id, unlaunched_refusal(id, true))
+}
+
+fn refusal_of(id: &str, checked: Result<Option<String>>) -> Option<LaunchRefused> {
+    checked
         .unwrap_or_else(|error| {
             tracing::warn!(target: "session.store", %id, "cannot check the credential a move carries: {error:#}");
             None
@@ -2876,7 +2949,7 @@ pub(super) fn move_refusal(id: &str) -> Option<LaunchRefused> {
         .map(LaunchRefused)
 }
 
-fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
+fn unlaunched_refusal(id: &str, starts: bool) -> Result<Option<String>> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     for path in layout::registry_paths(&app)? {
@@ -2895,7 +2968,16 @@ fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
             .map_or(Ok(Vec::new()), Vec::deserialize)?;
         let legacy = legacy.then_some(stored.as_slice());
         let tool = row.get("tool").and_then(Value::as_str).unwrap_or_default();
-        for root in row_roots(&row, tool, &home, &config)? {
+        let roots = row_roots(&row, tool, &home, &config)?;
+        if starts {
+            if let Err(error) =
+                container_config::refuse_shared_config_dirs(&app, &roots, &home, &config.session)
+            {
+                let shared = error.downcast::<container_config::SharedConfigDir>()?;
+                return Ok(Some(shared.not_moved()));
+            }
+        }
+        for root in roots {
             let refusal = container_config::unlaunched_refusal(&root, id, legacy, &config)?;
             if refusal.is_some() {
                 return Ok(refusal);
@@ -2996,6 +3078,7 @@ fn ensure_fresh_content_with(
     let tool = selection.tool;
     crate::session::validate_instance_id(instance)?;
     if !roots_ready(app, instance, tool, roots)? {
+        container_config::refuse_shared_config_dirs(app, roots, home, &config.session)?;
         // Never wait for a cohort held by a migrator while already holding the
         // transition lock. Callers initialize fresh stores before launch admission.
         let mut planned = roots.to_vec();
@@ -3145,7 +3228,7 @@ pub(crate) fn admit_fresh_instance_with(
     )
     .map_err(|error| {
         if error.is::<super::SandboxMigrationError>()
-            || error.is::<container_config::SeedConflict>()
+            || error.is::<container_config::SharedConfigDir>()
         {
             error
         } else {
@@ -5639,68 +5722,125 @@ mod tests {
         assert_eq!(launch(), 2);
     }
 
-    /// Bundled Claude and Antigravity seed `settings.json` and `plugins`
-    /// differently, which refuses a fresh store but never a stopped one.
+    /// Claude and Antigravity use one directory: the sweep moves Antigravity's
+    /// store and leaves Claude's as it is, with its container.
     #[test]
     #[serial_test::serial]
-    fn a_stopped_store_two_disagreeing_roles_share_is_carried() {
+    fn a_sweep_leaves_the_store_of_a_second_agent_alone() {
         let temporary = tempfile::tempdir().unwrap();
         let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
         let home = dirs::home_dir().unwrap();
         let app = crate::session::get_app_dir().unwrap();
-        let host = home.join("shared");
-        fs::create_dir_all(&host).unwrap();
-        fs::write(host.join("settings.json"), "host").unwrap();
+        let tools = ["antigravity", "claude"];
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
         crate::session::config::update_config(|config| {
-            for tool in ["antigravity", "claude"] {
-                let dir = host.to_str().unwrap().to_owned();
-                config.session.agent_config_dir.insert(tool.into(), dir);
+            for tool in tools {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.into(), home.join("shared").to_str().unwrap().into());
             }
         })
         .unwrap();
-        let project = home.join("project");
-        fs::create_dir_all(&project).unwrap();
-        let rows = ["stopped", "fresh"].map(|title| {
-            let mut instance = crate::session::Instance::new(title, project.to_str().unwrap());
-            instance.tool = "antigravity".into();
-            let mut row = serde_json::to_value(&instance).unwrap();
+        let sessions = tools.map(|tool| {
+            let mut instance = crate::session::Instance::new(tool, project.to_str().unwrap());
+            instance.tool = tool.into();
+            let root = instance_roots(&instance).unwrap().remove(0);
+            fs::create_dir_all(&root.path).unwrap();
+            fs::write(root.path.join("history.jsonl"), tool).unwrap();
+            (instance, root)
+        });
+        let rows = sessions.each_ref().map(|(instance, _)| {
+            let mut row = serde_json::to_value(instance).unwrap();
             row["sandbox_info"] =
-                serde_json::json!({"enabled": true, "image": "img", "container_name": title});
-            (instance, row)
+                serde_json::json!({"enabled": true, "image": "img", "container_name": "c"});
+            row
         });
-        let [stopped, fresh] = rows.each_ref().map(|(instance, _)| {
-            let roots = instance_roots(instance).unwrap();
-            roots[0].path.clone()
-        });
-        fs::create_dir_all(stopped.join("plugins")).unwrap();
-        fs::write(stopped.join("settings.json"), "store").unwrap();
-        fs::write(stopped.join("plugins/x"), "X").unwrap();
-        let registry: Vec<_> = rows.iter().map(|(_, row)| row).collect();
         fs::write(
             app.join("sessions.json"),
-            serde_json::to_vec(&registry).unwrap(),
+            serde_json::to_vec(&rows).unwrap(),
         )
         .unwrap();
-        // The sweep leaves the refused store pending and still moves the other.
-        let (running, reap) = (|_: &str| Ok(false), |_: &str| Ok(true));
-        reconcile_in(
-            &app,
-            &home,
-            None,
-            true,
-            &running,
-            &reap,
-            &|_| Ok(Vec::new()),
-        )
-        .unwrap();
-        assert_eq!(fs::read(stopped.join("settings.json")).unwrap(), b"store");
-        assert_eq!(fs::read(stopped.join("plugins/x")).unwrap(), b"X");
-        let ready = rows.each_ref().map(|(row, _)| {
-            let roots = instance_roots(row).unwrap();
-            roots_ready(&app, &row.id, "antigravity", &roots).unwrap()
+        crate::session::test_support::use_config_dir_first("antigravity");
+        // What an interrupted move planned for Claude before.
+        let (second, root) = &sessions[1];
+        checked_receipt(&app, &rows[1], "claude", std::slice::from_ref(root)).unwrap();
+        let reaped = std::cell::RefCell::new(Vec::new());
+        let reap = |id: &str| {
+            reaped.borrow_mut().push(id.to_owned());
+            Ok(true)
+        };
+        let exposure = |_: &str| Ok(Vec::new());
+        let sweep = || reconcile_in(&app, &home, None, true, &|_| Ok(false), &reap, &exposure);
+        sweep().unwrap();
+
+        let ready = sessions.each_ref().map(|(row, root)| {
+            roots_ready(&app, &row.id, &row.tool, std::slice::from_ref(root)).unwrap()
         });
         assert_eq!(ready, [true, false]);
-        assert!(!fresh.exists());
+        assert_eq!(*reaped.borrow(), [sessions[0].0.id.clone()]);
+        let kept = || fs::read(root.path.join("history.jsonl")).unwrap();
+        assert_eq!(kept(), b"claude");
+        assert!(!has_pending_content(&app, &second.id).unwrap());
+        assert!(move_refusal(&sessions[0].0.id).is_none());
+        assert!(move_refusal(&second.id).is_some());
+
+        // With its own directory Claude starts; its old store stays where it was.
+        crate::session::config::update_config(|config| {
+            config.session.agent_config_dir.remove("claude");
+        })
+        .unwrap();
+        assert!(move_refusal(&second.id).is_none());
+        drop(admit_fresh_instance(second).unwrap());
+        sweep().unwrap();
+        assert!(instance_ready(second).unwrap());
+        assert_eq!(kept(), b"claude");
+    }
+
+    /// A session switched away from an agent that may not use the folder still
+    /// launches, dropping what an interrupted move planned for that agent.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_does_not_fail_for_the_agent_its_session_left() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::config::update_config(|config| {
+            for tool in ["antigravity", "claude"] {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.into(), home.join("shared").to_str().unwrap().into());
+            }
+        })
+        .unwrap();
+        crate::session::test_support::use_config_dir_first("antigravity");
+        // Beside the config folder: a mount above it would defer the move.
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("s", project.to_str().unwrap());
+        instance.tool = "antigravity".into();
+        let prior = &mut instance.prior_tool_session_ids;
+        prior.insert("claude".into(), Default::default());
+        let root = instance_roots(&instance).unwrap().remove(0);
+        fs::create_dir_all(&root.path).unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] =
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "c"});
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&[&row]).unwrap(),
+        )
+        .unwrap();
+        let config = crate::session::Config::load().unwrap();
+        let left = row_roots(&row, "claude", &home, &config).unwrap();
+        checked_receipt(&app, &row, "claude", &left).unwrap();
+
+        let planned =
+            container_config::LaunchDeclaration::resolve("antigravity", None, &config.session);
+        let id = Some(instance.id.as_str());
+        let exposure = |_: &str| Ok(Vec::new());
+        let probes: ReconcileProbes<'_> = (&|_| Ok(false), &|_| Ok(true), &exposure);
+        reconcile_in_with(&app, &home, id, true, probes, Some(&planned)).unwrap();
+        assert!(roots_ready(&app, &instance.id, "antigravity", &[root]).unwrap());
     }
 
     #[test]
@@ -6268,92 +6408,52 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn owned_root_adds_an_alias_role_without_overwriting_local_state() {
+    fn owned_root_adds_a_role_without_overwriting_local_state() {
         let temporary = tempfile::tempdir().unwrap();
         let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
         let home = dirs::home_dir().unwrap();
         let app = crate::session::get_app_dir().unwrap();
-        let shared = home.join("shared-native-config");
+        let host = home.join(".config/opencode");
         let mut config = crate::session::Config::default();
+        let instance = crate::session::Instance::new("moved", temporary.path().to_str().unwrap());
+        let launch = |config: &crate::session::Config| {
+            let roots = container_config::sandbox_content_roots(
+                "opencode",
+                None,
+                &config.session,
+                &home,
+                &instance.id,
+            )
+            .unwrap();
+            let selection = container_config::ContainerAgentSelection::new("opencode", None);
+            let path = temporary.path();
+            drop(
+                ensure_fresh_content(&app, &home, &instance.id, selection, &roots, config, path)
+                    .unwrap(),
+            );
+            roots
+        };
+        assert_eq!(launch(&config).len(), 2);
+        let root = canonical_expected_path(&host)
+            .unwrap()
+            .join("sandbox-v2")
+            .join(&instance.id);
+        fs::write(root.join("opencode.json"), b"local").unwrap();
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("opencode.json"), b"host").unwrap();
+        fs::write(host.join("auth.json"), b"host").unwrap();
+        // Both of OpenCode's roles now live in its config directory.
+        let dir = host.to_str().unwrap().to_owned();
         config
             .session
             .agent_config_dir
-            .insert("claude".into(), shared.to_str().unwrap().into());
-        let instance = crate::session::Instance::new("shared", temporary.path().to_str().unwrap());
-        let claude = container_config::sandbox_content_roots(
-            "claude",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        drop(
-            ensure_fresh_content(
-                &app,
-                &home,
-                &instance.id,
-                container_config::ContainerAgentSelection::new("claude", None),
-                &claude,
-                &config,
-                temporary.path(),
-            )
-            .unwrap(),
-        );
-        let root = &claude[0].path;
-        fs::create_dir_all(root.join("agent")).unwrap();
-        fs::create_dir_all(root.join("projects")).unwrap();
-        fs::write(root.join("agent/settings.json"), br#"{"theme":"local"}"#).unwrap();
-        fs::write(root.join("projects/owned.jsonl"), b"OWNED_CONTEXT").unwrap();
-        fs::create_dir_all(shared.join("agent")).unwrap();
-        fs::write(shared.join("agent/settings.json"), br#"{"theme":"host"}"#).unwrap();
-        fs::write(
-            shared.join("agent/models.json"),
-            br#"{"providers":{"fixture":{"baseUrl":"http://fixture.invalid","models":[]}}}"#,
-        )
-        .unwrap();
-        config
-            .session
-            .agent_config_dir
-            .insert("my-omp".into(), shared.to_str().unwrap().into());
-        config
-            .session
-            .agent_detect_as
-            .insert("my-omp".into(), "omp".into());
-        let omp = container_config::sandbox_content_roots(
-            "my-omp",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        drop(
-            ensure_fresh_content(
-                &app,
-                &home,
-                &instance.id,
-                container_config::ContainerAgentSelection::new("my-omp", None),
-                &omp,
-                &config,
-                temporary.path(),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            fs::read(root.join("agent/settings.json")).unwrap(),
-            br#"{"theme":"local"}"#
-        );
-        assert_eq!(
-            fs::read(root.join("agent/models.json")).unwrap(),
-            fs::read(shared.join("agent/models.json")).unwrap()
-        );
-        assert_eq!(
-            fs::read(root.join("projects/owned.jsonl")).unwrap(),
-            b"OWNED_CONTEXT"
-        );
-        assert!(roots_ready(&app, &instance.id, "my-omp", &omp).unwrap());
-        assert!(roots_ready(&app, &instance.id, "claude", &claude).unwrap());
+            .insert("opencode".into(), dir);
+        let roots = launch(&config);
+        assert_eq!((roots.len(), &roots[0].path), (1, &root));
+        assert_eq!(roots[0].roles.len(), 2);
+        assert_eq!(fs::read(root.join("opencode.json")).unwrap(), b"local");
+        assert_eq!(fs::read(root.join("auth.json")).unwrap(), b"host");
+        assert!(roots_ready(&app, &instance.id, "opencode", &roots).unwrap());
     }
 
     #[test]
@@ -6389,7 +6489,7 @@ mod tests {
             .agent_config_dir
             .insert("omp".into(), shared.to_str().unwrap().into());
         let mut changed = roots.clone();
-        container_config::expand_content_roles(&mut changed, &home, &config.session).unwrap();
+        changed[0].roles.push(".omp".into());
         assert!(checked_receipt(&app, &row, "claude", &changed).is_err());
         let other = container_config::sandbox_content_roots(
             "omp",

@@ -958,6 +958,31 @@ impl SettingsView {
                 ) {
                     *slot = saved.clone();
                 }
+                let mut exposure = serde_json::Map::new();
+                for key in ["enabled", "remote"] {
+                    if edited["serve"][key] != baseline["serve"][key] {
+                        exposure.insert(key.to_owned(), edited["serve"][key].clone());
+                        edited["serve"][key] = baseline["serve"][key].clone();
+                    }
+                }
+                let exposure_changed = !exposure.is_empty();
+                if exposure_changed {
+                    let patch = serde_json::json!({"serve": exposure});
+                    let client = crate::daemon::local_unix_client(
+                        crate::daemon::host_transport::local_socket_path()?,
+                    )?;
+                    let runtime = tokio::runtime::Handle::try_current()?;
+                    tokio::task::block_in_place(|| runtime.block_on(client.patch_settings(&patch)))
+                        .map_err(|error| match error {
+                            crate::daemon::DaemonClientError::Status {
+                                code: Some(crate::daemon::ApiErrorCode::ReadOnly),
+                                ..
+                            } => anyhow::anyhow!(
+                                "Read-only. Run `aoe serve --stop`, then `aoe serve --core-only`."
+                            ),
+                            _ => anyhow::anyhow!("Could not change Web autostart: {error}"),
+                        })?;
+                }
                 let baseline_plugins: std::collections::BTreeMap<
                     String,
                     crate::session::PluginConfig,
@@ -1021,6 +1046,9 @@ impl SettingsView {
                 }
                 self.resolved_base =
                     merge_configs(self.global_config.clone(), &self.profile_config);
+                if exposure_changed {
+                    self.rebuild_fields();
+                }
                 // Persist + live-apply the logging filter so a running
                 // `aoe serve` daemon (and its structured view runners) pick up the
                 // change without a restart. No-ops when no controller is

@@ -1450,7 +1450,7 @@ pub async fn switch_acp_agent(
         "switch the agent again",
     );
     let exclusion = match admitted.await {
-        Ok(exclusion) => exclusion.expect("the exclusion comes back"),
+        Ok((exclusion, _)) => exclusion.expect("the exclusion comes back"),
         Err(refused) => return refused,
     };
     let instance =
@@ -1761,7 +1761,7 @@ pub async fn switch_acp_provider(
         "switch the provider again",
     );
     let exclusion = match admitted.await {
-        Ok(exclusion) => exclusion.expect("the exclusion comes back"),
+        Ok((exclusion, _)) => exclusion.expect("the exclusion comes back"),
         Err(refused) => return refused,
     };
     // Again: the locks were released if a hook ran.
@@ -4289,45 +4289,34 @@ mod tests {
         let project = home.path().join("project");
         std::fs::create_dir(&project)?;
         let shared = home.path().join("shared").display().to_string();
-        // (action, an unusable login instead of a shared folder, outcome)
-        for (action, login, outcome) in [
-            (
-                "restart",
-                false,
-                "The session was not restarted, and nothing changed.",
-            ),
-            (
-                "agent",
-                false,
-                "The agent was not switched, and nothing changed.",
-            ),
-            (
-                "provider",
-                false,
-                "The provider was not switched, and nothing changed.",
-            ),
-            (
-                "view",
-                false,
-                "The view was not switched, and nothing changed.",
-            ),
-            (
-                "restart",
-                true,
-                "The session was not restarted, and nothing changed.",
-            ),
-            (
-                "agent",
-                true,
-                "The agent was not switched, and nothing changed.",
-            ),
-            (
-                "provider",
-                true,
-                "The provider was not switched, and nothing changed.",
-            ),
+        let down = home.path().join("runtime-down");
+        // What rules the launch out: a shared folder, a login only the hook could replace, a
+        // daemon that is down, or a volume mounted over the project.
+        for (action, cause) in [
+            ("restart", "folder"),
+            ("agent", "folder"),
+            ("provider", "folder"),
+            ("view", "folder"),
+            ("restart", "login"),
+            ("agent", "login"),
+            ("provider", "login"),
+            ("view", "login"),
+            ("restart", "runtime"),
+            ("view", "runtime"),
+            ("provider", "mount"),
         ] {
-            let case = format!("{action} login={login}");
+            let outcome = match action {
+                "restart" => "The session was not restarted, and nothing changed.",
+                "view" => "The view was not switched, and nothing changed.",
+                "agent" => "The agent was not switched, and nothing changed.",
+                _ => "The provider was not switched, and nothing changed.",
+            };
+            let login = cause == "login";
+            let case = format!("{action} {cause}");
+            let _ = std::fs::remove_file(&down);
+            if cause == "runtime" {
+                std::fs::write(&down, "")?;
+            }
             std::fs::write(&calls, "")?;
             let mut row = crate::session::Instance::new("refused", project.to_str().unwrap());
             row.tool = "claude".into();
@@ -4344,12 +4333,20 @@ mod tests {
                     .then(|| "echo FOO=bar".to_owned())
                     .into_iter()
                     .collect();
+                config.sandbox.extra_volumes = (cause == "mount")
+                    .then(|| "/nonexistent/elsewhere:/workspace/project".to_owned())
+                    .into_iter()
+                    .collect();
                 config.session.agent_config_dir.clear();
-                for tool in ["claude", "antigravity"].iter().filter(|_| !login) {
+                let tools = ["claude", "antigravity"];
+                for tool in tools.iter().filter(|_| cause == "folder") {
                     let dirs = &mut config.session.agent_config_dir;
                     dirs.insert(tool.to_string(), shared.clone());
                 }
             })?;
+            if cause == "folder" {
+                crate::session::test_support::use_config_dir_first("antigravity");
+            }
             if login {
                 crate::session::test_support::admit_sandbox_store(&row);
                 let store = home.path().join(".claude/sandbox-v2").join(&row.id);
@@ -4393,6 +4390,12 @@ mod tests {
             );
             let message = body["message"].as_str().unwrap();
             assert!(message.starts_with(outcome), "{case}: {message}");
+            let named = match cause {
+                "runtime" => " is not running. Start it, then ",
+                "mount" => "Correct `extra_volumes`, then ",
+                _ => "",
+            };
+            assert!(message.contains(named), "{case}: {message}");
             assert!(state.acp_supervisor.is_running(&row.id).await, "{case}");
             let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
             assert_eq!(stored[0].agent_provider, None, "{case}");
@@ -4456,6 +4459,9 @@ mod tests {
             assert_ne!(status, StatusCode::CONFLICT, "{action}: {body}");
             if action.ends_with("view") {
                 assert_eq!(status, StatusCode::OK, "{action}: {body}");
+                // The launch that follows takes the result.
+                let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+                assert_eq!(ran, if action == "view" { "run\n" } else { "" });
                 continue;
             }
             // The fake runtime fails the create, after the stop.

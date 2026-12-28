@@ -3,6 +3,7 @@
 
 use crate::agents::{native_definition, ForkStrategy};
 use crate::session::ConversationProvenance;
+use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,13 +22,62 @@ pub enum ForkSeed {
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
-    Structured { parent_acp_session_id: String },
+    Structured {
+        parent_acp_session_id: String,
+        /// The sandboxed source's agent store, which only the Daemon sets.
+        source_store: Option<std::path::PathBuf>,
+    },
 }
 
-// Each sandbox has its own agent store, so ACP `session/fork` cannot cross one.
-pub const SANDBOXED_SOURCE_STRUCTURED_FORK: &str =
-    "This session runs in a sandbox, so its conversation can't be forked in Structured view yet.";
-pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork can't run in a sandbox, because the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
+// Each sandbox has its own agent store, so a conversation is only copied from one into another.
+pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork runs in a sandbox only when the session it forks does, because otherwise the new sandbox wouldn't have the conversation. Fork without a sandbox, or start a new session instead.";
+
+pub const STRUCTURED_FORK_NEEDS_FORKING_AGENT: &str =
+    "A structured fork requires an ACP agent that supports forking";
+
+const SWITCHED_AGENT_SANDBOXED_FORK: &str = "This session was switched to another agent, and its sandbox has no folder for that agent's conversations, so it can't be forked. Nothing was created. Start a new session instead.";
+
+/// Why `store`'s agent can't fork from a sandbox, if it can't.
+pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
+    store
+        .and_then(|store| store.conversation_files.as_ref())
+        .is_none()
+        .then_some("This agent doesn't say which file holds its conversation, so a sandboxed session of it can't be forked. Nothing was created. Start a new session instead.")
+}
+
+/// [`sandbox_fork_refusal`] for the store of the agent a structured fork of
+/// `tool`/`agent_name` runs, which the sandbox only has when `tool` is that agent.
+pub fn sandbox_fork_refusal_for(
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    let agent = structured_fork_native_agent(tool, agent_name, session);
+    let mounted =
+        crate::session::config::container_config::resolve_active_agent(tool, None, session);
+    if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
+        return Some(SWITCHED_AGENT_SANDBOXED_FORK);
+    }
+    sandbox_fork_refusal(agent.and_then(|agent| agent.native_store))
+}
+
+/// [`sandbox_fork_refusal_for`] for `profile` and the project at `project_path`.
+pub fn sandbox_fork_refusal_in(
+    profile: &str,
+    project_path: &std::path::Path,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> Option<&'static str> {
+    sandbox_fork_refusal_for(
+        tool,
+        agent_name,
+        &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            project_path,
+        )
+        .session,
+    )
+}
 
 /// Why a fork was refused, for a user-facing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +258,22 @@ pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
             })
 }
 
+/// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
+/// behind the adapter, or the one a custom agent declares it executes as.
+pub fn structured_fork_native_agent(
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    let base = if builtin_acp_registry().get(resolved).is_some() {
+        resolved
+    } else {
+        session.agent_execution_as.get(resolved)?
+    };
+    crate::agents::terminal_tool_for_acp_agent(base).and_then(native_definition)
+}
+
 /// True when a custom agent's own `agent_acp_cmd` can run `session/fork`: the
 /// wrapper declares the `agent_execution_as` and `agent_config_dir` contract for
 /// a native agent whose adapter forks. `agent_detect_as` proves nothing about
@@ -248,6 +314,19 @@ pub fn structured_fork_profile_compatible(
     structured_fork_capable(tool, agent_name)
         || crate::session::config::effective_profile(parent_profile)
             == crate::session::config::effective_profile(profile)
+}
+
+/// Whether Fork is offered on the Structured `instance`, on the terms the create guard sets.
+pub fn offers_structured_fork(
+    instance: &crate::session::Instance,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    let (tool, agent_name) = (instance.tool.as_str(), instance.agent_name.as_deref());
+    instance.is_structured()
+        && (structured_fork_capable(tool, agent_name)
+            || custom_structured_fork_capable(tool, agent_name, session))
+        && (!instance.is_sandboxed()
+            || sandbox_fork_refusal_for(tool, agent_name, session).is_none())
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -543,6 +622,18 @@ mod tests {
                 agent: "gemini".into()
             })
         );
+    }
+
+    #[test]
+    fn a_store_that_names_no_conversation_file_refuses_a_sandboxed_fork() {
+        let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
+        let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
+        let claude = crate::session::capture::store::declared_store("claude");
+        for (store, refused) in [(claude, false), (Some(&silent), true)] {
+            let reason = sandbox_fork_refusal(store);
+            assert_eq!(reason.is_some(), refused, "{store:?}: {reason:?}");
+            assert!(reason.is_none_or(|reason| reason.contains("conversation")));
+        }
     }
 
     #[test]

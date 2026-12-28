@@ -93,6 +93,7 @@ pub use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
 pub use flags::{
     sandbox_login_command, LaunchSettingsRefused, RefusedLaunch, SandboxConfigUnreadable,
     SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, StartBlocked,
+    WorkspaceMountedElsewhere,
 };
 pub use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
@@ -1294,6 +1295,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_source_store: Option<PathBuf>,
+
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when
     /// the agent has no terminal tool.
@@ -1381,6 +1385,10 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// Where this session works once a project attachment has removed its container and moved
+    /// it. The login check of its relaunch reads the project settings there.
+    #[serde(skip)]
+    pub moves_to: Option<PathBuf>,
     /// The next come-up replaces the container it finds, running or not, once its
     /// replacement can be created.
     #[serde(skip)]

@@ -2,6 +2,7 @@
 //! and the idle bookkeeping they read.
 
 use super::*;
+use crate::containers::error::DockerError;
 
 /// Mutually-exclusive lifecycle bucket a session belongs to, computed by
 /// `Instance::effective_bucket()`. Precedence is `Trashed > Archived >
@@ -194,15 +195,40 @@ impl LaunchSettingsRefused {
         {
             return error;
         }
-        let (problem, fix) = match error.downcast_ref::<SandboxConfigUnreadable>() {
-            Some(SandboxConfigUnreadable { path, .. }) => (
+        let runtime = || crate::containers::get_container_runtime().display_name();
+        let (problem, fix) = if let Some(SandboxConfigUnreadable { path, .. }) =
+            error.downcast_ref()
+        {
+            (
                 format!("AoE could not open `{}`.", path.display()),
                 "Fix its permissions",
-            ),
-            None => (
-                "AoE could not use its settings.".to_owned(),
-                "Check the AoE log for the cause",
-            ),
+            )
+        } else if let Some(WorkspaceMountedElsewhere { project, mounted }) = error.downcast_ref() {
+            (
+                format!(
+                    "The sandbox mounts `{}` in place of the project `{}`.",
+                    mounted.display(),
+                    project.display()
+                ),
+                "Correct `extra_volumes`",
+            )
+        } else {
+            match error.downcast_ref::<DockerError>() {
+                Some(DockerError::NotInstalled) => {
+                    (format!("AoE could not find {}.", runtime()), "Install it")
+                }
+                Some(DockerError::DaemonNotRunning) => {
+                    (format!("{} is not running.", runtime()), "Start it")
+                }
+                Some(DockerError::PermissionDenied) => (
+                    format!("AoE is not allowed to use {}.", runtime()),
+                    "Give it access",
+                ),
+                _ => (
+                    "AoE could not use its settings.".to_owned(),
+                    "Check the AoE log for the cause",
+                ),
+            }
         };
         let refusal = Self {
             outcome: RefusedLaunch::NotStarted,
@@ -256,6 +282,19 @@ impl std::fmt::Display for LaunchSettingsRefused {
 }
 
 impl std::error::Error for LaunchSettingsRefused {}
+
+/// ACP opens the project directory, and the sandbox would mount another one there.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the workspace {} is mounted from {} instead (check `extra_volumes`); correct it first, \
+     since recreating the container with the same mount fails the same way",
+    .project.display(),
+    .mounted.display()
+)]
+pub struct WorkspaceMountedElsewhere {
+    pub project: std::path::PathBuf,
+    pub mounted: std::path::PathBuf,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the Daemon's user can't open {}", .path.display())]

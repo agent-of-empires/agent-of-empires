@@ -931,10 +931,10 @@ impl PluginHost {
     }
 
     /// Abort each supervisor, retire its UI generation, and reap its group.
-    /// Reaps in parallel and off the table lock; each escalating reap awaits up
-    /// to [`reap_grace`] before SIGKILL, so join_all bounds the whole thing to
-    /// one grace period. Aborting the task, and waiting for it to stop, keeps it
-    /// from respawning or signalling the worker we are about to reap.
+    /// Reaps in parallel and off the table lock; each ends once its group is gone,
+    /// so join_all costs at most one [`reap_grace`]. Aborting the task, and waiting
+    /// for it to stop, keeps it from respawning or signalling the worker we are
+    /// about to reap.
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
         futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| async move {
             w.task.abort();
@@ -1262,14 +1262,16 @@ impl PluginHost {
         self.pending.fail_worker(plugin_id, supervisor_id);
         writer.abort();
 
-        // The loop returned: the worker closed its stdout (exited or crashed).
-        // Drop this generation's UI state (a respawn repopulates it); guarded by
-        // the generation so it never wipes a newer worker's state. Then reap the
-        // whole group so no forked helper is left behind, and let the caller
-        // decide whether to respawn.
+        // The worker closed its stdout (exited or crashed). Drop this generation's
+        // UI state, sparing a newer worker's. Then reap the group and pause, so a
+        // crashing worker is not respawned at once. Both come before the wait, as
+        // the unreaped child keeps its pid reserved.
         self.api.clear_ui(plugin_id, ui_generation);
         if pid != 0 {
-            worker::reap_group_escalating(pid, reap_grace()).await;
+            tokio::join!(
+                worker::reap_group_escalating(pid, reap_grace()),
+                tokio::time::sleep(reap_grace()),
+            );
         }
         let uptime_s = started.elapsed().as_secs();
         match child.wait().await {
@@ -3501,6 +3503,32 @@ rl.on('line', (line) => {
         let read = || std::fs::read_to_string(&report).unwrap_or_default();
         wait_until("the worker's report", || async { read().ends_with('\n') }).await;
         assert_eq!(read(), "clean\n");
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_that_keeps_exiting_waits_the_grace_after_each_exit() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "acme.flapping";
+        install_worker(id, r#"["true"]"#);
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &home.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        let started = Instant::now();
+        host.start(&registry).await;
+        wait_until("the host to give up", || async {
+            host.crashed_workers().await.contains(id)
+        })
+        .await;
+        assert!(started.elapsed() >= reap_grace() * MAX_RESPAWNS as u32);
         host.shutdown().await;
     }
 

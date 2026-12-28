@@ -15,20 +15,14 @@ use crate::session::capture;
 use crate::session::config::SessionConfig;
 
 use super::{
-    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, NamedResources, SeedKind,
-    SeedRows, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
+    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR,
+    SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
 };
 
 mod guard;
 mod hermes;
 mod policy;
 use policy::{Exception, NativeRule, ReadAccess, StateOrigin};
-
-#[cfg(test)]
-thread_local! {
-    /// How often this thread scanned the native history for links.
-    pub(super) static HISTORY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 pub(super) fn source_changed(error: &anyhow::Error) -> bool {
     error.is::<guard::Changed>()
@@ -82,12 +76,6 @@ impl NativeStateBoundary {
 
     pub(super) fn validate_source(&self) -> Result<()> {
         self.source_root.validate()
-    }
-
-    /// Judge sources as a seeding of `store` would, staging elsewhere.
-    pub(super) fn for_store(mut self, store: &Path) -> Result<Self> {
-        self.own_store = canonical_expected_path(store)?;
-        Ok(self)
     }
     #[cfg(test)]
     pub(super) fn for_fixture(
@@ -562,93 +550,6 @@ impl Rewrite<'_> {
     }
 }
 
-/// A source file the boundary lets out, as its copy will hold it.
-struct AdmittedFile<'a> {
-    file: File,
-    guard: guard::ReadGuard<'a>,
-    permissions: Permissions,
-    rewritten: Option<Vec<u8>>,
-}
-
-/// Open `path` for copying; `None` when it is missing, unreadable, not a
-/// regular file or native state.
-fn admit_source_file<'a>(
-    path: &Path,
-    boundary: &'a NativeStateBoundary,
-    access: ReadAccess<'a>,
-    rewrite: Option<Rewrite<'_>>,
-) -> Result<Option<AdmittedFile<'a>>> {
-    let Some(canonical) = canonical_source(path, boundary, false, access)? else {
-        return Ok(None);
-    };
-    let Some(mut file) = open_canonical_file(&canonical, access)? else {
-        return Ok(None);
-    };
-    let mut guard = guard::ReadGuard::new(boundary, access)?;
-    guard.record_route(path, &canonical)?;
-    if !guard.record_file(&canonical, &file)? {
-        return Ok(None);
-    }
-    let permissions = file.metadata()?.permissions();
-    let rewritten = match rewrite {
-        Some(rewrite) => rewrite.bytes(rewrite.relative, &mut file)?,
-        None => None,
-    };
-    Ok(Some(AdmittedFile {
-        file,
-        guard,
-        permissions,
-        rewritten,
-    }))
-}
-
-/// A source directory the boundary lets out, listed for copying.
-struct AdmittedDirectory<'a> {
-    source: AnchoredDir,
-    guard: guard::ReadGuard<'a>,
-    entries: Vec<std::ffi::OsString>,
-}
-
-/// Open `path` for copying; `None` when it is missing, unreadable or native
-/// state.
-fn admit_source_directory<'a>(
-    path: &Path,
-    boundary: &'a NativeStateBoundary,
-    access: ReadAccess<'a>,
-) -> Result<Option<AdmittedDirectory<'a>>> {
-    let Some(canonical) = canonical_source(path, boundary, true, access)? else {
-        return Ok(None);
-    };
-    let source = match open_canonical_dir(&canonical) {
-        Ok(source) => source,
-        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
-            return Err(error).context("opening carried native-state directory");
-        }
-        Err(error) => {
-            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
-            return Ok(None);
-        }
-    };
-    let mut guard = guard::ReadGuard::new(boundary, access)?;
-    guard.record_route(path, &canonical)?;
-    guard.record_directory(&source)?;
-    let entries = match source.read_dir(Path::new(""), usize::MAX) {
-        Ok(entries) => entries,
-        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
-            return Err(error).context("reading carried native-state directory");
-        }
-        Err(error) => {
-            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
-            return Ok(None);
-        }
-    };
-    Ok(Some(AdmittedDirectory {
-        source,
-        guard,
-        entries,
-    }))
-}
-
 fn publish_source_file(
     path: &Path,
     destination: &AnchoredDir,
@@ -658,40 +559,36 @@ fn publish_source_file(
     access: ReadAccess<'_>,
     rewrite: Option<Rewrite<'_>>,
 ) -> Result<bool> {
-    match admit_source_file(path, boundary, access, rewrite)? {
-        Some(admitted) => publish_admitted_file(admitted, destination, leaf, replace),
-        None => Ok(false),
-    }
-}
-
-fn publish_admitted_file(
-    mut admitted: AdmittedFile<'_>,
-    destination: &AnchoredDir,
-    leaf: &Path,
-    replace: bool,
-) -> Result<bool> {
-    let mut rewritten = admitted.rewritten.as_deref();
-    let reader: &mut dyn Read = match rewritten.as_mut() {
-        Some(bytes) => bytes,
-        None => &mut admitted.file,
+    let Some(canonical) = canonical_source(path, boundary, false, access)? else {
+        return Ok(false);
     };
-    let (guard, permissions) = (&admitted.guard, admitted.permissions);
-    publish_guarded_file(reader, guard, destination, leaf, permissions, replace)
-}
-
-/// Whether the sync puts a host file where a store holds `existing`, and if so
-/// whether by replacing it.
-fn copy_over(existing: Option<&nix::libc::stat>, preserve: bool) -> Option<bool> {
-    let kind = existing.map(|stat| stat.st_mode & nix::libc::S_IFMT);
-    // A directory cannot be renamed over; skip it rather than abort the sync.
-    if preserve && matches!(kind, Some(nix::libc::S_IFREG | nix::libc::S_IFDIR)) {
-        return None;
+    let Some(mut file) = open_canonical_file(&canonical, access)? else {
+        return Ok(false);
+    };
+    let mut guard = guard::ReadGuard::new(boundary, access)?;
+    guard.record_route(path, &canonical)?;
+    if !guard.record_file(&canonical, &file)? {
+        return Ok(false);
     }
-    Some(!preserve || kind.is_some())
+    let permissions = file.metadata()?.permissions();
+    if let Some(rewrite) = rewrite {
+        if let Some(bytes) = rewrite.bytes(rewrite.relative, &mut file)? {
+            let mut bytes = bytes.as_slice();
+            return publish_guarded_file(
+                &mut bytes,
+                &guard,
+                destination,
+                leaf,
+                permissions,
+                replace,
+            );
+        }
+    }
+    publish_guarded_file(&mut file, &guard, destination, leaf, permissions, replace)
 }
 
 fn publish_guarded_file(
-    mut file: &mut dyn Read,
+    file: &mut impl Read,
     guard: &guard::ReadGuard<'_>,
     destination: &AnchoredDir,
     leaf: &Path,
@@ -701,7 +598,7 @@ fn publish_guarded_file(
     let validate = || guard.validate();
     destination.publish_file(
         leaf,
-        &mut file,
+        file,
         permissions,
         replace,
         Some(crate::session::anchored_fs::FilePublication {
@@ -756,15 +653,19 @@ pub(super) fn sync_agent_config(
                 .context("configuration file has no leaf")?,
         );
         let preserve = preserve_files.contains(&name);
-        let Some(replace) = copy_over(parent.entry_stat(leaf)?.as_ref(), preserve) else {
+        let kind = parent
+            .entry_stat(leaf)?
+            .map(|stat| stat.st_mode & nix::libc::S_IFMT);
+        // A directory cannot be renamed over; skip it rather than abort the sync.
+        if preserve && matches!(kind, Some(nix::libc::S_IFREG | nix::libc::S_IFDIR)) {
             continue;
-        };
+        }
         publish_source_file(
             &host_dir.join(relative),
             &parent,
             leaf,
             boundary,
-            replace,
+            !preserve || kind.is_some(),
             ReadAccess::default(),
             rewrite_at(relative),
         )?;
@@ -1227,20 +1128,38 @@ fn seed_directory(
     if destination.regular_lookup(leaf)?.is_some() {
         return Ok(());
     }
-    let Some(admitted) = admit_source_directory(source, boundary, access)? else {
+    let Some(canonical) = canonical_source(source, boundary, true, access)? else {
         return Ok(());
     };
-    let AdmittedDirectory {
-        source,
-        guard,
-        entries,
-    } = admitted;
+    let lookup = source;
+    let source = match open_canonical_dir(&canonical) {
+        Ok(source) => source,
+        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
+            return Err(error).context("opening carried native-state directory");
+        }
+        Err(error) => {
+            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
+            return Ok(());
+        }
+    };
     let private = &boundary.private_stage;
     let stage_name = PathBuf::from(format!(".aoe-resource-{}", uuid::Uuid::new_v4()));
     let mut copy = ResourceCopy {
-        guard,
+        guard: guard::ReadGuard::new(boundary, access)?,
         ancestors: HashSet::new(),
         rewrite: rewrite.map(|rewrite| (rewrite, private.anchor.path().join(&stage_name))),
+    };
+    copy.guard.record_route(lookup, &canonical)?;
+    copy.guard.record_directory(&source)?;
+    let entries = match source.read_dir(Path::new(""), usize::MAX) {
+        Ok(entries) => entries,
+        Err(error) if matches!(access.exception, Exception::Carried { .. }) => {
+            return Err(error).context("reading carried native-state directory");
+        }
+        Err(error) => {
+            tracing::warn!(target: "session.profile", path = %canonical.display(), %error, "Skipping unreadable resource directory");
+            return Ok(());
+        }
     };
     let stage = private.anchor.create_child(&stage_name)?;
     copy.ancestors.insert(source.identity()?);
@@ -1263,19 +1182,6 @@ fn seed_directory(
         let _ = fs::remove_dir(stage.path());
     }
     result.map(|_| ())
-}
-
-/// Where a directory entry leads, when it may be copied.
-fn admit_entry(
-    spelling: &Path,
-    boundary: &NativeStateBoundary,
-    access: ReadAccess<'_>,
-) -> Result<Option<PathBuf>> {
-    let mut markers = boundary.host_process_markers.iter();
-    if markers.any(|marker| spelling.file_name() == Some(marker.as_ref())) {
-        return Ok(None);
-    }
-    canonical_source(spelling, boundary, false, access)
 }
 
 struct ResourceCopy<'a> {
@@ -1328,8 +1234,19 @@ impl ResourceCopy<'_> {
         discovery_links: bool,
     ) -> Result<()> {
         for name in entries {
-            let spelling = source.path().join(relative).join(&name);
-            let Some(canonical) = admit_entry(&spelling, self.guard.boundary, self.guard.access)?
+            if self
+                .guard
+                .boundary
+                .host_process_markers
+                .iter()
+                .any(|marker| name == marker.as_str())
+            {
+                continue;
+            }
+            let input = relative.join(&name);
+            let spelling = source.path().join(&input);
+            let Some(canonical) =
+                canonical_source(&spelling, self.guard.boundary, false, self.guard.access)?
             else {
                 continue;
             };
@@ -1740,7 +1657,6 @@ pub(super) fn seed_configured_resources(
     home: &Path,
     workspace: &Path,
     boundary: &NativeStateBoundary,
-    pass: ResourcePass<'_>,
 ) -> Result<()> {
     let discovery_links = boundary.stopped_original.is_none();
     let destination = AnchoredDir::open(destination)?;
@@ -1752,12 +1668,11 @@ pub(super) fn seed_configured_resources(
         home,
         boundary,
         rewrite: rewrite.as_ref(),
-        pass,
     };
     match mount.tool_name {
         "pi" => {
             if let Some(settings) =
-                resources.read_document(Path::new("agent/settings.json"), false)?
+                read_document(&destination, Path::new("agent/settings.json"), false)?
             {
                 let base = home.join(&mount.container_suffix).join("agent");
                 for kind in ["extensions", "skills", "prompts", "themes"] {
@@ -1807,11 +1722,11 @@ pub(super) fn seed_configured_resources(
             }
         }
         "omp" => {
-            let mut settings = resources
-                .read_document(Path::new("agent/settings.json"), false)?
-                .unwrap_or_else(|| serde_json::json!({}));
+            let mut settings =
+                read_document(&destination, Path::new("agent/settings.json"), false)?
+                    .unwrap_or_else(|| serde_json::json!({}));
             for name in ["agent/config.yml", "agent/config.yaml"] {
-                if let Some(overrides) = resources.read_document(Path::new(name), true)? {
+                if let Some(overrides) = read_document(&destination, Path::new(name), true)? {
                     crate::session::config::settings_schema::merge_json(&mut settings, &overrides);
                     break;
                 }
@@ -1837,7 +1752,7 @@ pub(super) fn seed_configured_resources(
             // These are native instruction fields, not a walk over every
             // path-looking string in advisor configuration.
             for name in ["agent/WATCHDOG.yml", "agent/WATCHDOG.yaml"] {
-                if let Some(config) = resources.read_document(Path::new(name), true)? {
+                if let Some(config) = read_document(&destination, Path::new(name), true)? {
                     if let Some(instructions) = config
                         .get("instructions")
                         .and_then(serde_json::Value::as_str)
@@ -1878,7 +1793,8 @@ pub(super) fn seed_configured_resources(
             }
         }
         "gemini" | "qwen" => {
-            if let Some(settings) = resources.read_document(Path::new("settings.json"), false)? {
+            if let Some(settings) = read_document(&destination, Path::new("settings.json"), false)?
+            {
                 if let Some(names) = settings.pointer("/context/fileName") {
                     let base = home.join(&mount.container_suffix);
                     for name in names.as_str().into_iter().chain(
@@ -1895,7 +1811,7 @@ pub(super) fn seed_configured_resources(
                 }
             }
         }
-        "hermes" if !matches!(pass, ResourcePass::Check(..)) => {
+        "hermes" => {
             // Native Hermes configuration lives beside conversation state, so
             // only the declared projections and authored collections cross.
             if let Some(scope) = boundary.hermes.source {
@@ -1936,6 +1852,42 @@ pub(super) fn seed_configured_resources(
 /// size is not trusted: a document past this bound is skipped, not read.
 const MAX_STORE_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
+fn read_document(
+    root: &AnchoredDir,
+    relative: &Path,
+    yaml: bool,
+) -> Result<Option<serde_json::Value>> {
+    let Some(bytes) = root.read_regular(relative, MAX_STORE_DOCUMENT_BYTES)? else {
+        return Ok(None);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        // Arbitrary bytes in a store document are a skip, like malformed
+        // configuration, never a reason to refuse the launch.
+        tracing::warn!(target: "session.profile", path = %root.path().join(relative).display(),
+            "Cannot enumerate resources from an undecodable native configuration");
+        return Ok(None);
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    let parsed = if yaml {
+        let mut options = crate::yaml::options();
+        options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
+        serde_saphyr::from_str_with_options::<serde_json::Value>(text, options)
+            .map_err(anyhow::Error::from)
+    } else {
+        serde_json::from_str(text).map_err(anyhow::Error::from)
+    };
+    match parsed {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            // Preserve the native file unchanged; malformed configuration is
+            // not permission to guess additional source resources.
+            tracing::warn!(target: "session.profile", path = %root.path().join(relative).display(), %error,
+                "Cannot enumerate resources from malformed native configuration");
+            Ok(None)
+        }
+    }
+}
+
 struct ResourceSeed<'a> {
     mount: &'a AgentConfigMount,
     source: &'a Path,
@@ -1943,141 +1895,9 @@ struct ResourceSeed<'a> {
     home: &'a Path,
     boundary: &'a NativeStateBoundary,
     rewrite: Option<&'a HomeRewrite<'a>>,
-    pass: ResourcePass<'a>,
-}
-
-/// What a walk of the resources a configuration names does with each.
-#[derive(Clone, Copy)]
-pub(super) enum ResourcePass<'a> {
-    /// Refuse a conflict, writing nothing. Every document is read as the
-    /// launch's refresh would leave it, or with `true` as the store holds it,
-    /// naming only what the store holds too.
-    Check(&'a SeedRows, &'a NamedResources, bool),
-    /// Seed them; `None` carries a stopped original.
-    Write(Option<&'a SeedRows>),
 }
 
 impl ResourceSeed<'_> {
-    /// A document as the store holds it, or will once seeded; `None` when it is
-    /// missing or too large to parse. `imported` says the walk itself seeds it.
-    fn document(&self, relative: &Path, imported: bool) -> Result<Option<Vec<u8>>> {
-        let existing = self.stored(relative)?;
-        if let ResourcePass::Check(_, _, false) = self.pass {
-            let named = |list: &[String]| list.iter().any(|name| Path::new(name) == relative);
-            let copied = if named(&self.mount.copy_files) {
-                copy_over(existing.as_ref(), named(&self.mount.preserve_files)).is_some()
-            } else {
-                imported && existing.is_none()
-            };
-            if copied {
-                let input = self.source.join(relative);
-                let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
-                let access = ReadAccess::default();
-                if let Some(host) = admit_source_file(&input, self.boundary, access, rewrite)? {
-                    let mut bytes = Vec::new();
-                    match host.rewritten {
-                        Some(rewritten) => bytes = rewritten,
-                        None => {
-                            host.file
-                                .take(MAX_STORE_DOCUMENT_BYTES as u64 + 1)
-                                .read_to_end(&mut bytes)?;
-                        }
-                    }
-                    host.guard.validate()?;
-                    return Ok((bytes.len() <= MAX_STORE_DOCUMENT_BYTES).then_some(bytes));
-                }
-            }
-        }
-        if existing.is_none() {
-            return Ok(None);
-        }
-        self.destination
-            .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)
-    }
-
-    /// What [`Self::seed`] copies to `relative` where the store has nothing,
-    /// with the file when it is one.
-    fn admits(
-        &self,
-        relative: &Path,
-        directory_allowed: bool,
-    ) -> Result<Option<(SeedKind, Option<AdmittedFile<'_>>)>> {
-        let input = &self.source.join(relative);
-        let access = ReadAccess::default();
-        let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
-        if let Some(file) = admit_source_file(input, self.boundary, access, rewrite)? {
-            return Ok(Some((SeedKind::Resource, Some(file))));
-        }
-        if !directory_allowed || !input.is_dir() {
-            return Ok(None);
-        }
-        let Some(directory) = admit_source_directory(input, self.boundary, access)? else {
-            return Ok(None);
-        };
-        // Without a link out of it, the copy equals one that follows links.
-        let root = directory.source.path();
-        let mut links = true;
-        for name in &directory.entries {
-            let entry = admit_entry(&root.join(name), self.boundary, access)?;
-            links &= entry.is_none_or(|canonical| canonical.starts_with(root));
-        }
-        Ok(Some((SeedKind::Dir { links }, None)))
-    }
-
-    /// The store's entry at `relative`; `None` also when a parent is missing or
-    /// not a directory, which a container can leave.
-    fn stored(&self, relative: &Path) -> Result<Option<libc::stat>> {
-        use nix::errno::Errno;
-        let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
-        match self
-            .destination
-            .child(relative.parent().unwrap_or(Path::new("")))
-        {
-            Ok(parent) => parent.entry_stat(leaf),
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<Errno>(),
-                    Some(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP)
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn read_document(&self, relative: &Path, yaml: bool) -> Result<Option<serde_json::Value>> {
-        let Some(bytes) = self.document(relative, false)? else {
-            return Ok(None);
-        };
-        let Ok(text) = String::from_utf8(bytes) else {
-            // Arbitrary bytes in a store document are a skip, like malformed
-            // configuration, never a reason to refuse the launch.
-            tracing::warn!(target: "session.profile", path = %self.destination.path().join(relative).display(),
-                "Cannot enumerate resources from an undecodable native configuration");
-            return Ok(None);
-        };
-        let text = text.trim_start_matches('\u{feff}');
-        let parsed = if yaml {
-            let mut options = crate::yaml::options();
-            options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
-            serde_saphyr::from_str_with_options::<serde_json::Value>(text, options)
-                .map_err(anyhow::Error::from)
-        } else {
-            serde_json::from_str(text).map_err(anyhow::Error::from)
-        };
-        match parsed {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => {
-                // Preserve the native file unchanged; malformed configuration is
-                // not permission to guess additional source resources.
-                tracing::warn!(target: "session.profile", path = %self.destination.path().join(relative).display(), %error,
-                    "Cannot enumerate resources from malformed native configuration");
-                Ok(None)
-            }
-        }
-    }
-
     fn resolve(&self, raw: &str, base: &Path) -> Option<PathBuf> {
         let resolved = if raw == "~" {
             self.home.to_path_buf()
@@ -2111,54 +1931,40 @@ impl ResourceSeed<'_> {
     }
 
     fn seed(&self, relative: &Path, directory_allowed: bool) -> Result<()> {
-        // Admitting a host file scans every agent's native history, so whatever
-        // settles the resource without it comes first.
-        let stored = self.stored(relative)?.is_some();
-        let settled = match self.pass {
-            // The row's own claim covers a path it lists.
-            ResourcePass::Check(seeds, _, held) => {
-                seeds.lists(self.mount, relative) || (held && !stored)
-            }
-            ResourcePass::Write(_) => stored,
-        };
-        if settled {
-            return Ok(());
-        }
-        let Some((kind, file)) = self.admits(relative, directory_allowed)? else {
-            return Ok(());
-        };
-        match self.pass {
-            ResourcePass::Check(seeds, named, _) => {
-                seeds.admit_resource(self.mount, relative, kind)?;
-                named.admit(seeds, self.mount, relative, kind)?;
-                if file.is_none() && stored && seeds.added(self.mount) {
-                    named.hold(self.mount, relative);
-                }
-                return Ok(());
-            }
-            // Checked before the first write, so what conflicts here is a host
-            // edit since then, which the next start refuses, or named only by a
-            // stored document the launch is about to refresh.
-            ResourcePass::Write(Some(seeds)) => {
-                if let Err(error) = seeds.admit_resource(self.mount, relative, kind) {
-                    tracing::warn!(target: "session.profile", %error, "Skipping a configured resource");
-                    return Ok(());
-                }
-            }
-            ResourcePass::Write(None) => {}
-        }
-        // Only now, so a resource the host cannot supply leaves no directory.
         let parent = self
             .destination
             .create_child(relative.parent().unwrap_or(Path::new("")))?;
-        let leaf = Path::new(relative.file_name().context("resource has no leaf")?);
-        if let Some(file) = file {
-            return publish_admitted_file(file, &parent, leaf, false).map(|_| ());
+        let leaf = Path::new(
+            relative
+                .file_name()
+                .context("configured resource has no leaf")?,
+        );
+        if parent.regular_lookup(leaf)?.is_some() {
+            return Ok(());
         }
         let input = self.source.join(relative);
-        let access = ReadAccess::default();
-        let rewrite = self.rewrite.map(|home| Rewrite { home, relative });
-        seed_directory(&input, &parent, leaf, self.boundary, false, access, rewrite)
+        let rewrite = || self.rewrite.map(|home| Rewrite { home, relative });
+        if !publish_source_file(
+            &input,
+            &parent,
+            leaf,
+            self.boundary,
+            false,
+            ReadAccess::default(),
+            rewrite(),
+        )? && directory_allowed
+        {
+            seed_directory(
+                &input,
+                &parent,
+                leaf,
+                self.boundary,
+                false,
+                ReadAccess::default(),
+                rewrite(),
+            )?;
+        }
+        Ok(())
     }
 
     fn follow_file_imports(
@@ -2170,7 +1976,10 @@ impl ResourceSeed<'_> {
         if depth >= 5 || !visited.insert(relative.to_path_buf()) {
             return Ok(());
         }
-        let Some(bytes) = self.document(relative, depth > 0)? else {
+        let Some(bytes) = self
+            .destination
+            .read_regular(relative, MAX_STORE_DOCUMENT_BYTES)?
+        else {
             return Ok(());
         };
         let Ok(content) = String::from_utf8(bytes) else {
@@ -2533,16 +2342,7 @@ mod tests {
             keys: vec!["installPath".into()],
         });
         let boundary = NativeStateBoundary::for_fixture(&source, &store, &mount).unwrap();
-        seed_configured_resources(
-            &mount,
-            &source,
-            &store,
-            home,
-            home,
-            &boundary,
-            ResourcePass::Write(None),
-        )
-        .unwrap();
+        seed_configured_resources(&mount, &source, &store, home, home, &boundary).unwrap();
         let seeded: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store.join("agent/ext.json")).unwrap())
                 .unwrap();

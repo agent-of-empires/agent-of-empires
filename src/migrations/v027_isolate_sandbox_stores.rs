@@ -286,9 +286,28 @@ struct Registry {
 struct MigrationScope<'a> {
     only: Option<&'a str>,
     store: Option<&'a dyn crate::session::SessionStore>,
+    /// The row a relaunch will save for its session, for a pass that changes nothing.
+    launched: Option<&'a crate::session::Instance>,
 }
 
 impl MigrationScope<'_> {
+    fn plan_launched_row(self, app_dir: &Path, registries: &mut [Registry]) -> Result<()> {
+        let Some(launched) = self.launched else {
+            return Ok(());
+        };
+        let profile = launched.effective_profile();
+        for registry in registries {
+            let saves = profile_for_registry(app_dir, &registry.path) == profile;
+            if let Some(rows) = registry.value.as_array_mut() {
+                rows.retain(|row| row.get("id").and_then(Value::as_str) != Some(&launched.id));
+                if saves {
+                    rows.push(serde_json::to_value(launched)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sandbox_registry_guard(self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         self.store.and_then(|store| store.sandbox_registry_guard())
     }
@@ -533,6 +552,7 @@ pub fn run() -> Result<()> {
         MigrationScope {
             only: None,
             store: None,
+            launched: None,
         },
     )
 }
@@ -565,6 +585,7 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
             &probes.running,
             &probes.reap,
@@ -575,6 +596,7 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
         MigrationScope {
             only: None,
             store: None,
+            launched: None,
         },
         &running,
         &|id| super::v033_isolate_sandbox_content::reap_unlaunched_container(id, &runtime),
@@ -596,6 +618,7 @@ pub(crate) fn migrate_instance(
         MigrationScope {
             only: Some(id),
             store: Some(store),
+            launched: None,
         },
         &batched_running_probe(runtime, false),
         &|member| {
@@ -609,12 +632,21 @@ pub(crate) fn migrate_instance(
 }
 
 /// Why the live cohort of `id` would defer [`migrate_instance`] once `id`'s own
-/// container is stopped. Changes nothing.
+/// container is stopped. `launched` is the row its launch will save, when it is not stored
+/// yet. Changes nothing.
 pub(crate) fn launch_deferral(
     id: &str,
     store: &dyn crate::session::SessionStore,
     runtime: &crate::containers::ContainerRuntime,
+    launched: Option<&crate::session::Instance>,
 ) -> Result<Option<String>> {
+    // Such a launch may not run this pass, which can fail on another session's store.
+    if launched.is_some_and(|row| {
+        row.sandbox_store_generation
+            >= crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION
+    }) {
+        return Ok(None);
+    }
     let app_dir = crate::session::get_app_dir()?;
     if !transition_may_be_pending(&app_dir, false)? {
         return Ok(None);
@@ -630,6 +662,7 @@ pub(crate) fn launch_deferral(
         MigrationScope {
             only: Some(id),
             store: Some(store),
+            launched,
         },
     )?;
     Ok(match outcome {
@@ -652,6 +685,7 @@ pub fn migrate_instance_with(
         MigrationScope {
             only: Some(id),
             store,
+            launched: None,
         },
         is_running,
         reap,
@@ -983,6 +1017,7 @@ fn run_pass(
     let mut registry_dirs = registry_dirs_of(&planned_paths);
     let mut registry_locks = Some(lock_registry_dirs(&registry_dirs)?);
     let mut registries = load_registry_paths(app_dir, planned_paths)?;
+    scope.plan_launched_row(app_dir, &mut registries)?;
     let journal = app_dir.join(JOURNAL);
     match fs::read(&journal) {
         Ok(bytes) => {
@@ -2906,6 +2941,7 @@ mod tests {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
         )
     }
@@ -2926,6 +2962,7 @@ mod tests {
             MigrationScope {
                 only: Some(only),
                 store: None,
+                launched: None,
             },
         )
     }
@@ -3100,7 +3137,11 @@ mod tests {
             for (explicit_migrate, only) in [(true, None), (false, Some("aaaaaaaaaaaaaaaa"))] {
                 let error = reconcile_scoped(
                     explicit_migrate,
-                    MigrationScope { only, store: None },
+                    MigrationScope {
+                        only,
+                        store: None,
+                        launched: None,
+                    },
                     &|_| panic!("incomplete inventory must not probe containers"),
                     &|_| panic!("incomplete inventory must not reap containers"),
                 )
@@ -3304,6 +3345,7 @@ mod tests {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
         )
         .unwrap();
@@ -3328,6 +3370,7 @@ mod tests {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
         )
         .unwrap();
@@ -3457,6 +3500,7 @@ mod tests {
                 MigrationScope {
                     only: None,
                     store: None,
+                    launched: None,
                 },
             )
             .unwrap();
@@ -4073,6 +4117,7 @@ gemini = "{}"
         let scope = MigrationScope {
             only: Some(selected_id),
             store: Some(&selected),
+            launched: None,
         };
         super::run_in(
             &app,
@@ -4882,6 +4927,7 @@ gemini = "{}"
                 MigrationScope {
                     only: None,
                     store: None,
+                    launched: None,
                 },
             )
         });
@@ -5175,7 +5221,11 @@ gemini = "{}"
                         &|_| Ok(true),
                         false,
                         true,
-                        MigrationScope { only, store: None },
+                        MigrationScope {
+                            only,
+                            store: None,
+                            launched: None,
+                        },
                     )
                 })
             };
