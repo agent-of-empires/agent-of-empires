@@ -1053,6 +1053,8 @@ fn row_roots(
 /// of the stores still in place, which also know an agent that left no
 /// conversation, and the agents the row names. Those count at the directory
 /// each is set to now, unless every transaction of the agent was elsewhere.
+/// An agent with its own transaction in a store may stay: v1.31.0 let two share
+/// one, and an agent refused here never gets a transaction.
 fn refuse_second_agent(
     app: &Path,
     row: &Value,
@@ -1082,6 +1084,11 @@ fn refuse_second_agent(
             published.push((agent, part.root.path));
         }
     }
+    let own: Vec<_> = earlier
+        .iter()
+        .filter(|(other, _)| *other == agent)
+        .map(|(_, path)| path.clone())
+        .collect();
     for tool in row_tools(row) {
         let roots = row_roots(row, &tool, home, config)?;
         let Some(agent) = agent_of(&roots) else {
@@ -1095,7 +1102,7 @@ fn refuse_second_agent(
             }
         }
     }
-    for root in launched {
+    for root in launched.iter().filter(|root| !own.contains(&root.path)) {
         let other = |(other, path): &&(&str, PathBuf)| *other != agent && *path == root.path;
         if let Some((earlier, _)) = earlier.iter().find(other) {
             return Err(container_config::SharedConfigDir {
@@ -5783,10 +5790,37 @@ mod tests {
         assert_eq!(launch(), 2);
     }
 
+    /// v1.31.0 refused no second agent and certified a store for every agent set
+    /// to its directory, so only a launch that added one left a receipt.
+    fn admit_as_v1_31(instance: &crate::session::Instance, config: &crate::session::Config) {
+        let app = crate::session::get_app_dir().unwrap();
+        let home = dirs::home_dir().unwrap();
+        let row = serde_json::to_value(instance).unwrap();
+        let mut root = instance_roots(instance).unwrap().remove(0);
+        for tool in ["claude", "codex"] {
+            let other = row_roots(&row, tool, &home, config).unwrap().remove(0);
+            if other.path == root.path && !root.roles.contains(&other.roles[0]) {
+                root.roles.extend(other.roles);
+            }
+        }
+        root.roles.sort();
+        let roots = [root];
+        if roots_ready(&app, &instance.id, &instance.tool, &roots).unwrap() {
+            return;
+        }
+        let (path, mut receipt) = checked_receipt(&app, &row, &instance.tool, &roots).unwrap();
+        fs::create_dir_all(&roots[0].path).unwrap();
+        receipt.roots[0].published = identity(&roots[0].path).unwrap();
+        receipt.phase = Phase::Committed;
+        certify_receipt(&app, &receipt).unwrap();
+        archive_receipt(&path, &receipt).unwrap();
+    }
+
     /// Each session has its own store in a shared config directory, so only a
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
-    /// directory, `=` the shared one again, `!` marks a refusal.
+    /// directory, `=` the shared one again, `*` launches as v1.31.0 did, `!`
+    /// marks a refusal.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
@@ -5796,6 +5830,8 @@ mod tests {
             "codex claude! -claude codex",
             "claude work claude",
             "-codex claude =codex! claude",
+            "*claude *codex claude codex! claude -codex",
+            "-codex *claude =*codex claude codex",
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -5817,7 +5853,7 @@ mod tests {
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '=', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '*', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
@@ -5829,8 +5865,13 @@ mod tests {
                 next.swap_tool(tool);
                 let config = crate::session::Config::load().unwrap();
                 let selection = container_config::ContainerAgentSelection::new(tool, None);
-                let admitted = check_launched_agent(&next, selection, &config)
-                    .and_then(|()| admit_fresh_instance(&next).map(drop));
+                let admitted = if launch.contains('*') {
+                    admit_as_v1_31(&next, &config);
+                    Ok(())
+                } else {
+                    check_launched_agent(&next, selection, &config)
+                        .and_then(|()| admit_fresh_instance(&next).map(drop))
+                };
                 let refused = admitted
                     .as_ref()
                     .is_err_and(|error| error.is::<container_config::SharedConfigDir>());

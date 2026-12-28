@@ -1799,8 +1799,10 @@ impl SharedConfigDir {
 
     fn cost(&self) -> String {
         format!(
-            "{} will not have this session's earlier conversation there. AoE keeps the old files.",
-            agent_display_name(self.launched),
+            "Changing that setting moves every sandbox session that uses it, and each leaves its \
+             earlier conversation behind. AoE keeps the old files. To avoid this, leave the setting \
+             as it is and start a new session for {agent}.",
+            agent = agent_display_name(self.launched),
         )
     }
 

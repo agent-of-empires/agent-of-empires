@@ -14325,8 +14325,9 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
          Antigravity CLI's files there. Give Claude Code its own folder in \
          `session.agent_config_dir`, then"
     );
-    let cost = " Claude Code will not have this session's earlier conversation there. \
-                AoE keeps the old files.";
+    let cost = " Changing that setting moves every sandbox session that uses it, and each leaves \
+                its earlier conversation behind. AoE keeps the old files. To avoid this, leave \
+                the setting as it is and start a new session for Claude Code.";
     let login = "is too large for AoE to read, and there is no usable shared login. \
                  Delete that file, then";
     let unchanged = "The session was not restarted, and nothing changed. ";

@@ -246,12 +246,20 @@ restart or switch it before it stops or removes anything. The message names both
 agents and the directory. Two names for one agent, such as `claude` and a custom
 agent that runs Claude, can share a store.
 
-Either switch the session back, or give the new agent its own directory in
-`session.agent_config_dir`. It then gets a new store there, without the session's
-earlier conversation; the old store is kept. A session where both agents already
-ran in one store, which earlier versions allowed, is refused for both until one of
-them has its own directory. A refused session keeps its files: AoE does not move,
-refresh or delete its store, and `aoe migrate` leaves it pending.
+Either switch the session back, or start a new session for the other agent, which
+needs no setting. You can also give that agent its own directory in
+`session.agent_config_dir`, but the entry is not only for this session: every
+sandbox session that uses it moves to the new directory the next time its stopped
+container starts, and leaves its earlier conversation behind. The old stores are
+kept. An entry belongs to one agent name, so a custom agent has its own, and a
+profile can set its own too. Host sessions also use the entry, except that a Claude
+conversation stays in the directory it recorded. A refused session keeps its files:
+AoE does not move, refresh or delete its store, and `aoe migrate` leaves it pending.
+
+v1.31.0 let two agents run in one store. An agent that AoE recorded setting up in
+that store can go on using it. The other one is refused if it has no such record;
+giving it its own directory does not affect the first agent. If both have one, both
+go on sharing the store.
 
 An agent that already has a conversation in the session cannot find it after its
 directory changes. In Structured view it starts a new conversation. In a terminal,
