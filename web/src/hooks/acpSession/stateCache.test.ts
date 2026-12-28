@@ -504,24 +504,23 @@ describe("pending queued rows", () => {
     expect(isQueuedReplayBlocked("pr-full", "a")).toBe(true);
   });
 
-  it("stores a waiting prompt again when it is queued again before its mark was", () => {
-    // The mark of a Session with a long id needs more room than a short prompt gives up.
+  it("keeps a waiting prompt whose text makes too little room for its mark", () => {
     const id = "pr-short".padEnd(64, "0");
-    const waiting = withRows(row("a", { text: "go" }));
-    cacheSet(id, waiting);
+    cacheSet(id, withRows(row("a", { text: "go" })));
     leaveRoom(0);
     cacheSet(id, withRows());
-    expect(loadedIds(id)).toBeUndefined();
-    cacheSet(id, { ...waiting });
     expect(loadedIds(id)).toEqual(["a"]);
   });
 
-  it("doesn't show a retried prompt again when a slower tab stores it later", async () => {
+  it.each(["before", "after"])("keeps a retried prompt away when a slower tab stores it %s the save", async (when) => {
     vi.resetModules();
     const slowTab = await import("./stateCache");
     cacheSet("pr-late", { ...withRows(), lastSeq: 30 });
+    if (when === "before") slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
     flushPersist("pr-late");
-    slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
+    // Not in the room of the transcript that knows better either.
+    leaveRoom(0);
+    if (when === "after") slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
     expect(rejectedIds("pr-late")).toEqual([]);
   });
 
@@ -543,15 +542,25 @@ describe("pending queued rows", () => {
       vi.resetModules();
       (await import("./stateCache")).sweepExpiredStorage();
     };
-    cacheSet("pr-gone", { ...rejected, lastSeq: 7 });
-    vi.setSystemTime(T + 6 * DAY_MS);
-    cacheSet("pr-gone", { ...rejected, lastSeq: 9 });
-    flushPersist("pr-gone");
-    vi.setSystemTime(T + 12 * DAY_MS);
+    const save = (id: string, day: number) => {
+      vi.setSystemTime(T + day * DAY_MS);
+      cacheSet(id, { ...rejected, lastSeq: 7 + day });
+      flushPersist(id);
+    };
+    save("pr-evicted", 0);
+    save("pr-kept", 0);
+    save("pr-evicted", 6);
+    // Its entry lasts as long as the evicted transcript would have.
+    while (evictOldestPersistedAcpState(key("pr-kept")));
+    vi.setSystemTime(T + 13 * DAY_MS);
     await sweep();
+    expect(rejectedIds("pr-evicted")).toEqual(["rejected-7"]);
+    save("pr-kept", 13);
     expect(evictOldestPersistedAcpState("")).toBe(false);
-    expect(rejectedIds("pr-gone")).toEqual(["rejected-7"]);
-    vi.setSystemTime(T + 20 * DAY_MS);
+    vi.setSystemTime(T + 19 * DAY_MS);
+    await sweep();
+    expect([rejectedIds("pr-evicted"), rejectedIds("pr-kept")]).toEqual([[], ["rejected-7"]]);
+    vi.setSystemTime(T + 21 * DAY_MS);
     await sweep();
     expect(localStorage).toHaveLength(0);
   });
