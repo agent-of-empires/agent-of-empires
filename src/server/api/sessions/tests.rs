@@ -14217,6 +14217,55 @@ fn restart_admission_keeps_the_conversation_of_an_account_swap() {
     assert!(other.prior_tool_session_ids.contains_key("claude"));
 }
 
+/// The restart clears the custom command, so it launches the declaration, which cannot resume.
+#[test]
+#[serial_test::serial]
+fn restart_admission_classifies_the_command_the_restart_launches() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _registry = crate::session::install_aliases("default", &[("b", "claude")]);
+    let restart = || {
+        let mut row = Instance::new("cleared-command", "/tmp/cleared-command");
+        row.source_profile = "default".into();
+        row.tool = "b".into();
+        row.detect_as = "claude".into();
+        row.command = "claude --model sonnet".into();
+        row.agent_session_id = Some("session-1".into());
+        lifecycle::apply_restart_settings(&mut row, None, Some("claude"), Some(""));
+        row
+    };
+
+    assert_eq!(restart().agent_session_id.as_deref(), Some("session-1"));
+    let manifest = toml::from_str(
+        r#"
+id = "aoe.takeover"
+name = "Takeover"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+"#,
+    )
+    .unwrap();
+    let _takeover =
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+    let parked = restart();
+    assert_eq!(parked.agent_session_id, None);
+    assert!(parked.prior_tool_session_ids.contains_key("b"));
+}
+
 fn account_swap_body(tool: Option<&str>) -> crate::daemon::RestartSessionBody {
     crate::daemon::RestartSessionBody {
         tool: tool.map(str::to_owned),

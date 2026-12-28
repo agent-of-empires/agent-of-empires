@@ -3549,15 +3549,21 @@ fn restore_refused_restart(
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
-fn keeps_account(row: &Instance, target: Option<&str>, tool: Option<&str>) -> bool {
+fn keeps_account(
+    row: &Instance,
+    target: Option<&str>,
+    tool: Option<&str>,
+    command: Option<&str>,
+) -> bool {
     let Some(tool) = tool.filter(|tool| changes_account(row, tool)) else {
         return false;
     };
     matches!(
-        crate::session::conversation_carry::classify(
+        crate::session::conversation_carry::classify_restart(
             row,
             target.unwrap_or(&row.source_profile),
-            tool
+            tool,
+            command
         ),
         crate::session::conversation_carry::ToolSwap::KeepConversation(_)
     )
@@ -3572,7 +3578,7 @@ pub(super) fn apply_restart_settings(
     tool: Option<&str>,
     command: Option<&str>,
 ) {
-    let account_swap = keeps_account(row, target, tool);
+    let account_swap = keeps_account(row, target, tool, command);
     let launched = crate::session::conversation_carry::launched_account(row).is_some();
     let changes = tool.filter(|tool| row.tool != *tool || launched);
     if let Some(target) = target {
@@ -3775,6 +3781,7 @@ fn reserve_structured_restart(
             .as_deref()
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
+        body.command_override.as_deref(),
     );
     admit_restart(&mut probe, body, account_swap, launched, false)?;
     if probe.is_sandboxed() {
@@ -5001,10 +5008,13 @@ async fn prepare_agent_session_inner(
             .and_then(|body| body.tool.as_deref())
         {
             Some(tool) if changes_account(&outgoing, tool) => {
-                match crate::session::conversation_carry::classify(
+                match crate::session::conversation_carry::classify_restart(
                     &outgoing,
                     target.unwrap_or(&profile),
                     tool,
+                    worker_restart
+                        .as_ref()
+                        .and_then(|body| body.command_override.as_deref()),
                 ) {
                     crate::session::conversation_carry::ToolSwap::KeepConversation(carry) => {
                         (true, carry)

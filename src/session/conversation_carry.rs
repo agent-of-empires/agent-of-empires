@@ -122,6 +122,16 @@ pub enum ToolSwap {
 /// transcript for would resume into nothing and lose the id the parking swap
 /// would have kept. Anything unresolvable therefore parks.
 pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolSwap {
+    classify_restart(instance, new_profile, new_tool, None)
+}
+
+/// [`classify`] for a restart that also replaces the stored command with `command`.
+pub fn classify_restart(
+    instance: &Instance,
+    new_profile: &str,
+    new_tool: &str,
+    command: Option<&str>,
+) -> ToolSwap {
     let launched = launched_account(instance);
     let same_agent = || {
         matches!(
@@ -156,6 +166,9 @@ pub fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolS
             let mut swapped = instance.clone();
             swapped.source_profile = new_profile.to_owned();
             swapped.swap_account_from(new_tool, launched.is_some());
+            if let Some(command) = command {
+                command.clone_into(&mut swapped.command);
+            }
             !swapped.declaration_resumes()
         })
         // An earlier sidecar launch recorded no store: refuse before the pane is stopped.
