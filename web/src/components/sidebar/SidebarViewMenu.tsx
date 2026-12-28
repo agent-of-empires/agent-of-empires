@@ -57,6 +57,15 @@ function Option({
   );
 }
 
+/** Whether CSS removed the element from layout, itself or through an ancestor. An empty box alone does not tell: jsdom has no
+ *  layout, and older Safari has no `checkVisibility`. */
+function isDisplayNone(element: Element): boolean {
+  for (let el: Element | null = element; el; el = el.parentElement) {
+    if (getComputedStyle(el).display === "none") return true;
+  }
+  return false;
+}
+
 /** The sidebar's one view control, as Claude Code desktop keeps a single icon by its list: the grouping and sort
  *  every Client shares, this browser's plugin sorts, and whether the filter bar shows. Its name says the view. */
 export function SidebarViewMenu({
@@ -113,6 +122,10 @@ export function SidebarViewMenu({
     let frame = 0;
     const place = () => {
       const a = anchor.getBoundingClientRect();
+      if (a.width === 0 && isDisplayNone(anchor)) {
+        setOpen(false);
+        return;
+      }
       const { width, height } = menu.getBoundingClientRect();
       const { x } = clampMenuPosition({
         x: a.right - width,

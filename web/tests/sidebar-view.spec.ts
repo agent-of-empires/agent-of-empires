@@ -318,6 +318,26 @@ test.describe("shared sidebar view (#5896)", () => {
     });
   });
 
+  test("List options closes when the CSS breakpoint hides the sidebar under a larger browser font", async ({
+    playwright,
+    baseURL,
+  }) => {
+    // The browser's own font size moves `48rem` media queries to 1152px; a root stylesheet size would not.
+    const browser = await playwright.chromium.launch({ args: ["--blink-settings=defaultFontSize=24"] });
+    try {
+      const page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 800 } });
+      await open(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      await page.setViewportSize({ width: 900, height: 800 });
+      await expect(page.locator(TOGGLE)).toBeHidden();
+      await expect(menu).toHaveCount(0);
+    } finally {
+      await browser.close();
+    }
+  });
+
   test("List options follows its button down when a banner opens above", async ({ page }) => {
     await page.route("**/api/boom", (r) => r.fulfill({ status: 500, json: {} }));
     await open(page);
