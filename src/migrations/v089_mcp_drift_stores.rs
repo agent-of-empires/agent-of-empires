@@ -94,7 +94,7 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
             try_store_key(&file).with_context(|| {
                 format!(
                     "AoE could not look up {}. Nothing was changed. \
-                     Fix access to that path, then start AoE again.",
+                     Fix that path or the link it points through, then start AoE again.",
                     file.display()
                 )
             })?

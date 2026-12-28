@@ -718,7 +718,7 @@ pub(crate) fn native_config_path(
 }
 
 /// Replaces each symlink with its target, dangling ones too, so deleting a
-/// target does not change the store key. Fails when `..` follows a non-directory:
+/// target does not change the store key. Fails when `..` follows a missing component or a non-directory:
 /// that path cannot be opened, so it must not share another file's key. `strict`
 /// also fails on a link that cannot be looked up or is past the budget.
 fn follow_links(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
