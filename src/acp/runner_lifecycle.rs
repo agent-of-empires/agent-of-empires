@@ -1629,6 +1629,7 @@ impl LifecycleTable {
         let admission = lease.admission();
         let scopes = lease.scopes();
         let prime = lease.prime();
+        let switched_from = lease.switched_from();
         let epoch = self.mint(&session_id, true);
         let entry = self
             .entries
@@ -1661,6 +1662,11 @@ impl LifecycleTable {
             .prime
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = prime;
+        *entry
+            .construction
+            .switched_from
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = switched_from;
         Ok((self.lease(&session_id, epoch), identity))
     }
 
@@ -2772,7 +2778,11 @@ mod tests {
         let first = table.admit(ID, ResumeKind::Spawn).unwrap();
         table.install(&first, Some(identity(1, 10))).unwrap();
 
+        first.note_switch(&crate::session::Instance::new("switched", "/tmp"));
         let (respawn, previous) = table.begin_respawn(&first).unwrap();
+        // Its switch may still be unsaved.
+        assert!(respawn.switched_from().is_some());
+        assert_eq!(respawn.switched_from(), first.switched_from());
         assert_eq!(respawn.epoch(), 11);
         assert_eq!(previous, Some(identity(1, 10)));
         assert_eq!(table.phase(ID), WorkerPhase::Resuming);
