@@ -390,9 +390,6 @@ pub(super) async fn daemon_startup_recovery_cascade(
             // point rather than from the (possibly older) Phase A snapshot.
             crate::session::recovery::mark_recently_restarted(&inst_state.recently_restarted, &id);
 
-            // Before the launch, so a crash fails toward "already attempted". Not earlier, or a
-            // shutdown would use up the attempt of a session that still waits for its turn.
-            crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(&id));
             drop(_guard);
             let response = crate::server::api::sessions::recovery_restart(
                 inst_state.clone(),

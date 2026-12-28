@@ -4824,6 +4824,7 @@ async fn prepare_agent_session_inner(
         .or(expected_generation);
     let worker_restart = restart.clone();
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
+    let startup_recovery = matches!(restart_origin, RestartOrigin::StartupRecovery);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
@@ -5201,6 +5202,17 @@ async fn prepare_agent_session_inner(
                         launched,
                         batch_generation.is_some(),
                     )?;
+                    if startup_recovery {
+                        // A Daemon that is stopping leaves the attempt to the next one.
+                        if worker_state.shutdown.is_cancelled() {
+                            return Err(LifecycleTargetError::Busy.into());
+                        }
+                        // With the write that commits to the launch: earlier, a stop during
+                        // admission would use up the attempt; later, a crash could repeat it.
+                        crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(
+                            &row.id,
+                        ));
+                    }
                     return Ok(Some(row.clone()));
                 }
                 let now = crate::time::Timestamp::now();
