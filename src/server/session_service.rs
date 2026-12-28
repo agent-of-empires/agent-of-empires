@@ -5517,6 +5517,12 @@ impl SessionService {
         row.require_resolved_acp_selection()
     }
 
+    fn pending_creation(row: &Instance) -> bool {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentOrigin};
+        matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
+            if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }))
+    }
+
     /// A creation may hold prompts before startup owns a producer. Once bound,
     /// only the exact admitted producer may hold prompts for the pending attempt.
     fn creation_queue_start(

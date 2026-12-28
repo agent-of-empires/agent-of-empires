@@ -1311,7 +1311,7 @@ impl Instance {
         self.view == View::Structured
     }
 
-    pub(crate) fn has_unresolved_acp_establishment(&self) -> bool {
+    pub fn has_unresolved_acp_establishment(&self) -> bool {
         self.acp_establishment
             .as_ref()
             .is_some_and(|authority| authority.unresolved())
