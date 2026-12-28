@@ -722,10 +722,14 @@ fn signal_group(agent: &tokio::process::Child) {
     }
 }
 
-/// Kills an in-process agent with everything in its group, and reaps it.
-pub(super) async fn kill_agent(agent: &mut tokio::process::Child) {
+/// Kills an in-process agent with everything in its group, and reaps it. Do not reap the agent
+/// before: one that has exited can have a helper left, and keeps its own status here.
+pub(super) async fn kill_agent(
+    agent: &mut tokio::process::Child,
+) -> Option<std::process::ExitStatus> {
     signal_group(agent);
     let _ = agent.kill().await;
+    agent.try_wait().ok().flatten()
 }
 
 /// Owns an in-process agent: dropping it, as a cancelled start does, kills the agent's group.
@@ -1161,18 +1165,19 @@ mod tests {
     }
 
     /// An agent that ignores its closed input goes with the start that launched it, and so does
-    /// its helper: when the start is dropped, as a probe's time limit does, and when it fails.
+    /// its helper: when the start is dropped, as a probe's time limit does, when it fails, and
+    /// when the agent exits by itself.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unfinished_start_leaves_no_agent_behind() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let refuse = r#"read -r line; id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id""#;
-        for (case, reply) in [("dropped", ""), ("refused", refuse)] {
+        for (case, reply) in [("dropped", ""), ("refused", refuse), ("exited", "exit 1")] {
             let dir = tempfile::tempdir().unwrap();
             let (script, pids) = (dir.path().join("agent.sh"), dir.path().join("pids"));
             let body = format!(
-                "sleep 600 &\necho \"$$ $!\" > '{}'\n{reply}\nwait\n",
+                "sleep 600 >/dev/null 2>&1 &\necho \"$$ $!\" > '{}'\n{reply}\nwait\n",
                 pids.display()
             );
             std::fs::write(&script, body).unwrap();
