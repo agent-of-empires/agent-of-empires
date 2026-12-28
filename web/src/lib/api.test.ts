@@ -2,6 +2,7 @@
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
+import { containerRemovalBus } from "./containerRemoval";
 import { reportError } from "./logger";
 import { onSettingsChanged } from "./settingsEvents";
 import { onTelemetryConsent } from "./telemetryConsentEvents";
@@ -24,8 +25,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 const cursor = { epoch: "boot", revision: 9007199254740993n };
 const runtimeJson = (body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -2126,6 +2127,38 @@ describe("runtime snapshots and cancellation", () => {
     });
     fetchSpy.mockResolvedValueOnce(runtimeJson(sessions));
     expect((await api.fetchSessions())!.cursor.revision).toBe(9007199254740993n);
+  });
+});
+
+describe("a start that must leave its container behind", () => {
+  const asks = () =>
+    json({ error: "container_leave_required", message: "Leave it?" }, 409, {
+      "AoE-Error-Code": "container_leave_required",
+    });
+  afterEach(() => {
+    containerRemovalBus.ask = null;
+  });
+
+  it("leaves it and starts again only when the person agrees", async () => {
+    const ask = vi.fn().mockResolvedValue(false);
+    containerRemovalBus.ask = ask;
+    fetchSpy.mockResolvedValueOnce(asks());
+    expect(await api.startSession("s1")).toMatchObject({ ok: false, refused: true });
+    expect(ask).toHaveBeenCalledWith("Leave it?", true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    ask.mockResolvedValue(true);
+    fetchSpy.mockClear();
+    fetchSpy
+      .mockResolvedValueOnce(asks())
+      .mockResolvedValueOnce(json({ message: null }))
+      .mockResolvedValueOnce(empty());
+    expect(await api.restartSession("s1")).toEqual({ ok: true });
+    expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual([
+      "/api/sessions/s1/restart",
+      "/api/sessions/s1/leave-container",
+      "/api/sessions/s1/restart",
+    ]);
   });
 });
 

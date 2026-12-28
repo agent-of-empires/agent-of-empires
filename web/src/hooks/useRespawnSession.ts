@@ -1,5 +1,7 @@
 import { useState } from "react";
 
+import { sendAskingToLeaveContainer } from "../lib/api";
+
 export type RespawnState = "idle" | "retrying" | "ok" | "failed";
 
 /** A refusal's JSON `{ "error", "message" }` body by its message; any other body as sent. */
@@ -62,11 +64,13 @@ export function useRespawnSession(
       );
     settle("retrying", null);
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${restart ? "restart" : "spawn"}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
+      const res = await sendAskingToLeaveContainer(sessionId, () =>
+        fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${restart ? "restart" : "spawn"}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        }),
+      );
       if (res.ok) {
         settle("ok", null);
         return true;

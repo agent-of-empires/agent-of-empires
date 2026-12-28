@@ -105,9 +105,10 @@ async function kindRequest<Ok>(
 async function okWithMessage(
   url: string,
   init: RequestInit,
+  through: (send: () => Promise<Response>) => Promise<Response> = (send) => send(),
 ): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    const res = await fetch(url, init);
+    const res = await through(() => fetch(url, init));
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
     return {
@@ -466,10 +467,12 @@ export interface EnsureSessionResult {
 
 export async function ensureSession(id: string, signal?: AbortSignal): Promise<EnsureSessionResult> {
   try {
-    const res = await fetch(`/api/sessions/${id}/ensure`, {
-      method: "POST",
-      signal,
-    });
+    const res = await sendAskingToLeaveContainer(id, () =>
+      fetch(`/api/sessions/${id}/ensure`, {
+        method: "POST",
+        signal,
+      }),
+    );
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -511,10 +514,12 @@ export async function ensureTerminal(
     let result: EnsureSessionResult;
     let launching: boolean;
     try {
-      const res = await fetch(`/api/sessions/${id}/${path}?index=${index}`, {
-        method: "POST",
-        signal,
-      });
+      const res = await sendAskingToLeaveContainer(id, () =>
+        fetch(`/api/sessions/${id}/${path}?index=${index}`, {
+          method: "POST",
+          signal,
+        }),
+      );
       if (res.ok) return { ok: true };
       const body = await res.json().catch(() => ({}));
       if (signal?.aborted) return { ok: false, error: "aborted" };
@@ -2380,7 +2385,9 @@ async function postSwitch<T>(sessionId: string, action: string, payload: unknown
   let res: Response;
   let body: string;
   try {
-    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
+    res = await sendAskingToLeaveContainer(sessionId, () =>
+      fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload)),
+    );
     body = await res.text();
   } catch {
     throw new Error(
@@ -3607,6 +3614,21 @@ async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Resp
   }
 }
 
+const CONTAINER_NOT_LEFT = "The session was not started. Its container stays where it is.";
+
+/** Sends a start of Session `id`. When the address its container was built on does not answer, asks whether to leave
+ *  the container there, and with the person's consent starts on a new one. */
+export async function sendAskingToLeaveContainer(id: string, send: () => Promise<Response>): Promise<Response> {
+  const response = await send();
+  if (response.headers.get("AoE-Error-Code") !== "container_leave_required") return response;
+  const question = (await response.json().catch(() => null)) as Payload | null;
+  if (!(await confirmContainerRemoval(stringField(question, "message") ?? "", true))) {
+    return Response.json({ error: "container_kept", message: CONTAINER_NOT_LEFT }, { status: 409 });
+  }
+  const left = await fetch(`/api/sessions/${encodeURIComponent(id)}/leave-container`, { method: "POST" });
+  return left.ok ? send() : left;
+}
+
 /**
  * Rename a session's title. When the session is a tied aoe-managed worktree
  * (session.tie_workdir_to_name), the server also moves the worktree directory
@@ -3673,7 +3695,9 @@ export async function summarizeSession(id: string): Promise<{ ok: boolean; messa
 
 /** Restarts a sandboxed session on a new container from the current local image. */
 export async function recreateSessionContainer(id: string): Promise<{ ok: boolean; message?: string }> {
-  return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
+  return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" }, (send) =>
+    sendAskingToLeaveContainer(id, send),
+  );
 }
 
 /** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
@@ -3686,6 +3710,7 @@ export async function restartSession(
     return await okWithMessage(
       `/api/sessions/${encodeURIComponent(id)}/restart`,
       opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
+      (send) => sendAskingToLeaveContainer(id, send),
     );
   } catch {
     return { ok: false };
@@ -4125,12 +4150,13 @@ export type StartSessionResult =
  */
 export async function startSession(id: string): Promise<StartSessionResult> {
   try {
-    const res = await fetch(`/api/sessions/${id}/start`, { method: "POST" });
+    const res = await sendAskingToLeaveContainer(id, () => fetch(`/api/sessions/${id}/start`, { method: "POST" }));
     if (res.ok) return { ok: true, session: (await res.json()) as SessionResponse };
     const body = await res.json().catch(() => ({}));
     return {
       ok: false,
-      refused: isStartRefusal(typeof body.error === "string" ? body.error : undefined),
+      refused:
+        body.error === "container_kept" || isStartRefusal(typeof body.error === "string" ? body.error : undefined),
       message: typeof body.message === "string" ? body.message : undefined,
     };
   } catch (e) {

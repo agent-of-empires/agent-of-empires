@@ -709,6 +709,7 @@ export interface InteractionError {
  */
 export type StartupCause =
   | { kind: "container_missing" }
+  | { kind: "container_unreachable" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
   | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
@@ -727,6 +728,7 @@ export type AdapterUnavailableReason =
 
 const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
+  "container_unreachable",
   "sandbox_login_required",
   "sandbox_login_unsupported",
   "sandbox_config_unreadable",
