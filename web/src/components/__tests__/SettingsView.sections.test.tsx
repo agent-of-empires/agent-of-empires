@@ -24,6 +24,7 @@ const SCHEMA = PAGES.flatMap((p) =>
 
 vi.mock("../../lib/api", async (real) => ({
   ...(await real<typeof import("../../lib/api")>()),
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchSettings: vi.fn(() => Promise.resolve({})),
   getSettingsSchema: vi.fn(() => Promise.resolve(SCHEMA)),

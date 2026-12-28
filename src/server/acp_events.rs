@@ -494,7 +494,7 @@ async fn listen_to_acp_events(
                 });
         }
 
-        // Retract resolved approvals on every device.
+        // Retract resolved approvals.
         if let crate::acp::state::Event::ApprovalResolved { nonce, decision } = frame.event.as_ref()
         {
             record_approval_decision(&state, *decision);
@@ -1204,7 +1204,8 @@ async fn persist_assigned_observation(
                 if correlated {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
-                        row.record_observed_acp_store(assigned, observed.as_ref());
+                        let agents = crate::acp::AgentRegistry::with_defaults();
+                        row.record_observed_acp_store(&agents, assigned, observed.as_ref());
                     }
                 }
                 Ok(())

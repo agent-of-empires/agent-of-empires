@@ -5197,6 +5197,7 @@ mod tests {
                 }),
                 profile: AcpProfile::default(),
                 failure_policy: AcpFailurePolicy::Refuse,
+                transcript_shared_with_cli: None,
             }),
             ..Default::default()
         }

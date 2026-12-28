@@ -980,15 +980,15 @@ impl HomeView {
                 .is_some()
     }
 
-    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
-    pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
+    /// Click on one of the question line's answers, the same as its key.
+    pub fn handle_home_ask_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
         }
-        let Some(opt_in) = crate::tui::dialogs::hit(&self.telemetry_ask_targets, col, row) else {
+        let Some(yes) = crate::tui::dialogs::hit(&self.home_ask_targets, col, row) else {
             return false;
         };
-        self.answer_telemetry_ask(opt_in);
+        self.answer_home_ask(yes);
         true
     }
 
@@ -1484,6 +1484,20 @@ impl HomeView {
                     self.info_dialog =
                         Some(InfoDialog::new("Could Not Archive Group", &e.to_string()));
                 }
+                None
+            }
+            "archive_unused" => {
+                if let Err(e) = self.archive_unused() {
+                    tracing::warn!(target: "tui.input", "unused sessions not archived: {e:#}");
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Could Not Archive Sessions",
+                        "Nothing was archived, because AoE is reconnecting or still working on another change. Wait a moment, then try again.",
+                    ));
+                }
+                None
+            }
+            "stop_marking_unused" => {
+                self.save_unused_setting(crate::session::config::UnusedSessions::Off);
                 None
             }
             "approve_suggestion_hooks" => {
@@ -3630,14 +3644,13 @@ impl HomeView {
             // After the registry, so a user binding on `+` or `-` still wins. Only a
             // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
-                if self.telemetry_ask
-                    && !self.telemetry_ask_targets.is_empty()
+                if !self.home_ask_targets.is_empty()
                     && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.answer_telemetry_ask(c == '+');
+                self.answer_home_ask(c == '+');
             }
             // After the registry, so a user binding on `.` still wins. Only a line on
             // screen takes the key.
@@ -4105,8 +4118,9 @@ impl HomeView {
     }
 
     /// Whether the session `id` can be forked, so the context menu shows "Fork session"
-    /// only when the palette action would succeed: a structured parent needs the host and an
-    /// agent advertising the ACP fork capability, a terminal parent a forkable terminal agent.
+    /// only when the palette action would succeed: a structured parent needs an agent
+    /// advertising the ACP fork capability, which in a sandbox must also name its conversation
+    /// file, and a terminal parent a forkable terminal agent.
     /// The captured-conversation precondition is deliberately not checked, so the row
     /// still shows for a not-yet-started session and the action explains "nothing to fork
     /// yet", as other rows do.
@@ -4115,13 +4129,19 @@ impl HomeView {
             return false;
         };
         if inst.is_structured() {
-            !inst.is_sandboxed()
-                && crate::session::fork::structured_fork_capable_in(
+            crate::session::fork::structured_fork_capable_in(
+                &inst.source_profile,
+                inst.repo_config_path(),
+                &inst.tool,
+                inst.agent_name.as_deref(),
+            ) && (!inst.is_sandboxed()
+                || crate::session::fork::sandbox_fork_refusal_in(
                     &inst.source_profile,
                     inst.repo_config_path(),
                     &inst.tool,
                     inst.agent_name.as_deref(),
                 )
+                .is_none())
         } else {
             let sandboxed = inst.is_sandboxed();
             inst.fork_parent_ref().ok().flatten().is_some_and(|parent| {
@@ -4169,7 +4189,7 @@ impl HomeView {
 
     /// Confirm before flipping the selected session's view: enabling structured view
     /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable (claude), where the conversation continues via `--resume`
+    /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
     /// only an action string.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
@@ -4180,9 +4200,15 @@ impl HomeView {
             return;
         };
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
-        let keeps_context = self
-            .get_instance(&id)
-            .is_some_and(|inst| inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
+        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let agent = inst.effective_acp_agent();
+            if to_structured {
+                inst.acp_transcript_cli_resumable(&registry, &agent)
+            } else {
+                inst.terminal_resumes_acp_transcript(&registry, &agent)
+            }
+        });
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
@@ -4331,6 +4357,16 @@ impl HomeView {
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
+        let sandbox_refusal = (parent_is_structured && parent_sandboxed)
+            .then(|| {
+                crate::session::fork::sandbox_fork_refusal_in(
+                    &parent.source_profile,
+                    parent.repo_config_path(),
+                    &tool,
+                    parent.agent_name.as_deref(),
+                )
+            })
+            .flatten();
 
         let seed = if parent_is_structured {
             // A structured parent forks via the ACP `session/fork` handshake rather than
@@ -4350,11 +4386,8 @@ impl HomeView {
                     ));
                 return;
             }
-            if parent_sandboxed {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Fork not supported",
-                    crate::session::fork::SANDBOXED_SOURCE_STRUCTURED_FORK,
-                ));
+            if let Some(reason) = sandbox_refusal {
+                self.info_dialog = Some(InfoDialog::new("Fork not supported", reason));
                 return;
             }
             // Kept local to the structured path: an ACP parent never reaches
@@ -4369,6 +4402,7 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                source_store: None,
             }
         } else {
             let child_id = crate::session::capture::generate_session_uuid();
@@ -4432,6 +4466,9 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
+        if parent_is_structured && parent_sandboxed {
+            dialog.keep_fork_sandboxed();
+        }
         dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
@@ -4911,6 +4948,21 @@ impl HomeView {
             entries.retain(|entry| entry.id != login);
         }
 
+        if self.home_terminal().is_some() {
+            let command = PaletteCommand {
+                id: "home-terminal",
+                title: "Terminal: a shell on this computer".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["shell", "home", "host"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenHomeTerminal,
+            };
+            // Equal matches keep this order, so "terminal" finds it before the paired one.
+            let paired = bindings::palette_id(ActionId::AttachTerminal);
+            let at = entries.iter().position(|entry| entry.id == paired);
+            entries.insert(at.unwrap_or(entries.len()), command);
+        }
+
         // Dynamic session/group entries, one per flat_items row, so the user can
         // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
         // clear that Stop/Delete will be a no-op for them.
@@ -4983,16 +5035,6 @@ impl HomeView {
                             profile: profile.clone(),
                             group_by: self.group_by,
                         },
-                    });
-                }
-                Item::PluginPage { page, .. } if page.is_home_terminal() => {
-                    entries.push(PaletteCommand {
-                        id: "home-terminal",
-                        title: "Terminal: a shell on this computer".to_string(),
-                        group: PaletteGroup::Actions,
-                        keywords: vec!["shell", "home", "host"],
-                        hotkey: String::new(),
-                        payload: PaletteAction::OpenHomeTerminal,
                     });
                 }
                 Item::Suggested { .. } | Item::PluginPage { .. } => {}
@@ -5367,6 +5409,7 @@ impl HomeView {
         if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
+        self.sync_home_terminal_kept();
     }
 
     /// Put the cursor back on `selected_session` after a `flat_items` rebuild. Mode flips

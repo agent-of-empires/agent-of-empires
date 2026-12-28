@@ -328,8 +328,8 @@ pub struct Subscription {
     pub created_at: Timestamp,
     /// Monotonic counter for optimistic-lock GC: the send path snapshots
     /// the generation before sending; the GC path removes only if the
-    /// counter still matches. Prevents wiping a freshly re-subscribed
-    /// entry when a concurrent send returns 410.
+    /// counter still matches. Prevents wiping an entry whose owner, login or
+    /// keys changed when a concurrent send returns 410.
     pub generation: u64,
     /// Origin (scheme + host + optional port) the subscriber registered
     /// from, e.g. `http://localhost:42041` or `https://aoe.example.com`.
@@ -339,10 +339,11 @@ pub struct Subscription {
     /// #1188; the send path skips those with a one-time info log.
     #[serde(default)]
     pub origin: String,
-    /// Login session that subscribed this device. Revoking it drops the subscription and
-    /// stops notification actions from resolving; `None` when login is disabled.
+    /// [`login_binding`] of the login that subscribed this device, never its id, which is the
+    /// cookie value. Revoking that login drops the subscription and stops notification actions
+    /// from resolving; `None` when login is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login_session: Option<String>,
+    pub login: Option<String>,
     /// Random id minted for this registration. Notification action tokens bind it so a button
     /// from before an unsubscribe or re-register cannot resolve on the replacement row.
     #[serde(default)]
@@ -357,8 +358,8 @@ pub struct Subscription {
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
-    /// Strictly increases for every registration, including one that reuses an endpoint after
-    /// its earlier row was removed, so an in-flight GC cannot delete the replacement.
+    /// Strictly increases for every new or changed registration, including one that reuses an
+    /// endpoint after its earlier row was removed, so an in-flight GC cannot delete the replacement.
     next_generation: AtomicU64,
     /// Set while an in-memory change has not reached disk, so a later cleanup retries the save.
     pending_persist: std::sync::Arc<AtomicBool>,
@@ -594,15 +595,12 @@ impl SubscriptionStore {
 
     /// Drop the subscriptions of the login sessions in `sessions`.
     pub async fn drop_login_sessions(&self, sessions: &[String]) -> anyhow::Result<usize> {
+        let ended: Vec<String> = sessions.iter().map(|id| login_binding(id)).collect();
         let dropped = {
             let mut guard = self.subs.write().await;
             let dropped: Vec<String> = guard
                 .values()
-                .filter(|s| {
-                    s.login_session
-                        .as_deref()
-                        .is_some_and(|id| sessions.iter().any(|gone| gone == id))
-                })
+                .filter(|s| s.login.as_ref().is_some_and(|login| ended.contains(login)))
                 .map(|s| s.endpoint.clone())
                 .collect();
             for endpoint in &dropped {
@@ -666,21 +664,23 @@ impl SubscriptionStore {
         let generation = {
             let mut guard = self.subs.write().await;
             sub.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
-            let generation = sub.generation;
             if let Some(existing) = guard.get(&sub.endpoint) {
                 sub.created_at = existing.created_at;
                 // Decide the registration identity under this same write guard, so an
                 // unsubscribe that retires the row between a lookup and the insert cannot
                 // make this upsert revive the retired identity.
                 if existing.owner_token_hash == sub.owner_token_hash
-                    && existing.login_session == sub.login_session
+                    && existing.login == sub.login
                     && existing.p256dh == sub.p256dh
                     && existing.auth == sub.auth
                     && !existing.registration.is_empty()
                 {
+                    // Sends queued for the unchanged row stay valid.
                     sub.registration = existing.registration.clone();
+                    sub.generation = existing.generation;
                 }
             }
+            let generation = sub.generation;
             guard.insert(sub.endpoint.clone(), sub);
             generation
         };
@@ -709,8 +709,8 @@ impl SubscriptionStore {
     }
 
     /// GC a subscription following a push-endpoint 410/404, gated on the
-    /// generation counter so we don't wipe an entry that was re-subscribed
-    /// while the send was in flight.
+    /// generation counter so we don't wipe an entry whose owner, login or keys
+    /// changed while the send was in flight.
     pub async fn gc_stale(&self, endpoint: &str, observed_generation: u64) -> anyhow::Result<bool> {
         let removed = {
             let mut guard = self.subs.write().await;
@@ -824,7 +824,38 @@ pub struct PushState {
     /// test-push handler (`send_one` in the `/api/push/test` route) is
     /// intentionally ungated since it is a one-shot user-triggered send.
     pub send_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Sessions the idle stop is stopping, whose notification stays.
+    auto_stops: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The devices each notification tag was sent to since the daemon started.
+    shown: std::sync::Mutex<HashMap<String, Shown>>,
+    /// When each device's pushes that show nothing were sent, for `MAX_WITHDRAWALS`.
+    silent: std::sync::Mutex<HashMap<String, Vec<i64>>>,
 }
+
+#[derive(Default)]
+struct Shown {
+    /// Each device's endpoint, with the `seq` of its latest notification.
+    devices: HashMap<String, i64>,
+    /// The highest `seq` a clear withdrew.
+    cleared: Option<i64>,
+    /// When the last clear came. Only some kinds count their `seq` in milliseconds.
+    cleared_at: i64,
+}
+
+impl Shown {
+    fn add(&mut self, endpoint: &str, seq: i64) {
+        let latest = self.devices.entry(endpoint.to_string()).or_insert(seq);
+        *latest = seq.max(*latest);
+    }
+}
+
+/// How long a tag remembers its clear, for a sender that chose its `seq` before it.
+const CLEAR_REMEMBERED_MS: i64 = 60_000;
+
+/// Withdrawals per device in `WITHDRAWALS_MS`. Chrome shows a notice of its own and Firefox ends
+/// the subscription after too many pushes that show nothing.
+const MAX_WITHDRAWALS: usize = 5;
+const WITHDRAWALS_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// VAPID `sub` claim (RFC 8292). Spec requires a `mailto:` or `https://`
 /// URL but does not require deliverability; major push services do not
@@ -1013,7 +1044,81 @@ impl PushState {
             store,
             subject: VAPID_SUBJECT.to_string(),
             send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
+            auto_stops: Default::default(),
+            shown: Default::default(),
+            silent: Default::default(),
         })
+    }
+
+    /// Marks the stop the idle stop is saving for `session_id`. The session's next status change
+    /// takes the mark.
+    pub(super) fn expect_auto_stop(&self, session_id: &str) {
+        let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
+        marks.insert(session_id.to_string());
+    }
+
+    pub(super) fn take_auto_stop(&self, session_id: &str) -> bool {
+        let mut marks = self.auto_stops.lock().unwrap_or_else(|e| e.into_inner());
+        marks.remove(session_id)
+    }
+
+    /// Notes that `subs` are about to get a notification. False when a clear that covers its
+    /// `seq` came first, so it must not be sent.
+    pub(super) fn note_shown(&self, tag: &str, seq: i64, subs: &[Subscription]) -> bool {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = shown.entry(tag.to_string()).or_default();
+        if tag.cleared.is_some_and(|cleared| seq <= cleared) {
+            return false;
+        }
+        // One without an origin gets no notification (`build_push_url`).
+        for sub in subs.iter().filter(|sub| !sub.origin.is_empty()) {
+            tag.add(&sub.endpoint, seq);
+        }
+        true
+    }
+
+    /// The devices whose notification of `tag` a clear with this `seq` withdraws, now forgotten.
+    pub(super) fn take_shown(&self, tag: &str, seq: i64) -> HashMap<String, i64> {
+        let now = Timestamp::now().as_millis();
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        shown
+            .retain(|_, tag| !tag.devices.is_empty() || tag.cleared_at > now - CLEAR_REMEMBERED_MS);
+        let tag = shown.entry(tag.to_string()).or_default();
+        tag.cleared = tag.cleared.max(Some(seq));
+        tag.cleared_at = now;
+        let withdrawn = tag.devices.extract_if(|_, sent| *sent <= seq);
+        withdrawn.collect()
+    }
+
+    /// Remembers a device again whose clear failed, so a later one reaches it.
+    fn put_back_shown(&self, tag: &str, endpoint: &str, seq: i64) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        shown.entry(tag.to_string()).or_default().add(endpoint, seq);
+    }
+
+    /// Counts a push that shows nothing. False, and not counted, when `limited` and the device
+    /// had its `MAX_WITHDRAWALS`.
+    pub(super) fn count_silent(&self, endpoint: &str, limited: bool) -> bool {
+        let now = Timestamp::now().as_millis();
+        let mut silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+        silent.retain(|_, sent| {
+            sent.retain(|at| *at > now - WITHDRAWALS_MS);
+            !sent.is_empty()
+        });
+        let sent = silent.entry(endpoint.to_string()).or_default();
+        if limited && sent.len() >= MAX_WITHDRAWALS {
+            return false;
+        }
+        sent.push(now);
+        true
+    }
+
+    /// Takes back the count of a push that did not arrive.
+    fn uncount_silent(&self, endpoint: &str) {
+        let mut silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sent) = silent.get_mut(endpoint) {
+            sent.pop();
+        }
     }
 }
 
@@ -1102,6 +1207,8 @@ struct DwellState {
     /// for a shared per-session cooldown: rapid-fire events like
     /// Error → brief Running → Error don't double-buzz.
     last_notified: Option<std::time::Instant>,
+    /// The status notification last sent, with its `seq`, until it is withdrawn.
+    shown: Option<(NotificationEvent, i64)>,
     /// Cached title for the payload body.
     title: String,
 }
@@ -1182,13 +1289,19 @@ pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
                 recv = rx.recv() => {
                     match recv {
                         Ok(change) => {
-                            if matches!(change.new, Status::Stopped | Status::Deleting) {
-                                let state = state.clone();
-                                let id = change.instance_id.clone();
-                                let work = state.runtime.work.clone();
-                                work.spawn("server.push_clear_session", async move {
-                                    fire_clear_push(state, &format!("session-{}", id), &id).await;
-                                });
+                            let id = change.instance_id.clone();
+                            let auto_stop = state.push.as_ref().is_some_and(|p| p.take_auto_stop(&id));
+                            let withdraw = withdrawn_by(&mut dwell, &change, auto_stop);
+                            match withdraw {
+                                Withdraw::Nothing => {}
+                                Withdraw::All => clear_session_pushes(&state, &id),
+                                Withdraw::Status(seq) => {
+                                    let state = state.clone();
+                                    let work = state.runtime.work.clone();
+                                    work.spawn("server.push_clear_status", async move {
+                                        fire_clear_push(&state, &session_tag(&id), &id, seq).await
+                                    });
+                                }
                             }
                             handle_status_change(&mut dwell, change)
                         }
@@ -1226,6 +1339,61 @@ pub(crate) fn pushes_for_test(changes: Vec<StatusChange>) -> usize {
     pushes
 }
 
+/// Tag of a session's status and wakeup notifications: a newer one replaces the older.
+fn session_tag(session_id: &str) -> String {
+    format!("session-{session_id}")
+}
+
+/// Its own tag, so a status notification does not replace the login request.
+fn sandbox_login_tag(session_id: &str) -> String {
+    format!("sandbox-login-{session_id}")
+}
+
+/// Which of a session's notifications a status change withdraws.
+#[derive(Debug, PartialEq, Eq)]
+enum Withdraw {
+    Nothing,
+    /// Its status notification, by a clear with this `seq`: above the notification's own, so a
+    /// late copy is dropped too, and below that of a wakeup notification that replaced it.
+    Status(i64),
+    All,
+}
+
+fn withdrawn_by(
+    dwell: &mut HashMap<String, DwellState>,
+    change: &StatusChange,
+    auto_stop: bool,
+) -> Withdraw {
+    if auto_stop && change.new == Status::Stopped {
+        return Withdraw::Nothing;
+    }
+    let shown = dwell
+        .get_mut(&change.instance_id)
+        .map(|state| &mut state.shown);
+    if matches!(change.new, Status::Stopped | Status::Deleting) {
+        if let Some(shown) = shown {
+            *shown = None;
+        }
+        return Withdraw::All;
+    }
+    let Some(shown) = shown else {
+        return Withdraw::Nothing;
+    };
+    match *shown {
+        // A Retry can still roll back to this error, which then sends no second notification.
+        Some((NotificationEvent::Error, _))
+            if matches!(change.new, Status::Error | Status::Starting) =>
+        {
+            Withdraw::Nothing
+        }
+        Some((_, seq)) => {
+            *shown = None;
+            Withdraw::Status(seq + 1)
+        }
+        None => Withdraw::Nothing,
+    }
+}
+
 fn handle_status_change(dwell: &mut HashMap<String, DwellState>, change: StatusChange) {
     if change.boot_seed {
         return;
@@ -1261,8 +1429,9 @@ fn handle_status_change(dwell: &mut HashMap<String, DwellState>, change: StatusC
         _ => {}
     }
     // Drop entries for transitions into Stopped/Deleting so the map doesn't grow forever in
-    // long-running servers that create and destroy many sessions.
-    if matches!(change.new, Status::Stopped | Status::Deleting) {
+    // long-running servers that create and destroy many sessions. An idle stop keeps the entry
+    // of the notification it leaves up.
+    if matches!(change.new, Status::Stopped | Status::Deleting) && entry.shown.is_none() {
         dwell.remove(&change.instance_id);
     }
 }
@@ -1439,25 +1608,34 @@ async fn fire_due_pushes(
         return;
     }
 
+    // Comparable with clear seqs so a delayed clear cannot close a newer alert
+    // and a delayed status push cannot resurrect a cleared one. Before the snapshot, so the clear
+    // of a session archived or trashed after it covers this.
+    let seq = crate::time::Timestamp::now().as_millis();
+
     // Snapshot instances once; fire_due_pushes holds no locks across
     // the tokio::spawn boundary below.
     let instances = app_state.instances.read().await.clone();
     let profiles = app_state.canonical_metadata.read().await.profiles.clone();
     let web_config = app_state.web_config.clone();
 
+    // An archive or delete of a stopped session brings no status change that would drop its entry.
+    let listed: std::collections::HashSet<&str> = instances
+        .iter()
+        .filter(|i| !i.is_archived() && !i.is_trashed())
+        .map(|i| i.id.as_str())
+        .collect();
+    dwell.retain(|id, _| listed.contains(id.as_str()));
+
     for due in to_fire {
         let (instance_id, instance_title, event) = (due.id.clone(), due.title.clone(), due.event);
-        // If the instance vanished (externally deleted, tmux killed, storage file
-        // hand-edited) between the dwell timer starting and firing, skip rather than
-        // sending a notification that deep-links to a 404.
-        let Some(instance) = instances.iter().find(|i| i.id == instance_id) else {
-            dwell.remove(&instance_id);
+        // A session that vanished while its timer ran would get a link to a 404.
+        let Some(instance) = instances
+            .iter()
+            .find(|i| i.id == instance_id && !i.is_archived())
+        else {
             continue;
         };
-        if instance.is_archived() {
-            dwell.remove(&instance_id);
-            continue;
-        }
         if !notification_matches_live_instance(event, instance) {
             // The row moved on before its change reached this consumer, such as a Retry's
             // Starting over an Error: the candidate stays pending so that change decides it.
@@ -1495,10 +1673,10 @@ async fn fire_due_pushes(
             format!("{}: {}", body_prefix, instance_title)
         };
         let path = format!("/session/{}", instance_id);
-        let tag = format!("session-{}", instance_id);
-        // Comparable with clear seqs so a delayed clear cannot close a newer alert
-        // and a delayed status push cannot resurrect a cleared one.
-        let seq = crate::time::Timestamp::now().as_millis();
+        let tag = session_tag(&instance_id);
+        if let Some(state) = dwell.get_mut(&instance_id) {
+            state.shown = Some((event, seq));
+        }
         let work = app_state.runtime.work.clone();
         let inner_work = work.clone();
         let app_state = app_state.clone();
@@ -1507,7 +1685,7 @@ async fn fire_due_pushes(
         let semaphore = semaphore.clone();
         work.spawn("server.push_due", async move {
             let subs = subscriptions_for_session(&app_state, &push).await;
-            if subs.is_empty() {
+            if subs.is_empty() || !push.note_shown(&tag, seq, &subs) {
                 return;
             }
             tracing::info!(
@@ -1537,10 +1715,7 @@ async fn fire_due_pushes(
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
-                    if !subscription_is_current(&push, &login, &sub).await {
-                        return;
-                    }
-                    deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
+                    deliver(&push, &login, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
             }
         });
@@ -1594,6 +1769,8 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
+    // Before the wait, so a clear made meanwhile covers it.
+    let seq = wake_seq();
     let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
@@ -1609,6 +1786,42 @@ pub async fn fire_wake_fired_push(
         }
     };
 
+    if !push.note_shown(&session_tag(session_id), seq, &subs) {
+        return;
+    }
+    let path = format!("/session/{}", session_id);
+
+    for sub in subs {
+        let Some(url) = build_push_url(&sub, &path) else {
+            continue;
+        };
+        let client = client.clone();
+        let push = push.clone();
+        let permit_sem = push.send_semaphore.clone();
+        let payload = wake_fired_payload(session_id, session_title, reason, &url, seq);
+        let login = state.login_manager.clone();
+        state.runtime.work.spawn("server.wake_push", async move {
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return;
+            };
+            deliver(&push, &login, &client, &sub, &payload, PUSH_TTL_SECS).await;
+        });
+    }
+}
+
+/// Keeps a wakeup notification when the status notification it replaces is withdrawn as the session
+/// wakes: above that clear, which is one above a notification sent up to this very millisecond.
+fn wake_seq() -> i64 {
+    Timestamp::now().as_millis() + 2
+}
+
+fn wake_fired_payload(
+    session_id: &str,
+    session_title: &str,
+    reason: Option<&str>,
+    url: &str,
+    seq: i64,
+) -> serde_json::Value {
     let body_suffix = if session_title.is_empty() {
         String::new()
     } else {
@@ -1618,35 +1831,14 @@ pub async fn fire_wake_fired_push(
         Some(r) if !r.is_empty() => format!("Agent resumed{}: {}", body_suffix, r),
         _ => format!("Agent resumed{}", body_suffix),
     };
-    let path = format!("/session/{}", session_id);
-    let tag = format!("session-{}", session_id);
-
-    for sub in subs {
-        let Some(url) = build_push_url(&sub, &path) else {
-            continue;
-        };
-        let client = client.clone();
-        let push = push.clone();
-        let permit_sem = push.send_semaphore.clone();
-        let payload_clone = super::push_send::PushPayload {
-            kind: None,
-            title: "Scheduled wakeup fired".to_string(),
-            body: body.clone(),
-            url,
-            tag: tag.clone(),
-            session_id: session_id.to_string(),
-        };
-        let login = state.login_manager.clone();
-        state.runtime.work.spawn("server.wake_push", async move {
-            let Ok(_permit) = permit_sem.acquire_owned().await else {
-                return;
-            };
-            if !subscription_is_current(&push, &login, &sub).await {
-                return;
-            }
-            deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
-        });
-    }
+    serde_json::json!({
+        "title": "Scheduled wakeup fired",
+        "body": body,
+        "url": url,
+        "tag": session_tag(session_id),
+        "session_id": session_id,
+        "seq": seq,
+    })
 }
 
 /// Pushes each "sandbox login required" notice (at most one per episode). `notices` is
@@ -1689,8 +1881,20 @@ impl SandboxLoginPush {
             title: "Sandbox login required",
             body: format!("Log in {tool} to continue: {name}"),
             path: format!("/session/{session_id}"),
-            tag: format!("session-{session_id}"),
+            tag: sandbox_login_tag(session_id),
         }
+    }
+
+    /// `seq` orders it against the clears of its tag, in whichever order they arrive.
+    fn payload(&self, session_id: &str, url: &str, seq: i64) -> serde_json::Value {
+        serde_json::json!({
+            "title": self.title,
+            "body": self.body,
+            "url": url,
+            "tag": self.tag,
+            "session_id": session_id,
+            "seq": seq,
+        })
     }
 }
 
@@ -1700,9 +1904,14 @@ pub async fn fire_sandbox_login_push(
     session_id: &str,
     tool: &str,
 ) {
+    let seq = Timestamp::now().as_millis();
     let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
+    // The login may exist by the time the notice is handled.
+    if !state.session_service.sandbox_login.is_held(session_id) {
+        return;
+    }
     if !state.web_config.notifications_enabled || state.session_hidden(session_id).await {
         return;
     }
@@ -1736,6 +1945,9 @@ pub async fn fire_sandbox_login_push(
         .find(|i| i.id == session_id)
         .map(|i| i.title.clone());
     let content = SandboxLoginPush::new(session_id, tool, title.as_deref());
+    if !push.note_shown(&content.tag, seq, &subs) {
+        return;
+    }
 
     for sub in subs {
         let Some(url) = build_push_url(&sub, &content.path) else {
@@ -1744,14 +1956,7 @@ pub async fn fire_sandbox_login_push(
         let client = client.clone();
         let push = push.clone();
         let permit_sem = push.send_semaphore.clone();
-        let payload = super::push_send::PushPayload {
-            kind: None,
-            title: content.title.to_string(),
-            body: content.body.clone(),
-            url,
-            tag: content.tag.clone(),
-            session_id: session_id.to_string(),
-        };
+        let payload = content.payload(session_id, &url, seq);
         let login = state.login_manager.clone();
         state
             .runtime
@@ -1760,17 +1965,16 @@ pub async fn fire_sandbox_login_push(
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
                     return;
                 };
-                if !subscription_is_current(&push, &login, &sub).await {
-                    return;
-                }
-                deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+                deliver(&push, &login, &client, &sub, &payload, PUSH_TTL_SECS).await;
             });
     }
 }
 
 /// Drop subscriptions whose login is gone before any sender can use them. An unbound row is
 /// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
-/// Without a passphrase no login sessions are loaded, so bindings are ignored.
+/// Without a passphrase no login sessions are loaded, so bindings are ignored. When the login
+/// store could not be read at start, a bound row is skipped, and kept until a sign-in replaces
+/// that store or a later start can read it.
 pub(crate) async fn live_subscriptions(
     push: &PushState,
     login: &super::login::LoginManager,
@@ -1781,16 +1985,19 @@ pub(crate) async fn live_subscriptions(
     }
     let mut live = Vec::with_capacity(subs.len());
     for sub in subs {
-        let stale = match sub.login_session.as_deref() {
-            Some(session) => !login.session_live(session).await,
-            None => true,
+        let (is_live, stale) = match sub.login.as_deref() {
+            Some(bound) => {
+                let is_live = login.binding_live(bound).await;
+                (is_live, !is_live && login.knows_every_login())
+            }
+            None => (false, true),
         };
-        if stale {
+        if is_live {
+            live.push(sub);
+        } else if stale {
             if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
                 tracing::warn!(target: "push", error = %error, "prune stale subscription");
             }
-        } else {
-            live.push(sub);
         }
     }
     live
@@ -1803,18 +2010,20 @@ pub(crate) async fn subscription_is_current(
     login: &super::login::LoginManager,
     observed: &Subscription,
 ) -> bool {
-    let Some(current) = push.store.get(&observed.endpoint).await else {
+    // Held through the login check, so the row cannot be removed while that waits.
+    let rows = push.store.subs.read().await;
+    let Some(current) = rows.get(&observed.endpoint) else {
         return false;
     };
     if current.generation != observed.generation
-        || current.login_session != observed.login_session
+        || current.login != observed.login
         || current.registration != observed.registration
     {
         return false;
     }
     !login.is_enabled()
-        || match current.login_session.as_deref() {
-            Some(session) => login.session_live(session).await,
+        || match current.login.as_deref() {
+            Some(bound) => login.binding_live(bound).await,
             None => false,
         }
 }
@@ -1844,19 +2053,53 @@ pub fn build_push_url(sub: &Subscription, path: &str) -> Option<String> {
     Some(format!("{origin}{path}"))
 }
 
-/// Send a clear (retract) push for `tag` to every non-Apple subscriber. `session_id`
-/// names the session the tag is about; an empty string targets every subscriber.
-/// Retractions reach every subscriber, not just the foreground device, so an alert
-/// shown on a phone while no dashboard was open is still withdrawn.
-pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, session_id: &str) {
+/// Withdraw, in the background, every notification sent until now of a session that stopped, or was
+/// archived, trashed or deleted.
+pub fn clear_session_pushes(state: &std::sync::Arc<super::AppState>, session_id: &str) {
+    // Above a wakeup made up to this very millisecond.
+    let seq = wake_seq() + 1;
+    let (state, id) = (state.clone(), session_id.to_string());
+    let work = state.runtime.work.clone();
+    work.spawn("server.push_clear_session", async move {
+        let (status, login) = (session_tag(&id), sandbox_login_tag(&id));
+        tokio::join!(
+            fire_clear_push(&state, &status, &id, seq),
+            fire_clear_push(&state, &login, &id, seq),
+        );
+    });
+}
+
+/// Withdraw the login request, sent up to `seq`, of a session that no longer waits for the login.
+pub async fn clear_sandbox_login_push(
+    state: &std::sync::Arc<super::AppState>,
+    session_id: &str,
+    seq: i64,
+) {
+    fire_clear_push(state, &sandbox_login_tag(session_id), session_id, seq).await;
+}
+
+/// Send a clear (retract) push for `tag` to the devices that got a notification of it up to `seq`,
+/// Apple's left out. Browsers limit pushes that show nothing, so no other device gets one, and a
+/// device that had its `MAX_WITHDRAWALS` keeps the notification.
+async fn fire_clear_push(
+    state: &std::sync::Arc<super::AppState>,
+    tag: &str,
+    session_id: &str,
+    seq: i64,
+) {
     let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
     if !state.push_enabled {
         return;
     }
-    // Retractions reach every subscriber, regardless of which device is foregrounded.
-    let subs = push.store.snapshot().await;
+    let shown = push.take_shown(tag, seq);
+    if shown.is_empty() {
+        return;
+    }
+    let mut subs = push.store.snapshot().await;
+    subs.retain(|sub| shown.contains_key(&sub.endpoint) && accepts_silent_push(sub));
+    let subs = live_subscriptions(&push, &state.login_manager, subs).await;
     if subs.is_empty() {
         return;
     }
@@ -1864,17 +2107,15 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
         Ok(c) => c,
         Err(_) => return,
     };
-    let seq = crate::time::Timestamp::now().as_millis();
-    let tag = tag.to_string();
-    let session_id = session_id.to_string();
     for sub in subs {
-        if !accepts_silent_push(&sub) {
-            continue;
-        }
         let permit = push.send_semaphore.clone().acquire_owned().await;
         let Ok(permit) = permit else {
             return;
         };
+        // Before the send, since several clears run side by side.
+        if !push.count_silent(&sub.endpoint, true) {
+            continue;
+        }
         let payload = serde_json::json!({
             "kind": "clear",
             "tag": tag,
@@ -1882,7 +2123,21 @@ pub async fn fire_clear_push(state: std::sync::Arc<super::AppState>, tag: &str, 
             "session_id": session_id,
             "toast": false,
         });
-        deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+        let outcome = deliver(
+            &push,
+            &state.login_manager,
+            &client,
+            &sub,
+            &payload,
+            PUSH_TTL_SECS,
+        )
+        .await;
+        if outcome != super::push_send::SendOutcome::Delivered {
+            push.uncount_silent(&sub.endpoint);
+        }
+        if outcome == super::push_send::SendOutcome::Failed {
+            push.put_back_shown(tag, &sub.endpoint, shown[&sub.endpoint]);
+        }
         drop(permit);
     }
 }
@@ -1906,15 +2161,17 @@ pub fn accepts_silent_push(sub: &Subscription) -> bool {
 }
 
 /// Send one push, record its outcome, and drop the subscription when the push service
-/// says it can never be delivered. Skips a device removed since the caller read the list.
+/// says it can never be delivered. Skips a device removed or signed out since the caller read
+/// the list.
 pub async fn deliver<T: Serialize>(
     push: &PushState,
+    login: &super::login::LoginManager,
     client: &reqwest::Client,
     sub: &Subscription,
     payload: &T,
     ttl_secs: u32,
 ) -> super::push_send::SendOutcome {
-    if push.store.get(&sub.endpoint).await.is_none() {
+    if !subscription_is_current(push, login, sub).await {
         return super::push_send::SendOutcome::Gone;
     }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
@@ -2050,8 +2307,11 @@ async fn subscription_status(
     // nothing to rebind to, so a stored binding is not stale.
     let session_bound = !push.store.has_unsaved_changes_for(endpoint)
         && (!login.is_enabled()
-            || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
-                Some(id) => login.session_live(id).await && current_login == Some(id),
+            || match sub.as_ref().and_then(|s| s.login.as_deref()) {
+                Some(bound) => {
+                    current_login.is_some_and(|id| login_binding(id) == bound)
+                        && login.binding_live(bound).await
+                }
                 None => false,
             });
     serde_json::json!({
@@ -2079,9 +2339,8 @@ pub async fn get_vapid_public_key(
 /// POST /api/push/subscribe
 /// Stores a browser subscription, binding it to the requesting token's
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
-/// keys/user-agent and bumps the generation counter (the GC path uses
-/// that counter to avoid wiping freshly-re-subscribed entries when a
-/// concurrent 410 arrives for the old generation).
+/// keys/user-agent. A changed owner, login or key bumps the generation
+/// counter, so a send or a 410 for the old row does not reach the new one.
 pub async fn subscribe(
     State(state): State<Arc<AppState>>,
     peer: super::peer::ConnectionPeer,
@@ -2165,7 +2424,7 @@ pub async fn subscribe(
         created_at: Timestamp::now(),
         generation: 0,
         origin,
-        login_session,
+        login: login_session.as_deref().map(login_binding),
         registration: new_registration_id(),
         client: Some(client),
     };
@@ -2330,7 +2589,15 @@ pub async fn test(
         }));
     }
 
-    let outcome = deliver(push, &client, &subscription, &payload, PUSH_TTL_SECS).await;
+    let outcome = deliver(
+        push,
+        &state.login_manager,
+        &client,
+        &subscription,
+        &payload,
+        PUSH_TTL_SECS,
+    )
+    .await;
     use super::push_send::SendOutcome;
     let delivered = outcome == SendOutcome::Delivered;
     Ok(Json(TestResult {
@@ -2372,8 +2639,7 @@ pub async fn action(
     // The button belongs to the login that minted it: a re-registered endpoint can carry a
     // different one, and the old capability must not answer for the new login. The token names
     // that login by binding, so the cookie value never leaves the daemon.
-    let bound_login = subscription.login_session.as_deref().map(login_binding);
-    if payload.login() != bound_login.as_deref() {
+    if payload.login() != subscription.login.as_deref() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // A capability also belongs to the token that authorized its subscription: a replacement
@@ -2403,8 +2669,8 @@ pub async fn action(
     // stored before that binding existed is unbound, not exempt, until it re-registers.
     // Without a passphrase a row an earlier run left bound still works: nothing gates it.
     let may_act = !state.login_manager.is_enabled()
-        || match subscription.login_session.as_deref() {
-            Some(subscribed_by) => state.login_manager.session_live(subscribed_by).await,
+        || match subscription.login.as_deref() {
+            Some(bound) => state.login_manager.binding_live(bound).await,
             None => false,
         };
     if !may_act {
@@ -2588,7 +2854,7 @@ mod tests {
         }
     }
 
-    fn subscription(endpoint: &str, login_session: Option<&str>) -> Subscription {
+    fn subscription(endpoint: &str, login: Option<&str>) -> Subscription {
         Subscription {
             endpoint: endpoint.to_string(),
             p256dh: "pk".into(),
@@ -2598,7 +2864,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.test".into(),
-            login_session: login_session.map(str::to_string),
+            login: login.map(login_binding),
             registration: TEST_REGISTRATION.into(),
             client: None,
         }
@@ -2791,6 +3057,53 @@ mod tests {
             .snapshot()
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn subscribing_never_writes_the_login_id() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let logins = &state.login_manager;
+        let id = logins.create_session(&[1; 32], "203.0.113.7", "UA").await;
+        let status = subscribe(
+            State(state.clone()),
+            super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1".parse().unwrap()),
+            Some(Extension(AuthenticatedTokenHash([0u8; 32]))),
+            Some(Extension(super::super::auth::AuthenticatedBrowserSession(
+                id.clone(),
+            ))),
+            None,
+            HeaderMap::new(),
+            Ok(Json(SubscribeBody {
+                endpoint: "https://example.com/push".into(),
+                keys: SubscribeKeys {
+                    p256dh: "pk".into(),
+                    auth: "auth".into(),
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status.ok(), Some(StatusCode::NO_CONTENT));
+        let file = std::fs::read_to_string(dir.path().join(SUBSCRIPTIONS_FILE)).unwrap();
+        assert!(file.contains(&login_binding(&id)));
+        assert!(!file.contains(&id));
+    }
+
+    /// The row of a main build that stored no binding, after its migration.
+    #[tokio::test]
+    async fn a_row_without_a_binding_is_removed_by_the_next_push() {
+        let (_dir, push) = push_state();
+        let login = crate::server::login::LoginManager::new(Some("pass"));
+        let old = subscription("https://p/a", None);
+        push.store.upsert(old).await.unwrap();
+        let subs = push.store.snapshot().await;
+        assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+        assert!(push.store.snapshot().await.is_empty());
     }
 
     #[tokio::test]
@@ -3077,6 +3390,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_login_store_mutes_a_subscription_but_keeps_it() {
+        let (dir, push) = push_state();
+        push.store
+            .upsert(subscription("https://p/a", Some("login")))
+            .await
+            .unwrap();
+        // Private, or the store refuses the file before it reads it, and never replaces it.
+        crate::util::secure_store::write_private(
+            &dir.path().join("login_sessions.toml"),
+            b"not a store",
+        )
+        .unwrap();
+        for _start in 0..2 {
+            let login =
+                crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
+            let subs = push.store.snapshot().await;
+            assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+            assert_eq!(push.store.snapshot().await.len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_sign_in_that_replaces_the_unread_store_ends_the_logins_it_held() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, push) = push_state();
+        push.store
+            .upsert(subscription("https://p/a", Some("login")))
+            .await
+            .unwrap();
+        let file = dir.path().join("login_sessions.toml");
+        std::fs::write(&file, "not a store").unwrap();
+        // The store writes over a private file only.
+        let set_mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o644);
+        let login =
+            crate::server::login::LoginManager::with_persistence(Some("example"), dir.path());
+        for (mode, kept) in [(0o644, 1), (0o600, 0)] {
+            set_mode(mode);
+            login.create_session(&[1; 32], "203.0.113.7", "UA").await;
+            let subs = push.store.snapshot().await;
+            assert!(live_subscriptions(&push, &login, subs).await.is_empty());
+            assert_eq!(push.store.snapshot().await.len(), kept, "mode {mode:o}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_binding_whose_login_is_gone_is_only_stale_where_logins_gate_push() {
         let (_dir, push) = push_state();
         push.store
@@ -3349,8 +3711,8 @@ mod tests {
         assert!(SubscriptionStore::load(path).is_err());
     }
 
-    /// Re-subscribing bumps the generation, and a GC only removes the
-    /// generation it observed failing.
+    /// A GC only removes the generation it observed failing, not one that
+    /// replaced it.
     #[tokio::test]
     async fn subscription_generation_gates_stale_gc() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3366,7 +3728,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3405,7 +3767,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: "http://localhost:8080".into(),
-                login_session: None,
+                login: None,
                 registration: String::new(),
                 client: None,
             })
@@ -3470,7 +3832,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example".into(),
-            login_session: None,
+            login: None,
             registration: "reg-1".into(),
             client,
         };
@@ -3540,7 +3902,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: String::new(),
-                login_session: None,
+                login: None,
                 registration: String::new(),
                 client: None,
             };
@@ -3586,7 +3948,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3629,7 +3991,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3655,7 +4017,8 @@ mod tests {
 
         // A send that waited while its device was removed; the key is no key, so it can't go out.
         let client = super::super::push_send::build_client().unwrap();
-        let late = deliver(&push, &client, &sub("https://p/unsub", 1), &"x", 60).await;
+        let login = crate::server::login::LoginManager::new(None);
+        let late = deliver(&push, &login, &client, &sub("https://p/unsub", 1), &"x", 60).await;
         assert_eq!(late, SendOutcome::Gone);
 
         assert_eq!(store.delivery("https://p/unsub"), None);
@@ -3678,7 +4041,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3712,7 +4075,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:42041".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3733,7 +4096,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.com/".into(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3754,7 +4117,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: String::new(),
-            login_session: None,
+            login: None,
             registration: String::new(),
             client: None,
         };
@@ -3799,6 +4162,289 @@ mod tests {
             },
         );
         assert!(dwell.get(&id).unwrap().waiting_since.is_none());
+    }
+
+    #[test]
+    fn a_status_notification_is_withdrawn_when_the_session_leaves_that_status() {
+        use NotificationEvent::{Error, Idle, Waiting};
+        let change = |old, new| StatusChange {
+            instance_id: "s".into(),
+            instance_title: String::new(),
+            effective_profile: "default".into(),
+            old,
+            new,
+            at: Timestamp::now(),
+            restores_prior: false,
+            boot_seed: false,
+        };
+        let cases = [
+            (Waiting, Status::Running, false, Withdraw::Status(8)),
+            (Idle, Status::Running, false, Withdraw::Status(8)),
+            (Error, Status::Running, false, Withdraw::Status(8)),
+            (Error, Status::Starting, false, Withdraw::Nothing),
+            (Error, Status::Error, false, Withdraw::Nothing),
+            (Idle, Status::Stopped, false, Withdraw::All),
+            (Idle, Status::Stopped, true, Withdraw::Nothing),
+        ];
+        for (event, new, auto_stop, want) in cases {
+            let shown = DwellState {
+                shown: Some((event, 7)),
+                ..DwellState::default()
+            };
+            let mut dwell = HashMap::from([("s".to_string(), shown)]);
+            let got = withdrawn_by(&mut dwell, &change(Status::Unknown, new), auto_stop);
+            assert_eq!(got, want, "{event:?} to {new:?}, auto_stop={auto_stop}");
+            // What stayed is withdrawn once the session runs again, and nothing is twice.
+            handle_status_change(&mut dwell, change(Status::Unknown, new));
+            let again = withdrawn_by(&mut dwell, &change(new, Status::Running), false);
+            let want = match want {
+                Withdraw::Nothing => Withdraw::Status(8),
+                _ => Withdraw::Nothing,
+            };
+            assert_eq!(again, want, "{event:?} to {new:?}, then running");
+        }
+    }
+
+    /// A state whose push service is a local server that tells which device each push was for:
+    /// `phone`, whose dashboard is in front, or `laptop`. It refuses pushes while the flag is set.
+    async fn state_with_two_devices(
+        rows: Vec<crate::session::Instance>,
+    ) -> (
+        Arc<AppState>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Arc<AtomicBool>,
+    ) {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let (tx, sent) = tokio::sync::mpsc::unbounded_channel();
+        let down = Arc::new(AtomicBool::new(false));
+        let refuses = down.clone();
+        let service = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            tx.send(uri.path().trim_start_matches('/').to_string())
+                .unwrap();
+            if refuses.load(Ordering::SeqCst) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CREATED
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+
+        let push = PushState::init(&crate::session::get_app_dir().unwrap()).unwrap();
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
+        for (device, client) in [("phone", [1; 32]), ("laptop", [2; 32])] {
+            let mut sub = subscription(&format!("http://{addr}/{device}"), None);
+            sub.p256dh = base64_url_encode(key.to_sec1_point(false).as_bytes());
+            sub.auth = base64_url_encode(&[9; 16]);
+            sub.client = Some(client);
+            push.store.upsert(sub).await.unwrap();
+        }
+        let state = crate::server::test_support::build_test_app_state_configured(rows, |s| {
+            s.push = Some(Arc::new(push));
+            s.push_enabled = true;
+        });
+        let window = crate::server::state::WebPresenceKey {
+            client: [1; 32],
+            window: "w".into(),
+        };
+        state.set_web_presence(window, true, Some("another session".into()));
+        (state, sent, down)
+    }
+
+    /// The devices that got a push since the last call, once every send has ended.
+    async fn devices_sent(
+        state: &Arc<AppState>,
+        sent: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Vec<String> {
+        crate::server::test_support::drain_runtime_work_for_test(state).await;
+        std::iter::from_fn(|| sent.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_status_notification_is_remembered_and_withdrawn_only_where_it_was_sent() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("s", "/tmp");
+        row.status = Status::Waiting;
+        let id = row.id.clone();
+        let mut archived = crate::session::Instance::new("a", "/tmp");
+        archived.archived_at = Some(Timestamp::now());
+        let mut trashed = crate::session::Instance::new("t", "/tmp");
+        trashed.trash();
+        let gone = [archived.id.clone(), trashed.id.clone()];
+        let (state, mut sent, down) = state_with_two_devices(vec![row, archived, trashed]).await;
+        let semaphore = state.push.as_ref().unwrap().send_semaphore.clone();
+        let entered = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        let waiting = DwellState {
+            waiting_since: entered,
+            ..DwellState::default()
+        };
+        let mut dwell = HashMap::from([(id.clone(), waiting)]);
+        for id in gone {
+            let shown = Some((NotificationEvent::Idle, 7));
+            let stopped = DwellState {
+                shown,
+                ..DwellState::default()
+            };
+            dwell.insert(id, stopped);
+        }
+        let client = super::super::push_send::build_client().unwrap();
+        fire_due_pushes(state.clone(), &client, &semaphore, &mut dwell, &mut None).await;
+        let shown = dwell[&id].shown.map(|(event, _)| event);
+        assert_eq!(shown, Some(NotificationEvent::Waiting));
+        assert_eq!(dwell.len(), 1, "archived and trashed ones are forgotten");
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone"]);
+
+        // A clear that failed is sent again by the next one, one that arrived is not.
+        for (refused, want) in [
+            (true, vec!["phone"]),
+            (false, vec!["phone"]),
+            (false, vec![]),
+        ] {
+            down.store(refused, Ordering::SeqCst);
+            clear_session_pushes(&state, &id);
+            assert_eq!(devices_sent(&state, &mut sent).await, want);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_device_gets_at_most_five_withdrawals_a_day() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, mut sent, down) = state_with_two_devices(vec![]).await;
+        let push = state.push.clone().unwrap();
+        let subs = push.store.snapshot().await;
+        use super::super::acp_ws::{
+            trigger_access_request_clear_push as answer, trigger_access_request_push as ask,
+        };
+        for id in [1, 2] {
+            ask(&state, &id.to_string(), "Asks", id).await;
+        }
+        answer(&state, "1", 1).await;
+        assert_eq!(devices_sent(&state, &mut sent).await.len(), 6);
+
+        // The answered approval counts, a refused withdrawal does not.
+        let cases = [
+            ("phone", true, true),
+            ("phone", false, true),
+            ("phone", false, true),
+            ("phone", false, true),
+            ("phone", false, true),
+            ("phone", false, false),
+            ("laptop", false, true),
+        ];
+        for (n, (device, refused, goes_out)) in cases.into_iter().enumerate() {
+            let session = n.to_string();
+            let sub = subs.iter().find(|sub| sub.endpoint.ends_with(device));
+            let sub = std::slice::from_ref(sub.unwrap());
+            assert!(push.note_shown(&session_tag(&session), 1, sub));
+            down.store(refused, Ordering::SeqCst);
+            clear_session_pushes(&state, &session);
+            let want = if goes_out { vec![device] } else { vec![] };
+            assert_eq!(devices_sent(&state, &mut sent).await, want, "{n}");
+        }
+        answer(&state, "2", 2).await;
+        let both = devices_sent(&state, &mut sent).await;
+        assert_eq!(both.len(), 2, "an approval is never held back");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_request_is_withdrawn_only_where_its_notification_went() {
+        use super::super::acp_ws::{
+            trigger_access_request_clear_push as answer, trigger_access_request_push as ask,
+            trigger_approval_clear_push,
+        };
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, mut sent, _) = state_with_two_devices(vec![]).await;
+        let push = state.push.clone().unwrap();
+        let subs = push.store.snapshot().await;
+
+        // Answered in the dashboard before any notification: nothing to withdraw or to count.
+        for n in 0..MAX_WITHDRAWALS {
+            trigger_approval_clear_push(&state, "s", &n.to_string(), 9).await;
+        }
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+        for (session, id) in [("s", 1), ("other", 2)] {
+            assert!(push.note_shown(&session_tag(session), 1, &subs[..1]));
+            clear_session_pushes(&state, session);
+            assert_eq!(devices_sent(&state, &mut sent).await.len(), 1, "{session}");
+
+            ask(&state, session, "Asks", id).await;
+            answer(&state, session, id).await;
+            assert_eq!(devices_sent(&state, &mut sent).await.len(), 4, "{session}");
+        }
+
+        // A request answered while its notification is on its way sends none, also after the
+        // clear of another kind.
+        answer(&state, "s", 3).await;
+        clear_session_pushes(&state, "other");
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+        ask(&state, "s", "Asks", 3).await;
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_trashed_session_takes_its_notifications_along() {
+        use axum::response::IntoResponse;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("s", "/tmp");
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        let id = row.id.clone();
+        let (state, mut sent, _) = state_with_two_devices(vec![row]).await;
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+
+        // The login came before its notice was handled.
+        fire_sandbox_login_push(state.clone(), &id, "claude").await;
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+        let blocked = crate::session::SandboxLoginRequired {
+            tool: "claude".into(),
+            credential: "/tmp/login".into(),
+            profile: None,
+            command: None,
+        };
+        let origin = crate::server::sandbox_login::LaunchOrigin::Unattended;
+        let login = &state.session_service.sandbox_login;
+        login.hold(&id, origin, &blocked);
+        fire_sandbox_login_push(state.clone(), &id, "claude").await;
+        fire_wake_fired_push(state.clone(), &id, "s", None).await;
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone", "phone"]);
+
+        let response =
+            crate::server::api::trash_session(State(state.clone()), axum::extract::Path(id), None);
+        assert_eq!(response.await.into_response().status(), StatusCode::OK);
+        assert_eq!(devices_sent(&state, &mut sent).await, ["phone", "phone"]);
+    }
+
+    /// The worker closes a notification without a `seq` on every clear of its tag.
+    #[test]
+    fn a_wakeup_outlives_the_clear_of_the_status_notification_it_replaces() {
+        let (_dir, push) = push_state();
+        let (tag, phone) = (session_tag("s"), [subscription("https://p/a", None)]);
+        let status = Timestamp::now().as_millis();
+        let wake = wake_seq();
+        assert!(push.note_shown(&tag, wake, &phone));
+        // The status sender can be the later one to note its older notification.
+        assert!(push.note_shown(&tag, status, &phone));
+        assert!(push.take_shown(&tag, status + 1).is_empty());
+        let payload = wake_fired_payload("s", "", None, "https://aoe.example.test/", wake);
+        assert_eq!(payload["tag"], tag);
+        assert_eq!(payload["seq"], wake);
+
+        // A stop withdraws it, also when the sender notes it after the clear.
+        assert_eq!(push.take_shown(&tag, wake + 1).len(), 1);
+        assert!(!push.note_shown(&tag, wake, &phone));
+    }
+
+    #[test]
+    fn a_status_notification_does_not_replace_a_login_request() {
+        let login = SandboxLoginPush::new("s", "claude", None);
+        assert_ne!(login.tag, session_tag("s"));
+        // Without a `seq`, a late clear closes a newer request.
+        assert_eq!(login.payload("s", "https://aoe.example.test/", 7)["seq"], 7);
     }
 
     /// #5671: a Retry's rollback to Error resumes the earlier error instead of arming a second
@@ -4115,7 +4761,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
-            login_session: None,
+            login: None,
             registration: "reg-test".into(),
             client: None,
         };
@@ -4127,22 +4773,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_reuses_registration_when_row_still_matches() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("push.subscriptions.json");
-        let store = SubscriptionStore::load_or_empty(path);
+    async fn a_queued_send_stays_valid_after_an_unchanged_repost_only() {
+        let (_dir, push) = push_state();
+        let login = crate::server::login::LoginManager::new(None);
+        let endpoint = "https://p/a";
+        let mut sub = subscription(endpoint, None);
+        push.store.upsert(sub.clone()).await.unwrap();
+        let queued = push.store.get(endpoint).await.unwrap();
 
-        let sub = subscription("https://p/a", None);
-        store.upsert(sub.clone()).await.unwrap();
+        sub.registration = "fresh-id".into();
+        push.store.upsert(sub.clone()).await.unwrap();
+        let row = push.store.get(endpoint).await.unwrap();
+        assert_eq!(row.registration, TEST_REGISTRATION);
+        assert!(subscription_is_current(&push, &login, &queued).await);
 
-        // An unchanged retry reuses the existing registration identity.
-        let mut retry = sub.clone();
-        retry.registration = "fresh-id".into();
-        store.upsert(retry).await.unwrap();
-        assert_eq!(
-            store.get("https://p/a").await.unwrap().registration,
-            TEST_REGISTRATION
-        );
+        sub.auth = "new-auth".into();
+        push.store.upsert(sub).await.unwrap();
+        assert!(!subscription_is_current(&push, &login, &queued).await);
+        let removed = push.store.gc_stale(endpoint, queued.generation).await;
+        assert!(!removed.unwrap(), "a 410 for the old keys");
     }
 
     #[tokio::test]
