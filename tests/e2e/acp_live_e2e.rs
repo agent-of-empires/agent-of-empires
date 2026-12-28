@@ -196,32 +196,30 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
             .then_some(())
             .ok_or_else(|| format!("waiting for the issued handshake to settle: {row}"))
     });
-    let blocked = wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
-        let (status, body) = runtime.block_on(async {
-            let response = client
-                .post(&url)
-                .json(&serde_json::json!({ "text": prompt }))
-                .send()
-                .await
-                .unwrap();
-            (response.status(), response.text().await.unwrap())
-        });
-        assert!(
-            !status.is_success(),
-            "unresolved establishment accepted input: {status}: {body}\nsession log:\n{}",
-            String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
-        );
-        if status == reqwest::StatusCode::CONFLICT
-            && body.contains("We could not confirm which conversation can receive messages")
-        {
-            Ok(body)
-        } else {
-            Err(format!(
-                "establishment refusal not yet visible: {status}: {body}"
-            ))
-        }
+    let (status, body) = runtime.block_on(async {
+        let response = client
+            .post(&url)
+            .json(&serde_json::json!({ "text": prompt }))
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.text().await.unwrap())
     });
-    assert!(blocked.contains("choose Start fresh"));
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    let refusal: serde_json::Value = serde_json::from_str(&body).unwrap();
+    // A live control failure may be the first refusal surfaced for the same unresolved attempt.
+    if refusal["error"] == "acp_connection_unavailable" {
+        assert_eq!(
+            refusal["unavailability"],
+            serde_json::json!({"source":"native","cause":"stdout_eof","phase":"establishing"})
+        );
+    } else {
+        assert!(
+            body.contains("We could not confirm which conversation can receive messages")
+                && body.contains("choose Start fresh"),
+            "{body}"
+        );
+    }
     let rows: Vec<agent_of_empires::session::Instance> =
         serde_json::from_slice(&std::fs::read(h.sessions_path()).unwrap()).unwrap();
     let row = rows.iter().find(|row| row.id == session_id).unwrap();

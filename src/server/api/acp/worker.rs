@@ -1106,6 +1106,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             if let Some(starting) = starting {
                 starting.disarm();
             }
+            // Stop can commit after installation, before Restart checks cancellation.
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+                "{id}#restart-cancellation"
+            ))
+            .await;
             let worker = state.acp_supervisor.worker_state(&id).await;
             if restart.is_cancelled() {
                 return cancelled(installed_turn).await;
@@ -3141,9 +3147,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn late_assigned_frame_preserves_acknowledged_stop_and_selected_store() {
+    fn late_assigned_frame_preserves_acknowledged_stop_and_selected_store() {
+        crate::server::test_support::run_with_large_stack(check_late_assigned_frame_after_stop);
+    }
+
+    #[cfg(unix)]
+    async fn check_late_assigned_frame_after_stop() {
         use crate::acp::runner_lifecycle::ProcessControl as _;
         use crate::server::managed::with_managed;
         use crate::server::test_support as support;

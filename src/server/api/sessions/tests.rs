@@ -1,5 +1,5 @@
 use super::*;
-use std::future::Future;
+use crate::server::test_support::run_with_large_stack;
 
 mod mcp_trust_tests;
 
@@ -16178,7 +16178,7 @@ async fn a_failed_failover_rollback_leaves_a_newer_stop_alone() {
 #[test]
 #[serial_test::serial]
 fn a_login_failure_at_initialize_is_reported_by_the_failed_swap() {
-    run_pool_lifecycle_test(check_login_failure_at_initialize_is_reported_by_the_failed_swap);
+    run_with_large_stack(check_login_failure_at_initialize_is_reported_by_the_failed_swap);
 }
 
 async fn check_login_failure_at_initialize_is_reported_by_the_failed_swap() {
@@ -16318,7 +16318,7 @@ async fn reaper_pass(state: &Arc<AppState>, id: &str) {
 #[test]
 #[serial_test::serial]
 fn repaired_idle_quota_continues_once_after_an_account_switch() {
-    run_pool_lifecycle_test(check_repaired_idle_quota_continues_once_after_an_account_switch);
+    run_with_large_stack(check_repaired_idle_quota_continues_once_after_an_account_switch);
 }
 
 async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
@@ -16674,7 +16674,7 @@ async fn a_failover_leaves_an_owner_stop_that_landed_before_its_locks() {
 #[test]
 #[serial_test::serial]
 fn a_failover_with_no_stop_in_between_launches() {
-    run_pool_lifecycle_test(check_failover_with_no_stop_in_between_launches);
+    run_with_large_stack(check_failover_with_no_stop_in_between_launches);
 }
 
 async fn check_failover_with_no_stop_in_between_launches() {
@@ -16705,7 +16705,7 @@ async fn check_failover_with_no_stop_in_between_launches() {
 #[test]
 #[serial_test::serial]
 fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
-    run_pool_lifecycle_test(check_failover_over_a_leftover_runner_continues_the_interrupted_prompt);
+    run_with_large_stack(check_failover_over_a_leftover_runner_continues_the_interrupted_prompt);
 }
 
 async fn check_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
@@ -16868,7 +16868,7 @@ async fn restart_with(
 #[test]
 #[serial_test::serial]
 fn a_restart_moves_a_pooled_session_to_the_first_free_account_if_any() {
-    run_pool_lifecycle_test(check_restart_moves_a_pooled_session_to_the_first_free_account_if_any);
+    run_with_large_stack(check_restart_moves_a_pooled_session_to_the_first_free_account_if_any);
 }
 
 async fn check_restart_moves_a_pooled_session_to_the_first_free_account_if_any() {
@@ -16898,27 +16898,10 @@ async fn check_restart_moves_a_pooled_session_to_the_first_free_account_if_any()
     }
 }
 
-fn run_pool_lifecycle_test<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
-    // Direct calls to debug-mode daemon handlers share the test runtime's stack.
-    std::thread::Builder::new()
-        .name(std::thread::current().name().unwrap().to_owned())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(test());
-        })
-        .unwrap()
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-}
-
 #[test]
 #[serial_test::serial]
 fn a_start_or_prompt_wake_of_a_sleeping_pooled_session_moves_it() {
-    run_pool_lifecycle_test(check_sleeping_pooled_session_wakes_on_free_account);
+    run_with_large_stack(check_sleeping_pooled_session_wakes_on_free_account);
 }
 
 async fn check_sleeping_pooled_session_wakes_on_free_account() {
@@ -17012,7 +16995,7 @@ async fn check_sleeping_pooled_session_wakes_on_free_account() {
 #[test]
 #[serial_test::serial]
 fn a_restart_whose_preferred_account_is_limited_stays_on_its_account() {
-    run_pool_lifecycle_test(check_restart_whose_preferred_account_is_limited_stays_on_its_account);
+    run_with_large_stack(check_restart_whose_preferred_account_is_limited_stays_on_its_account);
 }
 
 async fn check_restart_whose_preferred_account_is_limited_stays_on_its_account() {
@@ -17094,7 +17077,7 @@ async fn restart_through_pool<'a>(
 #[test]
 #[serial_test::serial]
 fn naming_a_pool_account_pins_the_session_and_naming_its_agent_frees_it() {
-    run_pool_lifecycle_test(check_naming_a_pool_account_pins_and_frees_the_session);
+    run_with_large_stack(check_naming_a_pool_account_pins_and_frees_the_session);
 }
 
 async fn check_naming_a_pool_account_pins_and_frees_the_session() {
@@ -17136,7 +17119,7 @@ async fn check_naming_a_pool_account_pins_and_frees_the_session() {
 #[test]
 #[serial_test::serial]
 fn a_pool_move_that_cannot_carry_the_conversation_leaves_the_session_where_it_was() {
-    run_pool_lifecycle_test(check_pool_move_refuses_missing_conversation);
+    run_with_large_stack(check_pool_move_refuses_missing_conversation);
 }
 
 async fn check_pool_move_refuses_missing_conversation() {
@@ -17179,7 +17162,7 @@ async fn check_pool_move_refuses_missing_conversation() {
 #[test]
 #[serial_test::serial]
 fn freeing_a_pinned_session_with_no_free_account_keeps_its_account() {
-    run_pool_lifecycle_test(check_freeing_pinned_session_keeps_limited_account);
+    run_with_large_stack(check_freeing_pinned_session_keeps_limited_account);
 }
 
 async fn check_freeing_pinned_session_keeps_limited_account() {
@@ -17207,7 +17190,7 @@ async fn check_freeing_pinned_session_keeps_limited_account() {
 #[test]
 #[serial_test::serial]
 fn a_restart_onto_the_pool_from_another_account_starts_on_its_first_free_account() {
-    run_pool_lifecycle_test(
+    run_with_large_stack(
         check_restart_onto_the_pool_from_another_account_starts_on_its_first_free_account,
     );
 }

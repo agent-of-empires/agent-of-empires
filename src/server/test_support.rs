@@ -10,10 +10,34 @@ use crate::session::Instance;
 use crate::session::Storage;
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(test)]
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
+
+#[cfg(test)]
+pub(crate) fn run_with_large_stack<F>(test: impl FnOnce() -> F + Send + 'static) -> F::Output
+where
+    F: Future,
+    F::Output: Send + 'static,
+{
+    // Direct calls to debug-mode daemon handlers share the test runtime's stack.
+    std::thread::Builder::new()
+        .name(std::thread::current().name().unwrap().to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
 
 #[cfg(test)]
 pub(crate) fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {

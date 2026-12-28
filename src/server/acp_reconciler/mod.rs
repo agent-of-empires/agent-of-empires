@@ -1,6 +1,7 @@
 //! Structured view worker reconciler: each 2s tick brings on-disk session state and the supervisor's worker pool into agreement.
 
 mod idle;
+pub(crate) use idle::holds_worker;
 mod rate_limit;
 mod resume;
 #[cfg(test)]
@@ -2667,7 +2668,6 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         for existing in [false, true] {
             let mut row = workerless_restart_row(home.path(), crate::session::Status::Error);
-            row.acp_mode_id = Some("plan".into());
             let id = row.id.clone();
             let keep = existing.then(|| {
                 let mut turn = crate::session::PendingInitialTurn::for_test(INTERRUPTED);
@@ -2681,13 +2681,21 @@ mod tests {
             );
             fixtures::seed_native_rows_for_test(&state).await;
             seed_restart_park(&state, &id).await;
-            let (gate, installed) = RevertGate::arm(&format!("{id}#spawn-result"));
-            let restart = start_cli_restart(&state, &id);
-            tokio::time::timeout(Duration::from_secs(5), installed)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(stored_turn_id(&id).is_some());
+            let (gate, installed) = RevertGate::arm(&format!("{id}#restart-cancellation"));
+            let mut restart = start_cli_restart(&state, &id);
+            tokio::select! {
+                reached = tokio::time::timeout(Duration::from_secs(5), installed) => {
+                    reached.expect("Restart installs the worker before Stop")
+                        .expect("cancellation gate signals arrival");
+                }
+                response = &mut restart => {
+                    panic!("Restart returned before the cancellation gate: {}", response.unwrap().status());
+                }
+            }
+            let pending = stored_turn_id(&id).expect("a pending turn exists before Stop");
+            if let Some(keep) = &keep {
+                assert_eq!(&pending, keep, "Restart did not replace the existing turn");
+            }
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(10), stop_restart_worker(&state, &id))
                     .await
@@ -4831,4 +4839,3 @@ mod tests {
         assert!(tick.respawn_history.is_empty(), "and both still wait");
     }
 }
-pub(crate) use idle::holds_worker;

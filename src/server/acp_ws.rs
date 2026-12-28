@@ -8,6 +8,7 @@ use axum::extract::{
     Path, Query, State,
 };
 use axum::response::IntoResponse;
+use futures_util::{Sink, SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use tokio::select;
 use tokio::sync::broadcast::error::RecvError;
@@ -148,12 +149,8 @@ async fn handle(
 }
 
 async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>, q: AcpWsQuery) {
-    let since = q.since.unwrap_or(0);
-    let forward_frames = q.frames.unwrap_or(1) != 0;
-    let bounded = q.bounded.unwrap_or(1) != 0;
-    let handoffs = q.handoffs == Some(1);
     let preview = q.preview == Some(1);
-    let mut _view = (!preview).then(|| crate::server::unused::open_view(&state, &session_id));
+    let view = (!preview).then(|| crate::server::unused::open_view(&state, &session_id));
 
     if socket
         .send(Message::Text(protocol_frame().into()))
@@ -163,6 +160,55 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
         return;
     }
 
+    // View messages describe client activity, not replay or native control authority.
+    // Read them even while the outgoing projection waits on that authority.
+    let (mut writer, mut reader) = socket.split();
+    let last_pong_at = std::sync::Mutex::new(Instant::now());
+    let read = async {
+        let mut view = view;
+        while let Some(message) = reader.next().await {
+            match message {
+                Ok(Message::Close(_)) => return true,
+                Ok(Message::Pong(_)) => *last_pong_at.lock().unwrap() = Instant::now(),
+                Ok(Message::Text(text)) => {
+                    if let Ok(PreviewOpened { opened }) = serde_json::from_str(&text) {
+                        view =
+                            opened.then(|| crate::server::unused::open_view(&state, &session_id));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(target: "acp.ws", "client recv error: {e}");
+                    break;
+                }
+            }
+        }
+        drop(view);
+        false
+    };
+    let reply_to_close = select! {
+        biased;
+        closed = read => closed,
+        _ = serve_outgoing(&mut writer, &session_id, &state, q, &last_pong_at) => false,
+    };
+    if reply_to_close {
+        // Tungstenite queues the reply when the reader receives Close.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.flush()).await;
+    }
+}
+
+async fn serve_outgoing(
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
+    session_id: &str,
+    state: &AppState,
+    q: AcpWsQuery,
+    last_pong_at: &std::sync::Mutex<Instant>,
+) {
+    let since = q.since.unwrap_or(0);
+    let forward_frames = q.frames.unwrap_or(1) != 0;
+    let bounded = q.bounded.unwrap_or(1) != 0;
+    let handoffs = q.handoffs == Some(1);
+
     // Subscribe BEFORE the replay snapshot so events published in the window between
     // snapshot and live-loop entry land in `rx`.
     let mut rx = state.acp_events_tx.subscribe();
@@ -170,9 +216,9 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
 
     // Agent and model seed identity until an event changes it; the drain
     // replaces both folds with their stored seeds.
-    let identity = seed_identity(&state, &session_id).await;
+    let identity = seed_identity(state, session_id).await;
     let mut reduced = AcpState::new(
-        AcpSessionId(session_id.clone()),
+        AcpSessionId(session_id.to_owned()),
         identity.0.clone(),
         identity.1.clone(),
     );
@@ -190,7 +236,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     let mut drain = ReplayDrain::new(
         Arc::clone(&state.acp_event_store),
         Arc::clone(&state.acp_control_cache),
-        &session_id,
+        session_id,
         since,
         forward_frames,
         identity.clone(),
@@ -198,7 +244,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     drain.report_cursor = since != 0;
     drain.bounded = bounded;
     drain.handoffs = handoffs;
-    let Some(replay_count) = drain_replay_into_socket(socket, drain, &mut folds, &state).await
+    let Some(replay_count) = drain_replay_into_socket(socket, drain, &mut folds, state).await
     else {
         let _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
@@ -221,38 +267,17 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     // First tick fires immediately; consume it so the first ping waits
     // PING_INTERVAL rather than racing the upgrade handshake.
     ping_interval.tick().await;
-    let mut last_pong_at = Instant::now();
 
     let mut replay_incomplete = false;
     loop {
         select! {
-            client_msg = socket.recv() => {
-                match client_msg {
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Pong(_))) => {
-                        // Browser ack of our keepalive Ping.
-                        last_pong_at = Instant::now();
-                        continue;
-                    }
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(PreviewOpened { opened }) = serde_json::from_str(&text) {
-                            _view = opened
-                                .then(|| crate::server::unused::open_view(&state, &session_id));
-                        }
-                    }
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => {
-                        warn!(target: "acp.ws", "client recv error: {e}");
-                        break;
-                    }
-                }
-            }
             _ = ping_interval.tick() => {
-                if last_pong_at.elapsed() > PONG_IDLE_TIMEOUT {
+                let idle = last_pong_at.lock().unwrap().elapsed();
+                if idle > PONG_IDLE_TIMEOUT {
                     warn!(
                         target: "acp.ws",
                         session = %session_id,
-                        idle_secs = last_pong_at.elapsed().as_secs(),
+                        idle_secs = idle.as_secs(),
                         "agent ws idle reaper fired (no Pong from peer)"
                     );
                     break;
@@ -278,7 +303,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
             changed = runtime_snapshots.changed() => {
                 if changed.is_err() { break; }
                 if !send_native_state(
-                    &state, socket, &session_id, last_applied_seq, &reduced, &mut cold, true,
+                    state, socket, session_id, last_applied_seq, &reduced, &mut cold, true,
                 ).await {
                     break;
                 }
@@ -314,7 +339,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                             }
                         }
                         if projects_control_state(&frame.event)
-                            && !send_reduced_state(&state, socket, &session_id, last_applied_seq, &reduced, &mut cold).await
+                            && !send_reduced_state(state, socket, session_id, last_applied_seq, &reduced, &mut cold).await
                         {
                             break;
                         }
@@ -324,7 +349,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                             transcript.apply_recorded_event(frame.seq, &frame.event, frame.recorded_at,&metadata);
                         let mut socket_dead = false;
                         for delta in &deltas {
-                            if !send_transcript_delta(socket, &session_id, frame.seq, delta)
+                            if !send_transcript_delta(socket, session_id, frame.seq, delta)
                                 .await
                             {
                                 socket_dead = true;
@@ -348,7 +373,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         // Rebuild both folds before a later Stop reaches missed terminals.
                         let folded = transcript.last_seq();
                         let mut rebuilt = AcpState::new(
-                            AcpSessionId(session_id.clone()),
+                            AcpSessionId(session_id.to_owned()),
                             identity.0.clone(),
                             identity.1.clone(),
                         );
@@ -363,7 +388,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         let mut drain = ReplayDrain::new(
                             Arc::clone(&state.acp_event_store),
                             Arc::clone(&state.acp_control_cache),
-                            &session_id,
+                            session_id,
                             folded,
                             false,
                             identity.clone(),
@@ -378,7 +403,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         let highest = folds.last_applied_seq;
                         state
                             .session_service
-                            .confirm_replayed_turn(&session_id, &mut rebuilt, drain.replay_boundary)
+                            .confirm_replayed_turn(session_id, &mut rebuilt, drain.replay_boundary)
                             .await;
                         let (base_seq, has_more_history) =
                             (drain.base_seq(), drain.has_more_history());
@@ -388,9 +413,9 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         // The cold-field cache still describes what this socket
                         // holds, so an unchanged command list stays omitted.
                         if !send_reduced_state(
-                            &state,
+                            state,
                             socket,
-                            &session_id,
+                            session_id,
                             highest,
                             &reduced,
                             &mut cold,
@@ -401,7 +426,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         }
                         if !send_transcript_snapshot(
                             socket,
-                            &session_id,
+                            session_id,
                             highest,
                             base_seq,
                             has_more_history,
@@ -859,7 +884,12 @@ fn cold_connect_seeds(
     Ok(cold)
 }
 
-async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64>, highest: u64) {
+async fn send_cursor_lost(
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
+    since: u64,
+    lowest: Option<u64>,
+    highest: u64,
+) {
     let frame = serde_json::json!({
         "kind": "cursor_outside_retained_history",
         "since": since,
@@ -873,7 +903,7 @@ async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64
 /// client opted out with `frames=0`, failed handoffs aside) forward events with `seq > since` as `AcpBroadcastFrame`s.
 /// Returns the frames sent.
 async fn drain_replay_into_socket(
-    socket: &mut WebSocket,
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     mut drain: ReplayDrain,
     folds: &mut ConnectionFolds<'_>,
     state: &AppState,
@@ -1077,7 +1107,7 @@ impl ColdFieldCache {
 /// Serialize and send the reduced control state as a `kind`-tagged `reduced_state` frame.
 async fn send_reduced_state(
     owner: &AppState,
-    socket: &mut WebSocket,
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
@@ -1088,7 +1118,7 @@ async fn send_reduced_state(
 
 async fn send_native_state(
     owner: &AppState,
-    socket: &mut WebSocket,
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
@@ -1190,7 +1220,7 @@ struct LiveControlProjection<'a> {
 }
 
 async fn send_projected_reduced_state(
-    socket: &mut WebSocket,
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
@@ -1322,7 +1352,7 @@ struct TranscriptSnapshotFrame<'a> {
 
 /// Serialize and send the transcript rows as a `transcript_snapshot` frame.
 async fn send_transcript_snapshot(
-    socket: &mut WebSocket,
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     session_id: &str,
     seq: u64,
     base_seq: u64,
@@ -1349,7 +1379,7 @@ async fn send_transcript_snapshot(
 /// Serialize and send one incremental transcript row change as a `kind`-tagged
 /// `transcript_delta` frame.
 async fn send_transcript_delta(
-    socket: &mut WebSocket,
+    socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
     session_id: &str,
     seq: u64,
     delta: &crate::acp::transcript::TranscriptDelta,

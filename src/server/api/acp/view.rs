@@ -6593,13 +6593,18 @@ mod tests {
     /// was already refused, and a restart without the selector launches. A pane an earlier attempt
     /// kept is adopted instead.
     #[cfg(unix)]
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn terminal_handoff_recovers_only_owned_panes_and_restarts_from_the_repaired_command(
+    fn terminal_handoff_recovers_only_owned_panes_and_restarts_from_the_repaired_command(
     ) -> anyhow::Result<()> {
         if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
             return crate::process::exec_frozen_environment();
         }
+        crate::server::test_support::run_with_large_stack(check_terminal_handoff_recovery)
+    }
+
+    #[cfg(unix)]
+    async fn check_terminal_handoff_recovery() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let _native_helper = crate::session::frozen_test_helper(
