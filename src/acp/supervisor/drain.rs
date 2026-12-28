@@ -64,6 +64,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             context_reset,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
             recovery: None,
+            startup_error: std::sync::Mutex::default(),
             #[cfg(test)]
             respawn_published_gate: None,
             #[cfg(test)]
@@ -97,6 +98,8 @@ pub(super) struct Drain<S> {
     context_reset: Option<PendingContextReset>,
     respawned_in_place: SharedSet,
     recovery: Option<Recovery>,
+    /// Why the agent ended before it had a session, for the switch that started it.
+    startup_error: std::sync::Mutex<Option<AcpError>>,
     #[cfg(test)]
     respawn_published_gate: Option<Arc<tokio::sync::Barrier>>,
     #[cfg(test)]
@@ -160,7 +163,15 @@ impl<S: BroadcastSink> Drain<S> {
         );
     }
 
-    async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
+    async fn run(mut self, lease: Lease, inbound: mpsc::Receiver<Event>) {
+        self.run_to_the_end(lease.clone(), inbound).await;
+        // Nothing is left that could still start the agent. A stop has answered already.
+        let error = lock_recover(&self.startup_error).take();
+        let error = error.unwrap_or(AcpError::AgentExited);
+        lease.answer_switch(Err(Some(error)));
+    }
+
+    async fn run_to_the_end(&mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
         loop {
             let (end, rate_limit_write) = self.pump(&mut inbound, &lease).await;
             if end.superseded
@@ -169,6 +180,7 @@ impl<S: BroadcastSink> Drain<S> {
                     .detaching
                     .load(std::sync::atomic::Ordering::Acquire)
             {
+                lease.answer_switch(Err(None));
                 return;
             }
             warn!(
@@ -244,8 +256,10 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "sandbox container is gone; parking session instead of respawning"
                 );
-                self.drop_handle(&lease, Some("user_stopped"), Some(container_gone_error()))
-                    .await;
+                let error = (!lease.switch_awaits_start()).then(container_gone_error);
+                // The stop below would answer that the user ended it.
+                lease.answer_switch(Err(Some(AcpError::AgentExited)));
+                self.drop_handle(&lease, Some("user_stopped"), error).await;
                 return;
             }
             if startup_unrecovered {
@@ -463,6 +477,39 @@ impl<S: BroadcastSink> Drain<S> {
                 end.startup_failed = true;
                 continue;
             }
+            // The switch reports these itself: the session goes back to the agent it had, which
+            // neither has this error nor may be parked on this limit.
+            if lease.switch_awaits_start() {
+                match &event {
+                    Event::RateLimit { info } => {
+                        end.startup_failed = true;
+                        *lock_recover(&self.startup_error) =
+                            Some(AcpError::RateLimited(Box::new(info.clone())));
+                        continue;
+                    }
+                    Event::AgentStartupError { cause, message, .. } => {
+                        end.startup_failed = true;
+                        let message = message.clone();
+                        *lock_recover(&self.startup_error) = Some(match cause {
+                            Some(StartupCause::AuthRequired) => AcpError::AuthRequired(message),
+                            _ => AcpError::Spawn(message),
+                        });
+                        continue;
+                    }
+                    Event::Stopped { reason, .. } if reason == "rate_limited" => {
+                        end.startup_failed = true;
+                        continue;
+                    }
+                    // The connection may stay open, with its frames ignored.
+                    Event::IntegrationLost { .. } => {
+                        end.startup_failed = true;
+                        let message = "the agent's plugin integration was lost".into();
+                        *lock_recover(&self.startup_error) = Some(AcpError::Spawn(message));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             if let Event::AcpSessionAssigned { acp_session_id } = &event {
                 if let Some(pending) = self.context_reset.take() {
                     let mut reset = Event::SessionContextReset {
@@ -491,10 +538,15 @@ impl<S: BroadcastSink> Drain<S> {
                         Err(error) => Some(error.to_string()),
                     };
                     if let Some(error) = failure {
-                        let mut failure = Event::startup_error(format!(
-                            "Could not commit the isolated native context: {error}"
-                        ));
-                        if self.publish_owned(lease, &mut failure).await.is_err() {
+                        let message =
+                            format!("Could not commit the isolated native context: {error}");
+                        if lease.switch_awaits_start() {
+                            *lock_recover(&self.startup_error) = Some(AcpError::Spawn(message));
+                        } else if self
+                            .publish_owned(lease, &mut Event::startup_error(message))
+                            .await
+                            .is_err()
+                        {
                             end.superseded = true;
                             return (end, rate_limit_write);
                         }
@@ -534,8 +586,9 @@ impl<S: BroadcastSink> Drain<S> {
                     end.startup_failed |= !established;
                     end.auth_required |= *cause == Some(StartupCause::AuthRequired);
                 }
-                Event::AcpSessionAssigned { .. } => {
+                Event::AcpSessionAssigned { acp_session_id } => {
                     established = true;
+                    lease.answer_switch(Ok(acp_session_id.clone()));
                     self.recovery = None;
                     // A new connection retires the degraded notice, so a degraded worker re-asserts it.
                     let degraded = worker_registry::load(&self.session_id)
@@ -838,6 +891,9 @@ impl<S: BroadcastSink> Drain<S> {
                     .or_insert(OrphanStop::owed("user_stopped"));
             }
         }
+        if lease.switch_awaits_start() {
+            return;
+        }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
         if loss.proxied && !self.restart_intended(lease.epoch()) {
             self.publish(Event::IntegrationLost {
@@ -1054,7 +1110,9 @@ impl<S: BroadcastSink> Drain<S> {
                     cause,
                     scheduled_wake: false,
                 };
-                if self.publish_owned(lease, &mut error).await.is_err() {
+                if !lease.switch_awaits_start()
+                    && self.publish_owned(lease, &mut error).await.is_err()
+                {
                     return None;
                 }
             }
@@ -1687,7 +1745,9 @@ impl<S: BroadcastSink> Drain<S> {
         e: AcpError,
     ) {
         let session_id = &self.session_id;
-        let rate_limited = matches!(e, AcpError::RateLimited(_));
+        // A switch reports the failure itself.
+        let switching = respawn_lease.switch_awaits_start();
+        let rate_limited = matches!(e, AcpError::RateLimited(_)) && !switching;
         let launched = respawn_lease.spawned_runner().or_else(|| {
             worker_registry::load(session_id)
                 .ok()
@@ -1726,6 +1786,8 @@ impl<S: BroadcastSink> Drain<S> {
                 session = %session_id,
                 "respawn failed: {e}"
             );
+        }
+        if cancelled.is_none() && !switching {
             let mut events = Vec::new();
             if !publish_rejection(&e, |event| events.push(event)) {
                 events.push(Event::AgentStartupError {
@@ -1765,6 +1827,9 @@ impl<S: BroadcastSink> Drain<S> {
         }
         if rate_limited {
             self.rate_limit_wake.notify_one();
+        }
+        if switching {
+            *lock_recover(&self.startup_error) = Some(e);
         }
     }
 
@@ -4828,6 +4893,7 @@ exit 0
             context_reset: None,
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             recovery: None,
+            startup_error: std::sync::Mutex::default(),
             #[cfg(test)]
             respawn_published_gate: None,
             respawn_lease_hook: None,

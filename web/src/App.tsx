@@ -213,6 +213,7 @@ import {
   deliverMobileKeyboardProxyInput,
 } from "./lib/mobileKeyboardProxy";
 import { hydrateWebUiStateFromServer, initWebUiSync } from "./lib/webUiSync";
+import { ServerSwitcher } from "./components/ServerSwitcher";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { SnoozeModal } from "./components/sidebar/SnoozeModal";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
@@ -362,6 +363,7 @@ import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/Overflow
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
 import { scannedDeviceCode } from "./lib/deviceCode";
+import { onServersSaved, parseServers, type ServerList } from "./lib/servers";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
 import { DiffScopeContext, loadDiffScope, saveDiffScope, type DiffScope, type DiffScopeState } from "./lib/diffScope";
@@ -439,6 +441,7 @@ export default function App() {
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
   const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
   const [sidebarCountsShown, setSidebarCountsShown] = useState(true);
+  const [servers, setServers] = useState<ServerList>({ ownName: "", others: [] });
   const [mobileKeyBar, setMobileKeyBar] = useState<MobileKeyBar>(() => parseMobileKeyBar(null));
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
@@ -448,6 +451,7 @@ export default function App() {
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
     setPanelDefaults(parsePanelDefaults(settings));
     setSidebarCountsShown(parseSidebarCountsShown(settings));
+    setServers(parseServers(settings));
     setMobileKeyBar(parseMobileKeyBar(settings));
   }, []);
 
@@ -461,6 +465,7 @@ export default function App() {
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
+  useEffect(() => onServersSaved((others) => setServers((now) => ({ ...now, others }))), []);
 
   useEffect(() => {
     const onTokenExpired = () => setTokenExpired(true);
@@ -574,7 +579,12 @@ export default function App() {
                   inside its own return. */}
                 <PluginUiProvider>
                   <SidebarCountsShownContext.Provider value={sidebarCountsShown}>
-                    <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
+                    <AppContent
+                      loginRequired={loginRequired}
+                      onLogout={handleLogout}
+                      resolvedTheme={resolvedTheme}
+                      servers={servers}
+                    />
                   </SidebarCountsShownContext.Provider>
                 </PluginUiProvider>
                 <ElevationPrompt />
@@ -627,10 +637,12 @@ function AppContent({
   loginRequired,
   onLogout,
   resolvedTheme,
+  servers,
 }: {
   loginRequired: boolean;
   onLogout: () => void;
   resolvedTheme: ResolvedTheme | null;
+  servers: ServerList;
 }) {
   // Wire the localStorage write chokepoint and pull the server-side UI-state
   // blob into localStorage. AppContent only mounts past auth, so this runs as
@@ -3844,6 +3856,14 @@ function AppContent({
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
                     onSettings={handleOpenSettings}
+                    serverSwitcher={
+                      !caps.cityhall && (
+                        <ServerSwitcher
+                          servers={servers}
+                          onManage={caps.readOnly ? undefined : () => openSettingsTab("security", "web.servers")}
+                        />
+                      )
+                    }
                     onDeleteSession={handleDeleteSession}
                     onRestoreSession={handleRestoreSession}
                     onEmptyTrash={handleEmptyTrash}
