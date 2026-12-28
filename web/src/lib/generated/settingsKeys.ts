@@ -11,13 +11,14 @@ export interface SettingsKeys {
   session: "agent_acp_cmd" | "agent_clear_alias" | "agent_command_override" | "agent_config_dir" | "agent_detect_as" | "agent_execution_as" | "agent_extra_args" | "agent_hooks" | "auto_resume_on_restart" | "auto_stop_idle_secs" | "confirm_before_quit" | "confirm_delete" | "conversation_summary" | "custom_agents" | "default_instructions" | "default_tool" | "delete_to_trash" | "hide_snoozed_with_stopped" | "host_tab_title" | "inherit_host_environment" | "live_send_exit_chord" | "live_send_leader" | "merge_hooks_into_selected_agent" | "mouse_capture" | "name_agent_session" | "narrow_breakpoint" | "narrow_layout" | "opencode_preassign_session_id" | "plugin_staging_sandbox" | "pre_trust_agent_folders" | "prevent_sleep_idle_grace_minutes" | "prevent_sleep_when_active" | "preview_link_prefixes" | "row_tag" | "scratch_smart_rename" | "session_id_poller_max_threads" | "show_activity_age" | "show_diagnostics_pane" | "show_shortcut_bar" | "show_structured_badge" | "show_terminal_row" | "show_tips" | "sidebar_position" | "smart_rename" | "smart_rename_agent" | "smart_rename_model" | "snooze_duration_minutes" | "split_terminal_height_percent" | "split_terminal_min_height" | "split_terminal_min_width" | "strict_hotkeys" | "tie_workdir_to_name" | "trash_retention_minutes" | "unread_indicator" | "yolo_mode_default";
   skills: "auto_propagate";
   sound: "browser_approval_enabled" | "browser_enabled" | "browser_error_enabled" | "browser_idle_enabled" | "browser_scope" | "browser_volume" | "browser_waiting_enabled" | "enabled" | "server_enabled" | "server_error_enabled" | "server_idle_enabled" | "server_running_enabled" | "server_start_enabled" | "server_volume" | "server_waiting_enabled";
+  speech: "suggest_words";
   status_hooks: "enabled" | "on_change" | "on_error" | "on_idle" | "on_running" | "on_starting" | "on_waiting";
   systemd: "enabled" | "memory_max" | "slice" | "survive_daemon_restart" | "tasks_max";
   telemetry: "enabled";
   theme: "color_mode" | "idle_decay_minutes" | "name" | "web_name";
   tmux: "clipboard" | "mouse" | "socket_name" | "status_bar" | "vt_live";
   updates: "auto_update_plugins" | "update_check_mode";
-  web: "auto_open_diff_pane" | "auto_open_plugin_panes" | "auto_open_terminal_pane" | "mobile_key_bar" | "notifications_enabled" | "notify_inline_actions" | "notify_muted_plugins" | "notify_on_error" | "notify_on_idle" | "notify_on_waiting" | "notify_on_wake_fire" | "notify_show_request_details" | "notify_wait_for_response_secs" | "show_sidebar_counts";
+  web: "auto_open_diff_pane" | "auto_open_plugin_panes" | "auto_open_terminal_pane" | "mobile_key_bar" | "notifications_enabled" | "notify_inline_actions" | "notify_muted_plugins" | "notify_on_error" | "notify_on_idle" | "notify_on_waiting" | "notify_on_wake_fire" | "notify_show_request_details" | "notify_wait_for_response_secs" | "server_name" | "servers" | "show_sidebar_counts";
   worktree: "auto_cleanup" | "bare_repo_path_template" | "default_base_branch" | "delete_branch_on_cleanup" | "enabled" | "init_submodules" | "path_template" | "workspace_by_default" | "workspace_path_template";
 }
 

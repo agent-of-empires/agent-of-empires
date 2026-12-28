@@ -16,6 +16,7 @@ use crate::daemon::ApiErrorCode;
 use crate::util::secure_store::{check_path_security, write_private};
 
 mod providers;
+pub mod suggestions;
 pub mod words;
 pub use providers::{Cloud, Strategy};
 
@@ -211,6 +212,15 @@ pub fn forget() -> anyhow::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// Runs `work` only while the user's own server is connected. A switch waits for it.
+pub fn while_own(work: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let _changes = CHANGES.lock();
+    if load()?.is_some_and(|connection| connection.strategy().my_words()) {
+        work()?;
+    }
+    Ok(())
 }
 
 /// Tries the connection before anyone relies on it. Returns it with the seconds the test took.

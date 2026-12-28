@@ -718,11 +718,17 @@ impl HomeView {
 /// Wizard output as the daemon's create request. `trust_hooks` carries the
 /// user's decision; approval is valid only with the fingerprint that the
 /// daemon recomputed for the exact configuration shown in the review.
-fn wizard_create_body(
+pub(super) fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
 ) -> crate::daemon::CreateSessionBody {
+    // The Daemon gives a Structured fork its source's sandbox. `true` only keeps the fork off
+    // the host when the source is gone by now.
+    let structured_fork = matches!(
+        data.fork_seed,
+        Some(crate::session::ForkSeed::Structured { .. })
+    );
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
         title_typed: data.title_typed,
@@ -735,9 +741,10 @@ fn wizard_create_body(
         worktree_branch: data.worktree_branch.clone(),
         create_new_branch: data.create_new_branch,
         base_branch: data.base_branch.clone(),
-        sandbox: data.sandbox,
+        sandbox: (!structured_fork || data.sandbox).then_some(data.sandbox),
         extra_args: data.extra_args.clone(),
-        sandbox_image: (!data.sandbox_image.is_empty()).then(|| data.sandbox_image.clone()),
+        sandbox_image: (!structured_fork && !data.sandbox_image.is_empty())
+            .then(|| data.sandbox_image.clone()),
         pull_latest_image: false,
         extra_env: data.extra_env.clone(),
         hook_env: data.hook_env.clone(),
@@ -773,6 +780,7 @@ fn wizard_create_body(
         fork_from: match &data.fork_seed {
             Some(crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                ..
             }) => Some(parent_acp_session_id.clone()),
             Some(crate::session::ForkSeed::Terminal { parent, .. }) => {
                 Some(parent.session_id.clone())
