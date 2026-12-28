@@ -14068,7 +14068,10 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
     let (_runtime, calls) =
         crate::session::test_support::removable_container_runtime(bin.path(), "claude");
     let project = tempfile::tempdir()?;
-    let shared = home.path().join("shared").display().to_string();
+    // The message names the real folder; macOS reaches `/tmp` through a link.
+    std::fs::create_dir(home.path().join("shared"))?;
+    let shared = home.path().join("shared").canonicalize()?;
+    let shared = shared.display().to_string();
     std::fs::create_dir(project.path().join(".agent-of-empires"))?;
     let config = project.path().join(".agent-of-empires/config.toml");
     let file = format!(
