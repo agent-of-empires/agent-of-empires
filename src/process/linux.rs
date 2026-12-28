@@ -124,6 +124,14 @@ pub(crate) struct StagingRecoveryScope {
     pid_namespace: (u64, u64),
 }
 
+/// Without a machine ID, the boot stands in for the machine.
+pub(super) fn host_scope() -> Option<String> {
+    let scope = StagingRecoveryScope::capture().ok()?;
+    let machine = scope.machine.or_else(boot_id)?;
+    let (dev, ino) = scope.pid_namespace;
+    Some(format!("{machine}:{dev}:{ino}"))
+}
+
 impl StagingRecoveryScope {
     pub(crate) fn capture() -> anyhow::Result<Self> {
         use std::io::Read as _;

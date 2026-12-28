@@ -3,18 +3,29 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::serve_launch::launch_file;
 use crate::process::{is_plain_service_name, Service, ServiceState};
 
 /// Outlives the Daemon, unlike the rest of the serve state, so a Client can tell a restart
-/// by the service manager from a Daemon that nobody runs.
-const SUPERVISOR_FILE: &str = "serve.supervisor";
+/// by the service manager from a Daemon that nobody runs. The app dir can be synced or copied, so
+/// each machine and app dir has its own file, and neither reads nor changes another's.
+fn service_file() -> Result<crate::session::ResolvedDataFile> {
+    use sha2::{Digest, Sha256};
+    let host = crate::process::host_scope().context("this machine has no identity")?;
+    let app_dir = crate::session::get_app_dir()?.canonicalize()?;
+    let digest = Sha256::new()
+        .chain_update(host)
+        .chain_update(app_dir.as_os_str().as_encoded_bytes())
+        .finalize();
+    let scope: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    launch_file(&format!("serve.supervisor.{scope}"))
+}
 
 /// Records what starts this Daemon again; `None` forgets an earlier service.
 pub fn record_service(service: Option<Service>) -> Result<()> {
-    let file = launch_file(SUPERVISOR_FILE)?;
+    let file = service_file()?;
     match service {
         Some(service) => file.replace(&serde_json::to_vec(&service)?),
         None if file.read()?.is_some() => file.remove(),
@@ -22,13 +33,12 @@ pub fn record_service(service: Option<Service>) -> Result<()> {
     }
 }
 
-/// The service that ran the last Daemon. The app dir can be synced between machines, so a
-/// record from another OS does not count, nor does a name that is not a plain one.
+/// The service that ran the last Daemon here. A name that is not a plain one does not count.
 pub fn recorded_service() -> Option<Service> {
-    let raw = launch_file(SUPERVISOR_FILE).ok()?.read().ok()??;
+    let raw = service_file().ok()?.read().ok()??;
     let mut service: Service = serde_json::from_str(&raw).ok()?;
     service.name = service.name.filter(|name| is_plain_service_name(name));
-    service.manager.is_on_this_os().then_some(service)
+    Some(service)
 }
 
 /// What to do when no local Daemon runs. The TUI formats it on its event loop, so it does not

@@ -28,6 +28,17 @@ pub(super) fn own_service(_by_user_manager: bool) -> Option<super::Service> {
     })
 }
 
+pub(super) fn host_scope() -> Option<String> {
+    let mut id = [0u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: the buffer holds the 16 bytes of a `uuid_t`, and both pointers outlive the call.
+    let found = unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) } == 0;
+    found.then(|| id.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub(super) fn has_service_manager(manager: super::ServiceManager) -> bool {
     manager == super::ServiceManager::Launchd
 }
