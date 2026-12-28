@@ -5426,6 +5426,22 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    // An omitted view reads a blank `fork_from` as none, though a row records that id.
+    crate::session::config::update_config(|c| c.acp.structured_view_agents = vec!["claude".into()])
+        .unwrap();
+    let request = serde_json::json!({
+        "path": project.path(), "tool": "claude", "sandbox": false, "fork_from": BLANK,
+    });
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = storage.load().unwrap();
+    let made = rows
+        .iter()
+        .find(|row| body["id"] == row.id.as_str())
+        .unwrap();
+    assert_eq!(made.view, crate::session::View::Structured);
+    assert_eq!(made.fork_pending, None);
 }
 
 #[tokio::test]

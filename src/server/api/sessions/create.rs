@@ -161,20 +161,27 @@ fn elect_fork_parent<'a>(
     Ok((index, parent))
 }
 
-/// The `fork_from` parent a create names. An ACP session id is opaque, so any non-empty one is
-/// present as sent; only the terminal view reads a blank one as none.
+/// Whether an id names something. ACP ids are opaque, so an explicit Structured create keeps
+/// any non-empty one; otherwise a blank one is none.
+fn names_an_id(view: Option<crate::session::View>, id: &str) -> bool {
+    match view {
+        Some(crate::session::View::Structured) => !id.is_empty(),
+        _ => !id.trim().is_empty(),
+    }
+}
+
+/// The `fork_from` parent a create names.
 fn fork_from_id(body: &CreateSessionBody) -> Option<&str> {
-    body.fork_from.as_deref().filter(|id| match body.view {
-        Some(crate::session::View::Terminal) => !id.trim().is_empty(),
-        _ => !id.is_empty(),
-    })
+    body.fork_from
+        .as_deref()
+        .filter(|id| names_an_id(body.view, id))
 }
 
 pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> bool {
     [
         body.import_acp_session_id
             .as_deref()
-            .is_some_and(|id| !id.is_empty()),
+            .is_some_and(|id| names_an_id(body.view, id)),
         fork_from_id(body).is_some(),
         body.fork_session_id
             .as_deref()
@@ -1716,6 +1723,12 @@ pub(crate) async fn create_session_with(
         sandbox_omitted,
         requested,
     } = origin;
+    // Judged on the view as requested, before an omitted one is resolved.
+    if body.view != Some(crate::session::View::Structured) {
+        body.fork_from.take_if(|id| id.trim().is_empty());
+        body.import_acp_session_id
+            .take_if(|id| id.trim().is_empty());
+    }
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
             return api_error(
