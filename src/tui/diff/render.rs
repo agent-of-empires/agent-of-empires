@@ -130,7 +130,7 @@ impl DiffView {
                 Style::default().fg(theme.waiting),
             ),
         ];
-        if !self.files.is_empty() || (self.scan.is_none() && !self.scan_failed) {
+        if !self.files.is_empty() || self.list_ready() {
             header.extend([
                 Span::styled("  |  ", Style::default().fg(theme.border)),
                 Span::styled(
@@ -464,7 +464,7 @@ impl DiffView {
                     Paragraph::new("Loading diff...").style(Style::default().fg(theme.dimmed));
                 frame.render_widget(msg, inner);
             }
-        } else if self.scan.is_none() && !self.scan_failed {
+        } else if self.list_ready() {
             let msg = Paragraph::new("No file selected").style(Style::default().fg(theme.dimmed));
             frame.render_widget(msg, inner);
         }
