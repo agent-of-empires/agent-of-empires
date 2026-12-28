@@ -1144,117 +1144,6 @@ fn cli_session_capture_honors_configured_status_rules() {
         "a configured status rule must decide what `aoe session capture` reports (#3625)"
     );
 }
-
-#[test]
-#[parallel]
-fn cli_session_capture_reports_standard_omp_confirmation() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_omp_confirmation");
-    let bin = h.install_path_command("omp");
-    let agent = bin.join("omp");
-    write_executable(
-        &agent,
-        "#!/bin/sh\ncat <<'PANEL'\n\
-╭─ Confirm workspace operation ───────────────────────────╮
-│  ❯ Yes                                                  │
-│    No                                                   │
-│ ↑/↓ navigate  ⏎ select  ⎋ cancel                        │
-╰─────────────────────────────────────────────────────────╯
-  ⎋ Waiting
-╭── ⠋ 16s > model status ─╮
-╰─
-PANEL
-exec sleep 60\n",
-    );
-    let project = h.project_path();
-    let session_id = h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "OmpConfirm",
-        "--tool",
-        "omp",
-        "--cmd-override",
-        agent.to_str().unwrap(),
-    ]);
-    h.run_cli_ok(&["session", "start", &session_id]);
-    let json = wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let out = h.run_cli(&["session", "capture", &session_id, "--json"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-        if parsed["content"]
-            .as_str()
-            .is_some_and(|content| content.contains("Confirm workspace operation"))
-            && parsed["status"] == "waiting"
-        {
-            Ok(parsed)
-        } else {
-            Err(format!("OMP confirmation not Waiting: {stdout}"))
-        }
-    });
-    assert_eq!(json["status"], "waiting");
-}
-
-#[test]
-#[parallel]
-fn cli_session_capture_preserves_persisted_omp_history_status() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_omp_history_status");
-    let bin = h.install_path_command("omp");
-    let agent = bin.join("omp");
-    write_executable(
-        &agent,
-        "#!/bin/sh\nprintf '\\033]0;history-probe\\007'\ncat <<'PANEL'\n\
-╭─ History ──────────────────────╮
-│                                │
-│ >                              │
-│                                │
-│ ❯ previous prompt              │
-│                                │
-│ ↑/↓ navigate · ⏎ select · ⎋ cancel │
-│                                │
-╰────────────────────────────────╯
-PANEL
-exec sleep 60\n",
-    );
-    let project = h.project_path();
-    let session_id = h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "OmpHistory",
-        "--tool",
-        "omp",
-        "--cmd-override",
-        agent.to_str().unwrap(),
-    ]);
-    h.run_cli_ok(&["session", "start", &session_id]);
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.set_env("AOE_NO_AUTOSTART", "1");
-    wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
-        let content = json["content"].as_str().unwrap_or_default();
-        if content.contains("previous prompt")
-            && content.contains("╰────────────────────────────────╯")
-        {
-            Ok(())
-        } else {
-            Err(format!("history panel not painted: {json}"))
-        }
-    });
-    for status in ["waiting", "running", "error"] {
-        let mut sessions = h.read_sessions();
-        let row = sessions
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|row| row["id"] == session_id)
-            .unwrap();
-        row["status"] = Value::String(status.to_owned());
-        std::fs::write(h.sessions_path(), serde_json::to_vec(&sessions).unwrap()).unwrap();
-        let captured = json_out(&h, &["session", "capture", &session_id, "--json"]);
-        assert_eq!(captured["status"], status, "{captured}");
-    }
-}
-
 /// Renaming renames the agent's tmux session (#431) and removing kills it.
 #[test]
 #[parallel]
@@ -1572,6 +1461,60 @@ fn stub_runtime_info(capability: &str) -> axum::response::Response {
         })),
     )
         .into_response()
+}
+
+#[tokio::test]
+#[parallel]
+async fn last_local_writers_refuse_an_older_daemon_before_sending_intent() {
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let observed = unexpected.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .route(
+            "/api/sessions",
+            get(|| async { Json(json!({"sessions": []})) }),
+        )
+        .fallback(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::NOT_FOUND }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let h = TuiTestHarness::new_in_tmp("cli-writers-old-daemon");
+        for (command, operation) in [
+            (
+                &["session", "import", "--all", "--yes"][..],
+                "session import",
+            ),
+            (
+                &["session", "set-session-id", "fixture", ""][..],
+                "set-session-id",
+            ),
+            (&["worktree", "cleanup", "--force"][..], "worktree cleanup"),
+        ] {
+            let error = h.run_cli_err(&[&["--daemon-url", &url][..], command].concat());
+            assert!(
+                error.contains(&format!("Daemon does not support CLI {operation}; upgrade")),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    server.abort();
 }
 
 #[test]

@@ -6,7 +6,13 @@ import {
   type SidebarGroup,
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
-import { workspaceIsHidden, workspaceIsListed, workspaceIsSunk, workspaceIsTrashed } from "../../lib/sidebarSort";
+import {
+  showsUnread,
+  workspaceIsHidden,
+  workspaceIsListed,
+  workspaceIsSunk,
+  workspaceIsTrashed,
+} from "../../lib/sidebarSort";
 
 function workspaceMatchesQuery(ws: Workspace, q: string): boolean {
   return (
@@ -44,11 +50,24 @@ export interface MenuSelection {
   project: ReadonlySet<string>;
 }
 
+/** What the Status section lists. */
+export type MenuStatus = SessionStatus | "Unread";
+
+/** A Session with the unread dot is Unread and not its Status, so each Session counts once. */
+const menuStatus = (s: Session, unreadOn: boolean): MenuStatus => (unreadOn && showsUnread(s) ? "Unread" : s.status);
+
 /** Options within a section combine with OR; an empty section passes everything. */
-export function menuTests(sel: MenuSelection): { session: SessionTest | null; path: (projectPath: string) => boolean } {
+export function menuTests(
+  sel: MenuSelection,
+  unreadOn: boolean,
+): { session: SessionTest | null; path: (projectPath: string) => boolean } {
   const any = (set: ReadonlySet<string>, value: string) => set.size === 0 || set.has(value);
+  const status = new Set(sel.status);
+  // An Unread pick waits while the indicator is off, as a plugin's does while its facet is missing.
+  if (!unreadOn) status.delete("Unread");
   return {
-    session: sel.status.size + sel.agent.size === 0 ? null : (s) => any(sel.status, s.status) && any(sel.agent, s.tool),
+    session:
+      status.size + sel.agent.size === 0 ? null : (s) => any(status, menuStatus(s, unreadOn)) && any(sel.agent, s.tool),
     path: (projectPath) => any(sel.project, projectPath),
   };
 }
@@ -110,9 +129,10 @@ export function shownSessionCount(groups: SidebarGroup[], keep?: SessionTest): n
 }
 
 /** Statuses in the Filter menu's order. */
-export const MENU_STATUSES: SessionStatus[] = [
+export const MENU_STATUSES: MenuStatus[] = [
   "Waiting",
   "Running",
+  "Unread",
   "Idle",
   "Error",
   "Starting",
@@ -123,7 +143,7 @@ export const MENU_STATUSES: SessionStatus[] = [
 ];
 
 /** Shown Sessions per Status, Agent and project path, for the Filter menu's options. */
-export function menuOptionCounts(groups: SidebarGroup[]) {
+export function menuOptionCounts(groups: SidebarGroup[], unreadOn: boolean) {
   const counts = {
     status: new Map<string, number>(),
     agent: new Map<string, number>(),
@@ -131,7 +151,7 @@ export function menuOptionCounts(groups: SidebarGroup[]) {
   };
   const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
   for (const { session, projectPath } of shownSessions(groups)) {
-    bump(counts.status, session.status);
+    bump(counts.status, menuStatus(session, unreadOn));
     bump(counts.agent, session.tool);
     bump(counts.project, projectPath);
   }

@@ -811,6 +811,30 @@ impl<S: BroadcastSink> Supervisor<S> {
                         "sandbox context handoff: {error}"
                     )))
                 })?;
+                if let (Some((source_store, child)), Some(parent)) =
+                    (context.fork_copy, context.fork_from.clone())
+                {
+                    tokio::task::spawn_blocking(move || {
+                        crate::session::conversation_carry::copy_fork_conversation(
+                            &source_store,
+                            &child,
+                            &parent,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        SupervisorError::Acp(AcpError::Spawn(format!("fork copy task: {error}")))
+                    })?
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "acp.supervisor",
+                            session = %req.session_id,
+                            error = %format_args!("{error:#}"),
+                            "could not copy the forked conversation"
+                        );
+                        SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                    })?;
+                }
                 let reset_profile = context.profile.clone();
                 let reset = context
                     .notice
@@ -1356,6 +1380,7 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)
         | AcpError::AgentExited => true,
@@ -1836,35 +1861,11 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
-        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+        AcpError::AgentCliMissing { .. }
+        | AcpError::AdapterUnavailable { .. }
+        | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
-                agent: agent.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterUnavailable {
-            adapter,
-            reason,
-            repair,
-            ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterUnavailable {
-                adapter: adapter.clone(),
-                reason: *reason,
-                repair: repair.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterSetup {
-            adapter, repair, ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
-                adapter: adapter.clone(),
-                repair: Some(repair.clone()),
-            }),
+            cause: err.startup_cause(),
             scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
@@ -3041,6 +3042,84 @@ time.sleep(60)
                 assert!(matches!(result, Ok(ResumeReservationOutcome::Reserved(_))));
             }
         }
+    }
+
+    const FORK_SID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn store_pending_fork(id: &str, source_store: &std::path::Path) -> (SpawnRequest, PathBuf) {
+        let mut request = spawn_request(id);
+        request.sandbox_info = Some(store_sandboxed_row(id, "claude"));
+        crate::session::Storage::new_unwatched("")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].fork_pending = Some(FORK_SID.into());
+                rows[0].fork_source_store = Some(source_store.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        let home = dirs::home_dir().unwrap();
+        let store =
+            crate::session::config::container_config::sandbox_store_dir("claude", &home, None, id);
+        (request, store.unwrap().unwrap())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_fork_has_the_conversation_before_the_agent_starts() {
+        let (_home, temp) = isolate_home();
+        let source = temp.path().join("source");
+        let [older, newer] = ["old", "new"].map(|folder| {
+            let relative = format!("projects/{folder}/{FORK_SID}.jsonl");
+            std::fs::create_dir_all(source.join(&relative).parent().unwrap()).unwrap();
+            std::fs::write(source.join(&relative), format!("{folder}\n")).unwrap();
+            relative
+        });
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(source.join(&older))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let (request, child) = store_pending_fork("fork-child", &source);
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        assert_eq!(config.fork_from.as_deref(), Some(FORK_SID));
+        let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
+        assert_eq!(read(child.join(&older)), None);
+        assert_eq!(read(source.join(&newer)).as_deref(), Some("new\n"));
+        assert_eq!(read(source.join(&older)).as_deref(), Some("old\n"));
+
+        std::fs::remove_dir_all(&source).unwrap();
+        supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_that_cannot_copy_fails_the_start_and_stays_pending() {
+        let (_home, temp) = isolate_home();
+        let (request, _) = store_pending_fork("fork-child", &temp.path().join("gone"));
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let result = supervisor.spawn_config(&request, 1).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("conversation folder no longer exists"),
+            "the start must fail and say why, got {error:?}"
+        );
+        let rows = crate::session::Storage::new_unwatched("")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(rows[0].fork_pending.as_deref(), Some(FORK_SID));
     }
 
     fn mcp_names(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<&str> {

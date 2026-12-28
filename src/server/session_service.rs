@@ -255,17 +255,18 @@ enum PendingPromptOutcome {
     },
 }
 
-struct PromptHandoffGuard<'a> {
-    service: &'a SessionService,
-    session_id: &'a str,
+struct PromptHandoffGuard {
+    service: Arc<SessionService>,
+    session_id: String,
 }
 
-impl Drop for PromptHandoffGuard<'_> {
+impl Drop for PromptHandoffGuard {
     fn drop(&mut self) {
         self.service
             .active_prompt_handoffs
             .lock()
-            .remove(self.session_id);
+            .remove(&self.session_id);
+        self.service.prompt_handoff_ended.notify_waiters();
     }
 }
 
@@ -570,6 +571,7 @@ pub struct SessionService {
     withdrawn_removals: std::sync::Mutex<WithdrawnRemovals>,
     /// A live handoff and an interrupted one share the same durable receipt.
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
+    prompt_handoff_ended: tokio::sync::Notify,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
     /// Failed handoffs, as (Session id, row id, failure), whose event the store refused.
@@ -892,6 +894,7 @@ impl SessionService {
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_prompt_handoffs: parking_lot::Mutex::default(),
+            prompt_handoff_ended: tokio::sync::Notify::new(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
             unstored_handoffs: Default::default(),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1633,7 +1636,7 @@ impl SessionService {
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
     /// `submission` is the caller's submission guard, held through the default
-    /// instructions claim even if the caller is dropped.
+    /// instructions claim and the receipt save even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1987,15 +1990,15 @@ impl SessionService {
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
-        let _handoff;
+        let mut handoff = None;
         if !prompt_ids.is_empty() {
             self.active_prompt_handoffs
                 .lock()
                 .insert(id.to_owned(), Arc::clone(&receipt_ids));
-            _handoff = PromptHandoffGuard {
-                service: self,
-                session_id: id,
-            };
+            handoff = Some(PromptHandoffGuard {
+                service: Arc::clone(self),
+                session_id: id.to_owned(),
+            });
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
@@ -2111,7 +2114,7 @@ impl SessionService {
             }
         };
         if !journaled && outcome.is_ok() {
-            self.consume_default_instructions_after_acceptance(id, submission)
+            self.consume_default_instructions_after_acceptance(id, submission.clone())
                 .await;
         }
         if receiver.is_some() && outcome.is_err() {
@@ -2162,8 +2165,20 @@ impl SessionService {
                 .expect("pending prompt outcomes mutex poisoned")
                 .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
-            if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
-                return Err(SendTurnError::PromptReceipt { published: true });
+            match submission {
+                Some(submission) if outcome.is_ok() => {
+                    let (service, id) = (Arc::clone(self), id.to_string());
+                    self.work.spawn("acp.receipt_save", async move {
+                        let _ = service.flush_prompt_outcome(&id).await;
+                        drop(handoff);
+                        drop(submission);
+                    });
+                }
+                _ => {
+                    if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
+                        return Err(SendTurnError::PromptReceipt { published: true });
+                    }
+                }
             }
         }
         match outcome {
@@ -3425,6 +3440,20 @@ impl SessionService {
             .cloned()
     }
 
+    /// Waits while a finished handoff's receipt is being saved, not while one is still sending.
+    pub(crate) async fn wait_for_receipt_save(&self, id: &str) {
+        loop {
+            let ended = self.prompt_handoff_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let handing_off = self.active_prompt_handoffs.lock().contains_key(id);
+            if !handing_off || self.pending_prompt_outcome(id).is_none() {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     /// Retry a known outcome under the caller's submission guard.
     async fn flush_prompt_outcome(self: &Arc<Self>, id: &str) -> Result<(), QueuePersistFailed> {
         if let Some(outcome) = self.pending_prompt_outcome(id) {
@@ -4600,10 +4629,34 @@ fn pane_accepts_automatic_input(
     let markers = instance.ready_markers();
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that.
+        // agent parked on a question for a person: never type into that. A bundled
+        // fallback without a pane detector cannot rule out a dialog either, so hold
+        // its prompt when no matching rule decides; a launch-only plugin agent keeps
+        // the documented allowance.
         match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            Some((Some(crate::session::Status::Running | crate::session::Status::Error), _)) => {
+                return Ok(false);
+            }
+            None if crate::tmux::no_detector_verdict(
+                &instance.source_profile,
+                &instance.tool,
+                &instance.detect_as,
+                Some(&screen),
+            ) == crate::tmux::NoDetectorVerdict::Waiting =>
+            {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            None if crate::tmux::no_detector_verdict(
+                &instance.source_profile,
+                &instance.tool,
+                &instance.detect_as,
+                Some(&screen),
+            ) == crate::tmux::NoDetectorVerdict::NotYet =>
+            {
+                return Ok(false);
             }
             Some((None, crate::session::PANE_UNREADABLE_RULE)) => {
                 return Err(TerminalPromptBlocker::PaneUnreadable.into());
@@ -7819,6 +7872,249 @@ mod tests {
             .await
             .expect("turn is kept");
         assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A markerless fallback with no pane detector cannot rule out a dialog, so
+    /// the prompt is held instead of typed into whatever the pane shows.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_refused_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst =
+            terminal_turn_instance("sess-no-detector", "term-no-detector", "must-not-type");
+        inst.tool = "omp".into();
+        assert!(crate::agents::ready_markers("omp").is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-no-detector",
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-no-detector")
+            .await
+            .expect("turn is kept");
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A wrapper aliased to OMP through `agent_detect_as` gets the same refusal
+    /// as a direct OMP session when no pane detector can read the dialog.
+    #[test]
+    #[serial_test::serial]
+    fn terminal_initial_turn_is_refused_for_an_omp_alias_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-alias-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .session
+            .agent_detect_as
+            .insert("my-omp".to_string(), "omp".to_string());
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut inst = terminal_turn_instance(
+            "sess-no-detector-alias",
+            "term-no-detector-alias",
+            "must-not-type",
+        );
+        inst.tool = "my-omp".into();
+        inst.source_profile = PROFILE.to_string();
+        assert!(inst.ready_markers().is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        wait_for_pane(&pane, |screen| screen.contains("Confirm?"));
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let error = pane_accepts_automatic_input(&inst, &tmux, &pane_id)
+            .expect_err("the aliased wrapper cannot rule out a dialog");
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::AgentWaiting)
+        );
+    }
+
+    /// A configured `idle` rule that matches the screen lets a markerless OMP
+    /// pane receive its first prompt even though OMP has no pane detector.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_honors_a_configured_idle_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-idle-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Idle,
+            contains: Some("composer ready".to_string()),
+            regex: None,
+        };
+        crate::session::config::update_config(|config| {
+            config
+                .agents
+                .entry("omp".to_string())
+                .or_default()
+                .status_rules = vec![rule.clone()];
+        })
+        .unwrap();
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst = terminal_turn_instance(
+            "sess-omp-idle-rule",
+            "term-omp-idle-rule",
+            "typed-with-rule",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'composer ready\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-omp-idle-rule",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-with-rule"));
+        assert!(pending_turn(&service, "sess-omp-idle-rule").await.is_none());
+    }
+
+    /// A configured `waiting` rule that matches the screen still holds the
+    /// prompt back for a markerless OMP pane.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_refuses_a_configured_waiting_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-waiting-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("confirm?".to_string()),
+            regex: None,
+        };
+        crate::session::config::update_config(|config| {
+            config
+                .agents
+                .entry("omp".to_string())
+                .or_default()
+                .status_rules = vec![rule.clone()];
+        })
+        .unwrap();
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst = terminal_turn_instance(
+            "sess-omp-waiting-rule",
+            "term-omp-waiting-rule",
+            "must-not-type",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-omp-waiting-rule",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-omp-waiting-rule")
+            .await
+            .expect("turn is kept");
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A launch-only plugin agent without a pane detector keeps its startup
+    /// allowance instead of taking the bundled OMP fallback's refusal.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_typed_for_a_launch_only_plugin_agent() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.launch-only"
+name = "Launch Only"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "launch-helper"
+command = "launch-helper"
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let mut inst =
+            terminal_turn_instance("sess-launch-only", "term-launch-only", "typed-launch-only");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "launch-helper".into();
+        inst.command = "launch-helper".into();
+        let pane = start_terminal_pane(&inst, "exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-launch-only",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-launch-only"));
+        assert!(pending_turn(&service, "sess-launch-only").await.is_none());
     }
 
     /// A plugin launch stores its declared command, so the automatic-input probe

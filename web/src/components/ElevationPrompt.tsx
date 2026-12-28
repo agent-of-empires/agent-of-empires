@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { elevateLogin } from "../lib/api";
-import { ELEVATION_REQUIRED_EVENT } from "../lib/fetchInterceptor";
+import { ELEVATION_CONFIRMED_EVENT, ELEVATION_REQUIRED_EVENT } from "../lib/fetchInterceptor";
 import { INPUT } from "../lib/surfaces";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 
@@ -37,6 +37,7 @@ export function ElevationPrompt() {
     if (result.ok) {
       setLoading(false);
       setOpen(false);
+      window.dispatchEvent(new Event(ELEVATION_CONFIRMED_EVENT));
       return;
     }
     setError(result.error ?? "Could not confirm passphrase");

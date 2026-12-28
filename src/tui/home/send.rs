@@ -25,6 +25,8 @@ pub(super) enum Dropped {
     Refused(&'static str),
 }
 
+pub(super) const UNREADABLE_REPLY_CONFIG: &str = "AoE could not read its configuration, so it does not know which keys to send. Nothing was sent. Fix the config file, then try again.";
+
 /// Map a decision to its agent-defined keystroke sequence. Pure and
 /// tmux-free so the choice-to-field mapping is unit-testable without a
 /// real pane; `execute_permission_response` is the only caller.
@@ -375,12 +377,14 @@ impl HomeView {
         if inst.is_structured() {
             return;
         }
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&inst.tool)
-        } else {
-            crate::agents::execution_definition(&inst.tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", UNREADABLE_REPLY_CONFIG));
+            return;
+        }
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             return;
         };
         let Some(tokens) = permission_response_tokens(&response, choice) else {
@@ -438,7 +442,7 @@ impl HomeView {
         if inst.is_structured()
             || crate::plugin::agent_integration::replies_configured(inst)
             || !inst
-                .declared_agent()
+                .reply_declaration()
                 .is_some_and(|current| current.same_identity(agent))
         {
             self.info_dialog = Some(InfoDialog::new(

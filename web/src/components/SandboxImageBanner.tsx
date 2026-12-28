@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react";
+import { sandboxNoticeRef } from "../hooks/useSandboxImage";
 import { layerCount, type SandboxImageBannerView } from "../hooks/useSandboxImageBanner";
 import { writeClipboard } from "../lib/clipboard";
 import { BUTTON_INLINE } from "../lib/surfaces";
@@ -155,6 +156,7 @@ function Bar({
       )}
       {onDismiss && (
         <button
+          ref={sandboxNoticeRef}
           type="button"
           onClick={onDismiss}
           aria-label={dismissLabel}

@@ -13,6 +13,71 @@ use tokio_util::sync::CancellationToken;
 /// `--stop-timeout` and the host PID of PID 1, as `|`-separated JSON.
 const STOP_SETTINGS_FORMAT: &str = "{{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}}";
 
+/// What a pull's stderr named as the cause, read as it arrives: the end that is kept may no longer
+/// hold it.
+struct PullCauses {
+    /// The end of what was read, so a message split between two reads is still found.
+    window: Vec<u8>,
+    socket: SocketMarkers,
+    reason: PullFailureReason,
+}
+
+impl Default for PullCauses {
+    fn default() -> Self {
+        Self {
+            window: Vec::new(),
+            socket: SocketMarkers::default(),
+            reason: PullFailureReason::Other,
+        }
+    }
+}
+
+impl PullCauses {
+    /// Longer than any one error message.
+    const OVERLAP: usize = 4096;
+
+    fn push(&mut self, runtime: &RuntimeBase, bytes: &[u8]) {
+        self.window.extend_from_slice(bytes);
+        let text = String::from_utf8_lossy(&self.window);
+        self.reason = self.reason.min(PullFailureReason::classify(&text));
+        self.socket.add(runtime.socket_markers(&text));
+        let excess = self.window.len().saturating_sub(Self::OVERLAP);
+        self.window.drain(..excess);
+    }
+}
+
+/// What a stderr says about the daemon socket. Kept apart, so a text read in pieces gets the same
+/// answer as the whole.
+#[derive(Default)]
+struct SocketMarkers {
+    daemon_down: bool,
+    denied: bool,
+    socket_named: bool,
+}
+
+impl SocketMarkers {
+    fn add(&mut self, other: Self) {
+        self.daemon_down |= other.daemon_down;
+        self.denied |= other.denied;
+        self.socket_named |= other.socket_named;
+    }
+
+    /// Only a daemon-down marker or a permission error that names the socket qualifies: the
+    /// broad permission markers alone could match a registry refusal, which must stay a failed
+    /// pull. Podman's socket-permission stderr also carries its daemon-down marker, so
+    /// permission wins there.
+    fn error(&self) -> Option<DockerError> {
+        if !self.daemon_down && !(self.denied && self.socket_named) {
+            return None;
+        }
+        Some(if self.denied {
+            DockerError::PermissionDenied
+        } else {
+            DockerError::DaemonNotRunning
+        })
+    }
+}
+
 /// The host PID of PID 1 when `settings` show no ENTRYPOINT, init or explicit
 /// timeout, so it can only be the appended `sleep`, or whatever the daemon
 /// defaulted init to. `None` for any other setup or an unreadable answer.
@@ -85,7 +150,7 @@ pub(crate) fn stop_args_for(
 }
 
 /// `docker pull` has no timeout of its own; this only fires on a wedged pull.
-const PULL_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Sized above the default 10s stop grace so a slow but legitimate stop completes.
 const RUNTIME_CMD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -290,24 +355,15 @@ impl RuntimeBase {
         self.init_refusal_markers.iter().any(|m| stderr.contains(m))
     }
 
-    /// A failed pull's socket problem. Only a daemon-down marker or a permission error that
-    /// names the socket qualifies: the broad permission markers alone could match a registry
-    /// refusal, which must stay a failed pull. Podman's socket-permission stderr also carries
-    /// its daemon-down marker, so permission wins there.
-    pub fn pull_socket_error(&self, stderr: &str) -> Option<DockerError> {
+    fn socket_markers(&self, stderr: &str) -> SocketMarkers {
         let lower = stderr.to_lowercase();
-        let names_socket = self.is_permission_denied(stderr)
-            && ["socket", ".sock", "connect to the docker api"]
+        SocketMarkers {
+            daemon_down: self.is_daemon_down(stderr),
+            denied: self.is_permission_denied(stderr),
+            socket_named: ["socket", ".sock", "connect to the docker api"]
                 .iter()
-                .any(|name| lower.contains(name));
-        if !self.is_daemon_down(stderr) && !names_socket {
-            return None;
+                .any(|name| lower.contains(name)),
         }
-        Some(if self.is_permission_denied(stderr) {
-            DockerError::PermissionDenied
-        } else {
-            DockerError::DaemonNotRunning
-        })
     }
 
     pub fn is_not_found(&self, stderr: &str) -> bool {
@@ -397,13 +453,22 @@ impl RuntimeBase {
         cmd: &mut Command,
         cancel: &CancellationToken,
     ) -> Result<std::process::Output> {
+        self.probe_output_with_timeout_until_cancelled(cmd, RUNTIME_CMD_TIMEOUT, cancel)
+    }
+
+    pub(super) fn probe_output_with_timeout_until_cancelled(
+        &self,
+        cmd: &mut Command,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<std::process::Output> {
+        let timeout = timeout.min(RUNTIME_CMD_TIMEOUT);
         cmd.stdin(Stdio::null());
-        let result =
-            crate::process::run_until_cancelled_process_group(cmd, RUNTIME_CMD_TIMEOUT, cancel);
+        let result = crate::process::run_until_cancelled_process_group(cmd, timeout, cancel);
         if matches!(result, Ok(None)) && cancel.is_cancelled() {
             return Err(DockerError::Cancelled(format!("{} probe", self.binary)));
         }
-        self.probe_result(result, RUNTIME_CMD_TIMEOUT)
+        self.probe_result(result, timeout)
     }
 
     fn probe_result(
@@ -457,11 +522,12 @@ impl RuntimeBase {
         self.probe_succeeds(&["image", "inspect", image])
     }
 
-    pub(crate) fn pull_until_cancelled(&self, image: &str, pull: &PullContext) -> Result<()> {
-        self.pull_with_timeout(image, pull, PULL_TIMEOUT)
-    }
-
-    fn pull_with_timeout(&self, image: &str, pull: &PullContext, timeout: Duration) -> Result<()> {
+    pub(super) fn pull_with_timeout(
+        &self,
+        image: &str,
+        pull: &PullContext,
+        timeout: Duration,
+    ) -> Result<()> {
         let cancel = pull.kill;
         let mut cmd = self.command();
         cmd.args(self.pull_prefix);
@@ -469,31 +535,31 @@ impl RuntimeBase {
         cmd.stdin(Stdio::null());
         let start = Instant::now();
         tracing::info!(target: "containers.image", runtime = %self.name, %image, "pulling image");
-        let ran = match self.pull_progress {
+        let (mut stdout_lines, mut stderr_lines) = (LineBuffer::default(), LineBuffer::default());
+        let mut causes = PullCauses::default();
+        let mut on_output = |stream: crate::process::OutputStream, bytes: &[u8]| {
+            let lines = match stream {
+                crate::process::OutputStream::Stdout => &mut stdout_lines,
+                crate::process::OutputStream::Stderr => {
+                    causes.push(self, bytes);
+                    &mut stderr_lines
+                }
+            };
             // A runtime with no parser is not observed, so its output isn't split into lines.
-            None => crate::process::run_until_cancelled_process_group(&mut cmd, timeout, cancel),
-            Some(parse) => {
-                let (mut stdout_lines, mut stderr_lines) =
-                    (LineBuffer::default(), LineBuffer::default());
-                let mut on_output = |stream: crate::process::OutputStream, bytes: &[u8]| {
-                    let lines = match stream {
-                        crate::process::OutputStream::Stdout => &mut stdout_lines,
-                        crate::process::OutputStream::Stderr => &mut stderr_lines,
-                    };
-                    lines.push(bytes, |line| {
-                        if let Some(update) = parse(line) {
-                            pull.report(update);
-                        }
-                    });
-                };
-                crate::process::run_until_cancelled_process_group_observed(
-                    &mut cmd,
-                    timeout,
-                    cancel,
-                    &mut on_output,
-                )
+            if let Some(parse) = self.pull_progress {
+                lines.push(bytes, |line| {
+                    if let Some(update) = parse(line) {
+                        pull.report(update);
+                    }
+                });
             }
         };
+        let ran = crate::process::run_until_cancelled_process_group_keeping_tail(
+            &mut cmd,
+            timeout,
+            cancel,
+            Some(&mut on_output),
+        );
         let output = match ran? {
             Some(output) => output,
             None if cancel.is_cancelled() => {
@@ -530,14 +596,14 @@ impl RuntimeBase {
                 stderr_summary = %stderr.trim().chars().take(200).collect::<String>(),
                 "image pull failed"
             );
-            if let Some(error) = self.pull_socket_error(&stderr) {
+            if let Some(error) = causes.socket.error() {
                 return Err(error);
             }
             return Err(DockerError::ImagePullFailed {
                 runtime: self.name,
                 image: image.to_string(),
                 detail: sanitize_stderr(&stderr),
-                reason: PullFailureReason::classify(&stderr),
+                reason: causes.reason,
             });
         }
 
@@ -1369,7 +1435,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                kind(base.pull_socket_error(stderr)),
+                kind(base.socket_markers(stderr).error()),
                 expected,
                 "{}: {stderr}",
                 base.name
@@ -1438,6 +1504,58 @@ mod tests {
             (end.phase, end.layers_done),
             (Some(PullPhase::Unpacking), Some(1))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn a_pull_failure_keeps_its_cause_when_more_output_follows() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("docker");
+        let runtime = RuntimeBase {
+            binary: Box::leak(binary.to_string_lossy().into_owned().into_boxed_str()),
+            ..RuntimeBase::DOCKER
+        };
+        for (message, disk) in [
+            // Daemon-down first and a denial later: the denial still wins.
+            (
+                "Cannot connect to the Docker daemon'; head -c 16384 /dev/zero; echo 'permission denied while trying to connect to the docker API",
+                false,
+            ),
+            ("write /var/lib/docker/tmp: no space left on device", true),
+            (
+                "permission denied while trying to connect to the docker API at unix:///d.sock",
+                false,
+            ),
+        ] {
+            // 2 MiB after the message, twice what is kept.
+            std::fs::write(
+                &binary,
+                format!(
+                    "#!/bin/sh\nexec >&2\necho '{message}'\nhead -c 2097152 /dev/zero\nexit 1\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let pull = PullContext {
+                kill: &CancellationToken::new(),
+                progress: &std::sync::Mutex::default(),
+                installed: &std::sync::Mutex::default(),
+            };
+            let error = runtime
+                .pull_with_timeout("img", &pull, Duration::from_secs(30))
+                .unwrap_err();
+            let found = match error {
+                DockerError::ImagePullFailed { reason, .. } => {
+                    disk && reason == PullFailureReason::DiskSpace
+                }
+                DockerError::PermissionDenied => !disk,
+                _ => false,
+            };
+            assert!(found, "{message}");
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -311,6 +311,59 @@ async fn sensitive_routes_are_blocked() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn acp_metadata_is_limited_to_structured_targets_in_cityhall() {
+    use agent_of_empires::server::test_support::{build_test_app_state, RuntimeEnvGuard};
+
+    let mut env = RuntimeEnvGuard::read_lock();
+    let home = tempfile::tempdir().unwrap();
+    env.bind(home.path());
+    for cityhall in [true, false] {
+        let session = |id, view| {
+            let mut row = Instance::new(id, home.path().to_str().unwrap());
+            row.id = id.to_string();
+            row.view = view;
+            row
+        };
+        let rows = vec![
+            session("own", View::Structured),
+            session("foreign", View::Terminal),
+        ];
+        let app = if cityhall {
+            build_router_for_test(build_test_app_state_cityhall(rows))
+        } else {
+            build_router_for_test(build_test_app_state(rows))
+        };
+        for route in ["acp/install-info", "acp-default-model"] {
+            for id in ["own", "foreign", "missing"] {
+                let expected = match (cityhall, id) {
+                    (true, "foreign" | "missing") => StatusCode::FORBIDDEN,
+                    (false, "missing") => StatusCode::NOT_FOUND,
+                    _ => StatusCode::OK,
+                };
+                let uri = format!("/api/sessions/{id}/{route}");
+                let response = app
+                    .clone()
+                    .oneshot(request(Method::GET, &uri, Body::empty()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected, "cityhall={cityhall} {uri}");
+                if expected == StatusCode::FORBIDDEN {
+                    assert_eq!(response.headers()["aoe-error-code"], "cityhall_mode");
+                    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"],
+                        "cityhall_mode"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn creation_cancellation_is_limited_to_structured_targets() {
     let state =
         build_test_app_state_cityhall(vec![structured_session("own"), plain_session("foreign")]);
