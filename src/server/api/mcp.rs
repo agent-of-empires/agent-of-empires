@@ -106,7 +106,7 @@ pub async fn get_mcp_servers(
                     "current": c.current.redacted_summary(),
                     // Optimistic-concurrency token for the resolve endpoint.
                     "fingerprint": c.fingerprint(),
-                    // The layer Sessions take this name from instead of the native file.
+                    // The layer above the native file that has this name, seen from the Daemon's cwd.
                     "shadowedBy": view
                         .effective
                         .iter()

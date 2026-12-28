@@ -73,7 +73,7 @@ async function openConflictModal() {
 describe("McpServers conflict resolution", () => {
   it.each([
     ["Keep AoE version", "aoe"],
-    ["Use native", "native"],
+    ["Accept native", "native"],
   ] as [string, "aoe" | "native"][])(
     "'%s' posts its winner with the fingerprint and reloads",
     async (button, winner) => {
@@ -94,7 +94,9 @@ describe("McpServers conflict resolution", () => {
     render(<McpServers />);
     fireEvent.click(await screen.findByLabelText("resolve fs"));
     expect(
-      await screen.findByText(/A global server named "fs" also exists.*does not replace a different global server/),
+      await screen.findByText(
+        /A global server named "fs" also exists.*does not replace a global server with different settings/,
+      ),
     ).toBeTruthy();
   });
 
@@ -108,7 +110,7 @@ describe("McpServers conflict resolution", () => {
     const moved = { ...SERVER, name: "moved" };
     fetchMcpServers.mockResolvedValue(response({ agent: "codex", nativeStore: "/other", effective: [moved] }));
     await screen.findByText("moved", undefined, { timeout: 4000 });
-    fireEvent.click(within(screen.getByRole("dialog")).getByText("Use native"));
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("Accept native"));
     await waitFor(() =>
       expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", "/h/.claude.json", "native", "fp-123"),
     );
