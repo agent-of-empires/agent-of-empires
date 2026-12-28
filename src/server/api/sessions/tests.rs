@@ -15790,6 +15790,19 @@ async fn a_start_or_prompt_wake_of_a_sleeping_pooled_session_moves_it() {
     }
 }
 
+/// A preferred account whose settings refuse the launch does not keep the session from
+/// starting on its own; another lifecycle operation does.
+#[test]
+fn a_refused_preferred_account_falls_back_to_the_current_one() {
+    use crate::daemon::ApiErrorCode;
+    let code = ApiErrorCode::LaunchSettingsRefused;
+    let refused = crate::server::api::api_error_with_code_header(code, "refused");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(!lifecycle::preferred_move_settled(&refused));
+    let moved_on = StatusCode::CONFLICT.into_response();
+    assert!(lifecycle::preferred_move_settled(&moved_on));
+}
+
 /// A plain restart's move to the first free account, refused by that account for a rate limit,
 /// restarts the session on its own account instead, and the limit is recorded against the
 /// account that refused, never the one the session went back to.

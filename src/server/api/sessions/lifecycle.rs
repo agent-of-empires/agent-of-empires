@@ -3105,7 +3105,7 @@ pub async fn restart_session(
 
 /// Whether a preferred-account move answered for the operation: it succeeded, or another lifecycle
 /// operation moved the session on first. Anything else falls back to the current account.
-fn preferred_move_settled(response: &axum::response::Response) -> bool {
+pub(super) fn preferred_move_settled(response: &axum::response::Response) -> bool {
     let refused = matches!(
         crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
         Some(
