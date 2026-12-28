@@ -16,11 +16,14 @@ pub struct ContainerStats {
 
 pub type StatsMap = HashMap<String, ContainerStats>;
 
+/// Per endpoint, since a container left on one can share its name with its replacement.
+pub(crate) type EndpointStats = HashMap<super::EndpointKey, StatsMap>;
+
 /// `docker stats` takes ~2s with many sandboxes, so refreshes run off-thread on this TTL.
 const STATS_TTL: Duration = Duration::from_secs(15);
 
 struct Cache {
-    map: Arc<StatsMap>,
+    map: Arc<EndpointStats>,
     fetched_at: Option<Instant>,
 }
 
@@ -51,7 +54,7 @@ impl Drop for RefreshGuard {
 /// Never blocks; returns the last completed map, for the sessions with these pins.
 pub(crate) fn cached_stats<'a>(
     pins: impl Iterator<Item = Option<&'a crate::session::SandboxPin>>,
-) -> Arc<StatsMap> {
+) -> Arc<EndpointStats> {
     let (map, stale) = {
         let cache = cache();
         (
@@ -66,8 +69,8 @@ pub(crate) fn cached_stats<'a>(
             .spawn(move || {
                 let _guard = RefreshGuard;
                 let fresh = runtimes
-                    .values()
-                    .flat_map(super::batch_container_stats)
+                    .into_iter()
+                    .map(|(key, runtime)| (key, super::batch_container_stats(&runtime)))
                     .collect();
                 let mut cache = cache();
                 cache.map = Arc::new(fresh);

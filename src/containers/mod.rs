@@ -40,14 +40,6 @@ impl ContainerRuntimeName {
     }
 }
 
-/// Returns the CLI binary name for the configured container runtime.
-pub fn runtime_binary() -> &'static str {
-    Config::load()
-        .map(|cfg| cfg.sandbox.container_runtime)
-        .unwrap_or_default()
-        .binary()
-}
-
 /// Name prefix every aoe sandbox container carries. Also the filter a batch
 /// listing passes to the runtime, so the two cannot drift.
 pub const SANDBOX_NAME_PREFIX: &str = "aoe-sandbox-";
@@ -252,8 +244,8 @@ impl DockerContainer {
     pub fn exec_text(&self, argv: &[&str]) -> String {
         let base = &self.runtime.base;
         let elsewhere = base.endpoint.as_ref().filter(|pin| pin.is_elsewhere());
-        let host = elsewhere.and_then(|pin| pin.host_flag());
-        let client = std::iter::once(base.binary.to_string()).chain(host);
+        let flags = elsewhere.map(|pin| pin.endpoint_flags());
+        let client = std::iter::once(base.binary.to_string()).chain(flags.into_iter().flatten());
         let exec = ["exec", &self.name].into_iter().chain(argv.iter().copied());
         shell_words::join(client.chain(exec.map(str::to_string)))
     }

@@ -2468,6 +2468,7 @@ Switch an agent session to a different ACP agent, keeping the transcript. Valid 
 ###### **Options:**
 
 * `--model <MODEL>` — Optional model override forwarded to the new agent
+* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2475,12 +2476,16 @@ Switch an agent session to a different ACP agent, keeping the transcript. Valid 
 
 Switch a structured session to another account of the same agent, keeping the conversation. Accounts are tool names with their own `[session.agent_config_dir]`; the transcript is copied into the new account's store and the worker resumes it. A session parked on a rate limit continues with the interrupted prompt. Refuses, changing nothing, where the swap would start a fresh conversation (not Claude, no recorded conversation, other agent)
 
-**Usage:** `aoe acp switch-account <SESSION> <TOOL>`
+**Usage:** `aoe acp switch-account [OPTIONS] <SESSION> <TOOL>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
 * `<TOOL>` — Tool name of the target account, as declared in `[session.agent_config_dir]` (e.g. `claude-b`)
+
+###### **Options:**
+
+* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2488,12 +2493,16 @@ Switch a structured session to another account of the same agent, keeping the co
 
 Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it starts a new one because its adapter cannot load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
 
-**Usage:** `aoe acp switch-provider <SESSION> <PROVIDER>`
+**Usage:** `aoe acp switch-provider [OPTIONS] <SESSION> <PROVIDER>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
 * `<PROVIDER>` — Provider id to route through; the daemon checks it against the agent
+
+###### **Options:**
+
+* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 

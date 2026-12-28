@@ -1781,7 +1781,13 @@ async fn check_switch_status(
         return Ok(res);
     }
     let error = status_error(&res, Some(session_id), false);
-    Err(brief_server_error(error, res).await)
+    let asks = matches!(&error, HttpError::Server { body, .. }
+        if body == crate::daemon::ApiErrorCode::ContainerLeaveRequired.as_str());
+    let mut error = brief_server_error(error, res).await;
+    if let (true, HttpError::Server { body, .. }) = (asks, &mut error) {
+        body.push_str(" If you agree, run the command again, adding --leave-container.");
+    }
+    Err(error)
 }
 
 /// The daemon's own message reads best for config commands; the typed error

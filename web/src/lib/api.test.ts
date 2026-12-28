@@ -26,7 +26,10 @@ afterEach(() => {
 });
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
 const cursor = { epoch: "boot", revision: 9007199254740993n };
 const runtimeJson = (body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -52,8 +55,20 @@ type RequestCase = [string, () => Promise<unknown>, { body?: unknown; respond?: 
 const session = { id: "s1" };
 const sessions = { sessions: [session], workspace_ordering: ["/repo::main"] };
 const plugins = { plugins: [], load_errors: [] };
-const hit = { session_id: "s1", seq: 3, kind: "agent", snippet: "hit", match_count: 2 };
-const switched = { session_id: "s-1", agent: "codex", before_seq: 41, switch_seq: 42, status: "ok" };
+const hit = {
+  session_id: "s1",
+  seq: 3,
+  kind: "agent",
+  snippet: "hit",
+  match_count: 2,
+};
+const switched = {
+  session_id: "s-1",
+  agent: "codex",
+  before_seq: 41,
+  switch_seq: 42,
+  status: "ok",
+};
 const skill = {
   directory: "review",
   name: "review",
@@ -61,7 +76,11 @@ const skill = {
   provenance: { kind: "aoe-managed" },
   content: "",
 };
-const preview = { kind: "consent_required", dismissed: false, consent: { id: "p" } };
+const preview = {
+  kind: "consent_required",
+  dismissed: false,
+  consent: { id: "p" },
+};
 
 describe("project container override serialization", () => {
   it.each([true, false, undefined])("serializes %s without turning inherit into false", async (override) => {
@@ -74,7 +93,11 @@ describe("project container override serialization", () => {
     });
     const { init } = lastCall();
     const body = bodyOf(init);
-    expect(body).toMatchObject({ path: "/repo", scope: "profile", profile: "served" });
+    expect(body).toMatchObject({
+      path: "/repo",
+      scope: "profile",
+      profile: "served",
+    });
     expect(body.overrides).toEqual(override === undefined ? {} : { sandbox_enabled: override });
   });
 });
@@ -98,7 +121,11 @@ const requestCases: RequestCase[] = [
   [
     "PUT /api/workspace-ordering",
     () => api.updateWorkspaceOrdering({ repositories: ["/r"] }),
-    { body: { repositories: ["/r"] }, respond: runtimeJson({}), result: { receipt: cursor } },
+    {
+      body: { repositories: ["/r"] },
+      respond: runtimeJson({}),
+      result: { receipt: cursor },
+    },
   ],
   [
     "PATCH /api/sidebar-view",
@@ -166,14 +193,20 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/tips",
     () => api.fetchTips(),
-    { respond: json({ enabled: true, tips: [] }), result: { enabled: true, tips: [] } },
+    {
+      respond: json({ enabled: true, tips: [] }),
+      result: { enabled: true, tips: [] },
+    },
   ],
   ["POST /api/app-state/tip-seen", () => api.markTipSeen("pin"), { body: { id: "pin" }, result: true }],
   ["POST /api/tips/show", () => api.setShowTips(false), { body: { enabled: false }, result: true }],
   [
     "GET /api/sandbox/volume-ignores-preview?path=%2Frepo%2Fa+b",
     () => api.fetchVolumeIgnoresPreview("/repo/a b"),
-    { respond: json({ acknowledged: false, globs: [] }), result: { acknowledged: false, globs: [] } },
+    {
+      respond: json({ acknowledged: false, globs: [] }),
+      result: { acknowledged: false, globs: [] },
+    },
   ],
   [
     "GET /api/sandbox/volume-ignores-preview?path=%2Frepo&profile=work",
@@ -200,14 +233,20 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/themes",
     () => api.fetchThemes(),
-    { respond: json([{ name: "empire", label: "empire" }]), result: [{ name: "empire", label: "empire" }] },
+    {
+      respond: json([{ name: "empire", label: "empire" }]),
+      result: [{ name: "empire", label: "empire" }],
+    },
   ],
   ["GET /api/themes/My%20Theme", () => api.fetchResolvedTheme("My Theme")],
   ["GET /api/theme/current", () => api.fetchCurrentTheme()],
   [
     "GET /api/about",
     () => api.fetchAbout(),
-    { respond: json({ build_flavor: "debug" }), result: { build_flavor: "debug" } },
+    {
+      respond: json({ build_flavor: "debug" }),
+      result: { build_flavor: "debug" },
+    },
   ],
   [
     "GET /api/telemetry/status",
@@ -217,7 +256,11 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/telemetry/consent",
     () => api.setTelemetryConsent(true),
-    { body: { enabled: true }, respond: json({ enabled: true }), result: { enabled: true } },
+    {
+      body: { enabled: true },
+      respond: json({ enabled: true }),
+      result: { enabled: true },
+    },
   ],
   ["GET /api/system/update-status", () => api.fetchUpdateStatus()],
   [
@@ -242,7 +285,10 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/acp/option-catalog",
     () => api.fetchAcpOptionCatalog(),
-    { respond: json({ version: 2, agents: {} }), result: { version: 2, agents: {} } },
+    {
+      respond: json({ version: 2, agents: {} }),
+      result: { version: 2, agents: {} },
+    },
   ],
   [
     "POST /api/sessions/weird%2Fid/acp/switch-agent",
@@ -252,12 +298,20 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "codex", "opus-4.7"),
-    { body: { target: "codex", model: "opus-4.7" }, respond: json(switched), result: switched },
+    {
+      body: { target: "codex", model: "opus-4.7" },
+      respond: json(switched),
+      result: switched,
+    },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "claude", null, "manual"),
-    { body: { target: "claude", reason: "manual" }, respond: json(switched), result: switched },
+    {
+      body: { target: "claude", reason: "manual" },
+      respond: json(switched),
+      result: switched,
+    },
   ],
   [
     "POST /api/sessions/s-1/acp/enable",
@@ -267,15 +321,37 @@ const requestCases: RequestCase[] = [
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
   [
     "POST /api/sessions/s-1/acp/disable",
-    () => api.acpDisable("s-1", "fresh", { context: "starts_fresh", reason: "no_conversation_yet" }),
-    { body: { conversation: "fresh", expected: { context: "starts_fresh", reason: "no_conversation_yet" } } },
+    () =>
+      api.acpDisable("s-1", "fresh", {
+        context: "starts_fresh",
+        reason: "no_conversation_yet",
+      }),
+    {
+      body: {
+        conversation: "fresh",
+        expected: { context: "starts_fresh", reason: "no_conversation_yet" },
+      },
+    },
   ],
   [
     "GET /api/sessions/a%2Fb/acp/terminal-check",
     () => api.acpTerminalCheck("a/b"),
     {
-      respond: json({ context: "continues", reason: null, agent: "claude", container: null }),
-      result: { ok: true, data: { context: "continues", reason: null, agent: "claude", container: null } },
+      respond: json({
+        context: "continues",
+        reason: null,
+        agent: "claude",
+        container: null,
+      }),
+      result: {
+        ok: true,
+        data: {
+          context: "continues",
+          reason: null,
+          agent: "claude",
+          container: null,
+        },
+      },
     },
   ],
   [
@@ -284,7 +360,14 @@ const requestCases: RequestCase[] = [
       api.enqueueServerPrompt("s1", {
         id: "q1",
         text: "hi",
-        attachments: [{ kind: "image", mimeType: "image/png", name: "a.png", dataB64: "AA" }],
+        attachments: [
+          {
+            kind: "image",
+            mimeType: "image/png",
+            name: "a.png",
+            dataB64: "AA",
+          },
+        ],
       }),
     {
       body: {
@@ -304,7 +387,11 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, respond: new Response(null, { status: 204 }), result: "saved" },
+    {
+      body: { text: "edited" },
+      respond: new Response(null, { status: 204 }),
+      result: "saved",
+    },
   ],
   [
     "DELETE /api/sessions/a%2Fb/queue/c%20d",
@@ -336,7 +423,10 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/passkeys",
     () => api.fetchPasskeys(),
-    { respond: json([{ credential_id: "c1" }]), result: [{ credential_id: "c1" }] },
+    {
+      respond: json([{ credential_id: "c1" }]),
+      result: [{ credential_id: "c1" }],
+    },
   ],
   ["DELETE /api/passkeys/a%2Fb", () => api.removePasskey("a/b"), { result: true }],
   ["GET /api/login/status", () => api.verifyToken(), { result: true }],
@@ -346,7 +436,10 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/filesystem/browse?path=%2Frepo",
     () => api.browseFilesystem("/repo"),
-    { respond: json({ entries: [], has_more: true }), result: { entries: [], has_more: true, ok: true } },
+    {
+      respond: json({ entries: [], has_more: true }),
+      result: { entries: [], has_more: true, ok: true },
+    },
   ],
   [
     "GET /api/filesystem/browse?path=%2Frepo&limit=50&filter=src&show_hidden=true",
@@ -367,11 +460,20 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/docker/status",
     () => api.fetchDockerStatus(),
-    { respond: json({ available: true, runtime: "docker" }), result: { available: true, runtime: "docker" } },
+    {
+      respond: json({ available: true, runtime: "docker" }),
+      result: { available: true, runtime: "docker" },
+    },
   ],
   [
     "POST /api/projects",
-    () => api.createProject({ path: "/p", name: "p", scope: "global", profile: "default" }),
+    () =>
+      api.createProject({
+        path: "/p",
+        name: "p",
+        scope: "global",
+        profile: "default",
+      }),
     {
       body: { path: "/p", name: "p", scope: "global", profile: "default" },
       respond: json({ name: "p" }),
@@ -405,22 +507,41 @@ const requestCases: RequestCase[] = [
         { scope: "global" },
         {
           default_base_branch: "develop",
-          overrides: { worktree_enabled: true, smart_rename: null, sandbox_enabled: false },
+          overrides: {
+            worktree_enabled: true,
+            smart_rename: null,
+            sandbox_enabled: false,
+          },
         },
       ),
     {
       body: {
         default_base_branch: "develop",
-        overrides: { worktree_enabled: true, smart_rename: null, sandbox_enabled: false },
+        overrides: {
+          worktree_enabled: true,
+          smart_rename: null,
+          sandbox_enabled: false,
+        },
       },
       respond: json({}),
     },
   ],
   [
     "POST /api/projects",
-    () => api.createProject({ path: "/p", scope: "global", profile: "default", overrides: { worktree_enabled: true } }),
+    () =>
+      api.createProject({
+        path: "/p",
+        scope: "global",
+        profile: "default",
+        overrides: { worktree_enabled: true },
+      }),
     {
-      body: { path: "/p", scope: "global", profile: "default", overrides: { worktree_enabled: true } },
+      body: {
+        path: "/p",
+        scope: "global",
+        profile: "default",
+        overrides: { worktree_enabled: true },
+      },
       respond: json({}),
     },
   ],
@@ -445,14 +566,24 @@ const requestCases: RequestCase[] = [
         path: "/repo",
         tool: "claude",
         trust_hooks: true,
-        trust_review: { project_path: "/repo", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null },
+        trust_review: {
+          project_path: "/repo",
+          base_hooks_hash: "base",
+          hooks_hash: "repo",
+          mcp_hash: null,
+        },
       } as CreateSessionRequest),
     {
       body: {
         path: "/repo",
         tool: "claude",
         trust_hooks: true,
-        trust_review: { project_path: "/repo", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null },
+        trust_review: {
+          project_path: "/repo",
+          base_hooks_hash: "base",
+          hooks_hash: "repo",
+          mcp_hash: null,
+        },
       },
       respond: json(session, 201),
       result: { ok: true, session },
@@ -485,16 +616,29 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/a%2Fb/group",
     () => api.updateSessionGroup("a/b", ""),
-    { body: { group: "" }, respond: runtimeJson(session), result: { session, cursor } },
+    {
+      body: { group: "" },
+      respond: runtimeJson(session),
+      result: { session, cursor },
+    },
   ],
   [
     "PATCH /api/sessions/a%2Fb/mcp-access",
     () => api.saveSessionMcpAccess("a/b", "profile"),
-    { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
+    {
+      body: { mcp_access: "profile" },
+      respond: runtimeJson(session),
+      result: { mutation: { session, cursor } },
+    },
   ],
   [
     "POST /api/sessions/a%2Fb/access-request",
-    () => api.answerAccessRequest("a/b", { request_id: 3, accept: true, level: "tree" }),
+    () =>
+      api.answerAccessRequest("a/b", {
+        request_id: 3,
+        accept: true,
+        level: "tree",
+      }),
     {
       body: { request_id: 3, accept: true, level: "tree" },
       respond: runtimeJson(session),
@@ -507,7 +651,11 @@ const requestCases: RequestCase[] = [
     {
       body: { request_id: 3, accept: false },
       respond: json({ error: "request_changed", message: "Review the new one." }, 409),
-      result: { ok: false, code: "request_changed", message: "Review the new one." },
+      result: {
+        ok: false,
+        code: "request_changed",
+        message: "Review the new one.",
+      },
     },
   ],
   [
@@ -516,7 +664,11 @@ const requestCases: RequestCase[] = [
     {
       body: { request_id: 3, accept: false },
       respond: json({ error: "not_found", message: "That session has no pending request." }, 404),
-      result: { ok: false, code: "not_found", message: "That session has no pending request." },
+      result: {
+        ok: false,
+        code: "not_found",
+        message: "That session has no pending request.",
+      },
     },
   ],
   [
@@ -531,36 +683,59 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s1/plugin-prompts/42",
     () => api.answerPluginPrompt("s1", 42, true),
-    { body: { accept: true }, respond: empty(404), result: { outcome: "gone" } },
+    {
+      body: { accept: true },
+      respond: empty(404),
+      result: { outcome: "gone" },
+    },
   ],
   [
     "POST /api/sessions/s1/plugin-prompts/43",
     () => api.answerPluginPrompt("s1", 43, true),
     {
       body: { accept: true },
-      respond: new Response("{}", { status: 403, headers: { "AoE-Error-Code": "elevation_required" } }),
+      respond: new Response("{}", {
+        status: 403,
+        headers: { "AoE-Error-Code": "elevation_required" },
+      }),
       result: { outcome: "elevation" },
     },
   ],
   [
     "POST /api/sessions/s1/plugin-prompts/44",
     () => api.answerPluginPrompt("s1", 44, false),
-    { body: { accept: false }, respond: empty(502), result: { outcome: "unconfirmed" } },
+    {
+      body: { accept: false },
+      respond: empty(502),
+      result: { outcome: "unconfirmed" },
+    },
   ],
   [
     "POST /api/sessions/s1/plugin-prompts/45",
     () => api.answerPluginPrompt("s1", 45, false),
-    { body: { accept: false }, respond: empty(409), result: { outcome: "refused" } },
+    {
+      body: { accept: false },
+      respond: empty(409),
+      result: { outcome: "refused" },
+    },
   ],
   [
     "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
     () => api.removeSessionLink("a/b", "c/d"),
-    { body: undefined, respond: runtimeJson(session), result: { session, cursor } },
+    {
+      body: undefined,
+      respond: runtimeJson(session),
+      result: { session, cursor },
+    },
   ],
   [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "develop"),
-    { body: { base_branch: "develop" }, respond: json(session), result: session },
+    {
+      body: { base_branch: "develop" },
+      respond: json(session),
+      result: session,
+    },
   ],
   [
     "PATCH /api/sessions/s1/diff-base",
@@ -612,7 +787,13 @@ const requestCases: RequestCase[] = [
         ...session,
         outcome: {
           worker: { status: "restart_failed", message: "boom" },
-          attached: { name: "r", worktree_path: "/w/r", branch: "b", branch_created: false, moved_to: "/w" },
+          attached: {
+            name: "r",
+            worktree_path: "/w/r",
+            branch: "b",
+            branch_created: false,
+            moved_to: "/w",
+          },
           warnings: ["w"],
         },
       }),
@@ -637,7 +818,10 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
     () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
-    { body: { agent: "claude", winner: "aoe", fingerprint: "fp" }, result: "applied" },
+    {
+      body: { agent: "claude", winner: "aoe", fingerprint: "fp" },
+      result: "applied",
+    },
   ],
   [
     "POST /api/mcp/servers/fs/keep",
@@ -651,18 +835,39 @@ const requestCases: RequestCase[] = [
   ],
   [
     "POST /api/mcp/servers",
-    () => api.createMcpServer("fs", { transport: "stdio", command: "c", args: [], env: [{ name: "T", value: "v" }] }),
+    () =>
+      api.createMcpServer("fs", {
+        transport: "stdio",
+        command: "c",
+        args: [],
+        env: [{ name: "T", value: "v" }],
+      }),
     {
-      body: { name: "fs", transport: "stdio", command: "c", args: [], env: [{ name: "T", value: "v" }] },
+      body: {
+        name: "fs",
+        transport: "stdio",
+        command: "c",
+        args: [],
+        env: [{ name: "T", value: "v" }],
+      },
       respond: json({}, 201),
       result: { ok: true, status: 201 },
     },
   ],
   [
     "PUT /api/mcp/servers/a%2Fb",
-    () => api.updateMcpServer("a/b", { transport: "http", url: "https://e", headers: [{ name: "Authorization" }] }),
+    () =>
+      api.updateMcpServer("a/b", {
+        transport: "http",
+        url: "https://e",
+        headers: [{ name: "Authorization" }],
+      }),
     {
-      body: { transport: "http", url: "https://e", headers: [{ name: "Authorization" }] },
+      body: {
+        transport: "http",
+        url: "https://e",
+        headers: [{ name: "Authorization" }],
+      },
       respond: json({}),
       result: { ok: true, status: 200 },
     },
@@ -671,7 +876,10 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/skills",
     () => api.fetchSkills(),
-    { respond: json({ skills: [], roots: [] }), result: { skills: [], roots: [] } },
+    {
+      respond: json({ skills: [], roots: [] }),
+      result: { skills: [], roots: [] },
+    },
   ],
   [
     "GET /api/skills/claude%20user/review%2Fa",
@@ -690,7 +898,11 @@ const requestCases: RequestCase[] = [
   [
     "PUT /api/skills/mine",
     () => api.updateSkill("mine", "c"),
-    { body: { content: "c" }, respond: json({}), result: { ok: true, status: 200 } },
+    {
+      body: { content: "c" },
+      respond: json({}),
+      result: { ok: true, status: 200 },
+    },
   ],
   [
     "POST /api/skills/claude-user/review/adopt",
@@ -701,7 +913,11 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/skills/sync",
     () => api.syncSkills(),
-    { body: {}, respond: json({ outcomes: [] }), result: { ok: true, outcomes: [], status: 200 } },
+    {
+      body: {},
+      respond: json({ outcomes: [] }),
+      result: { ok: true, outcomes: [], status: 200 },
+    },
   ],
   [
     "POST /api/skills/sync",
@@ -733,12 +949,20 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/plugins/p/action",
     () => api.invokePluginAction("p", "m"),
-    { body: { method: "m", params: {}, session_id: null }, respond: json({}), result: { baselineRevision: null } },
+    {
+      body: { method: "m", params: {}, session_id: null },
+      respond: json({}),
+      result: { baselineRevision: null },
+    },
   ],
   [
     "POST /api/plugins/p/provider-calls/picture.get",
     () => api.callPluginWorker("p", "picture.get", { id: 7 }),
-    { body: { id: 7 }, respond: json({ data: "AA==" }), result: { ok: true, result: { data: "AA==" } } },
+    {
+      body: { id: 7 },
+      respond: json({ data: "AA==" }),
+      result: { ok: true, result: { data: "AA==" } },
+    },
   ],
   [
     "POST /api/plugins/p/provider-calls/picture.get",
@@ -757,7 +981,11 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/plugins/acme%2Fweird%20id/enabled",
     () => api.setPluginEnabled("acme/weird id", false),
-    { body: { enabled: false }, respond: json(plugins), result: { kind: "ok", data: plugins } },
+    {
+      body: { enabled: false },
+      respond: json(plugins),
+      result: { kind: "ok", data: plugins },
+    },
   ],
   [
     "GET /api/plugins/updates",
@@ -773,7 +1001,10 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/plugins/details?source=gh%3Aa%2Fb",
     () => api.fetchPluginDetails("gh:a/b"),
-    { respond: json({ source: "gh:a/b" }), result: { kind: "ok", detail: { source: "gh:a/b" } } },
+    {
+      respond: json({ source: "gh:a/b" }),
+      result: { kind: "ok", detail: { source: "gh:a/b" } },
+    },
   ],
   [
     "GET /api/plugins/acme.plugin/update/preview",
@@ -811,7 +1042,10 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/plugins/jobs/j%2F1?tail=200",
     () => api.fetchPluginJob("j/1"),
-    { respond: json({ job: { id: "j" } }), result: { kind: "ok", job: { job: { id: "j" } } } },
+    {
+      respond: json({ job: { id: "j" } }),
+      result: { kind: "ok", job: { job: { id: "j" } } },
+    },
   ],
   [
     "POST /api/plugins/p/update/dismiss",
@@ -823,13 +1057,19 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sandbox/image-pull",
     () => api.pullSandboxImage(),
-    { respond: json({ image: "sb:2", pull: { state: "running" } }, 202), result: { ok: true, image: "sb:2" } },
+    {
+      respond: json({ image: "sb:2", pull: { state: "running" } }, 202),
+      result: { ok: true, image: "sb:2" },
+    },
   ],
   // A refusal carries the Daemon's reason for the banner to show.
   [
     "POST /api/sandbox/image-pull",
     () => api.pullSandboxImage(),
-    { respond: json({ message: "pulls are off" }, 403), result: { ok: false, message: "pulls are off" } },
+    {
+      respond: json({ message: "pulls are off" }, 403),
+      result: { ok: false, message: "pulls are off" },
+    },
   ],
   // The cancel's reply carries the pull's new state, so the banner shows the outcome without waiting for a poll.
   [
@@ -845,7 +1085,11 @@ const requestCases: RequestCase[] = [
     // A reply about another image says nothing about this one's pull.
     "POST /api/sandbox/image-pull/cancel",
     () => api.cancelSandboxImagePull("sb:1"),
-    { body: { image: "sb:1" }, respond: json({ image: "sb:2", pull: { state: "cancelled" } }), result: { ok: true } },
+    {
+      body: { image: "sb:1" },
+      respond: json({ image: "sb:2", pull: { state: "cancelled" } }),
+      result: { ok: true },
+    },
   ],
   [
     "POST /api/sandbox/image-pull/cancel",
@@ -905,7 +1149,10 @@ describe("saveSessionMcpAccess", () => {
     fail();
     fetchSpy.mockResolvedValueOnce(rows("full"));
     const saved = await api.saveSessionMcpAccess("s1", "full");
-    expect(saved?.mutation?.session).toMatchObject({ id: "s1", mcp_access: "full" });
+    expect(saved?.mutation?.session).toMatchObject({
+      id: "s1",
+      mcp_access: "full",
+    });
     expect(saved?.mutation?.cursor).toBeTruthy();
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(lastCall().url).toBe("/api/sessions?state=untrashed");
@@ -932,7 +1179,11 @@ describe("settings saves", () => {
     const listener = vi.fn();
     const off = onSettingsChanged(listener);
     const errorBody = (status: number, error: string) =>
-      ({ ok: false, status, json: async () => ({ error, message: "" }) }) as unknown as Response;
+      ({
+        ok: false,
+        status,
+        json: async () => ({ error, message: "" }),
+      }) as unknown as Response;
     try {
       fetchSpy.mockImplementation(async () => errorBody(400, "update_failed"));
       expect(await save()).toBe("rejected");
@@ -965,7 +1216,12 @@ describe("settings saves", () => {
     expect(stamp()).toBe(`${tab}.${Number(first) + 1}`);
 
     fetchSpy.mockImplementation(
-      async () => ({ ok: false, status: 409, json: async () => ({ error: "stale_write" }) }) as unknown as Response,
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({ error: "stale_write" }),
+        }) as unknown as Response,
     );
     expect(await api.updateSettings({ a: 1 })).toBe("rejected");
   });
@@ -1030,7 +1286,12 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   [
     "loginStatus",
     () => api.loginStatus(),
-    { required: false, authenticated: true, elevated: true, elevated_until_secs: null },
+    {
+      required: false,
+      authenticated: true,
+      elevated: true,
+      elevated_until_secs: null,
+    },
   ],
   ["verifyToken", () => api.verifyToken(), false],
   ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), "unconfirmed"],
@@ -1106,7 +1367,10 @@ it("invokePluginAction gives up on a Daemon that never answers", async () => {
 
 describe("queue answers that are not the Daemon's", () => {
   const page = (status: number) =>
-    new Response("<!doctype html>", { status, headers: { "Content-Type": "text/html" } });
+    new Response("<!doctype html>", {
+      status,
+      headers: { "Content-Type": "text/html" },
+    });
 
   it.each([
     ["the Daemon's 404", new Response("queued prompt not found", { status: 404 }), "gone"],
@@ -1140,7 +1404,10 @@ describe("removeServerQueuedPrompt", () => {
     fetchSpy.mockResolvedValueOnce(new Response("queued prompt not found", { status: 404 }));
     expect(await remove()).toBe("gone");
     fetchSpy.mockResolvedValueOnce(
-      new Response("not saved", { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } }),
+      new Response("not saved", {
+        status: 500,
+        headers: { "AoE-Error-Code": "queue_clear_not_saved" },
+      }),
     );
     expect(await remove()).toBe("failed");
     fetchSpy.mockResolvedValueOnce(new Response("404 page not found", { status: 404 }));
@@ -1154,7 +1421,10 @@ describe("removeServerQueuedPrompt", () => {
       expect(await remove(), String(status)).toBe("unanswered");
     }
     fetchSpy.mockResolvedValueOnce(
-      new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
+      new Response(null, {
+        status: 409,
+        headers: { "AoE-Error-Code": "queue_removal_withdrawn" },
+      }),
     );
     expect(await remove()).toBe("withdrawn");
   });
@@ -1204,7 +1474,11 @@ describe("removeServerQueuedPrompt", () => {
 });
 
 describe("queue Clear receipts", () => {
-  const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
+  const refusal = () =>
+    new Response(null, {
+      status: 500,
+      headers: { "AoE-Error-Code": "queue_clear_not_saved" },
+    });
 
   it("keeps the Clear deadline off queue uploads", async () => {
     fetchSpy.mockResolvedValueOnce(json({ id: "q1" }));
@@ -1219,7 +1493,10 @@ describe("queue Clear receipts", () => {
   it("cannot invoke legacy bulk Clear when the backend changes before the write", async () => {
     const rows = ["selected", "hidden"];
     fetchSpy.mockImplementation(async (_url, init) => {
-      if (init?.method === "HEAD") return new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
+      if (init?.method === "HEAD")
+        return new Response(null, {
+          headers: { "AoE-Queue-Clear-Scope": "ids" },
+        });
       if (init?.method === "DELETE") {
         rows.length = 0;
         return new Response(null, { status: 204 });
@@ -1298,7 +1575,10 @@ describe("setTelemetryConsent", () => {
   it("waits for each write's own answer: a client timeout would release the next while it can still commit", async () => {
     fetchSpy.mockResolvedValueOnce(json({ enabled: true, responded: true, do_not_track: false }));
     await api.setTelemetryConsent(true);
-    expect(lastCall()).toMatchObject({ url: "/api/telemetry/consent", init: { method: "POST" } });
+    expect(lastCall()).toMatchObject({
+      url: "/api/telemetry/consent",
+      init: { method: "POST" },
+    });
     expect(lastCall().init?.signal).toBeUndefined();
   });
 
@@ -1307,7 +1587,9 @@ describe("setTelemetryConsent", () => {
     fetchSpy.mockImplementation((input, init) => {
       if (String(input).includes("/api/telemetry/status"))
         return Promise.resolve(json({ enabled: held, responded: true, do_not_track: false }));
-      const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean };
+      const { enabled } = JSON.parse(String(init?.body)) as {
+        enabled: boolean;
+      };
       if (!enabled) return Promise.resolve(json({ error: "boom" }, 500));
       held = true;
       return Promise.resolve(json({ enabled: true, responded: true, do_not_track: false }));
@@ -1331,8 +1613,15 @@ describe("ensureSession", () => {
     ["success", json({ status: "restarted" }), { ok: true, status: "restarted" }],
     [
       "success warning",
-      json({ status: "restarted", message: "Started fresh after unavailable resume" }),
-      { ok: true, status: "restarted", message: "Started fresh after unavailable resume" },
+      json({
+        status: "restarted",
+        message: "Started fresh after unavailable resume",
+      }),
+      {
+        ok: true,
+        status: "restarted",
+        message: "Started fresh after unavailable resume",
+      },
     ],
     [
       "server error",
@@ -1343,7 +1632,10 @@ describe("ensureSession", () => {
   ])("%s", async (_name, response, expected) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.ensureSession("s1")).toEqual(expected);
-    expect(lastCall()).toMatchObject({ url: "/api/sessions/s1/ensure", init: { method: "POST" } });
+    expect(lastCall()).toMatchObject({
+      url: "/api/sessions/s1/ensure",
+      init: { method: "POST" },
+    });
   });
 });
 describe("ensureTerminal", () => {
@@ -1364,7 +1656,11 @@ describe("ensureTerminal", () => {
       fetchSpy.mockResolvedValue(busy("stop"));
       const result = api.ensureTerminal("s1");
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(await result).toEqual({ ok: false, error: "lifecycle_busy", message: "busy" });
+      expect(await result).toEqual({
+        ok: false,
+        error: "lifecycle_busy",
+        message: "busy",
+      });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
@@ -1372,7 +1668,11 @@ describe("ensureTerminal", () => {
       fetchSpy.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(busy()), 29_900)));
       const result = api.ensureTerminal("s1");
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(await result).toEqual({ ok: false, error: "lifecycle_busy", message: "busy" });
+      expect(await result).toEqual({
+        ok: false,
+        error: "lifecycle_busy",
+        message: "busy",
+      });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
@@ -1393,9 +1693,14 @@ describe("ensureTerminal", () => {
 describe("acpDisable", () => {
   it("sends the expected plan alone when the server picks the conversation", async () => {
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
-    const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
+    const expected = {
+      context: "command_decides",
+      reason: "command_selects_conversation",
+    } as const;
     await api.acpDisable("s-1", undefined, expected);
-    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
+    expect(lastCall().init?.headers).toEqual({
+      "Content-Type": "application/json",
+    });
     expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
   });
 });
@@ -1405,7 +1710,11 @@ it("pasteImage uploads raw base64 for the receiving terminal and returns its pat
   const file = new File(["hi"], "img.png", { type: "image/png" });
   expect(await api.pasteImage("s1", file, "paired-host", () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
-  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi"), surface: "paired-host" });
+  expect(bodyOf(lastCall().init)).toEqual({
+    mime_type: "image/png",
+    data: btoa("hi"),
+    surface: "paired-host",
+  });
 });
 
 it.each([
@@ -1460,7 +1769,12 @@ describe("fetchCityHallBundle", () => {
 
 describe("fetchLogs", () => {
   it("requests the line count and returns the snapshot", async () => {
-    const snapshot = { status: "available", content: "a\n", lineCount: 1, truncated: false };
+    const snapshot = {
+      status: "available",
+      content: "a\n",
+      lineCount: 1,
+      truncated: false,
+    };
     fetchSpy.mockResolvedValueOnce(json(snapshot));
     const signal = new AbortController().signal;
     await expect(api.fetchLogs(200, signal)).resolves.toEqual(snapshot);
@@ -1471,10 +1785,20 @@ describe("fetchLogs", () => {
 
 describe("installAcpAgent", () => {
   it("POSTs and returns the parsed body", async () => {
-    const body = { session_id: "s-1", package: "p", success: true, exit_code: 0, stdout: "", stderr: "" };
+    const body = {
+      session_id: "s-1",
+      package: "p",
+      success: true,
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+    };
     fetchSpy.mockResolvedValueOnce(json(body));
     expect(await api.installAcpAgent("weird/id")).toEqual(body);
-    expect(lastCall()).toMatchObject({ url: "/api/sessions/weird%2Fid/acp/install-agent", init: { method: "POST" } });
+    expect(lastCall()).toMatchObject({
+      url: "/api/sessions/weird%2Fid/acp/install-agent",
+      init: { method: "POST" },
+    });
   });
 });
 
@@ -1505,7 +1829,12 @@ describe("createSession errors", () => {
         on_destroy: ["c"],
         needs_mcp_trust: true,
       },
-      { onCreate: ["a"], onLaunch: ["b"], onDestroy: ["c"], needsMcpTrust: true },
+      {
+        onCreate: ["a"],
+        onLaunch: ["b"],
+        onDestroy: ["c"],
+        needsMcpTrust: true,
+      },
     ],
     [
       "hooks trust defaults",
@@ -1514,7 +1843,11 @@ describe("createSession errors", () => {
     ],
   ])("surfaces %s", async (_name, payload, hooksNeedTrust) => {
     fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 403 }));
-    expect(await api.createSession(body)).toEqual({ ok: false, error: "trust me", hooksNeedTrust });
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "trust me",
+      hooksNeedTrust,
+    });
   });
 
   it("classifies an empty creation_trust_changed 409 before parsing its body", async () => {
@@ -1533,7 +1866,12 @@ describe("createSession errors", () => {
 
   it("reviews the exact creation trust fingerprint", async () => {
     const review = {
-      fingerprint: { project_path: "/repo", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null },
+      fingerprint: {
+        project_path: "/repo",
+        base_hooks_hash: "base",
+        hooks_hash: "repo",
+        mcp_hash: null,
+      },
       merged_hooks: { on_create: ["setup"] },
       repo_hooks: { on_create: ["setup"] },
       mcp_summaries: [],
@@ -1541,21 +1879,36 @@ describe("createSession errors", () => {
       mcp_need_trust: false,
     };
     fetchSpy.mockResolvedValueOnce(json(review));
-    expect(await api.reviewCreationTrust({ path: "/repo", profile: "default", scratch: false })).toEqual({
+    expect(
+      await api.reviewCreationTrust({
+        path: "/repo",
+        profile: "default",
+        scratch: false,
+      }),
+    ).toEqual({
       ok: true,
       review,
     });
     const { url, init } = lastCall();
     expect(url).toBe("/api/sessions/creation-trust");
     expect(init?.method).toBe("POST");
-    expect(JSON.parse(String(init?.body))).toEqual({ path: "/repo", profile: "default", scratch: false });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      path: "/repo",
+      profile: "default",
+      scratch: false,
+    });
   });
 
   it("rejects malformed MCP summaries without exposing their payload", async () => {
     const secret = "server-secret-mcp-command";
     fetchSpy.mockResolvedValueOnce(
       json({
-        fingerprint: { project_path: "/repo", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null },
+        fingerprint: {
+          project_path: "/repo",
+          base_hooks_hash: "base",
+          hooks_hash: "repo",
+          mcp_hash: null,
+        },
         merged_hooks: {},
         repo_hooks: {},
         mcp_summaries: secret,
@@ -1564,7 +1917,10 @@ describe("createSession errors", () => {
       }),
     );
     const result = await api.reviewCreationTrust({ path: "/repo" });
-    expect(result).toEqual({ ok: false, error: "Invalid creation trust review" });
+    expect(result).toEqual({
+      ok: false,
+      error: "Invalid creation trust review",
+    });
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
@@ -1584,23 +1940,43 @@ describe("createSession errors", () => {
     expect(await api.createSession(body)).toEqual({
       ok: false,
       error: message,
-      failure: { code: "sandbox_image_update_failed", message, stage: "pulling_image", reference: "creation-ref" },
+      failure: {
+        code: "sandbox_image_update_failed",
+        message,
+        stage: "pulling_image",
+        reference: "creation-ref",
+      },
     });
   });
 
   it("maps plain JSON, text, and network errors", async () => {
     fetchSpy.mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: "create_failed", message: "nope", stage: "__proto__" }), { status: 400 }),
+      new Response(
+        JSON.stringify({
+          error: "create_failed",
+          message: "nope",
+          stage: "__proto__",
+        }),
+        { status: 400 },
+      ),
     );
     // An unknown stage reads as none, so the box never looks it up.
     expect(await api.createSession(body)).toEqual({
       ok: false,
       error: "nope",
-      failure: { code: "create_failed", message: "nope", stage: null, reference: null },
+      failure: {
+        code: "create_failed",
+        message: "nope",
+        stage: null,
+        reference: null,
+      },
     });
     // A proxy's page is no verdict: the create may still be running behind it.
     fetchSpy.mockResolvedValueOnce(new Response("boom", { status: 500 }));
-    expect(await api.createSession(body)).toMatchObject({ ok: false, network: true });
+    expect(await api.createSession(body)).toMatchObject({
+      ok: false,
+      network: true,
+    });
     fetchSpy.mockResolvedValueOnce(new Response("<html>504 Gateway Time-out</html>", { status: 504 }));
     expect(await api.createSession(body)).toEqual({
       ok: false,
@@ -1617,19 +1993,39 @@ describe("createSession errors", () => {
       failure: { code: "create_failures_full" },
     });
     fetchSpy.mockResolvedValueOnce(new Response("too large", { status: 413 }));
-    expect(await api.createSession(body)).toEqual({ ok: false, error: "Server error (413): too large" });
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "Server error (413): too large",
+    });
     // A restarted daemon that cannot see the first attempt: settled, and not a failure.
     fetchSpy.mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: "create_outcome_unknown", message: "restarted" }), { status: 409 }),
+      new Response(
+        JSON.stringify({
+          error: "create_outcome_unknown",
+          message: "restarted",
+        }),
+        { status: 409 },
+      ),
     );
-    expect(await api.createSession(body)).toEqual({ ok: false, error: "restarted", outcomeUnknown: true });
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "restarted",
+      outcomeUnknown: true,
+    });
     offline();
-    expect(await api.createSession(body)).toEqual({ ok: false, error: "Network error: offline", network: true });
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "Network error: offline",
+      network: true,
+    });
   });
 
   it("resets a preset by query, without a DELETE body", async () => {
     fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
-    expect(await api.resetSuggestionPreset("acme.sugg", "assigned")).toEqual({ ok: true, data: undefined });
+    expect(await api.resetSuggestionPreset("acme.sugg", "assigned")).toEqual({
+      ok: true,
+      data: undefined,
+    });
     const [url, init] = fetchSpy.mock.calls.at(-1)!;
     expect(url).toBe("/api/suggestions/presets?provider_id=acme.sugg&criterion=assigned");
     expect(init?.method).toBe("DELETE");
@@ -1665,7 +2061,11 @@ describe("createSession errors", () => {
         new Response(
           JSON.stringify({
             results: [
-              { ...items[0], status: 201, body: { session_id: "s1", title: "Fix it" } },
+              {
+                ...items[0],
+                status: 201,
+                body: { session_id: "s1", title: "Fix it" },
+              },
               { ...items[1], status: 400, body: { error: "no_project" } },
             ],
           }),
@@ -1688,14 +2088,22 @@ describe("createSession errors", () => {
 
     it("posts the item and options, and reads the 201 answer", async () => {
       reply(201, { session_id: "s1", title: "Fix it" });
-      expect(await api.startSuggestion("acme.sugg", "i1", { project: { path: "/p" } })).toEqual({
+      expect(
+        await api.startSuggestion("acme.sugg", "i1", {
+          project: { path: "/p" },
+        }),
+      ).toEqual({
         kind: "started",
         sessionId: "s1",
         title: "Fix it",
       });
       const [url, init] = fetchSpy.mock.calls.at(-1)!;
       expect(url).toBe("/api/suggestions/start");
-      expect(JSON.parse(init?.body as string)).toEqual({ provider_id: "acme.sugg", id: "i1", project: { path: "/p" } });
+      expect(JSON.parse(init?.body as string)).toEqual({
+        provider_id: "acme.sugg",
+        id: "i1",
+        project: { path: "/p" },
+      });
     });
 
     it.each([
@@ -1708,17 +2116,35 @@ describe("createSession errors", () => {
       [
         "409 hooks_need_trust",
         409,
-        { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
+        {
+          error: "hooks_need_trust",
+          commands: { on_create: ["npm ci"] },
+          review_fingerprint: "fp",
+        },
         {
           kind: "hooks_need_trust",
-          review: { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
+          review: {
+            error: "hooks_need_trust",
+            commands: { on_create: ["npm ci"] },
+            review_fingerprint: "fp",
+          },
         },
       ],
       [
         "422 start_failed",
         422,
-        { error: "start_failed", reason: "Docker isn't running", hint: "Start it.", retryable: true },
-        { kind: "failed", reason: "Docker isn't running", hint: "Start it.", retryable: true },
+        {
+          error: "start_failed",
+          reason: "Docker isn't running",
+          hint: "Start it.",
+          retryable: true,
+        },
+        {
+          kind: "failed",
+          reason: "Docker isn't running",
+          hint: "Start it.",
+          retryable: true,
+        },
       ],
       ["409 trust_changed", 409, { error: "trust_changed" }, { kind: "trust_changed" }],
       ["409 stale_suggestion", 409, { error: "stale_suggestion", message: "gone" }, { kind: "stale" }],
@@ -1737,7 +2163,10 @@ describe("createSession errors", () => {
     fetchSpy.mockResolvedValueOnce(empty(404));
     expect(await api.fetchCreateProgress("k")).toBeNull();
     fetchSpy.mockResolvedValueOnce(
-      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+      new Response("{}", {
+        status: 409,
+        headers: { "aoe-error-code": "create_outcome_unknown" },
+      }),
     );
     expect(await api.fetchCreateProgress("k")).toBe(api.CREATE_OUTCOME_UNKNOWN);
     fetchSpy.mockResolvedValueOnce(json(progress));
@@ -1747,7 +2176,10 @@ describe("createSession errors", () => {
 
   it("fetchCreationOutcome names only an orphaned create", async () => {
     fetchSpy.mockResolvedValueOnce(
-      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+      new Response("{}", {
+        status: 409,
+        headers: { "aoe-error-code": "create_outcome_unknown" },
+      }),
     );
     expect(await api.fetchCreationOutcome("s/1")).toBe(api.CREATE_OUTCOME_UNKNOWN);
     expect(lastCall().url).toBe("/api/sessions/s%2F1/creation");
@@ -1779,7 +2211,9 @@ describe("passkey ceremonies", () => {
     fetchSpy.mockResolvedValueOnce(empty());
 
     expect(await api.loginWithPasskey()).toEqual({ ok: true });
-    expect(get).toHaveBeenCalledWith({ publicKey: { parsed: { challenge: "c" } } });
+    expect(get).toHaveBeenCalledWith({
+      publicKey: { parsed: { challenge: "c" } },
+    });
     const calls = fetchSpy.mock.calls;
     expect(calls[0][0]).toBe("/api/login/passkey/start");
     expect(calls[1][0]).toBe("/api/login/passkey/finish");
@@ -1790,7 +2224,12 @@ describe("passkey ceremonies", () => {
   });
 
   it("registerPasskey sends the label and the created credential", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ transaction_id: "t2", options: { publicKey: { challenge: "c" } } }));
+    fetchSpy.mockResolvedValueOnce(
+      json({
+        transaction_id: "t2",
+        options: { publicKey: { challenge: "c" } },
+      }),
+    );
     create.mockResolvedValueOnce({ toJSON: () => ({ id: "new" }) });
     fetchSpy.mockResolvedValueOnce(json({ ok: true }));
 
@@ -1798,7 +2237,10 @@ describe("passkey ceremonies", () => {
     expect(fetchSpy.mock.calls[0][0]).toBe("/api/passkeys/register/start");
     expect(bodyOf(fetchSpy.mock.calls[0][1])).toEqual({ label: "Phone" });
     expect(fetchSpy.mock.calls[1][0]).toBe("/api/passkeys/register/finish");
-    expect(bodyOf(fetchSpy.mock.calls[1][1])).toEqual({ transaction_id: "t2", credential: { id: "new" } });
+    expect(bodyOf(fetchSpy.mock.calls[1][1])).toEqual({
+      transaction_id: "t2",
+      credential: { id: "new" },
+    });
   });
 });
 
@@ -1815,7 +2257,10 @@ describe("login", () => {
 
   it("elevateLogin sends the binding header and returns the window", async () => {
     fetchSpy.mockResolvedValueOnce(json({ elevated_until_secs: 900 }));
-    expect(await api.elevateLogin("hunter2")).toEqual({ ok: true, elevated_until_secs: 900 });
+    expect(await api.elevateLogin("hunter2")).toEqual({
+      ok: true,
+      elevated_until_secs: 900,
+    });
     const { url, init } = lastCall();
     expect(url).toBe("/api/login/elevate");
     expect((init?.headers as Record<string, string>)["X-Aoe-Device-Binding"]).toBeTruthy();
@@ -1837,7 +2282,10 @@ describe("login", () => {
   it("logout POSTs and resolves even when the request fails", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
     await api.logout();
-    expect(lastCall()).toMatchObject({ url: "/api/logout", init: { method: "POST" } });
+    expect(lastCall()).toMatchObject({
+      url: "/api/logout",
+      init: { method: "POST" },
+    });
     offline();
     await expect(api.logout()).resolves.toBeUndefined();
   });
@@ -1871,33 +2319,74 @@ describe("deleteWorkspace errors", () => {
   it("carries the busy list on a partial 200 and on the all-busy 409", async () => {
     const busy = [{ id: "b", error: "busy with restore" }];
     fetchSpy.mockResolvedValueOnce(json({ status: "partial", deleted: ["a"], kept: [], failed: [], busy }));
-    expect(await api.deleteWorkspace(["a", "b"])).toEqual({ ok: true, deleted: ["a"], kept: [], failed: [], busy });
+    expect(await api.deleteWorkspace(["a", "b"])).toEqual({
+      ok: true,
+      deleted: ["a"],
+      kept: [],
+      failed: [],
+      busy,
+    });
     fetchSpy.mockResolvedValueOnce(json({ error: "lifecycle_busy", message: "busy", busy }, 409));
-    expect(await api.deleteWorkspace(["b"])).toEqual({ ok: false, error: "busy", busy });
+    expect(await api.deleteWorkspace(["b"])).toEqual({
+      ok: false,
+      error: "busy",
+      busy,
+    });
   });
 
   it("maps server and network errors", async () => {
     const failed = [{ id: "a", error: "dirty" }];
     fetchSpy.mockResolvedValueOnce(json({ message: "dirty", failed }, 500));
-    expect(await api.deleteWorkspace(["a"])).toEqual({ ok: false, error: "dirty", failed });
+    expect(await api.deleteWorkspace(["a"])).toEqual({
+      ok: false,
+      error: "dirty",
+      failed,
+    });
     fetchSpy.mockResolvedValueOnce(empty(500));
-    expect(await api.deleteWorkspace(["a"])).toEqual({ ok: false, error: "Server error (500)" });
+    expect(await api.deleteWorkspace(["a"])).toEqual({
+      ok: false,
+      error: "Server error (500)",
+    });
     offline();
-    expect(await api.deleteWorkspace(["a"])).toEqual({ ok: false, error: "Network error: offline" });
+    expect(await api.deleteWorkspace(["a"])).toEqual({
+      ok: false,
+      error: "Network error: offline",
+    });
   });
 });
 
 it("skill mutations keep the status and message", async () => {
   fetchSpy.mockResolvedValueOnce(json({ message: "already exists" }, 409));
-  expect(await api.createSkill("mine")).toEqual({ ok: false, error: "already exists", status: 409 });
+  expect(await api.createSkill("mine")).toEqual({
+    ok: false,
+    error: "already exists",
+    status: 409,
+  });
   offline();
-  expect(await api.deleteSkill("mine")).toEqual({ ok: false, error: "Network error: offline" });
+  expect(await api.deleteSkill("mine")).toEqual({
+    ok: false,
+    error: "Network error: offline",
+  });
   fetchSpy.mockResolvedValueOnce(json({ message: "read only" }, 403));
-  expect(await api.syncSkills()).toEqual({ ok: false, outcomes: [], error: "read only", status: 403 });
+  expect(await api.syncSkills()).toEqual({
+    ok: false,
+    outcomes: [],
+    error: "read only",
+    status: 403,
+  });
   fetchSpy.mockResolvedValueOnce(empty(500));
-  expect(await api.syncSkills()).toEqual({ ok: false, outcomes: [], error: "Server error (500)", status: 500 });
+  expect(await api.syncSkills()).toEqual({
+    ok: false,
+    outcomes: [],
+    error: "Server error (500)",
+    status: 500,
+  });
   offline();
-  expect(await api.syncSkills()).toEqual({ ok: false, outcomes: [], error: "Network error: offline" });
+  expect(await api.syncSkills()).toEqual({
+    ok: false,
+    outcomes: [],
+    error: "Network error: offline",
+  });
 });
 
 describe("plugin results", () => {
@@ -1918,7 +2407,10 @@ describe("plugin results", () => {
     fetchSpy.mockResolvedValueOnce(new Response("not json", { status: 500 }));
     expect(await call()).toEqual({ kind: "error", message: statusMessage });
     offline();
-    expect(await call()).toEqual({ kind: "error", message: "Network error." });
+    expect(await call()).toEqual({
+      kind: "error",
+      message: "Network error.",
+    });
     if (malformed !== undefined) {
       fetchSpy.mockResolvedValueOnce(json(malformed));
       expect(await call()).toMatchObject({ kind: "error" });
@@ -1935,15 +2427,24 @@ describe("plugin results", () => {
     }
     const noUpdate = { kind: "no_update" };
     fetchSpy.mockResolvedValueOnce(json(noUpdate));
-    expect(await api.previewPluginUpdate("p")).toEqual({ kind: "ok", preview: noUpdate });
+    expect(await api.previewPluginUpdate("p")).toEqual({
+      kind: "ok",
+      preview: noUpdate,
+    });
   });
 });
 
 it("a device code's end is told by its header when the body can't be read", async () => {
   fetchSpy.mockResolvedValueOnce(
-    new Response("cut off", { status: 404, headers: { "AoE-Error-Code": "device_code_ended" } }),
+    new Response("cut off", {
+      status: 404,
+      headers: { "AoE-Error-Code": "device_code_ended" },
+    }),
   );
-  expect(await api.fetchDeviceCodeStatus("one")).toMatchObject({ ok: false, code: "device_code_ended" });
+  expect(await api.fetchDeviceCodeStatus("one")).toMatchObject({
+    ok: false,
+    code: "device_code_ended",
+  });
 });
 
 it.each([
@@ -2069,7 +2570,10 @@ describe("profile settings write guard", () => {
   it("PATCHes an allowed section", async () => {
     fetchSpy.mockResolvedValueOnce(json(schema)).mockResolvedValueOnce(empty());
     expect(await api.updateProfileSettings("work", { description: "mine" })).toBe("committed");
-    expect(lastCall()).toMatchObject({ url: "/api/profiles/work/settings", init: { method: "PATCH" } });
+    expect(lastCall()).toMatchObject({
+      url: "/api/profiles/work/settings",
+      init: { method: "PATCH" },
+    });
     expect(bodyOf(lastCall().init)).toEqual({ description: "mine" });
   });
 });
@@ -2082,7 +2586,9 @@ describe("runtime snapshots and cancellation", () => {
   ])("rejects unattested session snapshots and mutation ACKs (%s)", async (_name, headers) => {
     for (const call of [() => api.fetchSessions(), () => api.updateSessionGroup("s1", "")]) {
       fetchSpy.mockResolvedValueOnce(
-        new Response(JSON.stringify(session), { headers: headers as Record<string, string> }),
+        new Response(JSON.stringify(session), {
+          headers: headers as Record<string, string>,
+        }),
       );
       expect(await call()).toBeNull();
     }
@@ -2096,7 +2602,9 @@ describe("runtime snapshots and cancellation", () => {
     ["another epoch", { "aoe-runtime-epoch": "successor", "aoe-runtime-revision": "1" }],
   ])("does not claim a setting committed without its original runtime receipt (%s)", async (_name, headers) => {
     fetchSpy.mockResolvedValueOnce(
-      new Response(JSON.stringify(session), { headers: headers as Record<string, string> }),
+      new Response(JSON.stringify(session), {
+        headers: headers as Record<string, string>,
+      }),
     );
     expect(await api.setSessionNotifications("s1", "default", "boot")).toEqual({ outcome: "uncertain" });
   });
@@ -2114,12 +2622,18 @@ describe("runtime snapshots and cancellation", () => {
   it("does not attest another session or a missing canonical row", async () => {
     for (const body of [null, {}, { ...session, id: "replacement" }]) {
       fetchSpy.mockResolvedValueOnce(runtimeJson(body));
-      expect(await api.setSessionNotifications("s1", "off", "boot")).toEqual({ outcome: "uncertain" });
+      expect(await api.setSessionNotifications("s1", "off", "boot")).toEqual({
+        outcome: "uncertain",
+      });
     }
   });
 
   it("preserves u64 revision precision and the canonical returned fields, including optional outcome", async () => {
-    const canonical = { ...session, notify_on_idle: true, outcome: { acknowledged: true } };
+    const canonical = {
+      ...session,
+      notify_on_idle: true,
+      outcome: { acknowledged: true },
+    };
     fetchSpy.mockResolvedValueOnce(runtimeJson(canonical));
     expect(await api.setSessionNotifications("s1", "all", "boot")).toEqual({
       outcome: "committed",
@@ -2143,7 +2657,10 @@ describe("a start that must leave its container behind", () => {
     const ask = vi.fn().mockResolvedValue(false);
     containerRemovalBus.ask = ask;
     fetchSpy.mockResolvedValueOnce(asks());
-    expect(await api.startSession("s1")).toMatchObject({ ok: false, refused: true });
+    expect(await api.startSession("s1")).toMatchObject({
+      ok: false,
+      refused: true,
+    });
     expect(ask).toHaveBeenCalledWith("Leave it?", true);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
@@ -2160,16 +2677,40 @@ describe("a start that must leave its container behind", () => {
       "/api/sessions/s1/restart",
     ]);
   });
+
+  it("asks once for two starts, and only the one still wanted leaves it", async () => {
+    let answer!: (agreed: boolean) => void;
+    const ask = vi.fn(() => new Promise<boolean>((resolve) => (answer = resolve)));
+    containerRemovalBus.ask = ask;
+    fetchSpy.mockImplementation(() => Promise.resolve(asks()));
+    const closed = new AbortController();
+    const starts = [api.ensureTerminal("s1", 0, true, closed.signal), api.startSession("s1")];
+    await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    closed.abort();
+    answer(true);
+    expect((await Promise.all(starts))[0]).toEqual({
+      ok: false,
+      error: "aborted",
+    });
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/leave-container"))).toHaveLength(1);
+  });
 });
 
 describe("restartSession", () => {
   it("POSTs and reports success, the server message on a refusal, and nothing when offline", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
     expect(await api.restartSession("s 1")).toEqual({ ok: true });
-    expect(lastCall()).toMatchObject({ url: "/api/sessions/s%201/restart", init: { method: "POST" } });
+    expect(lastCall()).toMatchObject({
+      url: "/api/sessions/s%201/restart",
+      init: { method: "POST" },
+    });
 
     fetchSpy.mockResolvedValueOnce(json({ error: "start_failed", message: "Structured restart failed" }, 500));
-    expect(await api.restartSession("s1")).toEqual({ ok: false, message: "Structured restart failed" });
+    expect(await api.restartSession("s1")).toEqual({
+      ok: false,
+      message: "Structured restart failed",
+    });
 
     offline();
     expect(await api.restartSession("s1")).toEqual({ ok: false });
@@ -2177,24 +2718,40 @@ describe("restartSession", () => {
 
   it("sends only the chosen tool as the JSON body", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
-    expect(await api.restartSession("s1", { tool: "codex" })).toEqual({ ok: true });
+    expect(await api.restartSession("s1", { tool: "codex" })).toEqual({
+      ok: true,
+    });
     const { url, init } = lastCall();
     expect(url).toBe("/api/sessions/s1/restart");
-    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ tool: "codex" }) });
+    expect(init).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ tool: "codex" }),
+    });
   });
 });
 
 describe("account switching", () => {
   it("restarts with the tool and demands the conversation carry, surfacing a 409 reason", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
-    expect(await api.switchSessionAccount("s1", "claude-b")).toEqual({ ok: true });
+    expect(await api.switchSessionAccount("s1", "claude-b")).toEqual({
+      ok: true,
+    });
     const { url, init } = lastCall();
     expect(url).toBe("/api/sessions/s1/restart");
     expect(init?.method).toBe("POST");
-    expect(bodyOf(init)).toEqual({ tool: "claude-b", require_account_carry: true });
+    expect(bodyOf(init)).toEqual({
+      tool: "claude-b",
+      require_account_carry: true,
+    });
 
     fetchSpy.mockResolvedValueOnce(
-      json({ error: "account_swap_unavailable", message: "Cannot switch. Nothing changed." }, 409),
+      json(
+        {
+          error: "account_swap_unavailable",
+          message: "Cannot switch. Nothing changed.",
+        },
+        409,
+      ),
     );
     expect(await api.switchSessionAccount("s1", "claude-b")).toEqual({
       ok: false,
@@ -2206,7 +2763,11 @@ describe("account switching", () => {
 describe("fetchTaskOutput", () => {
   it("requests the task output of a session with both ids encoded", async () => {
     fetchSpy.mockResolvedValueOnce(json({ exists: true, output: "hi", truncated: false }));
-    expect(await api.fetchTaskOutput("s 1", "t/2")).toEqual({ exists: true, output: "hi", truncated: false });
+    expect(await api.fetchTaskOutput("s 1", "t/2")).toEqual({
+      exists: true,
+      output: "hi",
+      truncated: false,
+    });
     expect(lastCall().url).toBe("/api/sessions/s%201/acp/tasks/t%2F2/output");
   });
 });
@@ -2299,9 +2860,19 @@ it("takes an empty answer for a removed Speech connection, in Safari too", async
 });
 
 it("keeps the code of a Speech refusal whose body breaks off", async () => {
-  const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
-  fetchSpy.mockResolvedValueOnce(new Response(cut, { status: 409, headers: { "AoE-Error-Code": "speech_changed" } }));
-  expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
+  const cut = new ReadableStream({
+    pull: (body) => body.error(new TypeError("network error")),
+  });
+  fetchSpy.mockResolvedValueOnce(
+    new Response(cut, {
+      status: 409,
+      headers: { "AoE-Error-Code": "speech_changed" },
+    }),
+  );
+  expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({
+    ok: false,
+    code: "speech_changed",
+  });
 });
 
 const speechWord = (word: string, ...heard: string[]) => ({ word, heard });

@@ -953,12 +953,13 @@ mod tests {
                 let (other, path) = construction_runtime();
                 drop(path);
                 if let Some(endpoint) = pinned {
-                    let (mut pin, _) = fake_sandbox_pin(other.path(), "old", 0, "");
+                    let dead = "error during connect: ssh: connect to host old port 22: \
+                                Connection refused";
+                    let (mut pin, _) = fake_sandbox_pin(other.path(), "old", 1, dead);
                     pin.runtime.endpoint = endpoint.into();
-                    pin.runtime.program =
-                        other
-                            .path()
-                            .join(if answers { "bin/docker" } else { "bin/missing" });
+                    if answers {
+                        pin.runtime.program = other.path().join("bin/docker");
+                    }
                     let sandbox = instance.sandbox_info.as_mut().unwrap();
                     sandbox.container_id = Some("old".into());
                     if present {

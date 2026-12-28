@@ -62,6 +62,25 @@ pub(super) const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+/// Whether a client's error is the network's or SSH's, which no runtime words as its own.
+fn failed_to_connect(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    [
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "i/o timeout",
+        "context deadline exceeded",
+        "no such host",
+        "could not resolve hostname",
+        "no route to host",
+        "host is down",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 impl RuntimeExecutionSnapshot {
     fn runtime(&self) -> ContainerRuntime {
         match self.kind {
@@ -119,9 +138,25 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
+    /// The recorded client, or the installed one when an upgrade removed that path.
+    fn client(&self) -> std::path::PathBuf {
+        if self.program.is_file() {
+            return self.program.clone();
+        }
+        let binary = self.runtime().base.binary;
+        which::which_in(binary, self.value("PATH"), self.working_dir())
+            .unwrap_or_else(|_| self.program.clone())
+    }
+
     /// Replaces a failure to ask this endpoint with what the user can do about it.
     fn unreachable(&self, error: super::error::DockerError) -> super::error::DockerError {
         use super::error::DockerError;
+        let error = match error {
+            DockerError::InspectFailed(stderr) if failed_to_connect(&stderr) => {
+                DockerError::DaemonNotRunning
+            }
+            error => error,
+        };
         match error {
             DockerError::NotInstalled | DockerError::DaemonNotRunning | DockerError::IoError(_) => {
                 tracing::warn!(target: "containers.runtime", endpoint = %self.endpoint, %error,
@@ -214,7 +249,7 @@ impl RuntimeExecutionSnapshot {
     }
 
     pub(crate) fn command(&self, args: &[String]) -> std::process::Command {
-        let mut command = std::process::Command::new(&self.program);
+        let mut command = std::process::Command::new(self.client());
         command.args(&self.global_arguments).args(args);
         self.route(&mut command);
         command
@@ -266,19 +301,21 @@ impl RuntimeExecutionSnapshot {
         let mut argv = vec!["env".to_owned()];
         argv.extend(unset);
         argv.extend(set);
-        argv.push(self.program.to_string_lossy().into_owned());
+        argv.push(self.client().to_string_lossy().into_owned());
         argv.extend(self.global_arguments.iter().cloned());
         argv.extend(args.iter().cloned());
         argv
     }
 
-    /// The client flag that names this endpoint, for a command shown to the user.
-    pub(crate) fn host_flag(&self) -> Option<String> {
+    /// The client flags that reach this endpoint, for a command shown to the user.
+    pub(crate) fn endpoint_flags(&self) -> Vec<String> {
         let flag = match self.kind {
             crate::session::ContainerRuntimeName::Docker => "--host",
             _ => "--url",
         };
-        (!self.endpoint.starts_with("local://")).then(|| format!("{flag}={}", self.endpoint))
+        let host =
+            (!self.endpoint.starts_with("local://")).then(|| format!("{flag}={}", self.endpoint));
+        self.global_arguments.iter().cloned().chain(host).collect()
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
@@ -675,9 +712,7 @@ impl RuntimeExecutionSnapshot {
         let command = runtime.exec_command(name, options, command, interactive);
         format!(
             "{}{}{}",
-            crate::session::environment::shell_escape(
-                self.program.to_str().expect("validated runtime path")
-            ),
+            crate::session::environment::shell_escape(&self.client().to_string_lossy()),
             self.global_arguments
                 .iter()
                 .map(|arg| format!(

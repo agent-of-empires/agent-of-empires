@@ -1336,6 +1336,16 @@ impl ContainerRuntime {
             .collect()
     }
 
+    /// A recorded endpoint may be a host that no longer answers, and polls wait here.
+    fn list_output(&self, cmd: &mut std::process::Command) -> Result<std::process::Output> {
+        match &self.base.endpoint {
+            Some(_) => self
+                .base
+                .probe_output_with_timeout(cmd, RECORDED_LIST_TIMEOUT),
+            None => self.base.probe_output(cmd),
+        }
+    }
+
     /// Empty when the runtime cannot list, so an absent name means unknown, not stopped.
     pub fn batch_container_states(&self, prefix: &str) -> HashMap<String, ContainerState> {
         match self.kind {
@@ -1349,14 +1359,7 @@ impl ContainerRuntime {
                     "--format",
                     "{{.Names}}\t{{.State}}",
                 ]);
-                // A recorded endpoint may be a host that no longer answers, and polls wait here.
-                let output = match &self.base.endpoint {
-                    Some(_) => self
-                        .base
-                        .probe_output_with_timeout(&mut cmd, RECORDED_LIST_TIMEOUT),
-                    None => self.base.probe_output(&mut cmd),
-                };
-                let output = match output {
+                let output = match self.list_output(&mut cmd) {
                     Ok(output) if output.status.success() => output,
                     _ => return HashMap::new(),
                 };
@@ -1381,7 +1384,7 @@ impl ContainerRuntime {
                     "--format",
                     "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.PIDs}}",
                 ]);
-                let output = match self.base.probe_output(&mut cmd) {
+                let output = match self.list_output(&mut cmd) {
                     Ok(output) if output.status.success() => output,
                     _ => return super::stats::StatsMap::new(),
                 };

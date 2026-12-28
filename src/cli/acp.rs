@@ -231,6 +231,10 @@ pub enum AcpCommands {
         /// Optional model override forwarded to the new agent.
         #[arg(long)]
         model: Option<String>,
+        /// When the address the session's sandbox container was built on does not answer, leave
+        /// the container there and build a new one. The old one may still be running.
+        #[arg(long)]
+        leave_container: bool,
     },
     /// Switch a structured session to another account of the same agent,
     /// keeping the conversation. Accounts are tool names with their own
@@ -245,6 +249,10 @@ pub enum AcpCommands {
         /// Tool name of the target account, as declared in
         /// `[session.agent_config_dir]` (e.g. `claude-b`).
         tool: String,
+        /// When the address the session's sandbox container was built on does not answer, leave
+        /// the container there and build a new one. The old one may still be running.
+        #[arg(long)]
+        leave_container: bool,
     },
     /// Re-route a session to another LLM provider its agent declares, such
     /// as Claude's api, bedrock or vertex, keeping the transcript. Refused
@@ -261,6 +269,10 @@ pub enum AcpCommands {
         session: String,
         /// Provider id to route through; the daemon checks it against the agent.
         provider: String,
+        /// When the address the session's sandbox container was built on does not answer, leave
+        /// the container there and build a new one. The old one may still be running.
+        #[arg(long)]
+        leave_container: bool,
     },
 }
 
@@ -331,11 +343,18 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             session,
             target,
             model,
-        } => switch_agent(&session, &target, model.as_deref()).await,
-        AcpCommands::SwitchAccount { session, tool } => switch_account(&session, &tool).await,
-        AcpCommands::SwitchProvider { session, provider } => {
-            switch_provider(&session, &provider).await
-        }
+            leave_container,
+        } => switch_agent(&session, &target, model.as_deref(), leave_container).await,
+        AcpCommands::SwitchAccount {
+            session,
+            tool,
+            leave_container,
+        } => switch_account(&session, &tool, leave_container).await,
+        AcpCommands::SwitchProvider {
+            session,
+            provider,
+            leave_container,
+        } => switch_provider(&session, &provider, leave_container).await,
     }
 }
 
@@ -1127,6 +1146,12 @@ async fn restart(session: &str, leave_container: bool) -> Result<()> {
         ) => {
             return Err(err).with_context(|| format!("could not confirm ACP restart for {session}"))
         }
+        Err(HttpError::Daemon(
+            error @ DaemonClientError::Status {
+                code: Some(crate::daemon::ApiErrorCode::ContainerLeaveRequired),
+                ..
+            },
+        )) => return Err(super::session::container_leave_required(&error)),
         result => result?,
     }
     println!("Agent worker for {session} is running.");
@@ -1311,9 +1336,17 @@ the worker is restarted automatically and the transcript is preserved. If the se
     )
 }
 
-async fn switch_agent(session: &str, target: &str, model: Option<&str>) -> Result<()> {
+async fn switch_agent(
+    session: &str,
+    target: &str,
+    model: Option<&str>,
+    leave_container: bool,
+) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
+    if leave_container {
+        super::session::leave_container(&client.daemon_client().await?, session).await?;
+    }
     let resp = client
         .switch_agent(session, target, model, Some("manual"))
         .await
@@ -1322,13 +1355,13 @@ async fn switch_agent(session: &str, target: &str, model: Option<&str>) -> Resul
     Ok(())
 }
 
-async fn switch_account(session: &str, tool: &str) -> Result<()> {
+async fn switch_account(session: &str, tool: &str, leave_container: bool) -> Result<()> {
     let body = crate::daemon::RestartSessionBody {
         tool: Some(tool.to_owned()),
         require_account_carry: true,
         ..Default::default()
     };
-    let row = super::session::restart_through_daemon(None, session, body, false, |row| {
+    let row = super::session::restart_through_daemon(None, session, body, leave_container, |row| {
         anyhow::ensure!(
             row.view == crate::session::View::Structured,
             "'{}' is not a structured session; use `aoe session restart --tool {tool}`",
@@ -1353,9 +1386,12 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
     Ok(())
 }
 
-async fn switch_provider(session: &str, provider: &str) -> Result<()> {
+async fn switch_provider(session: &str, provider: &str, leave_container: bool) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
+    if leave_container {
+        super::session::leave_container(&client.daemon_client().await?, session).await?;
+    }
     let resp = client
         .switch_provider(session, provider)
         .await

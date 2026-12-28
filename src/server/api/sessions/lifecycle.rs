@@ -3233,14 +3233,29 @@ pub async fn leave_container(
     {
         return response;
     }
+    let Some(mut row) = crate::server::api::find_instance(&state, &id).await else {
+        return crate::server::api::session_not_found();
+    };
+    let pin = row.sandbox_pin.clone();
+    // Asked before the locks: an address that does not answer can take a minute to say so.
+    // Refused when the container is there after all: the start then uses it.
+    let left = tokio::task::spawn_blocking(move || {
+        let left = crate::session::worktree_edit::leave_unreachable_pin(&mut row);
+        (row, left.ok().flatten())
+    })
+    .await;
+    let (row, message) = match left {
+        Ok((row, Some(message))) => (row, message),
+        Ok((_, None)) => {
+            return Json(crate::daemon::LeftContainer { message: None }).into_response()
+        }
+        Err(error) => return leave_container_failed(&id, &error.into()),
+    };
     let _namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(&id).await;
     let _guard = lock.lock().await;
-    let Some(row) = crate::server::api::find_instance(&state, &id).await else {
-        return crate::server::api::session_not_found();
-    };
     let worker_state = state.clone();
-    let left = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
+    let forgotten = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let store = crate::server::session_store::NativeSessionStore::open(
             worker_state,
             &row.source_profile,
@@ -3248,41 +3263,40 @@ pub async fn leave_container(
         )?;
         let store: &dyn crate::session::SessionStore = &store;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&row.id)?;
-        let Some(mut row) = store.load()?.into_iter().find(|saved| saved.id == row.id) else {
-            return Err(LifecycleTargetError::Missing.into());
-        };
-        let pin = row.sandbox_pin.clone();
-        // Refused when the container is there after all: the start then uses it.
-        let left = crate::session::worktree_edit::leave_unreachable_pin(&mut row)
-            .ok()
-            .flatten();
-        if left.is_some() {
-            store.update(|rows, _| {
-                let saved = rows
-                    .iter_mut()
-                    .find(|saved| saved.id == row.id && saved.sandbox_pin == pin)
-                    .ok_or(LifecycleTargetError::Busy)?;
-                saved.forget_sandbox_pin();
-                Ok(())
-            })?;
-        }
-        Ok(left)
+        store.update(|rows, _| {
+            let saved = rows
+                .iter_mut()
+                .find(|saved| saved.id == row.id)
+                .ok_or(LifecycleTargetError::Missing)?;
+            // A start or a second consent moved it meanwhile.
+            if saved.sandbox_pin != pin {
+                return Err(LifecycleTargetError::Busy.into());
+            }
+            saved.forget_sandbox_pin();
+            Ok(())
+        })
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result);
-    match left {
-        Ok(message) => Json(crate::daemon::LeftContainer { message }).into_response(),
-        Err(error) => lifecycle_rejection(&state, &error).unwrap_or_else(|| {
-            tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"),
-                "could not leave the sandbox container behind");
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "leave_container_failed",
-                "AoE could not record that the container stays behind. Nothing has changed. Try again.",
-            )
-        }),
+    match forgotten {
+        Ok(()) => Json(crate::daemon::LeftContainer {
+            message: Some(message),
+        })
+        .into_response(),
+        Err(error) => lifecycle_rejection(&state, &error)
+            .unwrap_or_else(|| leave_container_failed(&id, &error)),
     }
+}
+
+fn leave_container_failed(id: &str, error: &anyhow::Error) -> axum::response::Response {
+    tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"),
+        "could not leave the sandbox container behind");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "leave_container_failed",
+        "AoE could not record that the container stays behind. Nothing has changed. Try again.",
+    )
 }
 
 /// `GET /api/sessions/{id}/account-targets`: the configured tool names this session can swap to

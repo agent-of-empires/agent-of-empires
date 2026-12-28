@@ -502,6 +502,15 @@ impl HomeView {
             PaneIntent::Preview => "Tool preview failed",
             PaneIntent::Attach => "Attachment failed",
             PaneIntent::LiveSend(_) | PaneIntent::Focus(_) => "Live send failed",
+            PaneIntent::Send { message, target } if asking => {
+                self.keep_unsent(
+                    &pending.id,
+                    target,
+                    &message,
+                    super::send::Dropped::Superseded,
+                );
+                return None;
+            }
             PaneIntent::Send { message, target } => {
                 let title = self.send_title(&pending.id);
                 self.refuse_send(&pending.id, target, &title, &message, error);

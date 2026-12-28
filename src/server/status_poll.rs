@@ -271,7 +271,11 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
         .await
         .iter()
         .filter(|row| row.is_sandboxed() && !row.is_trashed())
-        .map(|row| row.id.clone())
+        .map(|row| {
+            let pinned = row.sandbox_pin.is_some();
+            let container = pinned.then(|| crate::containers::DockerContainer::for_session(row));
+            (row.id.clone(), container)
+        })
         .collect();
     if candidates.is_empty() {
         return;
@@ -287,9 +291,16 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
             return;
         }
     };
-    for id in candidates {
+    for (id, pinned) in candidates {
         if state.shutdown.is_cancelled() {
             return;
+        }
+        // Before the locks below: a recorded address that is gone can take a minute to say so.
+        if let Some(container) = pinned {
+            let answers = tokio::task::spawn_blocking(move || container.is_running().is_ok());
+            if !answers.await.unwrap_or(false) {
+                continue;
+            }
         }
         let namespace = state.profile_namespace.read().await;
         let worker_state = state.clone();

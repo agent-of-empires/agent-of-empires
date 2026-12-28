@@ -158,7 +158,11 @@ describe("interaction card retries through the session hook", () => {
             operation_error: null,
           };
           const buttonName = kind === "approval" ? "Allow" : "Submit";
-          lastSocket().message({ session_id: sessionId, seq: 1, event: { UserPromptSent: { text: "request A" } } });
+          lastSocket().message({
+            session_id: sessionId,
+            seq: 1,
+            event: { UserPromptSent: { text: "request A" } },
+          });
           lastSocket().message({
             session_id: sessionId,
             seq: 2,
@@ -167,9 +171,19 @@ describe("interaction card retries through the session hook", () => {
           });
           // Pending cards are daemon-folded control state, not a client fold
           // of the raw request event. Establish the actual card before failure.
-          lastSocket().message({ kind: "reduced_state", seq: 2, state: requested });
+          lastSocket().message({
+            kind: "reduced_state",
+            seq: 2,
+            state: requested,
+          });
           await flushAsync();
-          expect((screen.getByRole("button", { name: buttonName }) as HTMLButtonElement).disabled).toBe(false);
+          expect(
+            (
+              screen.getByRole("button", {
+                name: buttonName,
+              }) as HTMLButtonElement
+            ).disabled,
+          ).toBe(false);
           expect(latest.pendingApprovals.map((card) => card.nonce)).toEqual(kind === "approval" ? [nonce] : []);
           expect(latest.pendingElicitations.map((card) => card.nonce)).toEqual(kind === "elicitation" ? [nonce] : []);
           expect(attempts).toBe(0);
@@ -178,16 +192,26 @@ describe("interaction card retries through the session hook", () => {
             seq: 3,
             event: { PromptRuntimeError: { message: canonical, evidence } },
           });
-          lastSocket().message({ session_id: sessionId, seq: 4, event: { Stopped: { reason: "prompt_failed" } } });
+          lastSocket().message({
+            session_id: sessionId,
+            seq: 4,
+            event: { Stopped: { reason: "prompt_failed" } },
+          });
           lastSocket().message({
             kind: "reduced_state",
             seq: 4,
-            state: { ...requested, turn_active: false, operation_error: evidence },
+            state: {
+              ...requested,
+              turn_active: false,
+              operation_error: evidence,
+            },
           });
           await flushAsync();
           expect(screen.getByText(canonical)).toBeTruthy();
           if (kind === "elicitation") {
-            fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "retained answer" } });
+            fireEvent.change(screen.getByPlaceholderText("Type your answer"), {
+              target: { value: "retained answer" },
+            });
           }
           fireEvent.click(screen.getByRole("button", { name: buttonName }));
           const noun = kind === "approval" ? "approval" : "question";
@@ -197,7 +221,13 @@ describe("interaction card retries through the session hook", () => {
               : `Network error resolving ${noun}: offline request`;
           expect(await screen.findByText(message)).toBeTruthy();
           await waitFor(() =>
-            expect((screen.getByRole("button", { name: buttonName }) as HTMLButtonElement).disabled).toBe(false),
+            expect(
+              (
+                screen.getByRole("button", {
+                  name: buttonName,
+                }) as HTMLButtonElement
+              ).disabled,
+            ).toBe(false),
           );
           if (kind === "approval") {
             for (const name of ["Always", "Deny"]) {
@@ -237,7 +267,9 @@ describe("TrashedWorkerStoppedBanner", () => {
     const onRestore = vi.fn(() => new Promise<boolean>(() => {}));
     render(<TrashedWorkerStoppedBanner sessionId="sess-9" onRestore={onRestore} />);
     fireEvent.click(screen.getByRole("button", { name: "Restore" }));
-    const pending = screen.getByRole("button", { name: "Restoring…" }) as HTMLButtonElement;
+    const pending = screen.getByRole("button", {
+      name: "Restoring…",
+    }) as HTMLButtonElement;
     expect(pending.disabled).toBe(true);
     fireEvent.click(pending);
     expect(onRestore).toHaveBeenCalledTimes(1);
@@ -249,7 +281,10 @@ describe("SessionBanners login-required startup error command and profile", () =
     const fetchSpy = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ login_id: "login-1", url: "https://login.example.test/authorize?code=true" }),
+      json: async () => ({
+        login_id: "login-1",
+        url: "https://login.example.test/authorize?code=true",
+      }),
     });
     vi.stubGlobal("fetch", fetchSpy);
     render(
@@ -259,7 +294,11 @@ describe("SessionBanners login-required startup error command and profile", () =
         state={{
           ...emptyAcpState(),
           startupError: "sandbox login required for personal: run `aoe sandbox login --tool personal --command claude`",
-          startupCause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+          startupCause: {
+            kind: "sandbox_login_required",
+            command: "claude",
+            profile: "work",
+          },
         }}
         acpWorkerState="absent"
         trashedAt={null}
@@ -286,7 +325,10 @@ describe("StartupWaitLine", () => {
   const reducedMotion = (reduce: boolean) =>
     vi.stubGlobal(
       "matchMedia",
-      vi.fn((query: string) => ({ matches: reduce && query.includes("reduce"), media: query })),
+      vi.fn((query: string) => ({
+        matches: reduce && query.includes("reduce"),
+        media: query,
+      })),
     );
   afterEach(() => vi.unstubAllGlobals());
 
@@ -304,6 +346,7 @@ describe("StartupWaitLine", () => {
     const spawn = vi.fn().mockResolvedValue({
       ok: status === 200,
       status,
+      headers: new Headers(),
       text: () => Promise.resolve(status === 200 ? "" : "worker_not_stopped"),
     });
     vi.stubGlobal("fetch", spawn);
@@ -497,7 +540,11 @@ describe("StartupWaitLine", () => {
     act(() => vi.advanceTimersByTime(40_000));
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:40");
     owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
-    owner.dispatch(frame(4, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }));
+    owner.dispatch(
+      frame(4, {
+        AgentSwitched: { from: "claude", to: "codex", reason: "manual" },
+      }),
+    );
     owner.poll("running", false, "Codex");
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
     expect(screen.queryByRole("button", { name: "Restart Codex" })).toBeNull();
@@ -526,7 +573,10 @@ describe("StartupWaitLine", () => {
 });
 
 describe("SessionBanners Retry", () => {
-  const frame = (seq: number, event: AcpEvent): Action => ({ kind: "frame", frame: { session_id: "s1", seq, event } });
+  const frame = (seq: number, event: AcpEvent): Action => ({
+    kind: "frame",
+    frame: { session_id: "s1", seq, event },
+  });
   const FIRST =
     'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
   const banner = () => screen.queryByTestId("startup-error-banner");
@@ -552,7 +602,12 @@ describe("SessionBanners Retry", () => {
         : emptyAcpState();
       const [state, send] = useReducer(
         reducer,
-        reducer(history, frame(previouslyAssigned ? 2 : 1, { AgentStartupError: { message: FIRST } })),
+        reducer(
+          history,
+          frame(previouslyAssigned ? 2 : 1, {
+            AgentStartupError: { message: FIRST },
+          }),
+        ),
       );
       dispatch = send;
       const connection = {
@@ -585,7 +640,13 @@ describe("SessionBanners Retry", () => {
         rerender(<Owner sessionStopped={sessionStopped} worker={worker} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
-        act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
+        act(async () =>
+          respond({
+            ok: status < 400,
+            status,
+            text: () => Promise.resolve(body),
+          }),
+        ),
     };
   }
 
@@ -649,7 +710,13 @@ describe("SessionBanners Retry", () => {
       "a changed error brings the banner back naming it",
       async (o) => {
         await o.respond(200, "");
-        o.dispatch(frame(2, { AgentStartupError: { message: "restart spawn failed: capacity full" } }));
+        o.dispatch(
+          frame(2, {
+            AgentStartupError: {
+              message: "restart spawn failed: capacity full",
+            },
+          }),
+        );
       },
       "It failed differently this time: capacity full",
     ],

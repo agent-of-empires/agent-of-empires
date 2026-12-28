@@ -628,7 +628,8 @@ impl Instance {
         )
     }
 
-    /// [`Self::check_sandbox_endpoint`] for a caller that only asks.
+    /// Whether a start would find the session's container or may build one, for a caller that
+    /// only asks.
     pub fn ensure_local_sandbox_endpoint(&self) -> Result<()> {
         self.check_sandbox_endpoint(&crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
