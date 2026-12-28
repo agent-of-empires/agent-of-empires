@@ -658,6 +658,9 @@ pub struct CreateGroupBody {
 pub struct MoveGroupBody {
     pub source: GroupLocation,
     pub target: GroupLocation,
+    /// The Sessions the client shows under `source`; a different set is refused with `group_membership_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_ids: Option<Vec<String>>,
 }
 /// Replace the shared Custom order of rows (workspace ids), of Repository headers
 /// (repository paths), or both; an absent list keeps its value.

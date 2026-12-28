@@ -784,6 +784,39 @@ response is `201 {"ok": true}` with the mutation receipt headers.
 Nothing is written when a request is refused. Without `sessions`, an empty Group
 is created; `aoe group create` does this.
 
+## PATCH /api/groups
+
+Move a Group, with every Group and Session under it, to another path or
+profile. The body is
+
+```json
+{
+  "source": { "profile": "default", "path": "work/api" },
+  "target": { "profile": "default", "path": "work/backend" },
+  "expected_session_ids": ["<session id>"]
+}
+```
+
+`expected_session_ids` is optional: the Sessions the client shows under the
+source Group, its own and its subgroups'. When it is present and the Sessions
+under that path differ, the move is refused. Whether or not it is sent, the
+Daemon reads the Sessions to move once before it takes its locks and again
+under them, and refuses a move whose Sessions changed in between. The response
+is `200 {"ok": true}` with the mutation receipt headers.
+
+| Status | `AoE-Error-Code` | Meaning |
+| --- | --- | --- |
+| `400` | | A path is empty, a project header, or not a valid label. |
+| `403` | `read_only` | The Daemon runs `--read-only`. |
+| `403` | `cityhall_mode` | CityHall mode and the move changes profile. |
+| `403` | | CityHall mode and a Session under the Group is not in Structured view. |
+| `404` | | A profile or the source Group does not exist. |
+| `409` | `group_membership_changed` | The Sessions under the source Group are not the ones named, or changed before the move committed. |
+| `409` | | The target Group exists, a moved Session would duplicate one in the target profile, or a Session is being created or deleted. |
+| `503` | | The runtime is not healthy. |
+
+Nothing is written when a request is refused.
+
 ## GET /api/sessions
 
 List sessions. Returns every session by default, including trashed and

@@ -9792,6 +9792,63 @@ async fn group_move_rechecks_the_choice_against_the_stored_rows() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn group_move_refuses_sessions_the_client_did_not_name() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, GroupLocation, MoveGroupBody};
+    use crate::server::test_support::{build_test_app_state, refresh_canonical_metadata_for_test};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let rows: Vec<Instance> = ["One", "Two"]
+        .iter()
+        .map(|title| {
+            let mut row = Instance::new(title, &format!("/tmp/group-{title}"));
+            row.source_profile = "default".into();
+            row.group_path = "team/a".into();
+            row
+        })
+        .collect();
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|stored, groups| {
+        stored.extend(rows.clone());
+        groups.push(crate::session::Group::new("a", "team/a"));
+        Ok(())
+    })?;
+    let state = build_test_app_state(rows);
+    refresh_canonical_metadata_for_test(&state).await;
+    let files = || -> anyhow::Result<_> {
+        let groups = storage.sessions_path().with_file_name("groups.json");
+        Ok((
+            std::fs::read(storage.sessions_path())?,
+            std::fs::read(groups)?,
+        ))
+    };
+    let before = files()?;
+    for (source, expected) in [("team/a", &ids[..1]), ("team/A", &ids[..])] {
+        let location = |path: &str| GroupLocation {
+            profile: "default".into(),
+            path: path.into(),
+        };
+        let response = crate::server::api::move_group(
+            State(state.clone()),
+            Ok(Json(MoveGroupBody {
+                source: location(source),
+                target: location("team/b"),
+                expected_session_ids: Some(expected.to_vec()),
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{source}");
+        assert_eq!(
+            response.headers()["aoe-error-code"],
+            ApiErrorCode::GroupMembershipChanged.as_str()
+        );
+        assert_eq!(files()?, before, "{source}");
+    }
+    Ok(())
+}
+
 // --- #2066: web-API on_create hook trust + execution ---
 
 /// Write `.agent-of-empires/config.toml` with the given `on_create` hooks

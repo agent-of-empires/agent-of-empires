@@ -88,17 +88,24 @@ fn check_row(row: &Instance, cityhall: bool) -> Result<()> {
     Ok(())
 }
 
+fn membership_changed() -> anyhow::Error {
+    reject_with_code(
+        ApiErrorCode::GroupMembershipChanged,
+        "Group membership changed",
+    )
+}
+
 fn check_members(rows: &[Instance], root: &str, ids: &[String], cityhall: bool) -> Result<()> {
     let mut count = 0;
     for row in rows.iter().filter(|row| belongs(&row.group_path, root)) {
         check_row(row, cityhall)?;
         if ids.binary_search(&row.id).is_err() {
-            return Err(reject(StatusCode::CONFLICT, "Group membership changed"));
+            return Err(membership_changed());
         }
         count += 1;
     }
     if count != ids.len() {
-        return Err(reject(StatusCode::CONFLICT, "Group membership changed"));
+        return Err(membership_changed());
     }
     Ok(())
 }
@@ -194,6 +201,14 @@ pub async fn move_group(
                 StatusCode::CONFLICT,
                 "Group contains duplicate session identities",
             ));
+        }
+        if let Some(expected) = &body.expected_session_ids {
+            let mut expected = expected.clone();
+            expected.sort_unstable();
+            expected.dedup();
+            if expected != ids {
+                return Err(membership_changed());
+            }
         }
         Ok((body, source, target, ids))
     })
