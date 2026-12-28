@@ -279,7 +279,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
     // paints history instead of blank; the WS snapshot reconciles by id. Capture
     // the error rather than toasting, so a shared root cause folds into one
     // message with the WS error below.
-    let replay_err = load_tail_rows(&mut state).await;
+    let replay_err = load_newest_turn(&mut state).await;
     // `reconcile_selection` also focus-grabs a pending approval (modal). A
     // pending elicitation is auto-presented by the caller.
     state.reconcile_selection();
@@ -718,6 +718,7 @@ async fn handle_terminal_event(
                 slash_picker_open: state.slash_picker_open(),
                 mention_picker_open: state.mention.is_some(),
                 caret_at_origin: state.caret_at_origin(),
+                prompt_above: state.prompt_above.get().is_some(),
                 browsing_queue: state.browsing_queue(),
                 queue_len: state.queue.len(),
                 choice_picker_open: state.choice.is_some(),
@@ -931,6 +932,12 @@ async fn handle_terminal_event(
                 if delta < 0 && state.scroll_offset.get() == 0 && state.transcript.has_more_older {
                     load_older_rows(state, toast_deadline).await;
                 }
+            }
+            Ok(false)
+        }
+        Intent::GoToPrompt => {
+            if let Some(line) = state.prompt_above.get() {
+                state.scroll_offset.set(line);
             }
             Ok(false)
         }
@@ -2415,6 +2422,26 @@ fn reconcile_snapshot_rows(
     t.has_more_older = base_seq > 0;
 }
 
+/// On opening, load the newest page of rows, and older ones until a prompt is there, so that a long
+/// answer comes with its own. The dashboard stops after as many pages. A slow daemon doesn't hold
+/// up the view for them.
+async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
+    let error = load_tail_rows(state).await;
+    let older = async {
+        for _ in 0..5 {
+            let has_prompt = state.transcript.rows().iter().any(render::is_prompt);
+            if has_prompt
+                || !state.transcript.has_more_older
+                || load_older_page(state).await.is_err()
+            {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), older).await;
+    error
+}
+
 /// Load the newest page of server-folded rows via `?view=rows&before=` and
 /// reconcile it into the row buffer; older rows page in on scroll. Used on
 /// open, after a lag and on a bounded reset.
@@ -2446,34 +2473,36 @@ async fn load_tail_rows(state: &mut StructuredViewState) -> Option<String> {
     }
 }
 
-/// Page the next older batch of rows in front of the ones held. The row at the
-/// top of the pane is anchored first, so the next frame keeps the reader on it
-/// instead of letting the new rows push it down.
 async fn load_older_rows(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    let before = state.transcript.oldest_seq;
-    match state
-        .http
-        .replay_rows_before(&state.session_id, before, REPLAY_PAGE_SIZE)
-        .await
-    {
-        Ok(page) => {
-            let next = page.next_cursor.unwrap_or(before);
-            if state.scroll_offset.get() != u16::MAX {
-                state.anchor_scroll_to_top_line();
-            }
-            state
-                .transcript
-                .prepend_older_rows(page.rows.unwrap_or_default());
-            state.transcript.oldest_seq = next;
-            state.transcript.has_more_older = page.has_more && next < before;
-        }
-        Err(e) => set_toast(
+    if let Err(e) = load_older_page(state).await {
+        set_toast(
             state,
             toast_deadline,
             format!("older history failed: {e}"),
             ToastKind::Error,
-        ),
+        );
     }
+}
+
+/// Page the next older batch of rows in front of the ones held. The row at the
+/// top of the pane is anchored first, so the next frame keeps the reader on it
+/// instead of letting the new rows push it down.
+async fn load_older_page(state: &mut StructuredViewState) -> Result<(), HttpError> {
+    let before = state.transcript.oldest_seq;
+    let page = state
+        .http
+        .replay_rows_before(&state.session_id, before, REPLAY_PAGE_SIZE)
+        .await?;
+    let next = page.next_cursor.unwrap_or(before);
+    if state.scroll_offset.get() != u16::MAX {
+        state.anchor_scroll_to_top_line();
+    }
+    state
+        .transcript
+        .prepend_older_rows(page.rows.unwrap_or_default());
+    state.transcript.oldest_seq = next;
+    state.transcript.has_more_older = page.has_more && next < before;
+    Ok(())
 }
 
 /// Pull a fresh daemon queue snapshot into the mirror, preserving an active
@@ -3600,6 +3629,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queries.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_opens_with_its_prompt() {
+        let event = |seq| match seq {
+            500 => crate::acp::state::test_support::prompt("Fix the build"),
+            _ => chunk_event(seq),
+        };
+        let (mut state, queries, server) = history_server_of(2300, event).await;
+        assert_eq!(load_newest_turn(&mut state).await, None);
+        assert!(state.transcript.rows().iter().any(render::is_prompt));
+        assert_eq!(queries.lock().unwrap().len(), 2, "no page more than needed");
         server.abort();
     }
 

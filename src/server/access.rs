@@ -619,6 +619,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/switch-provider"),
     // Global settings / ops / shared workspace ordering.
     ("PATCH", "/api/settings"),
+    ("PATCH", "/api/settings/serve"),
     ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model"),
     ("PATCH", "/api/log-level"),
     ("PUT", "/api/workspace-ordering"),
@@ -1902,6 +1903,7 @@ mod tests {
     #[derive(PartialEq)]
     enum Elevation {
         Elevated,
+        LocalOwnerOnly,
         NotElevated,
         Unexercised(&'static str),
     }
@@ -2133,6 +2135,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/unread", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/worktree-name", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/settings", Elevation::Elevated, "{\"session\":{\"sidebar_position\":\"right\"}}"),
+        ("PATCH", "/api/settings/serve", Elevation::LocalOwnerOnly, r#"{"port":8090}"#),
         ("PATCH", "/api/setup", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sidebar-view", Elevation::NotElevated, "{}"),
         ("POST", "/api/skills", Elevation::Elevated, "{}"),
@@ -2279,23 +2282,27 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("{method} {path} did not answer"))
             .unwrap();
+            let refusal = match class {
+                Elevation::LocalOwnerOnly => "local_owner_required",
+                _ => "elevation_required",
+            };
             let header_refused = response.status() == axum::http::StatusCode::FORBIDDEN
                 && response.headers().get(crate::daemon::ERROR_CODE_HEADER)
-                    == Some(&axum::http::HeaderValue::from_static("elevation_required"));
+                    == Some(&axum::http::HeaderValue::from_static(refusal));
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();
             let refused_in_body = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .is_ok_and(|json| json["error"] == "elevation_required");
+                .is_ok_and(|json| json["error"] == refusal);
             match class {
-                Elevation::Elevated => {
+                Elevation::Elevated | Elevation::LocalOwnerOnly => {
                     if status != axum::http::StatusCode::FORBIDDEN
                         || !refused_in_body
                         || !header_refused
                     {
                         failures.push(format!(
-                            "{method} {path} answered {status}, not elevation_required: {}",
+                            "{method} {path} answered {status}, not {refusal}: {}",
                             String::from_utf8_lossy(&bytes)
                         ));
                     }

@@ -1707,6 +1707,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_task_behind_a_proxy_finishes_as_failed() {
+        use crate::acp::state::BackgroundTaskStatus;
+        let (shared, mut event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::BackgroundTask]));
+        for (key, task) in [
+            (
+                "k1",
+                serde_json::json!({"id": "b", "state": "started", "ttl_ms": 60_000}),
+            ),
+            (
+                "k2",
+                serde_json::json!({"id": "b", "state": "ended", "status": "failed", "exit_code": 2}),
+            ),
+        ] {
+            let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": ""},
+                "_meta": {"aoe": {"v": 4, "key": key, "background_task": task}},
+            }))
+            .unwrap();
+            let admitted = Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true).await;
+        }
+        drop(shared);
+        let mut ends = Vec::new();
+        while let Some(event) = event_rx.recv().await {
+            if let Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                exit_code,
+                ..
+            } = event
+            {
+                ends.push((task_id, status, exit_code));
+            }
+        }
+        assert_eq!(
+            ends,
+            [("b".to_string(), Some(BackgroundTaskStatus::Failed), Some(2))]
+        );
+    }
+
     /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed
     /// end names the call; without one, `TaskStop` names Claude's task id.
     #[tokio::test]
