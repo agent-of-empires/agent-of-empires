@@ -67,7 +67,7 @@ export function SidebarToolbar({
                 type="button"
                 onClick={onHome}
                 data-testid="sidebar-home"
-                className="h-10 pl-3 pr-4 -ml-1 flex items-center gap-2 rounded-full float-control text-[15px] font-semibold text-text-primary cursor-pointer active:scale-95 transition-transform"
+                className="relative tap-44 h-10 pl-3 pr-4 -ml-1 flex items-center gap-2 rounded-full float-control text-[15px] font-semibold text-text-primary cursor-pointer active:scale-95 transition-transform"
               >
                 <House className="size-[18px]" strokeWidth={1.75} aria-hidden />
                 Home
