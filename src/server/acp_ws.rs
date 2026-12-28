@@ -1210,7 +1210,7 @@ fn approval_actions(
     sub: &super::push::Subscription,
     body_shows_target: bool,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{device_id, login_binding, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     use crate::acp::approvals::ApprovalOptionKind;
     use crate::acp::protocol::ApprovalDecisionWire;
     if state.read_only
@@ -1221,7 +1221,7 @@ fn approval_actions(
         || approval.options.is_empty()
         // A passphrase daemon trusts only a device bound to the login that registered it, so
         // a row stored before that binding existed gets no buttons until it re-registers.
-        || (state.login_manager.is_enabled() && sub.login_session.is_none())
+        || (state.login_manager.is_enabled() && sub.login.is_none())
     {
         return Vec::new();
     }
@@ -1279,7 +1279,7 @@ fn approval_actions(
                 device: device_id(&sub.endpoint),
                 decision,
                 option_id: Some(option.option_id.clone()),
-                login: sub.login_session.as_deref().map(login_binding),
+                login: sub.login.clone(),
                 owner: Some(super::push::owner_binding(&sub.owner_token_hash)),
                 registration: super::push::registration_binding(&sub.registration),
                 exp,
@@ -1451,13 +1451,13 @@ fn question_actions(
     sub: &super::push::Subscription,
     question_shown: bool,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{device_id, login_binding, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     if state.read_only
         || !state.web_config.notify_inline_actions
         || state.cityhall_mode
         || !question_shown
         // A passphrase daemon trusts only a device bound to the login that registered it.
-        || (state.login_manager.is_enabled() && sub.login_session.is_none())
+        || (state.login_manager.is_enabled() && sub.login.is_none())
     {
         return Vec::new();
     }
@@ -1500,7 +1500,7 @@ fn question_actions(
             device: device_id(&sub.endpoint),
             field: question.field_key.clone(),
             value: option.value.clone(),
-            login: sub.login_session.as_deref().map(login_binding),
+            login: sub.login.clone(),
             owner: Some(super::push::owner_binding(&sub.owner_token_hash)),
             registration: super::push::registration_binding(&sub.registration),
             exp,
@@ -1793,10 +1793,8 @@ where
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
         };
-        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
-            continue;
-        }
-        super::push::deliver(push, &client, &sub, &make_payload(&sub, url), 60).await;
+        let payload = make_payload(&sub, url);
+        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
     }
 }
 
@@ -3453,7 +3451,7 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.test".into(),
-            login_session: None,
+            login: None,
             registration: "reg-1".into(),
             client: None,
         }
@@ -3842,7 +3840,7 @@ mod tests {
         let push = state.push.clone().unwrap();
         let cookie = "aoe-session-cookie-value";
         let mut sub = subscription("https://p/a");
-        sub.login_session = Some(cookie.into());
+        sub.login = Some(crate::server::push::login_binding(cookie));
         let approval = approval(vec![
             option("proceed_once", ApprovalOptionKind::AllowOnce),
             option("cancel", ApprovalOptionKind::RejectOnce),
@@ -4112,7 +4110,7 @@ mod tests {
         });
         let push = state.push.clone().unwrap();
         let mut sub = subscription("https://p/a");
-        sub.login_session = Some("expired-session".into());
+        sub.login = Some(crate::server::push::login_binding("expired-session"));
         push.store.upsert(sub).await.unwrap();
         let form = elicitation(vec![question(
             "question_0",
@@ -4161,7 +4159,9 @@ mod tests {
         let state = action_test_state(dir.path(), |_| {});
         let push = state.push.clone().unwrap();
         let mut sub = subscription("https://p/a");
-        sub.login_session = Some("session-from-an-earlier-run".into());
+        sub.login = Some(crate::server::push::login_binding(
+            "session-from-an-earlier-run",
+        ));
         push.store.upsert(sub).await.unwrap();
         let form = elicitation(vec![question(
             "question_0",

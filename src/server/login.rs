@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -162,6 +163,8 @@ pub struct LoginManager {
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
     sessions_path: Option<Arc<Mutex<PathBuf>>>,
+    /// The session store could not be read and still stands, so what it holds is unknown.
+    store_unread: AtomicBool,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -192,6 +195,7 @@ impl LoginManager {
             page_tickets: RwLock::new(HashMap::new()),
             device_codes: DeviceCodes::default(),
             sessions_path: None,
+            store_unread: AtomicBool::new(false),
         }
     }
 
@@ -206,22 +210,25 @@ impl LoginManager {
         let passphrase_hash = Some(hash_passphrase(passphrase));
         let sessions_path = app_dir.join(SESSIONS_FILE);
 
-        let sessions = match load_sessions(&sessions_path, passphrase) {
-            Ok(map) => map,
+        let (sessions, store_unread) = match load_sessions(&sessions_path, passphrase) {
+            Ok(map) => (map, false),
             Err(e) => {
                 tracing::warn!(
                     target: "auth.passphrase",
                     error = %e,
                     "could not load persisted login sessions; starting empty"
                 );
-                HashMap::new()
+                (HashMap::new(), true)
             }
         };
 
         // Rewrite the store once at startup so the passphrase hash is refreshed (rotates
-        // the salt) and any dropped/expired entries are pruned on disk.
-        let snapshot = build_persisted(&passphrase_hash, &sessions);
-        write_sessions(&sessions_path, &snapshot);
+        // the salt) and any dropped/expired entries are pruned on disk. An unread store stays
+        // until a sign-in replaces it, as a later start may read it.
+        if !store_unread {
+            let snapshot = build_persisted(&passphrase_hash, &sessions);
+            write_sessions(&sessions_path, &snapshot);
+        }
 
         Self {
             passphrase_hash,
@@ -229,6 +236,7 @@ impl LoginManager {
             page_tickets: RwLock::new(HashMap::new()),
             device_codes: DeviceCodes::default(),
             sessions_path: Some(Arc::new(Mutex::new(sessions_path))),
+            store_unread: AtomicBool::new(store_unread),
         }
     }
 
@@ -420,6 +428,20 @@ impl LoginManager {
             .await
             .get(session_id)
             .is_some_and(|s| Instant::now() < s.expires_at)
+    }
+
+    /// [`Self::session_live`] for what a push subscription stores of its login.
+    pub(super) async fn binding_live(&self, binding: &str) -> bool {
+        let sessions = self.sessions.read().await;
+        let now = Instant::now();
+        sessions
+            .iter()
+            .any(|(id, s)| now < s.expires_at && super::push::login_binding(id) == binding)
+    }
+
+    /// Whether a session missing here has ended for certain.
+    pub(super) fn knows_every_login(&self) -> bool {
+        !self.store_unread.load(Ordering::Relaxed)
     }
 
     /// Cancelled with `shutdown` and when `session_id` ends, so at once if it already has.
@@ -633,7 +655,7 @@ impl LoginManager {
             return true;
         };
         let (passphrase_hash, sessions) = (self.passphrase_hash.clone(), self.sessions.clone());
-        tokio::task::spawn_blocking(move || {
+        let written = tokio::task::spawn_blocking(move || {
             // Before the sessions are read, so an older list never lands on a newer one.
             let path = path.lock().unwrap_or_else(PoisonError::into_inner);
             let snapshot = {
@@ -643,7 +665,11 @@ impl LoginManager {
             write_sessions(&path, &snapshot)
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(false);
+        if written {
+            self.store_unread.store(false, Ordering::Relaxed);
+        }
+        written
     }
 
     /// Spawn periodic cleanup.
@@ -1511,9 +1537,6 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
         let Some(url) = super::push::build_push_url(&sub, "/") else {
             continue;
         };
-        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
-            continue;
-        }
         let payload = super::push_send::PushPayload {
             kind: None,
             title: title.clone(),
@@ -1522,49 +1545,7 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             tag: "aoe-new-login".to_string(),
             session_id: String::new(),
         };
-        let body_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "serialise payload: {e}");
-                continue;
-            }
-        };
-        let auth_header = match super::push_send::vapid_auth_header(push, &sub.endpoint) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "vapid header: {e}");
-                continue;
-            }
-        };
-        let cipher = match super::push_send::encrypt_aes128gcm(&sub, &body_bytes) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(target: "auth.passphrase", "encrypt: {e}");
-                continue;
-            }
-        };
-        let host = reqwest::Url::parse(&sub.endpoint)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default();
-        match client
-            .post(&sub.endpoint)
-            .header("Authorization", &auth_header)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "60")
-            .body(cipher)
-            .send()
-            .await
-        {
-            Ok(response) if !response.status().is_success() => {
-                tracing::warn!(target: "auth.passphrase", %host, status = %response.status(), "login push failed");
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(target: "auth.passphrase", %host, error = %error.without_url(), "login push failed");
-            }
-        }
+        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
     }
 }
 
@@ -1652,6 +1633,22 @@ mod tests {
         assert!(mgr.start_device_code(Some(&owner)).await.is_none());
     }
 
+    fn bound(endpoint: &str, login: &str) -> crate::server::push::Subscription {
+        crate::server::push::Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [0u8; 32],
+            user_agent: "UA".into(),
+            created_at: crate::time::Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example.test".into(),
+            login: Some(crate::server::push::login_binding(login)),
+            registration: "reg-1".into(),
+            client: None,
+        }
+    }
+
     #[test]
     fn passphrase_verification_is_all_or_nothing() {
         let mgr = LoginManager::new(Some("my_secret"));
@@ -1681,23 +1678,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn every_sign_out_route_drops_the_subscriptions_of_the_logins_it_ends() {
-        use crate::server::push::{device_id, PushState, Subscription};
-
-        fn bound(endpoint: &str, login: &str) -> Subscription {
-            Subscription {
-                endpoint: endpoint.into(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: [0u8; 32],
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example.test".into(),
-                login_session: Some(login.into()),
-                registration: "reg-1".into(),
-                client: None,
-            }
-        }
+        use crate::server::push::{device_id, PushState};
 
         /// Two logins, each with its own device.
         async fn fixture() -> (tempfile::TempDir, Arc<AppState>, String, String) {
@@ -1849,7 +1830,7 @@ mod tests {
                     created_at: crate::time::Timestamp::now(),
                     generation: 0,
                     origin: "https://aoe.example.test".into(),
-                    login_session: Some(sid.clone()),
+                    login: Some(crate::server::push::login_binding(&sid)),
                     registration: "reg-1".into(),
                     client: None,
                 })
@@ -1987,6 +1968,42 @@ mod tests {
         }
         let late = mgr.socket_stop(&id, &CancellationToken::new()).await;
         assert!(late.is_cancelled(), "a login gone before the upgrade");
+    }
+
+    #[tokio::test]
+    async fn a_login_that_ends_while_its_binding_waits_for_the_lock_is_not_live() {
+        let mgr = LoginManager::new(Some("pass"));
+        let id = session(&mgr, &binding(0xF7)).await;
+        let bound = crate::server::push::login_binding(&id);
+        let mut sessions = mgr.sessions.write().await;
+        let mut live = std::pin::pin!(mgr.binding_live(&bound));
+        assert!(futures_util::poll!(live.as_mut()).is_pending());
+        sessions.get_mut(&id).unwrap().expires_at = Instant::now();
+        drop(sessions);
+        assert!(!live.await);
+    }
+
+    #[tokio::test]
+    async fn a_subscription_is_not_removed_while_a_send_waits_for_its_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let push = crate::server::push::PushState::init(dir.path()).unwrap();
+        let mgr = LoginManager::new(Some("pass"));
+        let id = session(&mgr, &binding(0xF7)).await;
+        let endpoint = "https://p/a";
+        push.store.upsert(bound(endpoint, &id)).await.unwrap();
+        let row = push.store.get(endpoint).await.unwrap();
+
+        let sessions = mgr.sessions.write().await;
+        let mut check = std::pin::pin!(crate::server::push::subscription_is_current(
+            &push, &mgr, &row
+        ));
+        assert!(futures_util::poll!(check.as_mut()).is_pending());
+        let mut removal = Box::pin(push.store.remove_if_owner(endpoint, &row.owner_token_hash));
+        assert!(futures_util::poll!(removal.as_mut()).is_pending());
+        drop(sessions);
+        assert!(check.await);
+        drop(removal);
+        assert!(push.store.get(endpoint).await.is_some());
     }
 
     const PEER_IP: [u8; 4] = [127, 0, 0, 1];
