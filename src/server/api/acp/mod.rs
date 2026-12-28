@@ -349,6 +349,9 @@ async fn refuse_unlaunchable(
             .sandbox_info
             .as_ref()
             .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
+        if replaces {
+            instance.ensure_sandbox_launchable_strict(&store)?;
+        }
         instance.ensure_launch_resolves(&store, replaces)
     })
     .await
@@ -392,6 +395,12 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     }
     if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
         return crate::server::api::launch_settings_refused_response(refused);
+    }
+    if let Some(failure) = error.downcast_ref::<crate::migrations::SandboxMigrationError>() {
+        tracing::warn!(target: "http.api.acp", error = %format_args!("{error:#}"), "{context}");
+        let code = failure.api_code();
+        let message = code.sandbox_migration_message().unwrap_or_default();
+        return crate::server::api::api_error_with_code_header(code, message);
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();

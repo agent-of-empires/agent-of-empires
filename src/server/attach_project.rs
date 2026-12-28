@@ -128,7 +128,16 @@ pub(crate) async fn attach_project(
             let running = || was_running || instance.tmux_session().is_ok_and(|s| s.exists());
             if restarts && running() {
                 // The conversion replaces the container.
-                instance.ensure_launch_resolves(storage, true)?;
+                let check = |row: &crate::session::Instance| {
+                    row.ensure_sandbox_launchable_strict(storage)?;
+                    row.ensure_launch_resolves(storage, true)
+                };
+                if check(&instance).is_err() {
+                    // Only now: the restart runs the hook again, for the moved project.
+                    let mut resolved = instance.clone();
+                    resolved.resolve_before_start_for_restart(storage, false, true)?;
+                    check(&resolved)?;
+                }
             }
             Ok((instance, plan, restarts, original_identity))
         })

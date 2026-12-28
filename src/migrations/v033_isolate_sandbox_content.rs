@@ -2284,7 +2284,7 @@ fn content_deferral(
     running: &dyn Fn(&str) -> Result<bool>,
     exposure: &ExposureProbe<'_>,
 ) -> Result<Option<String>> {
-    if running(id)? || detached_writer_live(app, id)? {
+    if running(id)? {
         return Ok(Some(
             "stop its container and structured runner to isolate native history".to_owned(),
         ));
@@ -2297,8 +2297,9 @@ fn content_deferral(
 }
 
 /// What would defer [`migrate_instance`] for `tool` once `id`'s own container
-/// is stopped. Changes nothing.
-pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
+/// is stopped, and its structured runner too when `worker_stops`; or refuse the
+/// launch's own admission. Changes nothing.
+pub(crate) fn launch_deferral(id: &str, tool: &str, worker_stops: bool) -> Result<Option<String>> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     for path in layout::registry_paths(&app)? {
@@ -2324,7 +2325,10 @@ pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
         }
         let journals = journals_over(&app, id, tool, &roots)?;
         if !retires && journals.is_empty() {
-            // The launch's own admission fills these roots, before any removal.
+            // The launch's own admission fills these roots, once it passes these.
+            unfinished_receipt(&app, id, tool, &roots)?;
+            let targets = migration_targets(&app, &roots)?;
+            ensure_private_recovery(&app, id, &targets, &live_exposure)?;
             continue;
         }
         let named = row_tools(&row);
@@ -2356,12 +2360,13 @@ pub(crate) fn launch_deferral(id: &str, tool: &str) -> Result<Option<String>> {
                 private_recovery_root(&root.host)?;
             }
         }
+        let writes = |_: &str| Ok(!worker_stops && detached_writer_live(&app, id)?);
         let exposure = |member: &str| match member == id {
             true if legacy => Ok(Vec::new()),
             true => declared_bind_sources(id),
             false => live_bind_sources(member),
         };
-        let deferral = content_deferral(&app, id, &roots, &|_| Ok(false), &exposure)?;
+        let deferral = content_deferral(&app, id, &roots, &writes, &exposure)?;
         if deferral.is_some() {
             return Ok(deferral);
         }
@@ -2531,7 +2536,8 @@ fn migrate_target_with(
     {
         return Ok(false);
     }
-    if let Some(message) = content_deferral(app, id, &roots, running, exposure)? {
+    let writes = |id: &str| Ok(running(id)? || detached_writer_live(app, id)?);
+    if let Some(message) = content_deferral(app, id, &roots, &writes, exposure)? {
         progress::sandbox_deferred(id, message);
         return Ok(false);
     }

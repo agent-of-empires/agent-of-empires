@@ -194,6 +194,30 @@ fn admit_sandbox_launch_blocking(
     Ok(())
 }
 
+/// Resolves the `before_start` hook of a launch that replaces the container, as a restart
+/// does, with the launch locks released while it runs. The checks made before the worker
+/// stops, and the launch that follows, find the result.
+pub(crate) async fn resolve_replacement_hook(
+    store: Arc<NativeSessionStore>,
+    mut instance: Instance,
+    mut exclusion: LaunchExclusion,
+) -> Result<LaunchExclusion> {
+    tokio::task::spawn_blocking(move || {
+        validate_launch(&*store, &instance)?;
+        if instance.is_sandboxed() {
+            instance.resolve_before_start_for_restart_with(
+                &*store,
+                false,
+                true,
+                &mut exclusion.before_start_hook(&store),
+            )?;
+        }
+        Ok(exclusion)
+    })
+    .await
+    .context("before_start resolution task failed to join")?
+}
+
 pub(crate) async fn ensure_container_for_session(
     store: Arc<NativeSessionStore>,
     instance: Instance,

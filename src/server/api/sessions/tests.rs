@@ -16126,11 +16126,6 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(bin.path());
-    let marker = project.path().join("hook-ran");
-    crate::session::config::update_config(|c| {
-        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
-    })
-    .unwrap();
     let mut row = Instance::new("host-only-locked", project.path().to_str().unwrap());
     row.source_profile = "default".into();
     row.tool = "claude".into();
@@ -16185,7 +16180,6 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], "host_only_agent_in_sandbox");
-    assert!(!marker.exists(), "the before_start hook ran");
     assert_eq!(state.instances.read().await[0].tool, "claude");
     let stored = crate::session::Storage::open_unwatched("default")
         .unwrap()
@@ -16227,11 +16221,6 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(bin.path());
-    let marker = project.path().join("hook-ran");
-    crate::session::config::update_config(|c| {
-        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
-    })
-    .unwrap();
     let mut row = Instance::new("host-only-structured", project.path().to_str().unwrap());
     row.source_profile = "default".into();
     row.tool = "claude".into();
@@ -16293,7 +16282,6 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
         crate::daemon::AcpWorkerState::Running,
         "the worker was stopped before the refusal"
     );
-    assert!(!marker.exists(), "the before_start hook ran");
     assert_eq!(state.instances.read().await[0].tool, "claude");
     let stored = crate::session::Storage::open_unwatched("default")
         .unwrap()

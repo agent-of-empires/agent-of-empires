@@ -1654,6 +1654,19 @@ async fn persist_provider_switch(
     .await?
 }
 
+/// The submission guard keeps new prompts out but does not wait for the
+/// running one, and the switch's shutdown aborts it.
+async fn refuse_provider_switch_mid_turn(state: &AppState, id: &str) -> Option<Response> {
+    let control = state.session_service.fold_control_state(id).await;
+    (control.turn_active || control.has_active_background_agent()).then(|| {
+        super::super::api_error(
+            StatusCode::CONFLICT,
+            "turn_active",
+            "the session is mid-turn; switch providers once it finishes",
+        )
+    })
+}
+
 /// Re-route a structured session to another LLM provider, keeping the
 /// transcript: the worker stops between turns and the respawn resumes the
 /// stored ACP session.
@@ -1745,15 +1758,22 @@ pub async fn switch_acp_provider(
             format!("session is already pinned to {provider}"),
         );
     }
-    // The submission guard keeps new prompts out but does not wait for the
-    // running one, and the shutdown below aborts it.
-    let control = state.session_service.fold_control_state(&id).await;
-    if control.turn_active || control.has_active_background_agent() {
-        return super::super::api_error(
-            StatusCode::CONFLICT,
-            "turn_active",
-            "the session is mid-turn; switch providers once it finishes",
-        );
+    if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
+        return refused;
+    }
+    let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let resolved =
+        crate::server::acp_sandbox::resolve_replacement_hook(native, instance.clone(), exclusion);
+    let exclusion = match resolved.await {
+        Ok(exclusion) => exclusion,
+        Err(error) => return launch_error_response("before_start hook", &error),
+    };
+    // Again: the locks were released while the hook ran.
+    if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
+        return refused;
     }
     let mut switched = instance.clone();
     switched.agent_provider = Some(provider.clone());
@@ -4275,8 +4295,8 @@ mod tests {
         );
     }
 
-    /// A launch the settings rule out is refused while the agent still runs. A `before_start`
-    /// hook could have brought another login, so that one is refused after the stop.
+    /// A launch the settings rule out is refused while the agent still runs. Only a relaunch
+    /// that keeps a container found stopped meets an unusable login after the stop.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -4288,7 +4308,8 @@ mod tests {
         let project = home.path().join("project");
         std::fs::create_dir(&project)?;
         let shared = home.path().join("shared").display().to_string();
-        for (action, late, outcome) in [
+        // (action, an unusable login instead of a shared folder, outcome)
+        for (action, login, outcome) in [
             (
                 "restart",
                 false,
@@ -4318,10 +4339,11 @@ mod tests {
             (
                 "provider",
                 true,
-                "The provider was switched, but the session was not restarted.",
+                "The provider was not switched, and nothing changed.",
             ),
         ] {
-            let case = format!("{action} late={late}");
+            let case = format!("{action} login={login}");
+            let late = login && action != "provider";
             std::fs::write(&calls, "")?;
             let mut row = crate::session::Instance::new("refused", project.to_str().unwrap());
             row.tool = "claude".into();
@@ -4334,17 +4356,17 @@ mod tests {
                 row.view = crate::session::View::Structured;
             }
             crate::session::config::update_config(|config| {
-                config.host_hooks.before_start = late
+                config.host_hooks.before_start = login
                     .then(|| "echo FOO=bar".to_owned())
                     .into_iter()
                     .collect();
                 config.session.agent_config_dir.clear();
-                for tool in ["claude", "antigravity"].iter().filter(|_| !late) {
+                for tool in ["claude", "antigravity"].iter().filter(|_| !login) {
                     let dirs = &mut config.session.agent_config_dir;
                     dirs.insert(tool.to_string(), shared.clone());
                 }
             })?;
-            if late {
+            if login {
                 crate::session::test_support::admit_sandbox_store(&row);
                 let store = home.path().join(".claude/sandbox-v2").join(&row.id);
                 std::fs::write(store.join(".credentials.json"), "x".repeat((1 << 20) + 1))?;
@@ -4397,8 +4419,7 @@ mod tests {
                 "{case}"
             );
             let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
-            let provider = (action == "provider" && late).then_some("api");
-            assert_eq!(stored[0].agent_provider.as_deref(), provider, "{case}");
+            assert_eq!(stored[0].agent_provider, None, "{case}");
             assert_eq!(stored[0].agent_name, row.agent_name, "{case}");
             assert_eq!(stored[0].view, row.view, "{case}");
         }

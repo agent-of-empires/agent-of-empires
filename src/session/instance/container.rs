@@ -29,7 +29,9 @@
 //!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
 //! - A restart resolves the hook first, before the title and lifecycle locks and before it
 //!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
-//!   locks it re-checks strictly and runs no hook.
+//!   locks it re-checks strictly and runs no hook. A restart that replaces the container
+//!   always resolves it there: the come-up needs it, and the replacement's whole
+//!   configuration is checked on it before anything stops.
 //! - The secret lives in memory only. Deleting, trashing or archiving the session, or
 //!   removing the hook, scrubs the slot ([`forget_before_start_resolution`]), and a
 //!   resolver that finds the tombstone drops its result. Copies the launch makes are dropped
@@ -637,6 +639,7 @@ impl Instance {
                     store,
                     container.runtime(),
                     plan.declaration.tool(),
+                    false,
                 )?;
                 // Also refuses a superseded launch.
                 let _launch_locks = launch_generation
@@ -1317,19 +1320,50 @@ impl Instance {
     /// resolution that would expire within the restart's safety margin counts as unresolved.
     /// `reconcile` reloads the row from `store` first; a caller that has applied the restart's
     /// settings to a row it reconciled itself passes `false`, so the reload cannot undo them.
+    /// When the restart `replaces` the container, the hook always runs here rather than at the
+    /// come-up, which takes this result: [`Self::ensure_launch_resolves`] decides on it while
+    /// the agent still runs.
     pub fn resolve_before_start_for_restart(
         &mut self,
         store: &dyn SessionStore,
         reconcile: bool,
+        replaces: bool,
+    ) -> anyhow::Result<()> {
+        self.resolve_before_start_for_restart_with(
+            store,
+            reconcile,
+            replaces,
+            &mut Self::mint_before_start_env,
+        )
+    }
+
+    /// [`Self::resolve_before_start_for_restart`] for a caller that gives up locks of its own
+    /// around the hook.
+    pub fn resolve_before_start_for_restart_with(
+        &mut self,
+        store: &dyn SessionStore,
+        reconcile: bool,
+        replaces: bool,
+        run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
         let config = self.admission_config(store)?;
+        if replaces && self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN) {
+            if reconcile {
+                self.try_reconcile_from_store(store)?;
+            }
+            // What no hook can change is refused without running one.
+            self.ensure_launch_resolves(store, false)?;
+            return self
+                .resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)
+                .map(|_| ());
+        }
         self.resolve_before_start_if_refused(
             reconcile.then_some(store),
             &config,
             None,
             &[],
             RESTART_RESOLUTION_MARGIN,
-            &mut Self::mint_before_start_env,
+            run_hook,
         )
         .map(|_| ())
     }
@@ -2009,11 +2043,42 @@ impl Instance {
             return Ok(());
         }
         let config = store.launch_configuration(self.repo_config_path())?;
-        // A `before_start` hook may still supply another login route.
-        if !replaces || !config.profile.host_hooks.before_start.is_empty() {
+        if !replaces {
             return self.check_planned_seeds(&plan.declaration, &config.profile.session);
         }
-        self.check_container_config(&config, &plan.declaration)
+        // The come-up's environment, which can supply another login route.
+        let mut launched = self.clone();
+        if let Some(sandbox) = launched.sandbox_info.as_mut() {
+            sandbox.before_start_env =
+                self.trusted_before_start_env(&config, std::time::Duration::ZERO);
+        }
+        launched.check_container_config(&config, &plan.declaration)?;
+        self.check_store_can_move(store, &config, plan.declaration.tool())
+    }
+
+    /// Refuse a replacement whose store move would be deferred. The move is planned from the
+    /// stored row, so a row not yet stored as it launches is left to the launch.
+    fn check_store_can_move(
+        &self,
+        store: &dyn SessionStore,
+        config: &crate::session::LaunchConfig,
+        tool: &str,
+    ) -> Result<()> {
+        if !self.sandbox_store_move_pending()
+            || !store
+                .load()?
+                .iter()
+                .any(|row| row.id == self.id && row.tool == self.tool)
+        {
+            return Ok(());
+        }
+        crate::migrations::ensure_sandbox_store_can_move(
+            &self.id,
+            store,
+            &config.global.sandbox.container_runtime.into(),
+            tool,
+            true,
+        )
     }
 
     /// Refuse what building the container's config would.

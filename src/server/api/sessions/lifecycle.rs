@@ -3673,6 +3673,7 @@ async fn admit_restart_sandbox_login(
         }
     }
     let (tool, command) = (body.tool.clone(), body.command_override.clone());
+    let replaces = restart_replaces_container(body, &row);
     let expected_profile = body.expected_terminal_profile.clone();
     let native_state = state.clone();
     let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -3709,7 +3710,7 @@ async fn admit_restart_sandbox_login(
             Some(target) => open(target)?,
             None => source,
         };
-        row.resolve_before_start_for_restart(&launch_store, false)?;
+        row.resolve_before_start_for_restart(&launch_store, false, replaces)?;
         row.ensure_sandbox_launchable_strict(&launch_store)
     })
     .await;

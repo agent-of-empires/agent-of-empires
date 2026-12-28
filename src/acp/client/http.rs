@@ -1191,7 +1191,7 @@ impl HttpClient {
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(&url)).await?;
-        check_status(res, session_id)?;
+        check_switch_status(res, session_id).await?;
         Ok(())
     }
 
@@ -1232,7 +1232,7 @@ impl HttpClient {
             reason: reason.map(str::to_string),
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        let res = check_status(res, session_id)?;
+        let res = check_switch_status(res, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchAgentResponse>(res).await?)
     }
 
@@ -1250,7 +1250,7 @@ impl HttpClient {
             provider: provider.to_owned(),
         };
         let response = self.execute(self.http.post(&url).json(&body)).await?;
-        let response = check_status(response, session_id)?;
+        let response = check_switch_status(response, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
     }
 
@@ -1762,6 +1762,18 @@ fn check_status(res: reqwest::Response, session_id: &str) -> Result<reqwest::Res
     }
 }
 
+/// [`check_status`] that keeps the Daemon's message, for a switch whose refusal says what
+/// became of the Session.
+async fn check_switch_status(
+    res: reqwest::Response,
+    session_id: &str,
+) -> Result<reqwest::Response, HttpError> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    Err(brief_server_error(status_error(&res, Some(session_id), false), res).await)
+}
+
 /// The daemon's own message reads best for config commands; the typed error
 /// carries only a code. An empty 404 is an absent route: the daemon predates
 /// the endpoint.
@@ -1979,6 +1991,33 @@ mod tests {
             Err(HttpError::Daemon(crate::daemon::DaemonClientError::Timeout))
         ));
         assert_eq!(seen.available_permits(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_switch_keeps_the_daemons_reason() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let refuse = || async {
+            let body = serde_json::json!({"error": "launch_settings_refused", "message": "why"});
+            let code = [("aoe-error-code", "launch_settings_refused")];
+            (StatusCode::CONFLICT, code, Json(body))
+        };
+        let app = Router::new().route("/api/sessions/test/acp/{action}", post(refuse));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&url, None)).unwrap();
+        for refused in [
+            client.acp_enable("test").await,
+            client
+                .switch_agent("test", "codex", None, None)
+                .await
+                .map(drop),
+            client.switch_provider("test", "api").await.map(drop),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.ends_with(": why"), "{error}");
+        }
         server.abort();
     }
 

@@ -591,7 +591,11 @@ impl Instance {
             // title lock and lifecycle flock are taken (hooks may call `aoe` on this session)
             // and before anything is stopped or discarded: the checks below then decide on
             // its real environment, and a hook failure is its own error with nothing touched.
-            self.resolve_before_start_for_restart(storage, true)?;
+            self.resolve_before_start_for_restart(
+                storage,
+                true,
+                options.discard_sandbox_container,
+            )?;
         }
 
         let title_lock = crate::session::storage::acquire_session_title_lock(&self.id)
@@ -658,7 +662,11 @@ impl Instance {
             // Refresh admission without replacing the captured physical restart target.
             drop(lifecycle_lock);
             drop(title_lock);
-            let preparation = self.resolve_before_start_for_restart(storage, false);
+            let preparation = self.resolve_before_start_for_restart(
+                storage,
+                false,
+                options.discard_sandbox_container,
+            );
             self.reacquire_launch_locks_after_hooks(storage, generation, preparation)?
         } else {
             (title_lock, lifecycle_lock)
@@ -2066,6 +2074,17 @@ command = "prime-agent"
             ("discard", "my-agent", "sleep 60", true, "Failed to parse"),
             ("discard root", "claude", "", true, "antigravity"),
             ("discard login", "claude", "", true, "byte cap"),
+            ("discard hook login", "claude", "", true, "byte cap"),
+            (
+                "discard admission",
+                "claude",
+                "",
+                true,
+                "recovery namespace",
+            ),
+            ("discard move", "claude", "", true, "stays pending"),
+            // The hook brings another login, so this one gets past the check.
+            ("discard hook route", "claude", "", true, ""),
         ] {
             let root = tempdir().unwrap();
             let path = |name: &str| root.path().join(name);
@@ -2135,9 +2154,30 @@ command = "prime-agent"
                     }
                 })
                 .unwrap(),
-                "discard login" => {
+                "discard admission" | "discard move" => {
+                    if case == "discard move" {
+                        let store = path(".claude/sandbox-v2").join(&inst.id);
+                        std::fs::create_dir_all(store).unwrap();
+                    }
+                    let app = crate::session::get_app_dir().unwrap();
+                    crate::session::config::update_config(|config| {
+                        config.sandbox.extra_volumes = vec![format!("{}:/app", app.display())];
+                    })
+                    .unwrap();
+                }
+                "discard login" | "discard hook login" | "discard hook route" => {
+                    let env = match case {
+                        "discard hook route" => "ANTHROPIC_API_KEY=key",
+                        _ => "FOO=bar",
+                    };
+                    let hook = format!("echo run >> '{}'; echo {env}", path("runs").display());
+                    crate::session::config::update_config(|config| {
+                        config.host_hooks.before_start =
+                            case.contains("hook").then_some(hook).into_iter().collect();
+                    })
+                    .unwrap();
+                    crate::session::test_support::admit_sandbox_store(&inst);
                     let store = path(".claude/sandbox-v2").join(&inst.id);
-                    std::fs::create_dir_all(&store).unwrap();
                     let login = "x".repeat((1 << 20) + 1);
                     std::fs::write(store.join(".credentials.json"), login).unwrap();
                 }
@@ -2153,7 +2193,20 @@ command = "prime-agent"
                 inst.start_with_size_opts(None, true).map(|_| ())
             };
 
-            let error = format!("{:#}", launched.unwrap_err());
+            if case.contains("hook") {
+                let runs = std::fs::read_to_string(path("runs")).unwrap();
+                assert_eq!(runs, "run\n", "{case}: the hook runs once");
+            }
+            let error = launched.map_or_else(|error| format!("{error:#}"), |()| String::new());
+            if refusal.is_empty() {
+                assert!(!error.contains("byte cap"), "{case}: {error}");
+                let calls = std::fs::read_to_string(calls).unwrap();
+                assert!(
+                    calls.lines().any(|call| call.starts_with("rm ")),
+                    "{case}: {error}"
+                );
+                continue;
+            }
             assert!(error.contains(refusal), "{case}: {error}");
             if let Some((pane, pid)) = running {
                 assert_eq!(pane_field(&pane, "#{pane_pid}"), pid, "{case}: {error}");

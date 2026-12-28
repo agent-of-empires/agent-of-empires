@@ -490,16 +490,18 @@ pub fn migrate_sandbox_store_for_with(
 
 /// Refuse with [`SandboxMigrationError::Deferred`] when
 /// [`migrate_sandbox_store_for_with`] would leave the store of a launch of `tool`
-/// pending even with the session's own container stopped.
+/// pending even with the session's own container stopped. `worker_stops` says its
+/// structured runner, if one runs, is stopped for the launch too.
 pub(crate) fn ensure_sandbox_store_can_move(
     id: &str,
     store: &dyn crate::session::SessionStore,
     runtime: &crate::containers::ContainerRuntime,
     tool: &str,
+    worker_stops: bool,
 ) -> Result<()> {
     let deferral = match v027_isolate_sandbox_stores::launch_deferral(id, store, runtime)? {
         Some(message) => Some(message),
-        None => v033_isolate_sandbox_content::launch_deferral(id, tool)
+        None => v033_isolate_sandbox_content::launch_deferral(id, tool, worker_stops)
             .context(SandboxMigrationError::Failed)?,
     };
     match deferral {
