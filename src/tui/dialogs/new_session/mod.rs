@@ -233,15 +233,11 @@ struct EffectiveLaunch {
     adapter: Option<Adapter>,
 }
 
+/// The spawned agent, its command, and the whole plugin row the Daemon launches it from.
 type Adapter = (
     String,
-    Result<
-        Option<(
-            crate::acp::AgentSpec,
-            Option<crate::acp::acp_client::ProxySpec>,
-        )>,
-        String,
-    >,
+    Result<Option<crate::acp::AgentSpec>, String>,
+    Option<crate::acp::resolved_agent::ResolvedAcpAgent>,
 );
 
 /// The config values last prefilled. A field still holding its one follows a refresh.
@@ -1154,8 +1150,9 @@ impl NewSessionDialog {
                 crate::acp::pick_acp_agent_name(&registry, session, &config.acp, &tool, None);
             let spec = registry
                 .resolve_spec(&picked, session)
-                .map(|spec| spec.map(|spec| (spec.spec, spec.proxy)));
-            (picked, spec)
+                .map(|spec| spec.map(|spec| spec.spec));
+            let row = registry.launched_row(&picked, session).cloned();
+            (picked, spec, row)
         });
         EffectiveLaunch {
             toggles: [

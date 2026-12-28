@@ -1907,6 +1907,7 @@ fn a_refresh_moves_an_untouched_command_and_keeps_an_edited_one() {
 #[test]
 #[serial_test::serial]
 fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
     let _home = crate::session::test_support::isolate_app_dir();
     let adapter = |command: &str| {
         crate::session::config::update_config(|config| {
@@ -1929,5 +1930,38 @@ fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
         adapter(command);
         dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
         assert_eq!(dialog.confirm_create_dir.is_some(), open, "{command}");
+    }
+
+    // A plugin's profile is read at launch too.
+    let plugin = crate::plugin::plugins_dir().unwrap().join("acme.zeta");
+    std::fs::create_dir_all(plugin.join("bin")).unwrap();
+    std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+    let profile = |mode: &str| {
+        crate::session::test_support::install_agent_plugin(
+            "acme.zeta",
+            &format!(
+                "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 57\n\
+                 capabilities = [\"acp.agent.provide\"]\n\
+                 [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+                 [agent_integrations.profile]\nyolo_mode_id = \"{mode}\"\n\
+                 [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+                 failure_policy = \"neutral_boot\"\n\
+                 [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+                 protocol_version = 2\nprimitive_schema_version = 4\n"
+            ),
+        );
+    };
+    profile("a");
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["zeta"], missing);
+    dialog.set_structured_capable(true);
+    dialog.set_structured(true);
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["zeta"]));
+    assert!(dialog.structured_value(), "the plugin agent is installed");
+    dialog.handle_key(key(KeyCode::Enter));
+    for (mode, open) in [("a", true), ("b", false)] {
+        profile(mode);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["zeta"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{mode}");
     }
 }
