@@ -1198,16 +1198,16 @@ accepted and fails when the agent starts if the host does not have that
 conversation.
 
 A Structured view fork can use another profile than its source only when both
-profiles run the same registry adapter. A fork on the host also needs the new
-profile to use the Claude folder recorded with the conversation. When none is
-recorded, the source's current settings stand in, so a folder changed since then
-isn't noticed. Each side is judged by its profile and its repository's config. The
-host fork is refused when only the launch settles the new session's folder: its
-profile has a `before_session` hook, or a relative `CLAUDE_CONFIG_DIR` that no
-`agent_config_dir` overrides and the session runs in a worktree or scratch folder. A
-source with that hook and no recorded folder is refused too. These refusals are
-`400 fork_unsupported` for `fork_from` and `409 fork_unsupported` for
-`fork_session_id`.
+profiles run the same registry adapter. A sandboxed fork also needs the new profile
+to run the `tool` as that adapter's agent. A fork on the host also needs it to use
+the Claude folder recorded with the conversation. When none is recorded, the
+source's current settings stand in, so a folder changed since then isn't noticed.
+Each side is judged by its profile and its repository's config. The host fork is
+refused when only the launch settles the new session's folder: its profile has a
+`before_session` hook, or a relative `CLAUDE_CONFIG_DIR` that no `agent_config_dir`
+overrides and the session runs in a worktree or scratch folder. A source with that
+hook and no recorded folder is refused too. These refusals are `400
+fork_unsupported` for `fork_from` and `409 fork_unsupported` for `fork_session_id`.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

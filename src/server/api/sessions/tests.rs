@@ -4992,6 +4992,9 @@ fn a_structured_fork_runs_the_parents_agent() {
         inst.source_profile = "work".into();
         inst
     };
+    let mut boxed = row("claude-acct", None, "host-and-boxed");
+    boxed.source_profile = "home".into();
+    boxed.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let rows = [
         row("claude-acct", None, "tool-only"),
         row("claude", Some("claude-acct"), "named"),
@@ -5004,6 +5007,8 @@ fn a_structured_fork_runs_the_parents_agent() {
         row("claude", Some("claude-acct"), "tool-first"),
         row("claude", Some("claude-acct"), "named-first"),
         row("claude-acct", None, "named-first"),
+        row("claude-acct", None, "host-and-boxed"),
+        boxed,
     ];
     let fork = |parent: &str, profile, tool, agent_name, sandboxed| {
         let target = crate::session::fork::ForkTarget {
@@ -5040,6 +5045,8 @@ fn a_structured_fork_runs_the_parents_agent() {
         ("tool-first", "claude-acct", None, ok(None)),
         ("named-first", "claude-acct", None, ok(None)),
         ("unrecorded", "claude", Some("x"), ok(Some("x"))),
+        // The host row is the source, so the sandboxed one's profile doesn't count.
+        ("host-and-boxed", "claude-acct", None, ok(None)),
     ] {
         assert_eq!(
             fork(parent, "work", tool, agent_name, false).map_err(|_| ()),
@@ -5132,18 +5139,21 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     }
 
     // `fork_session_id`.
-    let body = |profile: &str| {
+    let body = |profile: &str, sandbox: bool| {
         create_body_from_json(serde_json::json!({
             "path": project.path(), "profile": profile, "tool": "claude",
-            "agent_name": "claude-acct", "view": "structured",
+            "agent_name": "claude-acct", "view": "structured", "sandbox": sandbox,
         }))
     };
-    let refusal = create::resolve_canonical_fork_seed(&state, &body("test"), &parent_id)
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.status(), StatusCode::CONFLICT);
-    assert_refusal_body(refusal, "fork_unsupported").await;
-    let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
+    for sandbox in [false, true] {
+        let request = body("test", sandbox);
+        let refusal = create::resolve_canonical_fork_seed(&state, &request, &parent_id)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        assert_refusal_body(refusal, "fork_unsupported").await;
+    }
+    let seed = create::resolve_canonical_fork_seed(&state, &body("work", false), &parent_id)
         .await
         .unwrap();
     assert_eq!(

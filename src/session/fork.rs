@@ -346,8 +346,8 @@ pub struct ForkTarget<'a> {
 /// Whether a structured fork of `parent` may run as `child`: in the same profile, or where both
 /// launch the same adapter on the same Claude folder. The folder recorded with the parent's
 /// conversation outranks its profile's, which may have changed since. Refuses a child whose
-/// adapter or folder depends on where its checkout ends up. A sandboxed side has its own store, so
-/// only the adapter counts there.
+/// adapter or folder depends on where its checkout ends up. A sandboxed child gets a copy in its
+/// own store instead, so its sandbox has to mount the store of the agent it runs.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: ForkTarget<'_>,
@@ -363,7 +363,14 @@ pub fn structured_fork_profile_compatible(
     if !structured_fork_capable(&parent.tool, parent.agent_name.as_deref()) {
         return false;
     }
-    let sandboxed = child.sandboxed || parent.is_sandboxed();
+    if child.sandboxed {
+        // The sandbox mounts the store of `tool`, by the profile's config alone.
+        let session =
+            crate::session::config::profile_config::resolve_config_or_warn(&child_profile).session;
+        if sandbox_fork_refusal_for(child.tool, child.agent_name, &session).is_some() {
+            return false;
+        }
+    }
     let registry = crate::acp::AgentRegistry::with_defaults();
     let launch = |profile: &str,
                   project: &std::path::Path,
@@ -376,7 +383,7 @@ pub fn structured_fork_profile_compatible(
         let row = registry
             .launched_row(&agent, &cfg.session)
             .filter(|row| row.paired_tool.as_deref() == Some("claude"))?;
-        let dir = (!sandboxed).then(|| {
+        let dir = (!child.sandboxed).then(|| {
             crate::acp::supervisor::host_claude_config_dir(
                 &registry, &row.spec, &cfg, tool, &agent, cwd,
             )
@@ -908,6 +915,13 @@ mod tests {
         }
     }
 
+    fn boxed(child: ForkTarget<'_>) -> ForkTarget<'_> {
+        ForkTarget {
+            sandboxed: true,
+            ..child
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -921,6 +935,7 @@ mod tests {
         let linked = env(&format!("CLAUDE_CONFIG_DIR={home}/link/.claude"));
         let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
                        session.agent_config_dir.claude-acct = \"/acct\"";
+        let codex = "session.agent_detect_as.claude-acct = \"codex\"";
         let hook = "host_hooks.before_session = \"true\"";
         let b = side("b", "claude", None);
         let acct = side("b", "claude-acct", Some("claude"));
@@ -938,6 +953,9 @@ mod tests {
             ("declared default", &tilde, "", b, true),
             ("symlinked default", &linked, "", b, true),
             ("wrapper folder", "", wrapper, acct, false),
+            ("wrapper folder, sandboxed", "", wrapper, boxed(acct), true),
+            ("wrapper of codex, sandboxed", "", codex, boxed(acct), false),
+            ("unmapped wrapper, sandboxed", "", "", boxed(acct), false),
             ("hook may set a folder", "", hook, b, false),
             ("hook in both", hook, hook, b, false),
             (
@@ -1134,6 +1152,7 @@ mod tests {
             ("no override", "", "", b, true),
             ("command in one", "", command, b, false),
             ("command in both", command, command, b, false),
+            ("command in one, sandboxed", "", command, boxed(b), false),
             ("another adapter", "", codex, b, false),
             ("another adapter in both", codex, codex, b, false),
             ("same profile", command, "", side("a", "claude", None), true),

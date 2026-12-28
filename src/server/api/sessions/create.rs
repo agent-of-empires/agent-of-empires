@@ -238,7 +238,15 @@ async fn sandboxed_fork_source(
         ));
     }
     if rows.is_empty() || rows.iter().any(|row| !row.is_sandboxed()) {
-        return Ok(None);
+        return if !rows.is_empty() && body.sandbox == Some(true) {
+            Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK,
+            ))
+        } else {
+            Ok(None)
+        };
     }
     let own: Vec<&str> = [
         ("`sandbox: false`", body.sandbox == Some(false)),
@@ -565,7 +573,11 @@ pub(super) fn structured_fork_agent_name(
     if acp_agent_key(tool, agent_name.as_deref()) != parent_key {
         return Err(FORK_AGENT_MISMATCH);
     }
-    if !parents.iter().all(|row| {
+    // A host fork reads the host's copy, so sandboxed rows of the conversation don't count.
+    let mut sources = parents
+        .iter()
+        .filter(|row| target.sandboxed || !row.is_sandboxed());
+    if !sources.all(|row| {
         crate::session::fork::structured_fork_profile_compatible(
             row,
             crate::session::fork::ForkTarget {
@@ -2581,12 +2593,6 @@ pub(crate) async fn create_session_with(
         if let Some((store, toggles, workspace)) = sandboxed_source {
             *source_store = Some(store);
             (fork_toggles, fork_workspace) = (toggles, workspace);
-        } else if sandbox {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                crate::session::fork::SANDBOXED_CHILD_STRUCTURED_FORK,
-            );
         }
     }
 
