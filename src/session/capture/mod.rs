@@ -22,11 +22,12 @@ mod pi;
 mod prime;
 pub mod store;
 
-pub use claude::encode_claude_project_path;
+pub use store::encode_claude_project_path;
+
 pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
     claude_host_transcript_lookup, claude_transcript_lookup_in, claude_transcript_lookup_in_store,
-    is_default_claude_store, ClaudeStorePin,
+    ClaudeStorePin,
 };
 #[cfg(test)]
 pub(crate) use codex::with_codex_admission_scan_limit;
@@ -310,7 +311,10 @@ pub(crate) fn run_with_timeout_limit(
         .flatten()
         .unwrap_or_default();
     if stdout_bytes.len() > max_stdout_bytes {
-        anyhow::bail!("{} exceeded its stdout limit", label);
+        anyhow::bail!(
+            "{label}: {}, so AoE did not use its output",
+            crate::process::printed_too_much(cmd.get_program(), max_stdout_bytes)
+        );
     }
     if !status.success() {
         anyhow::bail!("{} command failed", label);

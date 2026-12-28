@@ -361,6 +361,8 @@ pub struct NewSessionDialog {
     pub(super) confirm_create_dir: Option<bool>,
     /// A Structured view fork runs on the host although this path's sessions start sandboxed.
     fork_leaves_sandbox: bool,
+    /// A Structured view fork of a sandboxed session, which the Daemon sandboxes too.
+    fork_source_sandboxed: bool,
     /// Inline confirm for that, with the Yes/No selection.
     pub(super) confirm_host_fork: Option<bool>,
     /// The picked agent a refresh no longer found: still listed, refused on submit.
@@ -875,6 +877,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
+            fork_source_sandboxed: false,
             confirm_host_fork: None,
             unavailable_agent: None,
             tool_held_path: None,
@@ -989,6 +992,13 @@ impl NewSessionDialog {
         }
         self.apply_structured_default();
         self.reset_yolo();
+    }
+
+    /// Call after [`Self::set_fork_from`] for a sandboxed source of a Structured view fork.
+    pub fn keep_fork_sandboxed(&mut self) {
+        self.fork_source_sandboxed = true;
+        self.fork_leaves_sandbox = false;
+        self.set_sandbox_enabled(true);
     }
 
     /// A terminal fork resumes through the agent CLI; a structured child would
@@ -1469,8 +1479,8 @@ impl NewSessionDialog {
                 && self.docker_available
                 && !self.selected_tool_host_only();
         if self.structured_fork() {
-            // With the sandbox required, the Daemon refuses the fork and names the setting.
-            self.fork_leaves_sandbox = on && !self.sandbox_required;
+            // With the sandbox required, the Daemon refuses a host fork and names the setting.
+            self.fork_leaves_sandbox = on && !self.sandbox_required && !self.fork_source_sandboxed;
             return;
         }
         if on != self.sandbox_enabled {
@@ -1894,6 +1904,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
+            fork_source_sandboxed: false,
             prefill: Prefill::default(),
             confirm_host_fork: None,
             unavailable_agent: None,
@@ -2003,6 +2014,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
+            fork_source_sandboxed: false,
             prefill: Prefill::default(),
             confirm_host_fork: None,
             unavailable_agent: None,

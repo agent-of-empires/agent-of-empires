@@ -1204,7 +1204,8 @@ async fn persist_assigned_observation(
                 if correlated {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
-                        row.record_observed_acp_store(assigned, observed.as_ref());
+                        let agents = crate::acp::AgentRegistry::with_defaults();
+                        row.record_observed_acp_store(&agents, assigned, observed.as_ref());
                     }
                 }
                 Ok(())

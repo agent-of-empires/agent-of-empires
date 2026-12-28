@@ -307,8 +307,9 @@ pub struct CreateSessionBody {
     /// Used only for new branches; empty selects the repository default.
     #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
-    pub sandbox: bool,
+    /// Omitted is off, except that a Structured fork follows its source session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -2717,8 +2718,9 @@ pub struct SessionResponse {
     /// as reported by the Daemon. Resume-only ACP
     /// agents (e.g. `aoe-agent`) are ACP-capable yet not forkable, so the web
     /// gates "Fork" on this AND `acp_session_id` rather than on a captured id
-    /// alone. Omitted (read as not-forkable) for terminal sessions, sandboxed
-    /// sessions and non-forkable agents.
+    /// alone. Omitted (read as not-forkable) for terminal sessions, non-forkable
+    /// agents, and sandboxed sessions whose sandbox doesn't hold a conversation
+    /// file AoE can copy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_can_fork: bool,
     /// `acp.structured_view = off` for this session's profile and project: a

@@ -138,7 +138,8 @@ pub use suggestions::{
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
 pub use speech::{
-    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
+    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_suggestions,
+    get_speech_words, patch_speech_suggestions, post_speech_suggestions, put_speech,
     put_speech_word, transcribe_speech,
 };
 pub(crate) use system::update_serve_settings;
@@ -906,6 +907,8 @@ mod tests {
             &[
                 "delete_speech",
                 "delete_speech_word",
+                "patch_speech_suggestions",
+                "post_speech_suggestions",
                 "put_speech",
                 "put_speech_word",
                 "transcribe_speech",

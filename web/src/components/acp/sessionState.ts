@@ -14,6 +14,8 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
   workerStarting: boolean;
   /** No live Worker, none starting, and not one a send merely wakes: a send starts one. */
   workerDown: boolean;
+  /** `sandbox.required` refuses to start this host Session, by a send or Start. */
+  hostRefused: boolean;
   /** Stopped with no trash, archive, snooze or stop under way to explain it. */
   stopped: boolean;
 }
@@ -41,6 +43,8 @@ export const STOPPED_COPY = {
   sendOrStart: "Send a message to start it again, or press Start.",
   send: "Send a message to start it again.",
   start: "Press Start to start it again.",
+  hostRefused:
+    "It can't start again: it runs on the host, and sandbox.required is on in the global config on the computer running AoE.",
 };
 
 /** The serverDown line: a send that fails while the Daemon is away is marked in the transcript. */
@@ -71,6 +75,8 @@ function reasonFor(input: SessionStateInput): ComposerReason | null {
   if (input.serverDown) return { text: SERVER_DOWN_LINE, blocking: false };
   if (input.waitingFor) return { text: `Sends when ${input.waitingFor} is ready.`, blocking: false };
   if (input.workerStarting) return { text: `Sends when ${input.agent} starts.`, blocking: false };
+  if (input.workerDown && input.hostRefused)
+    return { text: `${input.agent} is stopped and can't start: sandbox.required is on.`, blocking: false };
   if (input.workerDown) return { text: `${input.agent} is stopped: Send starts it, then sends.`, blocking: false };
   return null;
 }

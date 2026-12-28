@@ -85,6 +85,7 @@ const WIDE_CUSTOM_WIDGETS = new Set([
   "acp-defaults",
   "theme-name",
   "plugin-notifications",
+  "servers",
 ]);
 
 /** Composites the row names as a group: they have no single control for the label to focus. */
@@ -236,7 +237,7 @@ function renderField(
       if (!Widget) {
         return <UnsupportedCustomWidget key={d.field} d={d} id={widget.id} />;
       }
-      return <Widget key={d.field} descriptor={d} row={row} value={raw} save={save} />;
+      return <Widget key={d.field} descriptor={d} row={row} value={raw} values={values} save={save} />;
     }
   }
 }

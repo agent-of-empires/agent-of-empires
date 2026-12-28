@@ -244,17 +244,16 @@ pub(super) fn session_response_from_instance_with_plan(
         acp_provider: inst.agent_provider.clone(),
         // Same rules as the create guard, so the web "Fork" action and server
         // acceptance cannot drift. list_sessions overlays custom agents.
-        acp_can_fork: inst.is_structured()
-            && !inst.is_sandboxed()
-            && crate::session::fork::structured_fork_capable(
-                &inst.tool,
-                inst.agent_name.as_deref(),
-            ),
+        acp_can_fork: crate::session::fork::offers_structured_fork(
+            inst,
+            &crate::session::config::SessionConfig::default(),
+        ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
         // Config-free; the list overlay refines it from its cached config.
         keeps_context: crate::agents::acp_transcript_cli_resumable(
+            registry,
             &inst.tool,
             &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
