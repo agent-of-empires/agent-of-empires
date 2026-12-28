@@ -191,4 +191,33 @@ test.describe("on a phone", () => {
     await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
     await expect(last).toBeChecked();
   });
+
+  test("on its side, the Filter menu gets room under the plugin pages", async ({ page }) => {
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    const pages = ["a", "b", "c"].map((id) => ({
+      plugin_id: "acme.kit",
+      id,
+      title: id,
+      url: "/",
+      placement: "sidebar",
+    }));
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto("/");
+    await openFilter(page);
+    await sidebar(page).getByTestId("sidebar-filter-menu").tap();
+    const boxes = sidebar(page).getByTestId("sidebar-filter-menu-panel").getByRole("checkbox");
+    for (const i of [0, 1]) await expect(boxes.nth(i)).toBeInViewport({ ratio: 1 });
+  });
+
+  test("on a small one on its side, the app's ⋯ scrolls to its last entry", async ({ page }) => {
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.goto("/");
+    await openMobileSidebar(page);
+    await sidebar(page).getByRole("button", { name: "More options" }).tap();
+    const last = sidebar(page).getByRole("menuitem").last();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toBeInViewport({ ratio: 1 });
+  });
 });
