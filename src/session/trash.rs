@@ -256,12 +256,14 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
         }
     }
     let warning = if let Some(admin) = moved_back_record(inst, &current) {
-        if let Err(e) = return_to_holding(&git, &admin, &current, &target) {
-            return RelocateOutcome::Failed {
-                reason: format!("move the checkout back into the trash: {e}"),
-            };
+        match return_to_holding(&git, &admin, &current, &target) {
+            Ok(warning) => warning,
+            Err(e) => {
+                return RelocateOutcome::Failed {
+                    reason: format!("move the checkout back into the trash: {e}"),
+                }
+            }
         }
-        None
     } else {
         match git.move_worktree(&current, &target) {
             Ok(moved) => moved.into_warning(),
@@ -300,7 +302,7 @@ fn return_to_holding(
     admin: &Path,
     current: &Path,
     holding: &Path,
-) -> crate::git::error::Result<()> {
+) -> crate::git::error::Result<Option<String>> {
     let from = current.canonicalize()?;
     std::fs::rename(current, holding)?;
     // A restore that failed half way can have pointed some submodules at `current`.
@@ -308,7 +310,7 @@ fn return_to_holding(
         .canonicalize()
         .map_err(Into::into)
         .and_then(|to| GitWorktree::repair_moved_submodules(admin, &from, &to))
-        .and_then(|()| git.repair_worktree(holding));
+        .and_then(|()| git.repair_moved_worktree(holding));
     if repaired.is_err() {
         std::fs::rename(holding, current)?;
     }
@@ -628,8 +630,12 @@ fn at_path(inst: &Instance, path: &Path) -> Instance {
 }
 
 /// Point the row at its checkout in `original`. The row stays as it is when git's links to a
-/// checkout that was moved by hand, or to its submodules, cannot be repaired.
-fn point_at_original(inst: &mut Instance, original: &Path) -> crate::git::error::Result<()> {
+/// checkout that was moved by hand, or to its submodules, cannot be repaired. Returns a warning when
+/// git works there but the checkout is degraded.
+fn point_at_original(
+    inst: &mut Instance,
+    original: &Path,
+) -> crate::git::error::Result<Option<String>> {
     let restored = at_path(inst, original);
     // Before git's record of the checkout changes: that record keeps a purge away from the checkout
     // if this fails, and lets the next restore find it.
@@ -639,21 +645,28 @@ fn point_at_original(inst: &mut Instance, original: &Path) -> crate::git::error:
             GitWorktree::repair_moved_submodules(&admin, &holding, &original)?;
         }
     }
+    let mut warning = None;
     if !trashed_worktree_location_is_verified(&restored) {
         let main_repo = inst
             .worktree_info
             .as_ref()
             .map(|info| PathBuf::from(&info.main_repo_path))
             .unwrap_or_default();
-        GitWorktree::new(main_repo)?.repair_worktree(original)?;
+        warning = GitWorktree::new(main_repo)?.repair_moved_worktree(original)?;
     }
     *inst = restored;
-    Ok(())
+    Ok(warning)
 }
 
 fn accept_at_original(inst: &mut Instance, original: &Path) -> RestoreOutcome {
+    let from = PathBuf::from(&inst.project_path);
     match point_at_original(inst, original) {
-        Ok(()) => RestoreOutcome::NoChange,
+        Ok(None) => RestoreOutcome::NoChange,
+        Ok(warning) => RestoreOutcome::Restored {
+            from,
+            to: original.to_path_buf(),
+            warning,
+        },
         Err(error) => RestoreOutcome::Failed {
             reason: format!(
                 "the checkout is back at {}, but git could not repair its links to the \
@@ -1797,6 +1810,8 @@ mod tests {
             let back = restore_worktree_location(&mut inst);
             assert!(matches!(back, RestoreOutcome::NoChange), "{back:?}");
             assert_eq!(inst.project_path, original);
+            let pointer = std::fs::read_to_string(format!("{original}/.git")).unwrap();
+            assert_eq!(pointer.starts_with("gitdir: ../"), relative, "{pointer}");
             git(&original, &["checkout", branch]);
             assert!(trashed_worktree_location_is_verified(&inst));
         }
@@ -1957,6 +1972,9 @@ mod tests {
             let back = restore_worktree_location(&mut inst);
             assert!(!matches!(back, RestoreOutcome::Failed { .. }), "{back:?}");
             assert_eq!(Path::new(&inst.project_path), original);
+            // A sandbox can only follow a relative link.
+            let pointer = std::fs::read_to_string(original.join(".git")).unwrap();
+            assert!(pointer.starts_with("gitdir: ../"), "{pointer}");
             run_git(&original, &["submodule", "status", "--recursive"]);
             for (dir, file) in levels {
                 let dir = original.join(dir);

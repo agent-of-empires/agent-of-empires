@@ -666,6 +666,14 @@ impl GitWorktree {
         .map(drop)
     }
 
+    /// [`Self::repair_worktree`] for a checkout that something other than git moved, under the rule of
+    /// [`Self::finish_move`]: a relative `.git` pointer stays relative. Returns a warning if it does not.
+    pub(crate) fn repair_moved_worktree(&self, path: &Path) -> Result<Option<String>> {
+        let relative = has_relative_pointer(path);
+        self.repair_worktree(path)?;
+        Ok(relative.then(|| relative_pointer_problem(path)).flatten())
+    }
+
     /// Repoints the submodules of a checkout, whose admin directory is `admin`, that something other
     /// than git moved from `from` to `to`. All paths must be canonical. Git cannot list these
     /// submodules, since their relative links still count from `from`, so their git dirs are read.
