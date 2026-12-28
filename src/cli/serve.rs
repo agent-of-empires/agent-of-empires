@@ -662,6 +662,11 @@ pub async fn lock_for_startup(
     } else {
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
+    // This start can fail or be stopped at any step below, and auto-start must still leave the next
+    // one to the manager.
+    if own_service(args).is_some() {
+        record_service(args);
+    }
     let requested = if args.core_only {
         LaunchMode::CoreOnly
     } else {
@@ -670,11 +675,6 @@ pub async fn lock_for_startup(
     args.resolve_launch(Some(requested))?;
     match tokio::task::spawn_blocking(daemon_status).await? {
         DaemonStatus::Verified(pid) if pid != std::process::id() => {
-            // This start can fail below. Once the other Daemon stops, auto-start must still leave
-            // the next one to the manager.
-            if own_service(args).is_some() {
-                record_service(args);
-            }
             transaction = migrate_managed_launch(transaction, false).await?;
             let launch = tokio::task::spawn_blocking(move || managed_launch(pid)).await??;
             if !launch.core_only || args.core_only || args.daemon_child {
@@ -1719,7 +1719,8 @@ impl LocalAutostartDisabled {
 pub(crate) struct ServiceDown(String);
 
 /// How long auto-start leaves a service manager to bring its Daemon back. launchd waits 10 s
-/// between two starts of a job.
+/// between two starts of a job. The wait for the lifecycle lock is separate and can add to this:
+/// a replacement holds that lock while it starts.
 const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Takes the lifecycle lock, first giving a service manager the time to replace its Daemon.
