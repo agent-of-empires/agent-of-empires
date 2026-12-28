@@ -566,6 +566,8 @@ pub enum StartupErrorDetail {
     },
     MissingAgentInfo {
         expected_package: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required: Option<String>,
         install_command: String,
         #[serde(default)]
         auto_install: bool,
@@ -3125,6 +3127,7 @@ mod tests {
                 vec![Event::IncompatibleAgent {
                     detail: StartupErrorDetail::MissingAgentInfo {
                         expected_package: "pkg".into(),
+                        required: Some("1.0.0".into()),
                         install_command: "install".into(),
                         auto_install: false,
                     },

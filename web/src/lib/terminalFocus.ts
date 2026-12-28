@@ -33,11 +33,23 @@ export function focusIntentMatches(
 }
 
 let pendingFocus: FocusTerminalDetail | null = null;
+let preservingFallback: { intent: FocusTerminalDetail; element: HTMLElement } | null = null;
+let fallbackInteraction: ((event: Event) => void) | null = null;
+const fallbackEvents = ["pointerdown", "keydown", "click"] as const;
 
-function clearPendingTerminalFocus() {
+function clearFallbackInteraction() {
+  if (!fallbackInteraction) return;
+  for (const type of fallbackEvents) document.removeEventListener(type, fallbackInteraction, true);
+  fallbackInteraction = null;
+}
+
+function clearPendingTerminalFocus(event?: FocusEvent) {
+  // Ignore exactly the focusin from our synchronous fallback, not a redirected focus or a newer request.
+  if (event && preservingFallback?.intent === pendingFocus && event.target === preservingFallback.element) return;
   if (pendingFocus && pendingFocus.target !== "composer") {
     document.removeEventListener("focusin", clearPendingTerminalFocus, true);
   }
+  clearFallbackInteraction();
   pendingFocus = null;
 }
 
@@ -46,6 +58,37 @@ export function setPendingTerminalFocus(target: TerminalFocusTarget, terminalInd
   pendingFocus = { target, terminalIndex, sessionId };
   // A terminal still starting must not reclaim focus after another control takes it.
   if (target !== "composer") document.addEventListener("focusin", clearPendingTerminalFocus, true);
+}
+
+/** Keep a visible sidebar fallback while the selected Session's terminal starts, without cancelling its
+ * named handoff. A later real interaction or focus change still cancels it. */
+export function focusSidebarFallback(element: HTMLElement): void {
+  const intent = pendingFocus;
+  if (intent?.target !== "agent" || intent.sessionId === undefined) {
+    element.focus({ preventScroll: true });
+    return;
+  }
+  const previous = preservingFallback;
+  preservingFallback = { intent, element };
+  try {
+    element.focus({ preventScroll: true });
+  } finally {
+    preservingFallback = previous;
+  }
+  // Arm after the selection gesture, including its click, so only a new interaction cancels the handoff.
+  queueMicrotask(() => {
+    if (pendingFocus !== intent || document.activeElement !== element) return;
+    clearFallbackInteraction();
+    fallbackInteraction = (event) => {
+      if (event.isTrusted && pendingFocus === intent) clearPendingTerminalFocus();
+    };
+    for (const type of fallbackEvents) document.addEventListener(type, fallbackInteraction, true);
+  });
+}
+
+/** A failed Session start must settle its own pending input request, not another Session's. */
+export function cancelPendingSessionInputFocus(sessionId: string): void {
+  if (pendingFocus?.target === "agent" && pendingFocus.sessionId === sessionId) clearPendingTerminalFocus();
 }
 
 export function consumePendingTerminalFocus(

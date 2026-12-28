@@ -442,11 +442,13 @@ jobs:
 
   macos-gate:
     # Decides on Linux whether macOS runs, so a skip holds no macOS runner.
-    # It runs for macOS-sensitive changes or the ci-macos label, except in the
-    # first queue entry when its PR already passed it. After adding the label,
+    # It runs for macOS-sensitive changes or the ci-macos label. A queue entry
+    # whose PR already passed it skips if it is the first, or if a fork or
+    # Dependabot PR is in its group and it has no label. After adding the label,
     # re-run this job; GitHub re-runs its dependents with it.
     name: macOS gate
-    if: github.event_name != 'push'
+    needs: macos-runner
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-macos-gate-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
     timeout-minutes: 10
     permissions:
@@ -463,10 +465,11 @@ jobs:
         uses: actions/github-script@v9.0.0
         env:
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          UNTRUSTED: ${{ needs.macos-runner.outputs.untrusted }}
         with:
           script: |
             const gate = require('./.github/scripts/macos-gate.cjs');
-            await gate({ github, context, core, queueRef: process.env.QUEUE_REF });
+            await gate({ github, context, core, queueRef: process.env.QUEUE_REF, untrusted: process.env.UNTRUSTED });
 
   macos-runner:
     # Picks the macOS runner for a queue run; see macos-runner.cjs.
@@ -479,6 +482,7 @@ jobs:
       pull-requests: read
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
+      untrusted: ${{ steps.pick.outputs.untrusted }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

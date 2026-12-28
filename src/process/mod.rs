@@ -35,7 +35,7 @@ pub(crate) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()>
 }
 
 /// Leaves `file` open as descriptor `target` in `command`'s child, rewound for its reader.
-pub(crate) fn inherit_file_at_fd(
+pub fn inherit_file_at_fd(
     command: &mut std::process::Command,
     file: std::fs::File,
     target: i32,
@@ -517,7 +517,7 @@ pub mod test_support {
     }
 }
 
-pub(crate) fn executable_for_native_launch() -> std::io::Result<std::path::PathBuf> {
+pub fn executable_for_native_launch() -> std::io::Result<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(executable) = test_support::executable() {
         return Ok(executable);

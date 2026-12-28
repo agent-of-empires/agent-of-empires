@@ -161,7 +161,7 @@ impl HomeView {
         let saved = crate::tui::settings::save_unused_sessions(setting);
         match &saved {
             Ok(()) => self.flash_status(match setting {
-                UnusedSessions::Off => "Unused Sessions are no longer marked",
+                UnusedSessions::Off => "Unused Sessions are no longer marked or archived",
                 _ => "Unused Sessions are archived after 7 days",
             }),
             Err(error) => {

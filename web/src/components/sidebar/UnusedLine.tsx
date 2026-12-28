@@ -30,7 +30,8 @@ export function UnusedLine({ ids, offline, onRefresh }: Props) {
     else reportError(outcome === "rejected" ? REJECTED_ERROR : UNCERTAIN_ERROR);
   };
   const archiveAutomatically = () => void save("mark_and_archive", "Unused Sessions are now archived after 7 days");
-  const stopMarking = () => save("off", "Unused Sessions are no longer marked. You can change this in Settings.");
+  const stopMarking = () =>
+    save("off", "Unused Sessions are no longer marked or archived automatically. You can change this in Settings.");
 
   const archiveAll = async () => {
     const outcome = await archiveUnusedSessions(ids);
