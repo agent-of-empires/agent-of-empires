@@ -84,7 +84,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored, None);
         migrate_database(&path).unwrap();
-        super::super::v091_reconcile_acp::migrate_database(&path).unwrap();
+        super::super::v092_reconcile_acp::migrate_database(&path).unwrap();
         let store = EventStore::open(&path, 0, Default::default()).unwrap();
         let events = store.replay_from("retained", 0).unwrap();
         assert_eq!(events.len(), 1);

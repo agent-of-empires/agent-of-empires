@@ -142,7 +142,7 @@ mod tests {
         drop(conn);
         for pass in ["first run", "second run"] {
             migrate_database(&path).unwrap();
-            super::super::v091_reconcile_acp::migrate_database(&path).unwrap();
+            super::super::v092_reconcile_acp::migrate_database(&path).unwrap();
             let store = EventStore::open(&path, 0, Default::default()).unwrap();
             for (name, _, process_age, waits) in &cases {
                 assert_eq!(
