@@ -3305,8 +3305,8 @@ pub(super) fn account_swap_refusal(
                 tracing::warn!(target: "session.restart", session = %row.id, %tool, error = %format_args!("{error:#}"), "account switch can't keep the conversation");
                 format!(
                     "Can't switch to '{tool}' and keep this conversation. Nothing changed. AoE \
-                     couldn't confirm that '{tool}' would start the same agent and reopen it. Check \
-                     this session's command and extra arguments. The Daemon's log says why."
+                     couldn't confirm that '{tool}' would start the same agent and reopen it. The \
+                     Daemon's log says why."
                 )
             })
         }
@@ -4069,8 +4069,11 @@ async fn finish_structured_restart(
                         .reacquire_launch_locks_after_hooks(&native, generation, Err(error))
                         .err()
                         .expect("a failed launch is refused");
-                    // Nothing here may return early: the account still has to go back.
+                    // A failed copy must not return early: the account still has to go back.
                     if let Err(error) = native.adopt_runtime_fields(&started) {
+                        if !carry_failed {
+                            return Err(error);
+                        }
                         tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not publish the failed launch");
                     }
                     if let Some((before, admitted)) = admission.filter(|_| carry_failed) {
@@ -5709,14 +5712,17 @@ async fn prepare_agent_session_inner(
                     Ok(locks) => locks,
                     Err(error) => {
                         // A failed copy still gives the account back, and stays the answer.
-                        if let (true, Err(copy), Some((before, admitted))) =
-                            (carry_failed, outcome, restart_admission.take())
-                        {
-                            tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not lock the session after a failed copy");
-                            restore_failed_carry(&native, &started, &before, &admitted);
-                            return Err(copy);
+                        let Err(copy) = outcome else {
+                            return Err(error);
+                        };
+                        if !carry_failed {
+                            return Err(error);
                         }
-                        return Err(error);
+                        tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not lock the session after a failed copy");
+                        if let Some((before, admitted)) = restart_admission.take() {
+                            restore_failed_carry(&native, &started, &before, &admitted);
+                        }
+                        return Err(copy);
                     }
                 };
                 if refused_before_removal && pending.is_none() {
