@@ -326,6 +326,9 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
                 .into_iter()
                 .take(row_fills),
         );
+        if role == "error" {
+            surfaces.extend(top_bar_surfaces(bg, deeper, theme.border));
+        }
         let text = lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO);
         css.insert(format!("--color-status-{role}-text"), hex(text));
         if let Some(percent) = count_tint {
@@ -531,6 +534,18 @@ fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color
         top,
         composite(elevated_2, deeper, 0.5),
         composite(elevated_2, top, 0.5),
+    ]
+}
+
+/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, the page on a phone,
+/// each also under the count's hover fill.
+fn top_bar_surfaces(bg: Color, deeper: Color, border: Color) -> [Color; 4] {
+    let top = mix(bg, deeper, 0.45);
+    [
+        top,
+        bg,
+        composite(border, top, 0.5),
+        composite(border, bg, 0.5),
     ]
 }
 
@@ -897,6 +912,11 @@ mod tests {
                     );
                 }
             }
+            let top_bar = top_bar_error_contrast(&theme.web.css_vars);
+            assert!(
+                top_bar >= TEXT_CONTRAST_RATIO,
+                "{name}: status-error-text on the top bar is {top_bar:.2}, below body-text AA"
+            );
             assert_counts_readable(name, &theme.web.css_vars, |_| Some(true));
             // The notices strip's body text.
             for fg in ["--color-text-primary", "--color-text-subtle"] {
@@ -1075,6 +1095,29 @@ mod tests {
             let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
             assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
         }
+        // The top bar's error count on a dark user theme, which read 4.39:1 hovered.
+        let theme = Theme {
+            background: Color::Rgb(0x10, 0x10, 0x10),
+            error: Color::Rgb(0xc3, 0x41, 0x41),
+            border: Color::Rgb(0x30, 0x30, 0x30),
+            ..Theme::default()
+        };
+        let ratio = top_bar_error_contrast(&web_projection(&theme, ThemeAppearance::Dark).css_vars);
+        assert!(
+            ratio >= TEXT_CONTRAST_RATIO,
+            "the top bar's error count is {ratio:.2}"
+        );
+    }
+
+    /// The shared error text's lowest contrast on the top bar, at rest and under its hover fill.
+    fn top_bar_error_contrast(vars: &BTreeMap<String, String>) -> f32 {
+        let var = |k: &str| color_from_hex(&vars[k]);
+        let [page, sidebar, border] =
+            ["900", "950", "700"].map(|s| var(&format!("--color-surface-{s}")));
+        worst_contrast(
+            var("--color-status-error-text"),
+            &top_bar_surfaces(page, sidebar, border),
+        )
     }
 
     #[test]
