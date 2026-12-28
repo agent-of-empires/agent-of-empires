@@ -374,6 +374,23 @@ fn a_mixed_link_command_keeps_the_picker_and_blocks_paste() {
 
 #[test]
 #[serial]
+fn absolute_link_without_a_browser_flashes_the_url() {
+    let _env = crate::session::test_support::EnvGuard::unset(&[
+        "AOE_OPEN_URL_TO",
+        "BROWSER",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+    ])
+    .and_set("SSH_CONNECTION", "10.0.0.1 22 10.0.0.2 22");
+    let mut env = create_test_env_with_sessions(1);
+    env.view
+        .open_plugin_link("https://example.com/pr/1", true, "Open desks");
+    let flash = env.view.status_flash_text().unwrap_or_default();
+    assert!(flash.contains("https://example.com/pr/1"), "{flash}");
+}
+
+#[test]
+#[serial]
 fn a_long_link_label_keeps_its_tail_in_the_picker_detail() {
     let mut env = create_test_env_with_sessions(1);
     let selected = env.view.selected_session.clone().expect("session selected");

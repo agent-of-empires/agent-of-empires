@@ -355,8 +355,9 @@ impl HomeView {
     }
 
     /// Open a plugin link. An absolute link carries no token and copies nothing;
-    /// a relative one may carry the dashboard token and is copied to the
-    /// clipboard. Neither flash shows the URL; both name `what`.
+    /// on failure its URL is shown so it stays reachable. A relative one may
+    /// carry the dashboard token and is copied to the clipboard instead. Both
+    /// name `what` when the link opens.
     pub(in crate::tui) fn open_plugin_link(&mut self, url: &str, is_absolute: bool, what: &str) {
         if is_absolute {
             self.open_link_with_fallback(url, false, Some(what));
@@ -365,8 +366,7 @@ impl HomeView {
         }
     }
 
-    /// `what` names the link in the flash in place of the URL, for a plugin link
-    /// whose URL must stay hidden.
+    /// `what` names the link in the flash when it opens.
     fn open_link_with_fallback(&mut self, url: &str, copy_on_failure: bool, what: Option<&str>) {
         let opened = if crate::util::is_http_url(url) {
             crate::util::open_url::open_url(url)
@@ -388,13 +388,9 @@ impl HomeView {
                 crate::tui::clipboard::copy_to_clipboard(url);
                 format!("{e}; copied {url}")
             }
-            // Record links intentionally never copy to clipboard; show the URL
-            // so it is still reachable when opening fails (e.g. over SSH), unless
-            // `what` names the link instead.
-            Err(e) => match what {
-                Some(what) => format!("{e}; could not open {what}"),
-                None => format!("{e}; {url}"),
-            },
+            // Record and absolute plugin links never copy to clipboard; show the
+            // URL so it is still reachable when opening fails (e.g. over SSH).
+            Err(e) => format!("{e}; {url}"),
         };
         self.flash_status(status);
     }
