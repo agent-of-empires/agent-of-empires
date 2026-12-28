@@ -32,3 +32,21 @@ test("Terminal view starts under the header", async ({ page }) => {
   await openLiveTerminal(page, { mobile: true, settings: null });
   await expectBelowHeader(page, page.locator("[data-live-terminal]").first());
 });
+
+for (const [phone, safeArea, top, height] of [
+  ["an iPhone with a Dynamic Island", 62, 54, 50],
+  ["an iPhone with a notch", 47, 47, 50],
+  ["a browser tab", 0, 0, 56],
+] as const) {
+  test(`The header and the list start under the clock on ${phone}`, async ({ page }) => {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top: safeArea } } as never);
+    await openStructuredSession(page, await mockAcpSession(page, { title: "Fix the flaky test" }));
+    await expect.poll(() => page.locator("header").boundingBox()).toMatchObject({ y: top, height });
+    await expect(page.getByLabel("Sessions sidebar")).toHaveCSS("padding-top", `${top}px`);
+    // One color to its end, with no fade to the darker list behind it.
+    const strip = page.getByTestId("clock-strip");
+    await expect(strip).toHaveCSS("height", `${top}px`);
+    await expect(strip).toHaveCSS("mask-image", "none");
+  });
+}
