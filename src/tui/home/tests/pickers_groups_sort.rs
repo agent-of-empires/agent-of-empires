@@ -51,6 +51,11 @@ pub(super) async fn settle_namespace(
             NamespaceMutation::Reorder(body) => {
                 ("POST", "/api/reorder", serde_json::to_value(body).unwrap())
             }
+            NamespaceMutation::ArchiveUnused(body) => (
+                "POST",
+                "/api/sessions/archive-unused",
+                serde_json::to_value(body).unwrap(),
+            ),
             _ => panic!("group/reorder fixture received an unsupported namespace command"),
         }
     }
@@ -82,6 +87,9 @@ pub(super) async fn settle_namespace(
         }
         NamespaceMutation::Reorder(_) => {
             NamespaceOutcome::Reordered(serde_json::from_value(value).unwrap())
+        }
+        NamespaceMutation::ArchiveUnused(_) => {
+            NamespaceOutcome::ArchivedUnused(serde_json::from_value(value).unwrap())
         }
         _ => NamespaceOutcome::Committed,
     };

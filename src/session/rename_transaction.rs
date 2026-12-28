@@ -93,6 +93,7 @@ pub fn ensure_container_released(
     change: WorktreeChange,
     worktree: &std::path::Path,
     remove: bool,
+    pin_removed: &mut bool,
 ) -> Result<ReleasedContainer, RenameRefusal> {
     release_sandbox_container(
         session_id,
@@ -100,6 +101,7 @@ pub fn ensure_container_released(
         pin,
         worktree,
         remove,
+        pin_removed,
     )
 }
 

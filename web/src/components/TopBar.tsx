@@ -157,8 +157,8 @@ export function TopBar({
       // it rather than blurring.
       className={`group/header h-12 md:bg-transparent flex items-stretch shrink-0 ${
         phoneFloat
-          ? `max-md:h-14 max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
-          : "max-md:h-14 bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
+          ? `max-md:h-(--phone-bar) max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
+          : "max-md:h-(--phone-bar) bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the

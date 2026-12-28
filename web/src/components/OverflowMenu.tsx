@@ -103,7 +103,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
         onClick={() => setOpen((o) => !o)}
         className={`w-8 h-8 flex items-center justify-center rounded-md cursor-pointer text-text-muted hover:text-text-secondary hover:bg-surface-700/50 transition-colors ${
           phoneFloating
-            ? "max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:text-text-secondary"
+            ? "max-md:relative max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:tap-44 max-md:text-text-secondary"
             : ""
         }`}
         aria-label={label}

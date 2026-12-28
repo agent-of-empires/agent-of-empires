@@ -609,11 +609,10 @@ impl Instance {
         self.kill_locked()?;
         self.release_scope()?;
         // Only warns: an endpoint that does not answer must not make Stop fail.
-        if let Some(pin) =
-            crate::session::worktree_edit::pinned_elsewhere(self.sandbox_pin.as_ref())
-                .filter(|_| self.is_sandboxed())
-        {
-            if let Err(error) = pin.runtime.stop_container_elsewhere(&pin.container_id) {
+        if self.is_sandboxed() {
+            if let Err(error) =
+                crate::session::worktree_edit::stop_recorded_elsewhere(self.sandbox_pin.as_ref())
+            {
                 tracing::warn!(target: "containers.runtime", session = %self.id, %error,
                     "could not stop the pinned sandbox container; it may still run");
             }

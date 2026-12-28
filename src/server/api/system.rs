@@ -967,6 +967,7 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
+    let unused_sessions = patch.0.pointer("/session/unused_sessions").is_some();
     let response = save_settings_patch(
         state.clone(),
         namespace,
@@ -980,6 +981,12 @@ pub async fn update_settings(
     // Also after a failed later step, which can follow a layer already committed.
     if session_changed {
         state.runtime.request_publish();
+    }
+    if unused_sessions {
+        // So the list a Client reads next has the marks this setting gives. A tmux that hangs
+        // doesn't hold up the answer.
+        let look = crate::server::unused::look(&state);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
     }
     response
 }

@@ -24,7 +24,8 @@ pub use container_interface::{
 use error::Result;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
-pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
+pub(crate) use execution::RECORDED_STOP_BUDGET;
+pub use execution::{ContainerExecutionSnapshot, PodmanStore, RuntimeExecutionSnapshot};
 pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
 
@@ -219,7 +220,11 @@ impl DockerContainer {
             tracing::warn!(target: "containers.runtime", name = %self.name, %error,
                 "could not pin the sandbox runtime");
         }
-        reconcile_pin(current, fresh.ok(), id)
+        let fresh = fresh.ok().map(|runtime| {
+            let store = runtime.podman_store();
+            (runtime, store)
+        });
+        reconcile_pin(current, fresh, id)
     }
 
     pub fn exists(&self) -> Result<bool> {
@@ -482,15 +487,18 @@ impl DockerContainer {
 /// when it names the same kind and endpoint, and is otherwise ignored.
 fn reconcile_pin(
     current: Option<&crate::session::SandboxPin>,
-    fresh: Option<RuntimeExecutionSnapshot>,
+    fresh: Option<(RuntimeExecutionSnapshot, Option<PodmanStore>)>,
     id: &str,
 ) -> Option<crate::session::SandboxPin> {
-    let build = |runtime| crate::session::SandboxPin {
+    let build = |(runtime, store)| crate::session::SandboxPin {
         runtime,
         container_id: id.to_owned(),
+        store,
     };
     match (current.filter(|pin| pin.container_id == id), fresh) {
-        (Some(pin), Some(fresh)) if fresh.same_endpoint(&pin.runtime) => Some(build(fresh)),
+        (Some(pin), Some((runtime, store))) if runtime.same_endpoint(&pin.runtime) => {
+            Some(build((runtime, store.or_else(|| pin.store.clone()))))
+        }
         (Some(pin), _) => Some(pin.clone()),
         (None, fresh) => fresh.map(build),
     }
@@ -593,7 +601,7 @@ mod tests {
             ),
         ];
         for (current, fresh, id, program, endpoint) in cases {
-            let result = reconcile_pin(current, fresh, id).unwrap();
+            let result = reconcile_pin(current, fresh.map(|runtime| (runtime, None)), id).unwrap();
             assert_eq!(result.container_id, id);
             assert_eq!(result.runtime.program.to_str().unwrap(), program);
             assert_eq!(&result.runtime.endpoint, endpoint);

@@ -372,10 +372,9 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
     };
     match (&row.sandbox_pin, recorded) {
         (Some(pin), Some(id)) if pin.container_id == id => {
-            if ambient_present {
-                anyhow::ensure!(!pin.runtime.is_elsewhere(), RecoveredSandboxUnverified);
-            }
-            pin.runtime
+            let (elsewhere, runtime) = pin.resolve();
+            anyhow::ensure!(!(ambient_present && elsewhere), RecoveredSandboxUnverified);
+            runtime
                 .release_stopped_slot(&container.name, id, release, remove)
                 .map_err(|error| {
                     tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
@@ -395,6 +394,26 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
         }
         (None, None) => Ok(false),
         _ => Err(RecoveredSandboxUnverified.into()),
+    }
+}
+
+/// Forgets the pin of a container deleted for an edit, also when the edit then fails.
+struct ForgetRemovedPin<'a> {
+    stores: [Option<&'a crate::server::session_store::NativeSessionStore>; 2],
+    row: &'a Instance,
+    removed: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ForgetRemovedPin<'_> {
+    fn drop(&mut self) {
+        let Some(pin) = self.row.sandbox_pin.as_ref() else {
+            return;
+        };
+        if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
+            for store in self.stores.into_iter().flatten() {
+                worktree_edit::forget_deleted_pin(store, &self.row.id, &pin.container_id);
+            }
+        }
     }
 }
 
@@ -1021,6 +1040,12 @@ async fn edit_session(
         let changes = [(before, after)];
         let (before, after) = (&changes[0].0, &changes[0].1);
         let current_path = edit_checkout(before, recovered.as_deref());
+        let pin_removed = std::sync::atomic::AtomicBool::new(false);
+        let _forget = ForgetRemovedPin {
+            stores: [Some(&native), target.as_ref()],
+            row: before,
+            removed: &pin_removed,
+        };
         if stops_container {
             // The worker's container outlives it, and the user agreed to lose it.
             if let Err(error) = worktree_edit::stop_sandbox_container(
@@ -1044,6 +1069,7 @@ async fn edit_session(
                 {
                     edit.validate()?;
                     let removed = release_recovered_sandbox(before, true, remove_container)?;
+                    pin_removed.store(removed, std::sync::atomic::Ordering::SeqCst);
                     removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
                     found.ensure_authority(native.storage(), false)?;
                 }
@@ -1094,6 +1120,7 @@ async fn edit_session(
                 )?;
                 let removed =
                     moves_workspace && release_recovered_sandbox(before, true, remove_container)?;
+                pin_removed.store(removed, std::sync::atomic::Ordering::SeqCst);
                 removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
                 if before.is_sandboxed() {
                     found.ensure_authority(native.storage(), moves_directory)?;
@@ -1115,6 +1142,7 @@ async fn edit_session(
                     },
                 )
             } else {
+                let mut pin_gone = false;
                 let released = ensure_container_released(
                     &before.id,
                     before.is_sandboxed(),
@@ -1125,8 +1153,14 @@ async fn edit_session(
                     },
                     current_path,
                     removes_container,
-                )?;
-                removed_flag.store(removes_container, std::sync::atomic::Ordering::SeqCst);
+                    &mut pin_gone,
+                );
+                pin_removed.store(pin_gone, std::sync::atomic::Ordering::SeqCst);
+                removed_flag.store(
+                    pin_gone || (removes_container && released.is_ok()),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let released = released?;
                 apply_worktree_edit(request, released)
             };
             match result {

@@ -1,5 +1,5 @@
 {
-  "current_version": 89,
+  "current_version": 90,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -334,6 +334,7 @@
         "tie_workdir_to_name": "boolean",
         "trash_retention_minutes": "number",
         "unread_indicator": "boolean",
+        "unused_sessions": "string",
         "yolo_mode_default": "boolean"
       },
       "skills": {
@@ -1213,8 +1214,17 @@
               "string"
             ]
           ]
+        },
+        "store": {
+          "driver": "string",
+          "graph_root": "string",
+          "options": [
+            "string"
+          ],
+          "run_root": "string"
         }
       },
+      "sandbox_stop_failed": "boolean",
       "sandbox_store_generation": "number",
       "sandbox_store_transition_paths": [
         {
@@ -1900,6 +1910,7 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unused_reset_at": "string",
       "unwritten_pin": {
         "launch_id": "string",
         "session_id": "string"

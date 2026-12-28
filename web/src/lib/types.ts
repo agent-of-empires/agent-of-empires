@@ -132,6 +132,8 @@ export interface SessionResponse {
   hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
+  /** Set on a Session the Daemon marks as unused: when its count of unused days started. */
+  unused_since?: string;
   trashed_at?: string | null;
   trash_lifecycle_id?: string | null;
   /** Needs attention (unreviewed finished turn or manual flag). */

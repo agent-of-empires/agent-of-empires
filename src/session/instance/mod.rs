@@ -829,6 +829,12 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<Timestamp>,
 
+    /// The unused count (`session::unused`) starts here when this is later than the last use. Set
+    /// by Unarchive, Restore, a pin and the end of a Snooze, and by the Daemon for a Session that
+    /// is opened, at work or kept. Additive: no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reset_at: Option<Timestamp>,
+
     /// Unread marker: a session that needs attention. Set automatically when a
     /// turn finishes (`Running -> Idle`) and also by the manual `u` toggle;
     /// cleared by engaging with the session (open/attach, enter live-send,
@@ -1403,6 +1409,11 @@ pub struct Instance {
     /// nothing there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_session_path: Option<String>,
+
+    /// Trashing did not stop the sandbox container. Saved, unlike `last_error`, whose text for
+    /// it is derived from this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_stop_failed: bool,
 
     #[serde(skip)]
     pub last_error: LastError,

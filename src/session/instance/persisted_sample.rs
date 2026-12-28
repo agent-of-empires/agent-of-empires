@@ -162,6 +162,7 @@ pub(crate) fn instance() -> Value {
     row["checkout_identity"] = json!({"dev": 1, "ino": 2});
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
+        "unused_reset_at": when,
         "account_pinned": true,
         "pending_initial_turn": {
             "text": "go",
@@ -232,7 +233,15 @@ pub(crate) fn instance() -> Value {
             "before_start_hook_env": ["B"],
             "provider": "docker",
         },
-        "sandbox_pin": {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        "sandbox_stop_failed": true,
+        "sandbox_pin": {
+            "runtime": crate::containers::persisted_sample(),
+            "container_id": "cid",
+            "store": {
+                "graph_root": "/graph", "run_root": "/run", "driver": "overlay",
+                "options": ["overlay.mountopt=nodev"],
+            },
+        },
         "left_sandbox_pins": [{"runtime": crate::containers::persisted_sample(), "container_id": "cid"}],
         "left_container_count": 1,
         "sandbox_store_generation": 200_u8,

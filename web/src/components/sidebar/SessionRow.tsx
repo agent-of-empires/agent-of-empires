@@ -214,6 +214,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
     attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
+    model.unusedDays != null ? `unused for ${model.unusedDays} days` : null,
     model.branchLabel,
   ]
     .filter(Boolean)
