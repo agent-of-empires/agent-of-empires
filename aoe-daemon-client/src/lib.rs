@@ -1471,6 +1471,16 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn archive_unused(
+        &self,
+        body: &ArchiveUnusedBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<ArchiveUnusedOutcome>, DaemonClientError> {
+        let url = format!("{}/archive-unused", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(PURGE_DEADLINE);
+        self.request_mutation_with_outcome(request, epoch).await
+    }
+
     pub async fn mutate_profile(
         &self,
         mutation: &ProfileMutation,

@@ -817,6 +817,12 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<Timestamp>,
 
+    /// The unused count (`session::unused`) starts here when this is later than the last use. Set
+    /// by Unarchive, Restore, a pin and the end of a Snooze, and by the Daemon for a Session that
+    /// is opened, at work or kept. Additive: no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reset_at: Option<Timestamp>,
+
     /// Unread marker: a session that needs attention. Set automatically when a
     /// turn finishes (`Running -> Idle`) and also by the manual `u` toggle;
     /// cleared by engaging with the session (open/attach, enter live-send,
@@ -1257,6 +1263,9 @@ pub struct Instance {
     /// non-fork sessions. Skipped in serialization when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_source_store: Option<PathBuf>,
 
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when

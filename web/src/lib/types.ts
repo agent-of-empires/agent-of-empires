@@ -128,6 +128,8 @@ export interface SessionResponse {
   hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
+  /** Set on a Session the Daemon marks as unused: when its count of unused days started. */
+  unused_since?: string;
   trashed_at?: string | null;
   trash_lifecycle_id?: string | null;
   /** Needs attention (unreviewed finished turn or manual flag). */
@@ -188,7 +190,7 @@ export interface SessionResponse {
   keeps_context?: boolean;
   /** The agent's capabilities and classifier data; absent from an older daemon. */
   agent_profile?: AgentProfile;
-  /** The agent implements ACP `session/fork` (resume-only agents do not) and the session isn't sandboxed. */
+  /** The agent implements ACP `session/fork` (resume-only agents do not) and, for a sandboxed session, AoE can copy its conversation. */
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
@@ -720,6 +722,7 @@ export type SettingsValidation =
   | { rule: "volume_list" }
   | { rule: "env_list" }
   | { rule: "port_mapping_list" }
+  | { rule: "server_list" }
   | { rule: "volume_ignore_list" }
   | { rule: "capability_list" }
   | { rule: "security_opt_list" }

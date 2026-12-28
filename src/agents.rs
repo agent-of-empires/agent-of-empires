@@ -31,11 +31,13 @@ impl std::fmt::Display for HookStatus {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum DetectionMethod<'a> {
     Which(&'a str),
     RunWithArg(&'a str, &'a str),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum YoloMode<'a> {
     CliFlag(&'a str),
     EnvVar(&'a str, &'a str),
@@ -361,6 +363,7 @@ pub enum HookFormat {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentHookConfig<'a> {
     pub settings_rel_path: &'a str,
     pub config_dir_env_var: Option<&'a str>,
@@ -373,6 +376,7 @@ pub struct AgentHookConfig<'a> {
 
 /// An agent has at most one of `hook_config` or `sidecar_hooks`.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SidecarHooks {
     pub host_config_subpath: &'static str,
     pub sandbox_config_subpath: &'static str,
@@ -395,6 +399,7 @@ pub struct SidecarHooks {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SelectedAgentHooks {
     pub flag: &'static str,
     pub resolve_config_file: fn(&std::path::Path, &str) -> std::path::PathBuf,
@@ -501,6 +506,7 @@ pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
     ..ManagedArgv::EMPTY
 };
 
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -1737,6 +1743,10 @@ const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(
 /// Whether the e2e harness asked for the Fake Agent.
 #[cfg(debug_assertions)]
 pub(crate) fn fake_agent_enabled() -> bool {
+    // Unit tests that share a process toggle the variable, so they read it each time.
+    if cfg!(test) {
+        return std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+    }
     static ENABLED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("AOE_E2E_FAKE_AGENT").is_some());
     *ENABLED
@@ -1748,8 +1758,29 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     if !fake_agent_enabled() {
         return &AGENTS[..AGENTS.len() - 1];
     }
+    #[cfg(all(test, debug_assertions))]
+    return &AGENTS_WITH_FAKE_STORE;
+    #[cfg(not(all(test, debug_assertions)))]
     AGENTS
 }
+
+/// Core's unit tests give the Fake Agent a store. The binaries e2e runs do not.
+#[cfg(all(test, debug_assertions))]
+static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
+    std::sync::LazyLock::new(|| {
+        let mut agents = AGENTS.to_vec();
+        let fake = agents.last_mut().expect("the Fake Agent is last");
+        fake.native_store = Some(Box::leak(Box::new(
+            aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+                config_dir_env: "FAKE_AGENT_HOME".into(),
+                default_dir: ".fake-agent".into(),
+                export_default: false,
+                pin_per_conversation: true,
+                transcript: Some("state/threads/{cwd}/{id}.log".into()),
+            },
+        )));
+        agents
+    });
 
 /// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
@@ -1856,10 +1887,18 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
     native_definition(tool).map(|def| def.name)
 }
 
-/// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
+/// Whether `acp_agent`'s session id is the one `execution_agent`'s CLI resumes.
 /// `execution_agent` is the native identity the session runs as, not its tool name.
-pub fn acp_transcript_cli_resumable(execution_agent: &str, acp_agent: &str) -> bool {
-    execution_agent == "claude" && matches!(acp_agent, "claude" | "claude-code")
+pub fn acp_transcript_cli_resumable(
+    registry: &crate::acp::AgentRegistry,
+    execution_agent: &str,
+    acp_agent: &str,
+) -> bool {
+    registry.resolved(acp_agent).is_some_and(|agent| {
+        agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
+    }) && crate::session::capture::store::transcript_layout(execution_agent).is_some()
+        // The worker records a store under this key; an alias with none has nothing to resume.
+        && crate::session::capture::store::transcript_layout(acp_agent).is_some()
 }
 
 fn configured_status_map<'a>(
@@ -2557,6 +2596,7 @@ mod tests {
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]
+    #[serial_test::serial]
     fn fake_agent_stays_hidden_without_the_e2e_harness() {
         // A developer's shell may export the harness variable.
         let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
@@ -2629,11 +2669,14 @@ mod tests {
 
     #[test]
     fn acp_transcript_cli_resumable_only_for_claude_pairings() {
-        assert!(acp_transcript_cli_resumable("claude", "claude"));
-        assert!(acp_transcript_cli_resumable("claude", "claude-code"));
-        assert!(!acp_transcript_cli_resumable("claude", "codex"));
-        assert!(!acp_transcript_cli_resumable("claude", "aoe-agent"));
-        assert!(!acp_transcript_cli_resumable("codex", "codex"));
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        let resumable = |execution, acp| acp_transcript_cli_resumable(&registry, execution, acp);
+        assert!(resumable("claude", "claude"));
+        assert!(resumable("claude", "claude-code"));
+        assert!(!resumable("claude", "codex"));
+        assert!(!resumable("claude", "aoe-agent"));
+        assert!(!resumable("codex", "codex"));
     }
 
     #[test]
