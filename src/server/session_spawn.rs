@@ -2214,6 +2214,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn create_and_restart_each_run_before_session_once() {
+        use crate::server::{api::sessions, test_support as support};
+        use axum::extract::{Path, Query, State};
+        use axum::response::IntoResponse;
+        use axum::{http::HeaderMap, Json};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            dir.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .expect("acknowledge the agent hook paths");
+        let runs = dir.path().join("runs");
+        crate::session::config::update_config(|global| {
+            global.host_hooks.before_session = vec![format!(
+                "echo run >> '{0}'; echo HOOK_RUN=$(grep -c run '{0}')",
+                runs.display()
+            )];
+        })
+        .unwrap();
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launched, mut launches) = tokio::sync::mpsc::unbounded_channel();
+        let succeed = support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            let run = config
+                .host_environment
+                .iter()
+                .find(|(k, _)| k == "HOOK_RUN");
+            launched.send(run.map(|(_, value)| value.clone())).unwrap();
+            succeed(config, id)
+        });
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
+            "title": "hook-once", "path": "", "tool": "claude",
+            "scratch": true, "view": "structured", "profile": "test",
+        }))
+        .unwrap();
+        let mut agent_got = Vec::new();
+
+        let created = sessions::create_session(
+            State(state.clone()),
+            Query(sessions::CreateSessionQuery { wait: None }),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Ok(Json(body)),
+        )
+        .await
+        .into_response();
+        assert_eq!(created.status(), axum::http::StatusCode::CREATED);
+        let wait = std::time::Duration::from_secs(10);
+        agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
+        let id = state.instances.read().await[0].id.clone();
+        tokio::time::timeout(wait, async {
+            while state.acp_supervisor.worker_state(&id).await
+                != crate::daemon::AcpWorkerState::Running
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the created worker comes up");
+
+        let restarted =
+            sessions::restart_session(State(state), Path(id), HeaderMap::new(), Ok(None))
+                .await
+                .into_response();
+        assert_eq!(restarted.status(), axum::http::StatusCode::OK);
+        agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
+
+        let run = |n: &str| Some(Some(n.to_string()));
+        assert_eq!(agent_got, [run("1"), run("2")]);
+        assert_eq!(std::fs::read_to_string(runs).unwrap(), "run\nrun\n");
+    }
+
     /// A finalization failure after the launch hooks rolls back with the
     /// spawn guards already released; holding them deadlocked the rollback on
     /// the non-reentrant instance lock.
