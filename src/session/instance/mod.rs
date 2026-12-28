@@ -38,7 +38,7 @@ mod container;
 pub use container::before_start_slot_waiters;
 pub use container::{
     forget_before_start_resolution, AgentStillStarting, BeforeStartHook, BeforeStartHookError,
-    ContainerHeldByWorker, DestinationContainerDeferred, Releasing,
+    ContainerHeldByWorker, ContainerNotAttachable, DestinationContainerDeferred, Releasing,
 };
 mod execution;
 pub use capture_slot::{Held, Unserved};

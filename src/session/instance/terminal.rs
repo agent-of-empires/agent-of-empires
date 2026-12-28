@@ -461,51 +461,55 @@ impl Instance {
         let generation = (!attach)
             .then(|| self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None))
             .transpose()?;
+        // Compared after a hook, which gives the locks up.
+        let entry_generation = self.lifecycle_generation;
         let result = (|| {
-            let (container, _) = self.ensure_container_with_hook_in(
-                store,
-                &tokio_util::sync::CancellationToken::new(),
-                None,
-                // The title and lifecycle locks are given up around the hook and taken back,
-                // in that order, once the slot is free and the caller's own locks are back.
-                Releasing::new(
-                    (&mut run_hook, &mut ownership, false),
-                    |(inner, ownership, released), instance, config| {
-                        drop(ownership.take());
-                        *released = true;
-                        inner.run(instance, config)
-                    },
-                    |(inner, ownership, released), instance| {
-                        let result = inner.restore(instance);
-                        if !std::mem::take(released) {
-                            return result;
-                        }
-                        let title = crate::session::acquire_session_title_lock(&instance.id)?;
-                        let lifecycle = store
-                            .storage()
-                            .acquire_instance_lifecycle_lock(&instance.id)?;
-                        **ownership = Some((title, lifecycle));
-                        store.check_available()?;
-                        instance.reconcile_from_store(store)?;
-                        instance.ensure_startable()?;
-                        // Attaching holds no reservation, so it refuses what entry refused.
-                        let unclaimed = generation.map_or_else(
-                            || {
-                                !matches!(instance.status, Status::Creating | Status::Deleting)
-                                    && !instance.has_fresh_lifecycle_reservation(Timestamp::now())
-                            },
-                            |generation| {
-                                instance.lifecycle_reservation_is_owned(
-                                    LifecycleOperation::Launch,
-                                    generation,
-                                )
-                            },
-                        );
-                        anyhow::ensure!(unclaimed, LifecycleReservationError::Superseded);
-                        result
-                    },
-                ),
-            )?;
+            // The title and lifecycle locks are given up around the hook and taken back, in
+            // that order, once the slot is free and the caller's own locks are back.
+            let hook = Releasing::new(
+                (&mut run_hook, &mut ownership, false),
+                |(inner, ownership, released), instance, config| {
+                    drop(ownership.take());
+                    *released = true;
+                    inner.run(instance, config)
+                },
+                |(inner, ownership, released), instance| {
+                    let result = inner.restore(instance);
+                    if !std::mem::take(released) {
+                        return result;
+                    }
+                    let title = crate::session::acquire_session_title_lock(&instance.id)?;
+                    let lifecycle = store
+                        .storage()
+                        .acquire_instance_lifecycle_lock(&instance.id)?;
+                    **ownership = Some((title, lifecycle));
+                    store.check_available()?;
+                    instance.reconcile_from_store(store)?;
+                    instance.ensure_startable()?;
+                    // Attaching holds no reservation, so any operation since entry moved
+                    // the generation.
+                    let unclaimed = generation.map_or(
+                        instance.lifecycle_generation == entry_generation,
+                        |generation| {
+                            instance.lifecycle_reservation_is_owned(
+                                LifecycleOperation::Launch,
+                                generation,
+                            )
+                        },
+                    );
+                    anyhow::ensure!(unclaimed, LifecycleReservationError::Superseded);
+                    result
+                },
+            );
+            // Attaching never touches the container's lifecycle, which may have changed since
+            // the probe above.
+            let container = if attach {
+                self.attach_to_running_container_in(store, hook)?
+            } else {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                self.ensure_container_with_hook_in(store, &cancel, None, hook)?
+                    .0
+            };
             let sandbox = self
                 .sandbox_info
                 .as_ref()

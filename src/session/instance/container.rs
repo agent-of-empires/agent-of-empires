@@ -179,6 +179,11 @@ pub struct ContainerHeldByWorker;
 #[error("The agent is still starting in the sandbox container. Open the terminal again once it has started.")]
 pub struct AgentStillStarting;
 
+/// An attach-only caller found that the container would have to be started or replaced.
+#[derive(Debug, thiserror::Error)]
+#[error("The sandbox container changed while the terminal was opening. Open the terminal again.")]
+pub struct ContainerNotAttachable;
+
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
@@ -539,6 +544,7 @@ impl Instance {
             launch_generation,
             run_hook,
             agent_launch,
+            false,
         )?;
         // A structured launch still has to record the container, and a Terminal one to run its
         // `on_launch` hooks and create its pane.
@@ -565,7 +571,19 @@ impl Instance {
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.ensure_container_guarded(store, &cancel, None, run_hook, true)
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true, false)
+    }
+
+    /// Prepares the running container of this session's tool for another process in it.
+    /// It never starts, replaces, creates or removes a container.
+    pub fn attach_to_running_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<containers::DockerContainer> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.ensure_container_guarded(store, &cancel, None, run_hook, false, true)
+            .map(|(container, _)| container)
     }
 
     /// `agent_launch` starts the agent, so a running container that does not hold its
@@ -577,6 +595,7 @@ impl Instance {
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
         agent_launch: bool,
+        attach_only: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
         let acp_workspace_guard = self.is_structured();
         let launch_config = store.launch_configuration(self.repo_config_path())?;
@@ -606,7 +625,13 @@ impl Instance {
             .sandbox_info
             .as_ref()
             .and_then(|sandbox| sandbox.container_id.clone());
-        container.recover_aside(recorded.as_deref())?;
+        if attach_only {
+            anyhow::ensure!(container.is_running()?, ContainerNotAttachable);
+            // So the row keeps naming the old container of an unsaved switch.
+            container.note_aside()?;
+        } else {
+            container.recover_aside(recorded.as_deref())?;
+        }
         // Nothing runs in the container of an agent switch that was cut off.
         if container.has_aside() && self.is_structured() && !container.is_running()? {
             container.undo_unsaved(recorded.as_deref())?;
@@ -644,6 +669,7 @@ impl Instance {
         self.before_start_minted_for_launch = false;
         let admitted = self.launch_admission.is_some();
         if !launch_config.profile.host_hooks.before_start.is_empty()
+            && !attach_only
             && (admitted || self.sandbox_store_move_pending() && container.exists()?)
             && !container.is_running()?
         {
@@ -654,7 +680,7 @@ impl Instance {
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
-        if self.sandbox_store_move_pending() {
+        if !attach_only && self.sandbox_store_move_pending() {
             // Refuse a conflicting mount and get the new image before the move.
             if container.exists()? && !container.is_running()? {
                 anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
@@ -685,6 +711,7 @@ impl Instance {
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
             if self.built_for_other_tool(&container)? {
+                anyhow::ensure!(!attach_only, ContainerNotAttachable);
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
@@ -846,6 +873,9 @@ impl Instance {
             }
             replace = Some(true);
         }
+
+        // Everything below starts, replaces or creates a container.
+        anyhow::ensure!(!attach_only, ContainerNotAttachable);
 
         if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
             anyhow::bail!(

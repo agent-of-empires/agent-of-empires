@@ -520,7 +520,8 @@ session credentials can't. A read-only server answers 403 `read_only` and CityHa
 index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
 `only_if_running`, and 500 `terminal_failed`. `/container-terminal` also answers 409
 `sandbox_container_in_use`, as `AoE-Error-Code` too, and starts nothing, when the sandbox container would
-have to be started, restarted or rebuilt while the session's agent is starting or running.
+have to be started, restarted or rebuilt while the session's agent is starting or running, or when the
+container changes while the terminal opens.
 
 ## Plugin terminal views
 

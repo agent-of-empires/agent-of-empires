@@ -128,7 +128,9 @@ pub use instance::{
     sidecar_host_config_path_for, HostHookDisclosure,
 };
 pub use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
-pub use instance::{AgentStillStarting, ContainerHeldByWorker, DestinationContainerDeferred};
+pub use instance::{
+    AgentStillStarting, ContainerHeldByWorker, ContainerNotAttachable, DestinationContainerDeferred,
+};
 pub use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     OldContainer, PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions,

@@ -787,6 +787,7 @@ pub async fn ensure_container_terminal(
             }
             if error.is::<crate::session::ContainerHeldByWorker>()
                 || error.is::<crate::session::AgentStillStarting>()
+                || error.is::<crate::session::ContainerNotAttachable>()
             {
                 return crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::SandboxContainerInUse,

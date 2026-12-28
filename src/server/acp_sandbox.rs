@@ -804,7 +804,9 @@ case "$1" in
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
-                '{{.State.Running}}') cat "$resource/running" ;;
+                '{{.State.Running}}')
+                    cat "$resource/running"
+                    if [ -e "$resource/stops" ]; then printf false > "$resource/running"; fi ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then
                         echo 0001-01-01T00:00:00Z
@@ -3012,6 +3014,99 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_reservation_free_terminal_refuses_what_changed_under_it() {
+        // The container exits after the first probe; a Stop settles during the hook.
+        for change in ["exit", "stop"] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let instance = construction_instance(&project);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let (state, store) = native(&instance).await;
+            let exclusion = LaunchExclusion::acquire(state.clone(), &instance.id, false)
+                .await
+                .unwrap();
+            let (sandbox, exclusion) =
+                ensure_container_for_session(store.clone(), instance.clone(), exclusion)
+                    .await
+                    .unwrap();
+            drop(exclusion);
+            let resource = runtime.path().join("resources/built-original");
+            if change == "exit" {
+                std::fs::write(resource.join("stops"), "").unwrap();
+            } else {
+                crate::session::config::update_config(|c| {
+                    c.host_hooks.before_start = vec!["true".into()];
+                })
+                .unwrap();
+            }
+            let mut terminal = instance.clone();
+            terminal.sandbox_info = sandbox;
+            terminal
+                .sandbox_info
+                .as_mut()
+                .unwrap()
+                .before_start_env
+                .clear();
+            tokio::task::spawn_blocking(move || {
+                let native =
+                    NativeSessionStore::open(state.clone(), &instance.source_profile, None)
+                        .unwrap();
+                let generation = || store.storage().load().unwrap()[0].lifecycle_generation;
+                let entry = generation();
+                let mut stopped = None;
+                let opened = terminal.start_container_terminal_with_hook_in(
+                    0,
+                    None,
+                    &native,
+                    false,
+                    |_| Ok(()),
+                    |launch: &mut Instance, config: &crate::session::LaunchConfig| {
+                        // A Stop is another caller, with its own copy of the row.
+                        let held = launch.clone().acquire_lifecycle_reservation(
+                            &native,
+                            crate::session::LifecycleOperation::Stop,
+                            None,
+                        )?;
+                        (&native as &dyn SessionStore).update(|rows, _| {
+                            rows[0].release_lifecycle_reservation_if_owned(
+                                crate::session::LifecycleOperation::Stop,
+                                held,
+                            );
+                            Ok(())
+                        })?;
+                        stopped = Some(held);
+                        launch.mint_before_start_env(config)
+                    },
+                );
+                let error = opened.err().expect(change);
+                assert!(!terminal.has_container_terminal(), "{change}");
+                if change == "exit" {
+                    let refused = error.is::<crate::session::ContainerNotAttachable>();
+                    assert!(refused, "{change}: {error:#}");
+                    assert_eq!(generation(), entry, "{change}");
+                    let running = std::fs::read_to_string(resource.join("running")).unwrap();
+                    assert_eq!(running, "false", "{change}: not restarted");
+                } else {
+                    assert_eq!(Some(generation()), stopped, "{change}: precondition");
+                    let refused = error.is::<crate::session::LifecycleReservationError>();
+                    assert!(refused, "{change}: {error:#}");
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[cfg(unix)]
