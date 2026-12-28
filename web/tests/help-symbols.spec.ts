@@ -153,6 +153,24 @@ test("Escape closes the snooze picker over Help, and Help with the next one", as
   await expect(help).toBeHidden();
 });
 
+test("Escape closes the New group picker over Help, and Help with the next one", async ({ page }) => {
+  const mock = await mockAcpSession(page, { title: "Garden planner", sessionFields: { acp_agent: "claude" } });
+  await openStructuredSession(page, mock);
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByRole("menuitem", { name: "+ New group…" }).click();
+  const picker = page.getByRole("dialog", { name: "New group" });
+  await picker.getByRole("button", { name: "Cancel" }).focus();
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help.getByTestId("help-symbols")).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(picker).toBeHidden();
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+});
+
 test.describe("on a phone", () => {
   test.use(iPhone13);
 

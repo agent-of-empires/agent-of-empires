@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { usePluginAttention, usePluginUiEntries } from "../lib/pluginUiContext";
 import { pluginSortSpecs } from "../lib/pluginUi";
 import type { ProjectInfo, RepoGroup, Workspace } from "../lib/types";
@@ -765,18 +766,20 @@ export function WorkspaceSidebar(props: Props) {
           )}
         </div>
       </div>
-      {newGroupOpen && (
-        <NewGroupDialog
-          sessions={[...new Map(rows.flatMap((v) => v.workspace.sessions).map((s) => [s.id, s])).values()]}
-          selectedId={activeSessionId}
-          structuredOnly={props.canArrangeView === false}
-          onCancel={() => setNewGroupOpen(false)}
-          onCreated={() => {
-            setNewGroupOpen(false);
-            props.onGroupCreated?.();
-          }}
-        />
-      )}
+      {newGroupOpen &&
+        createPortal(
+          <NewGroupDialog
+            sessions={[...new Map(rows.flatMap((v) => v.workspace.sessions).map((s) => [s.id, s])).values()]}
+            selectedId={activeSessionId}
+            structuredOnly={props.canArrangeView === false}
+            onCancel={() => setNewGroupOpen(false)}
+            onCreated={() => {
+              setNewGroupOpen(false);
+              props.onGroupCreated?.();
+            }}
+          />,
+          document.body,
+        )}
       {/* Hidden with the panel so no dead drag bar lingers when the sidebar is closed. On a touch screen the
          pseudo-element widens the hit area outward, clear of the rows, and touch-action lets it drag instead of scroll. */}
       <div
