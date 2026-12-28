@@ -125,7 +125,7 @@ fn global_entry_in(servers: &Map<String, Value>, server: &ProjectMcpServer) -> O
     })
 }
 
-/// [`global_entry_in`] for the file as it is now, whatever layer wins or is switched off.
+/// `global_entry_in` for the file as it is now, whatever layer wins or is switched off.
 pub fn global_entry(server: &ProjectMcpServer) -> Option<GlobalEntry> {
     let content = std::fs::read_to_string(global_mcp_path().ok()?).ok()?;
     let root = read_root(&content).ok()?;
