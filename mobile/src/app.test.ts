@@ -8,11 +8,12 @@ import {
   leaveScript,
   readMessage,
   renameScript,
+  saveScript,
   signInScript,
   writingScript,
 } from "./bridge.ts";
 import { keyboardState, type KeyboardState } from "./keyboard.ts";
-import { linkTarget } from "./links.ts";
+import { linkTarget, windowTarget } from "./links.ts";
 import { parseServer, readStoredServers } from "./servers.ts";
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
@@ -78,6 +79,36 @@ test("another site never opens in the page that holds the sign-in, and a server 
     assert.equal(linkTarget(url, HOME.origin, top, [HOME, work], false), want === "page" ? want : "nowhere", url);
 });
 
+test("a new window saves the page's own file, and an empty one leaves the dashboard where it is", () => {
+  const cases = [
+    ["about:blank", "wait"],
+    [`blob:${HOME.origin}/1-2`, "save"],
+    ["blob:https://mini.example.ts.net.evil.example/1-2", "nowhere"],
+    [`${HOME.origin}/session/1`, "page"],
+    ["https://github.com/a/b", "browser"],
+  ] as const;
+  for (const [url, want] of cases) assert.equal(windowTarget(url, HOME.origin, [HOME], true), want, url);
+  assert.equal(windowTarget(`blob:${HOME.origin}/1-2`, HOME.origin, [HOME], false), "nowhere");
+  const opener = dashboard("lib/openInNewTab.ts");
+  assert.ok(opener.includes('window.open("about:blank"') && opener.includes("window.open(objectUrl"));
+});
+
+test("a file that the page opens in a new tab keeps its name", async () => {
+  const { context, fetch } = page(async () => new Response(""));
+  for (const [asked, name] of [
+    ["/api/sessions/1/artifacts/my%20notes.txt", "my notes.txt"],
+    ["/api/sessions/1/file/raw?path=docs%2Fplan.pdf", "plan.pdf"],
+  ] as const) {
+    context.window.open("about:blank", "_blank");
+    await fetch(asked);
+    await fetch("/api/sessions");
+    const link = { href: "", download: "", clicked: false, click: () => (link.clicked = true) };
+    context.document.createElement = () => link;
+    vm.runInContext(saveScript('blob:"'), context);
+    assert.deepEqual([link.clicked, link.href, link.download], [true, 'blob:"', name]);
+  }
+});
+
 test("the list counts the sessions that wait for an answer, quiet ones left out", () => {
   const sessions = [
     { status: "Idle" },
@@ -95,6 +126,7 @@ function page(answer: () => Promise<Response>) {
   const renamed: string[] = [];
   const window: Record<string, any> = {
     fetch: answer,
+    open: () => null,
     dispatchEvent: (event: Event) => renamed.push(`${event.type} ${window.aoeApp.serverName}`),
     ReactNativeWebView: { postMessage: (text: string) => sent.push(text) },
   };

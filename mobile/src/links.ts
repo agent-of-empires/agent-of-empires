@@ -25,3 +25,14 @@ export function linkTarget(
   if (target.href === `${target.origin}/` && servers.some((s) => s.origin === target.origin)) return "switch";
   return ["https:", "http:", "mailto:"].includes(target.protocol) ? "browser" : "nowhere";
 }
+
+/**
+ * The same for a new window, which the app does not have.
+ * `save`: a file the page has made.
+ * `wait`: the empty tab of web/src/lib/openInNewTab.ts. It opens the file itself once it sees that it got no tab.
+ */
+export function windowTarget(url: string, origin: string, servers: readonly Server[], inFront: boolean) {
+  if (url === "about:blank") return "wait";
+  if (url.startsWith(`blob:${origin}/`)) return inFront ? "save" : "nowhere";
+  return linkTarget(url, origin, true, servers, inFront);
+}

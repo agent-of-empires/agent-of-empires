@@ -36,9 +36,10 @@ npm test
 - The page itself keeps its sign-in and drafts, as in a browser, and the token when it was added with one. They stay
   when the server is removed from the list; clearing them is still to do. Sign out in the dashboard first, or delete the
   app.
-- Every server's page stays loaded. Only the one in front may record, show a dialog, open a link outside or open the
-  list. A dialog names its server (`modules/page-top`).
+- Every server's page stays loaded. Only the one in front may record, save a file, show a dialog, open a link outside or
+  open the list. A dialog names its server (`modules/page-top`).
 - Switching servers ends a dictation. The words so far stay in the box.
+- A file that a page saves or opens goes to iOS's share sheet, which has Save to Files (`modules/page-top`).
 - The app opens the server used last. Its one list of servers opens from the dashboard's own switcher
   (`web/src/lib/phoneApp.ts`), or from a row at the top while the page has none: signing in, an older server, no answer.
 - The app takes its colors from the dashboard in front (`src/theme.ts`), and iOS its light or dark keyboard.

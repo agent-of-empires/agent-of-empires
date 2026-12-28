@@ -9,11 +9,12 @@ import {
   leaveScript,
   readMessage,
   renameScript,
+  saveScript,
   signInScript,
   writingScript,
 } from "./bridge.ts";
 import type { KeyboardState } from "./keyboard.ts";
-import { linkTarget } from "./links.ts";
+import { linkTarget, windowTarget } from "./links.ts";
 import type { Server } from "./servers.ts";
 import type { ServerState } from "./sessions.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
@@ -97,9 +98,12 @@ export function ServerPage(props: {
 
   const follow = (url: string, isTopFrame: boolean) => {
     const target = linkTarget(url, origin, isTopFrame, props.servers, inFront);
+    leaveTo(target, url);
+    return target === "page";
+  };
+  const leaveTo = (target: string, url: string) => {
     if (target === "browser") void Linking.openURL(url).catch(() => {});
     else if (target === "switch") props.onSwitch(new URL(url).origin);
-    return target === "page";
   };
 
   return (
@@ -142,8 +146,13 @@ export function ServerPage(props: {
       onShouldStartLoadWithRequest={(request) => follow(request.url, request.isTopFrame ?? true)}
       onOpenWindow={(event) => {
         const url = event.nativeEvent.targetUrl;
-        if (follow(url, true)) web.current?.injectJavaScript(`location.assign(${JSON.stringify(url)}); true;`);
+        const target = windowTarget(url, origin, props.servers, inFront);
+        if (target === "page") web.current?.injectJavaScript(`location.assign(${JSON.stringify(url)}); true;`);
+        else if (target === "save") web.current?.injectJavaScript(saveScript(url));
+        else leaveTo(target, url);
       }}
+      // The dashboard opens a file only once it has it, which iOS does not count as part of the tap.
+      javaScriptCanOpenWindowsAutomatically
       onContentProcessDidTerminate={() => web.current?.reload()}
       onRenderProcessGone={() => web.current?.reload()}
       // The dashboard looks for it (web/src/lib/phoneApp.ts).

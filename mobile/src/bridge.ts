@@ -45,6 +45,19 @@ export function bridgeScript(key: string, serverName: string): string {
     }
     post({ kind: "look", light: root.dataset.themeAppearance === "light", colors: colors });
   }).observe(document, { subtree: true, attributes: true, attributeFilter: ["data-theme-appearance"] });
+  // The dashboard opens a file in a new tab that is empty at first (web/src/lib/openInNewTab.ts). What it asks for next
+  // is the file, and only that request has its name, which saveScript needs.
+  var open = window.open;
+  var opens = false;
+  window.open = function (url) {
+    opens = url === "about:blank";
+    return open.apply(window, arguments);
+  };
+  function keepName(url) {
+    opens = false;
+    var path = url.searchParams.get("path") || decodeURIComponent(url.pathname);
+    window.aoeAppFile = path.slice(path.lastIndexOf("/") + 1);
+  }
   window.fetch = function (input, init) {
     var path = "";
     var method = "GET";
@@ -52,6 +65,7 @@ export function bridgeScript(key: string, serverName: string): string {
       var url = new URL(typeof input === "string" ? input : input.url || String(input), location.href);
       if (url.origin === location.origin) path = url.pathname;
       method = String((init && init.method) || input.method || "GET").toUpperCase();
+      if (opens) keepName(url);
     } catch (e) {}
     var answer = original.apply(window, arguments);
     var list = path === "/api/sessions" && method === "GET";
@@ -89,6 +103,15 @@ export function signInScript(link: string): string {
   const { pathname, search, hash } = new URL(link);
   return `try { history.replaceState(null, "", ${JSON.stringify(pathname + search + hash)}); } catch (e) {}\n`;
 }
+
+/** Saves a file the page has made. The rest is in modules/page-top. */
+export const saveScript = (url: string) => `(function () {
+  var link = document.createElement("a");
+  link.href = ${JSON.stringify(url)};
+  link.download = window.aoeAppFile || "";
+  link.click();
+})();
+true;`;
 
 /** Counts the dashboard's "Get notifications on this device" card as dismissed: its steps are for a page in Safari. */
 export const hideInstallCardScript =
