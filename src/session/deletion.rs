@@ -1773,7 +1773,11 @@ fn stage_teardown_worktrees(
     teardown: impl FnOnce(&str) -> crate::containers::Teardown,
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
-) -> (bool, bool, Option<(DeletionRequest, crate::git::PurgeClaim)>) {
+) -> (
+    bool,
+    bool,
+    Option<(DeletionRequest, crate::git::PurgeClaim)>,
+) {
     // A retry after an interrupted removal. A checkout another session adopted before it was
     // hidden is judged where it is; otherwise restore the path every guard below checks.
     let adopted = adopted_aside(request, paths_in_use);
