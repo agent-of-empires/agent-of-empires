@@ -527,32 +527,48 @@ impl Instance {
         )?;
         // A structured launch still has to record the container, and a Terminal one to run its
         // `on_launch` hooks and create its pane.
+        // Saved now: a launch reloads the row after its hooks. While a replaced container
+        // is still aside it is not, since the next launch reads the recorded ID to choose.
         match launch_generation {
             Some(generation) if !structured && container.has_aside() => {
                 self.unsettled_container = Some(Box::new(UnsettledContainer {
                     container: container.clone(),
                     created,
                     generation,
+                    sandbox: self.sandbox_info.clone(),
+                    pin: self.sandbox_pin.clone(),
                 }));
             }
-            _ if !structured => container.settle_aside(),
+            _ if !structured => {
+                container.settle_aside();
+                if !container.has_aside() || matches!(container.is_running(), Ok(true)) {
+                    self.save_built_container(store, launch_generation)?;
+                }
+            }
+            _ if !container.has_aside() => {
+                self.save_built_container(store, launch_generation)?;
+            }
             _ => {}
-        }
-        // Saved now: a launch reloads the row after its hooks. A replaced container still
-        // aside is not, since the next launch reads the recorded ID to choose between them.
-        if !container.has_aside() {
-            self.save_built_container(store)?;
         }
         Ok((container, created))
     }
 
-    fn save_built_container(&self, store: &dyn SessionStore) -> Result<()> {
+    pub(super) fn save_built_container(
+        &self,
+        store: &dyn SessionStore,
+        launch_generation: Option<u64>,
+    ) -> Result<()> {
         let Some(built) = self.sandbox_info.as_ref() else {
             return Ok(());
         };
         store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| {
-                row.id == self.id && row.lifecycle_generation == self.lifecycle_generation
+                row.id == self.id
+                    && match launch_generation {
+                        Some(generation) => row
+                            .lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
+                        None => row.lifecycle_generation == self.lifecycle_generation,
+                    }
             });
             if let Some(row) = row {
                 if let Some(sandbox) = row.sandbox_info.as_mut() {

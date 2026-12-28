@@ -1194,7 +1194,7 @@ impl Instance {
     /// a pane. The caller of a launch that `switched` the agent takes it back with the row. A
     /// launch that did not create the new one, lost its row or cannot tell its pane leaves both
     /// to the next one.
-    pub(super) fn settle_launch_container(
+    pub fn settle_launch_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         error: Option<&anyhow::Error>,
@@ -1207,9 +1207,20 @@ impl Instance {
             container,
             created,
             generation,
+            sandbox,
+            pin,
         } = *unsettled;
         let Some(error) = error.filter(|_| !self.launch_created_pane) else {
-            return container.settle_aside();
+            container.settle_aside();
+            if matches!(container.is_running(), Ok(true)) {
+                self.sandbox_info = sandbox;
+                self.sandbox_pin = pin;
+                if let Err(error) = self.save_built_container(storage, None) {
+                    tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                        "could not record the replacement container");
+                }
+            }
+            return;
         };
         if switched || !created || error.is::<LaunchIndeterminateCause>() {
             return;

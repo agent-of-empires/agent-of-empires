@@ -505,7 +505,12 @@ impl HomeView {
         // dialog is not the only trace of the other failures in this drain.
         let diagnostics = errors
             .iter()
-            .map(|error| format!("{}: {}", error.id, error.message))
+            .map(|error| {
+                let name = self
+                    .get_instance(&error.id)
+                    .map_or("Session", |row| row.title.as_str());
+                format!("{name}: {}", error.message)
+            })
             .collect::<Vec<_>>()
             .join("\n");
 

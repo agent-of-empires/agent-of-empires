@@ -691,6 +691,9 @@ pub(crate) struct UnsettledContainer {
     /// Whether this launch created it, so nothing but the launch has used it.
     created: bool,
     generation: u64,
+    /// What was built, to record once it settles: the reload after hooks drops it.
+    sandbox: Option<SandboxInfo>,
+    pin: Option<SandboxPin>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
