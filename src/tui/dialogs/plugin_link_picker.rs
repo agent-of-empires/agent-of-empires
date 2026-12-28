@@ -6,7 +6,7 @@ use ratatui::widgets::*;
 
 use super::DialogResult;
 use crate::tui::components::hint_buttons::HintButtons;
-use crate::tui::components::text::wrapped_line_count;
+use crate::tui::components::text::{rendered_width, wrapped_line_count};
 use crate::tui::styles::Theme;
 
 /// One declared link of an `open-ui-link` command. A relative link without a
@@ -33,16 +33,24 @@ impl PluginLinkOption {
     }
 }
 
-/// Rows `text` takes when word-wrapped to `width`.
+/// Rows `Paragraph::new(text)` takes when word-wrapped to `width`, counting
+/// each embedded newline as its own logical line like `Text::raw`.
 fn wrapped_height(text: &str, width: u16) -> u16 {
-    wrapped_line_count(&Line::from(text), width) as u16
+    if text.is_empty() {
+        return wrapped_line_count(&Line::from(""), width) as u16;
+    }
+    let rows: usize = text
+        .lines()
+        .map(|line| wrapped_line_count(&Line::from(line), width))
+        .sum();
+    rows.min(u16::MAX as usize) as u16
 }
 
 /// `text` cut to the longest prefix that wraps into `rows` rows at `width`, with
 /// a trailing `…` marking the cut.
 fn fit_wrapped(text: &str, width: u16, rows: u16) -> String {
     let rows = rows as usize;
-    let lines = |cut: &str| wrapped_line_count(&Line::from(cut), width);
+    let lines = |cut: &str| wrapped_height(cut, width) as usize;
     if rows == 0 {
         return String::new();
     }
@@ -149,16 +157,17 @@ impl PluginLinkPickerDialog {
         let needed = self
             .links
             .iter()
-            .filter(|option| option.display_label().chars().count() + 3 > inner_width as usize)
+            .filter(|option| rendered_width(&option.display_label()) + 3 > inner_width as usize)
             .map(|option| wrapped_height(&option.detail(), inner_width))
             .max()
             .unwrap_or(0);
-        let list_height = self.links.len() as u16;
-        let room = area
-            .height
-            .saturating_sub(4)
-            .saturating_sub(list_height + 3);
-        let detail_lines = needed.min(room);
+        // Reserve the detail rows before the list, which scrolls in the rest.
+        let body_room = area.height.saturating_sub(4).saturating_sub(3);
+        let detail_lines = needed.min(body_room.saturating_sub(1));
+        let mut list_height = (self.links.len() as u16).min(body_room.saturating_sub(detail_lines));
+        if !self.links.is_empty() {
+            list_height = list_height.max(1);
+        }
         let height = (list_height + 3 + detail_lines).min(area.height.saturating_sub(4));
         let block = Block::default()
             .title(" Open link ")
@@ -239,5 +248,60 @@ impl PluginLinkPickerDialog {
             ],
             Alignment::Left,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::dialogs::test_render::draw;
+
+    fn option(label: &str) -> PluginLinkOption {
+        PluginLinkOption {
+            label: label.to_string(),
+            target: Ok("https://example.com".into()),
+            is_absolute: true,
+        }
+    }
+
+    #[test]
+    fn wrapped_height_counts_embedded_newlines_like_the_paragraph() {
+        assert_eq!(wrapped_height("two lines\nhere", 48), 2);
+        assert_eq!(wrapped_height("", 48), 1);
+    }
+
+    #[test]
+    fn fit_wrapped_marks_a_cut_across_logical_lines() {
+        let two_lines = format!("{}\n{}", "a".repeat(23), "b".repeat(23));
+        assert_eq!(fit_wrapped(&two_lines, 48, 2), two_lines);
+        assert_eq!(
+            fit_wrapped(&two_lines, 48, 1),
+            format!("{}…", "a".repeat(23))
+        );
+    }
+
+    #[test]
+    fn wide_label_gets_a_detail_row() {
+        // 9 CJK chars are 18 cells wide; with "1. " that overflows a 20-cell row.
+        let mut picker = PluginLinkPickerDialog::new("Open", vec![option(&"漢".repeat(9))]);
+        draw(26, 20, |frame, theme| {
+            picker.render(frame, frame.area(), theme);
+        });
+        // One list row + borders + footer + one detail row.
+        assert_eq!(picker.dialog_area.height, 5);
+    }
+
+    #[test]
+    fn crowded_picker_reserves_detail_rows_and_scrolls_the_list() {
+        let links: Vec<_> = (0..18)
+            .map(|i| option(&format!("{i} {}", "long label ".repeat(6))))
+            .collect();
+        let mut picker = PluginLinkPickerDialog::new("Open", links);
+        draw(80, 24, |frame, theme| {
+            picker.render(frame, frame.area(), theme);
+        });
+        // 24 rows - borders/outer margin/footer leave 17; 2 go to the detail.
+        assert_eq!(picker.list_area.height, 15);
+        assert!(picker.list_area.height < 18);
     }
 }

@@ -76,6 +76,9 @@ fn palette_omits_a_plugin_shortcut_that_home_sends_elsewhere() {
         env.view.handle_key(key(KeyCode::Char(c)), None);
     }
     let screen = render_home_to_string(&mut env.view, 160, 40);
+    for title in ["Open desks", "Nav desks", "Quit desks"] {
+        assert!(screen.contains(title), "missing {title}: {screen}");
+    }
     for line in screen.lines().filter(|l| l.contains("desks")) {
         assert!(!line.contains("Ctrl+K"), "{line}");
         assert!(!line.contains(" j "), "{line}");
