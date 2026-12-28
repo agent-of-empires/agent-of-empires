@@ -1613,7 +1613,6 @@ pub(crate) async fn start_server(
                 "server.token_rotation",
                 remote_rotation_loop(
                     state.token_manager.clone(),
-                    state.push.clone(),
                     state.shutdown.clone(),
                     remote_serve_url,
                 ),
@@ -1872,16 +1871,13 @@ fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
-/// the grace window before clearing the previous token and dropping the push
-/// subscriptions bound only to its hash.
+/// the grace window before clearing the previous token.
 ///
 /// Runs here rather than in `TokenManager::spawn_rotation_task` so rotation can
-/// also refresh `serve.url` and prune the push store. Both deadlines come from
-/// the manager, so the previous token's state and its subscriptions cannot
-/// outlive the window `validate` accepts it in.
+/// also refresh `serve.url`. The deadline comes from the manager, so the previous
+/// token cannot outlive the window `validate` accepts it in.
 async fn remote_rotation_loop(
     token_manager: Arc<TokenManager>,
-    push: Option<Arc<PushState>>,
     shutdown: CancellationToken,
     serve_url: Option<Arc<RemoteServeUrl>>,
 ) {
@@ -1892,43 +1888,12 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
 
-        // Capture the hashes of the current and (about-to-be) previous tokens BEFORE
-        // rotating, so we know which owner-hashes are still valid in the store.
-        let pre_rotate_current = token_manager.current_token().await;
         let grace_expires = token_manager.rotate().await;
-        let post_rotate_current = token_manager.current_token().await;
 
         // Refresh `serve.url` so the TUI display and the QR-code URL stay in sync with the
         // rotated token.
-        if let (Some(serve_url), Some(_)) = (serve_url.as_ref(), post_rotate_current.as_ref()) {
+        if let Some(serve_url) = serve_url.as_ref() {
             serve_url.publish(&token_manager).await;
-        }
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = &post_rotate_current {
-                valid_hashes.push(push::sha256_token(t));
-            }
-            if let Some(t) = &pre_rotate_current {
-                // The old token is still inside the grace window, so devices
-                // that have not picked up the new one keep receiving pushes.
-                valid_hashes.push(push::sha256_token(t));
-            }
-            // In no-auth mode the token is None and we use a zero hash;
-            // preserve that so zero-hash subs survive.
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            match push.store.retain_owners(&valid_hashes).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(target: "http.middleware",
-                    removed = n,
-                    "push: dropped subscriptions whose owner-hash is no longer valid after rotation"
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed")
-                }
-            }
         }
 
         tokio::select! {
@@ -1938,19 +1903,6 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
         token_manager.clear_previous().await;
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = token_manager.current_token().await {
-                valid_hashes.push(push::sha256_token(&t));
-            }
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            if let Err(e) = push.store.retain_owners(&valid_hashes).await {
-                tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed");
-            }
-        }
     }
 }
 
@@ -2814,49 +2766,31 @@ mod tests {
             grace,
         ));
 
-        let dir = tempfile::tempdir().unwrap();
-        let push = Arc::new(PushState::init(dir.path()).unwrap());
-        push.store
-            .upsert(push::Subscription {
-                endpoint: "https://push.example.test/old".to_string(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: push::sha256_token("old_token"),
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example.test".into(),
-                login: None,
-                registration: String::new(),
-                client: None,
-            })
-            .await
-            .unwrap();
-
-        // Stands in for slow push-store I/O.
-        let store_lock = push.store.hold_for_test().await;
+        // Stands in for a slow write of `serve.url`.
+        let base_url = "https://aoe.example.test".to_string();
+        let url = RemoteServeUrl::new(base_url, 8080, None, FunnelReach::Ours);
+        let url = Arc::new(url);
+        let slow_write = url.write.lock().await;
         let deadline = tokio::time::Instant::now() + lifetime + grace;
         let shutdown = CancellationToken::new();
         let rotation = tokio::spawn(remote_rotation_loop(
             manager.clone(),
-            Some(push.clone()),
             shutdown.clone(),
-            None,
+            Some(url.clone()),
         ));
 
         tokio::time::sleep(lifetime + stall).await;
         assert!(manager.holds_previous().await, "rotation has happened");
-        drop(store_lock);
+        drop(slow_write);
 
         // Just before the deadline.
         tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
         assert!(manager.validate("old_token").await.0);
         assert!(manager.holds_previous().await);
-        assert_eq!(push.store.snapshot().await.len(), 1);
 
         // Validation and cleanup agree.
         tokio::time::timeout_at(deadline + stall / 2, async {
-            while manager.holds_previous().await || !push.store.snapshot().await.is_empty() {
+            while manager.holds_previous().await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
