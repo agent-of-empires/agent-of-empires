@@ -1075,8 +1075,8 @@ fn refuse_second_agent(
             if part.published.is_none() {
                 continue;
             }
-            // The tool may run another agent by now. A plan of v1.31.0 can name
-            // several agents, and only then does the tool decide.
+            // The tool may run another agent by now, so it decides only when the plan
+            // names no single agent: one of v1.31.0 can name several.
             let roles = part.root.roles.iter();
             let named: BTreeSet<_> = roles
                 .filter_map(|role| container_config::content_role_agent(role))

@@ -244,7 +244,8 @@ store in it. Inside one session, a store holds the files of one agent. When
 that ran one of them in a sandbox is switched to the other, AoE refuses to start,
 restart or switch it before it stops or removes anything. The message names both
 agents and the directory. Two names for one agent, such as `claude` and a custom
-agent that runs Claude, can share a store.
+agent that runs Claude, can share a store. A custom agent that is later set to run
+a different agent is refused in the same way.
 
 Either switch the session back, or start a new session for the other agent, which
 needs no setting. You can also give that agent its own directory in
