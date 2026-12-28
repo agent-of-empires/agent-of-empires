@@ -176,18 +176,23 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
 
 /// An omitted `transcript` is the fallback's: stores declared before it existed stay valid.
 fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
-    let Some(mut store) = entry.store.clone() else {
+    let Some(declared) = &entry.store else {
         return true;
     };
-    let Some(fallback) =
-        super::bundled_agents::definition(&entry.tool).and_then(|fallback| fallback.native_store)
-    else {
-        return false;
-    };
-    if store.transcript.is_none() {
-        store.transcript.clone_from(&fallback.transcript);
-    }
-    store == *fallback
+    super::bundled_agents::definition(&entry.tool)
+        .and_then(|fallback| fallback.native_store)
+        .is_some_and(|bundled| {
+            let mut declared = declared.clone();
+            if declared.transcript.is_none() {
+                declared.transcript.clone_from(&bundled.transcript);
+            }
+            if declared.conversation_files.is_none() {
+                declared
+                    .conversation_files
+                    .clone_from(&bundled.conversation_files);
+            }
+            declared == *bundled
+        })
 }
 
 /// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
@@ -6606,21 +6611,68 @@ switches = ["--verbose", "--session"]
 
     #[test]
     fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
-        const SAME: &str = "transcript = \"projects/{cwd}/{id}.jsonl\"\n";
-        const OTHER: &str = "transcript = \"sessions/{cwd}/{id}.jsonl\"\n";
-        const CLAUDE: &str = "CLAUDE_CONFIG_DIR";
-        for (tool, id, var, dir, transcript, applies) in [
-            ("claude", "aoe.x", CLAUDE, ".claude", "", true),
-            ("claude", "aoe.x", CLAUDE, ".claude", SAME, true),
-            ("claude", "aoe.x", CLAUDE, ".claude", OTHER, false),
-            ("claude", "aoe.x", "CODEX_HOME", ".ssh", "", false),
-            ("claude", "acme.x", CLAUDE, ".claude", "", false),
-            ("example", "acme.x", "EXAMPLE_HOME", ".example", "", false),
+        let files = |value: &str| format!("conversation_files = \"{value}\"\n");
+        let layout = |value: &str| format!("transcript = \"{value}\"\n");
+        let bundled = files("projects/*/{session_id}.jsonl");
+        let other = files("chats/*/{session_id}.jsonl");
+        let same_layout = layout("projects/{cwd}/{id}.jsonl");
+        let other_layout = layout("sessions/{cwd}/{id}.jsonl");
+        for (tool, id, var, dir, extra, applies) in [
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(&bundled),
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(&other),
+                false,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(&same_layout),
+                true,
+            ),
+            (
+                "claude",
+                "aoe.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                Some(&other_layout),
+                false,
+            ),
+            ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),
+            (
+                "claude",
+                "acme.x",
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                None,
+                false,
+            ),
+            ("example", "acme.x", "EXAMPLE_HOME", ".example", None, false),
         ] {
-            let api = if transcript.is_empty() { 68 } else { 75 };
+            let extra = extra.map_or("", String::as_str);
             let manifest = format!(
-                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{transcript}",
-                bundled_manifest(id, api, tool, "launch command")
+                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{extra}",
+                bundled_manifest(id, 75, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
             let plugin = &registry.all()[0];
@@ -6628,15 +6680,15 @@ switches = ["--verbose", "--session"]
             assert_eq!(
                 launch_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var} {transcript}"
+                "{id} {var} {extra}"
             );
             assert_eq!(
                 acp_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var} {transcript}"
+                "{id} {var} {extra}"
             );
             let agent = declared_agent(registry.clone(), tool, std::iter::empty());
-            assert_eq!(agent.is_some(), applies, "{id} {var} {transcript}");
+            assert_eq!(agent.is_some(), applies, "{id} {var} {extra}");
         }
     }
 }

@@ -254,6 +254,7 @@ mod tests {
             export_default: false,
             pin_per_conversation: true,
             transcript: None,
+            conversation_files: None,
         };
         let home = tempfile::tempdir().unwrap();
         let home = home.path();

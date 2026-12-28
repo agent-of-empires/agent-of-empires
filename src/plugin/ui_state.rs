@@ -319,7 +319,7 @@ pub struct UiSnapshot {
     pub terminal_pages: Vec<TerminalPage>,
 }
 
-/// A page with a terminal view, which the TUI lists above the sessions.
+/// A page with a terminal view, which the TUI lists in a row of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPage {
     pub plugin_id: String,

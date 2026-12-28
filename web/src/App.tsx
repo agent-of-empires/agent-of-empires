@@ -1160,7 +1160,13 @@ function AppContent({
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
   const [showAddDevice, setShowAddDevice] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [sidebarOpen, setSidebarOpen] = useState(isMdUp);
+  // Turned upright, a phone starts with its drawer closed; turned back, the sidebar is as it was left when wide.
+  const [sidebarLayout, setSidebarLayout] = useState<{ isMdUp: boolean; wideOpen?: boolean }>({ isMdUp });
+  if (sidebarLayout.isMdUp !== isMdUp) {
+    setSidebarLayout({ isMdUp, wideOpen: isMdUp ? sidebarLayout.wideOpen : sidebarOpen });
+    setSidebarOpen(isMdUp ? (sidebarLayout.wideOpen ?? sidebarOpen) : false);
+  }
   const lastSidebarFocus = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const remember = (event: FocusEvent) => {
