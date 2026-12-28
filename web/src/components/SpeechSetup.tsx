@@ -233,7 +233,19 @@ function Problem({ text }: { text: string | null }) {
 }
 
 /** Connects aoe to a Speech server: own or cloud, then one field. The Daemon finds out the rest. */
-export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: boolean; onConnected?: () => void }) {
+export function SpeechSetup({
+  readOnly = false,
+  onConnected,
+  onSuggested,
+  showSuggested,
+}: {
+  readOnly?: boolean;
+  onConnected?: () => void;
+  /** The number of suggested words that wait may have changed. */
+  onSuggested?: () => void;
+  /** A new object opens the suggested words. */
+  showSuggested?: object | null;
+}) {
   const [status, setStatus] = useState<SpeechStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [seconds, setSeconds] = useState<number | null>(null);
@@ -273,6 +285,7 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
     setKey("");
     setOther(null);
     setNeedsSignIn(false);
+    onSuggested?.();
     onConnected?.();
   };
   const restart = () => {
@@ -334,11 +347,14 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
           onForgotten={() => {
             restart();
             setStatus({ ...status, connection: null });
+            onSuggested?.();
             setWhere(null);
             setAddress("");
           }}
         />
-        {status.connection.provider === "own" && !readOnly && <MyWords />}
+        {status.connection.provider === "own" && !readOnly && (
+          <MyWords onSuggested={onSuggested} showSuggested={showSuggested} />
+        )}
       </div>
     );
   }

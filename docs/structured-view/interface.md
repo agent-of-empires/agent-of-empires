@@ -101,6 +101,8 @@ The microphone beside Send in the web composer writes what you say at the cursor
 
 With your own Speech server, **My words** under **Settings > Speech** lists names and terms it should know. A word can also replace what the server often hears instead: write `pull request` always for `pool request`. The words you used last go along as hints, about 45 of them; replacements work for the whole list. A cloud provider gets none of these words, and nothing is replaced in its text.
 
+Fix the same word in two messages you dictated, and it waits under **Suggested** in My words. **Add** makes aoe always write it your way, **Dismiss** hides it, and a click on the row lets you change it first. Nothing is added by itself, and nothing shows in the message box. aoe keeps only what was heard, what you wrote, a count and a date, on its own computer. **Suggest words I fix twice** turns it off, as does `suggest_words = false` under `[speech]` in the global `config.toml`.
+
 ### Voice mode
 
 The waveform button in the web composer, on a phone **Voice mode** under **+**, opens a hands-free loop for a structured session: **listen**, **send**, **wait**, then **speak** the reply and listen again. It uses the browser's Web Speech API, so it needs a browser that provides speech recognition (Chrome and Safari do) and a microphone permission for the dashboard's origin. A browser without that API shows no waveform button (Firefox does not provide it).
