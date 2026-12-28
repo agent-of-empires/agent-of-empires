@@ -2243,12 +2243,14 @@ impl Storage {
         )
     }
 
+    /// The title of another Session that works in `checkout`.
     pub fn checkout_claimed_elsewhere(
         selected: &Path,
         id: &str,
         checkout: &Path,
         include_descendants: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
+        let mut claimant = None;
         Self::any_peer_claim(selected, id, |row| {
             let paths = std::iter::once(row.project_path)
                 .chain(row.pre_trash_project_path)
@@ -2262,6 +2264,7 @@ impl Storage {
                         if path == checkout
                             || (include_descendants && path.starts_with(checkout)) =>
                     {
+                        claimant = Some(row.title);
                         return Ok(true);
                     }
                     Ok(_) => {}
@@ -2274,7 +2277,8 @@ impl Storage {
                 }
             }
             Ok(false)
-        })
+        })?;
+        Ok(claimant)
     }
 
     pub fn any_peer_claim(
@@ -2747,6 +2751,32 @@ impl Storage {
         self.files
             .as_ref()
             .is_some_and(|files| files.sessions.is_alias() || files.groups.is_alias())
+    }
+
+    pub fn verify_exclusive_profile_data(&self) -> Result<()> {
+        let own = self
+            .files
+            .as_deref()
+            .context("profile store is not bound")?;
+        own.verify_current(&self.sessions_path)?;
+        anyhow::ensure!(
+            !self.has_data_file_aliases(),
+            "Profile data contains aliases"
+        );
+        for profile in super::list_profiles()? {
+            if profile == self.profile() {
+                continue;
+            }
+            let path = super::get_profile_dir_path(&profile)?.join("sessions.json");
+            let other = ProfileFiles::open(&path, ProfileRootPolicy::Canonical)?;
+            for target in [&own.sessions, &own.groups] {
+                anyhow::ensure!(
+                    !target.same_target(&other.sessions)? && !target.same_target(&other.groups)?,
+                    "Profile data is shared with another profile"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn verify_bound_profile(&self) -> Result<()> {

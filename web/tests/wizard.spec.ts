@@ -2,13 +2,17 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
+import { mockStructuredSessionApis } from "./helpers/structuredSessionMocks";
+import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import {
   MOCK_AGENT,
   closePanel,
   launch,
+  mockWizardApis,
   openPanel,
   openWizard,
   selectAgent,
+  selectProject,
   setTitle,
   showMoreOptions,
   sessionStub,
@@ -192,6 +196,100 @@ test.describe("companion extension offer", () => {
 });
 
 test.describe("create progress", () => {
+  for (const width of [1000, 390]) {
+    test(`a create missing from the list keeps the retained view mounted at ${width}px`, async ({ page }) => {
+      await page.addInitScript(() => {
+        localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentStructuredViews: true }));
+      });
+      await mockStructuredSessionApis(page, { id: "seed-session", title: "seed" });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const sessions = [sessionStub({ view: "structured", acp_worker_state: "running", acp_session_id: "acp-mock" })];
+      await page.route("**/api/sessions/create-progress/**", (r) =>
+        r.fulfill({ json: { stage: "running_hooks", hook: "npm install", session_id: "slow-session" } }),
+      );
+      await mockWizardApis(page, {
+        sessions,
+        settings: { web: { auto_open_plugin_panes: true } },
+        onCreate: async (_body, route) => {
+          await held;
+          const session = sessionStub({ id: "slow-session", view: "structured", title: "slow-one" });
+          sessions.push(session);
+          await route.fulfill({ json: session });
+          return true;
+        },
+      });
+      // The Daemon has a pane entry for the new Session before the list returns its row.
+      await page.route("**/api/plugins/ui-state", (r) =>
+        r.fulfill({
+          json: {
+            entries: [
+              {
+                plugin_id: "acme.progress",
+                slot: "pane",
+                id: "details",
+                session_id: "slow-session",
+                payload: { title: "Details", default_location: "right", body: "Creation details" },
+              },
+            ],
+            notifications: [],
+          },
+        }),
+      );
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/");
+      if (width < 768) await openMobileSidebar(page);
+      await clickSidebarSession(page, "seed");
+      const composer = page.getByPlaceholder(/Send a message/);
+      await expect(composer).toBeVisible({ timeout: 15_000 });
+      await composer.evaluate((el) => el.setAttribute("data-test-owner", "seed"));
+      if (width < 768) await openMobileSidebar(page);
+      await openWizard(page);
+      await selectProject(page, "/tmp/example");
+      await launch(page);
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      await expect(page.getByTestId("right-dock-sheet")).toHaveCount(0);
+      expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
+      // The global terminal shortcut must not replace the only available pane while its session row is missing.
+      await page.keyboard.press("ControlOrMeta+`");
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
+      await expect(page.getByTestId("mobile-paired-bar")).toHaveCount(0);
+      const layout = () => page.evaluate(() => localStorage.getItem("aoe-pane-layout-v4"));
+      const before = await layout();
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.keyboard.press("Shift+D");
+      expect(await layout()).toBe(before);
+      await page.keyboard.press("ControlOrMeta+Alt+b");
+      expect(await layout()).toBe(before);
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      if (width < 768) {
+        await page.getByRole("banner").getByRole("button", { name: "More options" }).click();
+        await expect(page.getByRole("menuitem", { name: "This computer" })).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("creating-session")).toBeVisible();
+      }
+      await expect(page.locator('[data-test-owner="seed"]')).toBeAttached();
+      await expect(page.locator('[data-test-owner="seed"]')).toBeHidden();
+      release();
+      await expect(page.getByTestId("creating-session")).toHaveCount(0);
+      if (width >= 768) {
+        await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
+        await expect(page.locator('[data-testid^="pane-tab-terminal:"]')).toHaveCount(0);
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await page.keyboard.press("Shift+D");
+        await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
+      } else {
+        await page.getByRole("banner").getByRole("button", { name: "More options" }).click();
+        await expect(page.getByRole("menuitem", { name: "This computer" })).toBeVisible();
+        await page.keyboard.press("Escape");
+        await openMobileSidebar(page);
+      }
+      await clickSidebarSession(page, "seed");
+      await expect(page.locator('[data-test-owner="seed"]')).toBeVisible();
+    });
+  }
+
   test("a slow create opens its Session once the Daemon names it, with the running hook there", async ({ page }) => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -512,6 +610,102 @@ test.describe("View row", () => {
     await expect(w.getByTestId("wizard-view-row")).toContainText("the Agent's own terminal UI");
     await launch(page);
     await expect.poll(() => created[0]?.view).toBe("terminal");
+  });
+});
+
+test.describe("pull choice focus (#6112)", () => {
+  const WAIT = "Wait for the update";
+  const NOW = "Start now on the current image";
+
+  async function openPullRow(page: Page, width: number, height: number) {
+    let image: object = {};
+    await page.route("**/api/sandbox/image-status**", (r) =>
+      r.fulfill({ json: { dismissed: false, pull_blocked: null, pull_command: "", ...image } }),
+    );
+    const now = async (state: "available" | "current", downloading = false) => {
+      image = {
+        state,
+        pull: downloading
+          ? { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 }
+          : { state: "idle" },
+      };
+      // Past the wizard's 10 s between checks.
+      await page.clock.runFor(10_000);
+    };
+    await page.clock.install();
+    await startWizard(page, { docker: true, settings: { sandbox: { enabled_by_default: true } } });
+    await page.setViewportSize({ width, height });
+    await showMoreOptions(page);
+    await now("available");
+    const box = wizard(page).getByRole("checkbox", { name: "Pull latest image first" });
+    return { now, box, choice: (name: string) => wizard(page).getByRole("radio", { name }) };
+  }
+
+  for (const width of [1280, 375]) {
+    test(`at ${width}px focus follows the box and the choice as they swap, then goes to the Sandbox row`, async ({
+      page,
+    }) => {
+      const { now, box, choice } = await openPullRow(page, width, 812);
+      await box.focus();
+      await now("available", true);
+      await expect(choice(WAIT)).toBeFocused();
+      // A screen reader's press checks a choice without moving the focus to it.
+      await choice(NOW).evaluate((e: HTMLElement) => e.click());
+      await expect(choice(NOW)).toBeChecked();
+      await expect(choice(WAIT)).toBeFocused();
+      await now("available");
+      await expect(box).toBeFocused();
+      await now("available", true);
+      await expect(choice(NOW)).toBeFocused();
+      await now("current");
+      await expect(wizard(page).getByRole("button", { name: "Configure sandbox" })).toBeFocused();
+
+      // With focus elsewhere, neither swap moves it.
+      const title = wizard(page).locator("#wizard-title");
+      await title.focus();
+      await now("available", true);
+      await expect(choice(NOW)).toBeVisible();
+      await now("available");
+      await expect(box).toBeVisible();
+      await expect(title).toBeFocused();
+      await now("available", true);
+      await expect(choice(NOW)).toBeVisible();
+      await expect(title).toBeFocused();
+    });
+  }
+
+  test("a swap keeps the focus in view, but does not scroll back to a box scrolled away", async ({ page }) => {
+    const { now, box, choice } = await openPullRow(page, 375, 500);
+    await box.uncheck();
+    // Leaves the box at the bottom edge, so the choice below it opens out of view.
+    const top = wizard(page).getByTestId("wizard-project-row");
+    await top.scrollIntoViewIfNeeded();
+    await box.evaluate((e) => e.scrollIntoView({ block: "end" }));
+    await now("available", true);
+    await expect(choice(NOW)).toBeFocused();
+    await expect(choice(NOW)).toBeInViewport();
+
+    await top.scrollIntoViewIfNeeded();
+    await expect(choice(NOW)).not.toBeInViewport();
+    await now("available");
+    await expect(box).toBeFocused();
+    await expect(box).not.toBeInViewport();
+  });
+
+  test("a finished download does not scroll back to the box when the first choice was scrolled away", async ({
+    page,
+  }) => {
+    // 1280x800 at 400% zoom: only a window this low can scroll the first choice away and keep the second.
+    const { now, box, choice } = await openPullRow(page, 320, 200);
+    await box.focus();
+    await now("available", true);
+    await expect(choice(WAIT)).toBeFocused();
+    await choice(NOW).evaluate((e) => e.closest("label")!.scrollIntoView({ block: "start" }));
+    await expect(choice(WAIT)).not.toBeInViewport();
+    await expect(choice(NOW)).toBeInViewport();
+    await now("available");
+    await expect(box).toBeFocused();
+    await expect(box).not.toBeInViewport();
   });
 });
 

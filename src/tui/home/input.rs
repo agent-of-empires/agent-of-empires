@@ -6,7 +6,7 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
-use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
+use super::plugin_pages::{PageIntent, PageKey};
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
@@ -4985,6 +4985,16 @@ impl HomeView {
                         },
                     });
                 }
+                Item::PluginPage { page, .. } if page.is_home_terminal() => {
+                    entries.push(PaletteCommand {
+                        id: "home-terminal",
+                        title: "Terminal: a shell on this computer".to_string(),
+                        group: PaletteGroup::Actions,
+                        keywords: vec!["shell", "home", "host"],
+                        hotkey: String::new(),
+                        payload: PaletteAction::OpenHomeTerminal,
+                    });
+                }
                 Item::Suggested { .. } | Item::PluginPage { .. } => {}
             }
         }
@@ -5138,6 +5148,10 @@ impl HomeView {
             }
             PaletteAction::OpenWebDashboard => {
                 self.open_web_dashboard();
+                None
+            }
+            PaletteAction::OpenHomeTerminal => {
+                self.open_home_terminal();
                 None
             }
             PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
@@ -6052,9 +6066,15 @@ impl HomeView {
                 }
             }
             if let super::Item::PluginPage { page, .. } = &self.flat_items[idx] {
-                let approved = page.state != TerminalPageState::NeedsApproval;
+                let menu = if page.is_home_terminal() {
+                    ContextMenuDialog::for_home_terminal(anchor)
+                } else {
+                    let approved = page.state != TerminalPageState::NeedsApproval;
+                    ContextMenuDialog::for_plugin_page(anchor, approved)
+                };
+                self.unfocus_suggestions();
                 self.exit_live_send_if_active();
-                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor, approved));
+                self.context_menu = Some(menu);
                 return true;
             }
             // The Suggested row has no session or group actions to offer.
@@ -7767,7 +7787,7 @@ impl HomeView {
             let is_live = |item: &Item| matches!(item, Item::PluginPage { page, .. } if PageKey::of(page) == *live);
             !self.flat_items.iter().any(is_live)
         });
-        let page_message = page_gone.then_some("Live mode ended: the plugin page is gone");
+        let page_message = page_gone.then_some("Live mode ended: its row is gone");
         let Some(message) = page_message.or_else(|| {
             instance.and_then(|inst| {
                 if self.hidden_by_filter(inst) {
@@ -7892,8 +7912,8 @@ impl HomeView {
                 && crate::tmux::probe_session_existence(&state.tmux_name)
                     == crate::tmux::SessionExistence::Absent
         };
-        if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-            return pane_gone().then_some(PAGE_ENDED);
+        if let live_send::LiveSendTarget::Page(key) = &state.target {
+            return pane_gone().then_some(key.ended());
         }
         let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
@@ -7976,8 +7996,8 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-                    PAGE_ENDED
+                if let live_send::LiveSendTarget::Page(key) = &state.target {
+                    key.ended()
                 } else if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
                 } else {
@@ -8169,7 +8189,7 @@ impl HomeView {
             return;
         }
 
-        if let Some(agent) = inst.declared_agent() {
+        if let Some(agent) = inst.reply_declaration() {
             if let Some(dialog) = agent
                 .with_definition(|definition| {
                     definition.permission_response.map(|response| {
@@ -8190,13 +8210,18 @@ impl HomeView {
                 return;
             }
         }
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                super::send::UNREADABLE_REPLY_CONFIG,
+            ));
+            return;
+        }
         // A declared pane never takes the native keys of the agent it replaced.
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&tool)
-        } else {
-            crate::agents::execution_definition(&tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),

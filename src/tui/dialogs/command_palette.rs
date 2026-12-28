@@ -79,6 +79,8 @@ pub enum PaletteAction {
     },
     /// Open the running web dashboard in the browser.
     OpenWebDashboard,
+    /// Open the shell in the home folder, which belongs to no session.
+    OpenHomeTerminal,
     /// Run an action-less plugin command in the selected session.
     PluginCommand {
         fqid: String,
