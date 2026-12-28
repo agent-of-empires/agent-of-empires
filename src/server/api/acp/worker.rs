@@ -1322,7 +1322,7 @@ async fn check_switch_target(
 struct SwitchCommit {
     previous: AgentSwitchUndo,
     /// The saved link before this switch.
-    older: Option<AgentSwitchUndo>,
+    older: Option<Box<AgentSwitchUndo>>,
     /// The saved row, when the switch went back to the link's agent and resumes it.
     resumed: Option<crate::session::Instance>,
 }
@@ -1372,7 +1372,7 @@ async fn persist_agent_switch(
             }
             // A blank row has nothing to resume, so it must not replace a saved link.
             instance.agent_switch_undo = if previous.acp_session_id.is_some() {
-                Some(previous.clone())
+                Some(Box::new(previous.clone()))
             } else {
                 older.clone()
             };
@@ -4102,11 +4102,11 @@ mod tests {
         let (launcher, entered, release) = held_launcher();
         let (_project, state, id) = switch_fixture(launcher).await;
         let mut rows = state.instances.read().await.clone();
-        rows[0].agent_switch_undo = Some(AgentSwitchUndo {
+        rows[0].agent_switch_undo = Some(Box::new(AgentSwitchUndo {
             agent: "codex".into(),
             acp_session_id: Some("codex-old".into()),
             ..Default::default()
-        });
+        }));
         crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
 
         let switch = tokio::spawn(switch_to_codex(state, id));

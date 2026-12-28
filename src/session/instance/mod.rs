@@ -1310,8 +1310,9 @@ pub struct Instance {
     pub terminal_rebind_pending: bool,
 
     /// Set until an agent switch's target establishes its session.
+    /// Boxed: rows sit in futures that run near the thread stack limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_switch_undo: Option<AgentSwitchUndo>,
+    pub agent_switch_undo: Option<Box<AgentSwitchUndo>>,
 
     // Live process state and durable capture-generation guards.
     /// Latest ACP initialize result for session/load. A daemon restart returns
