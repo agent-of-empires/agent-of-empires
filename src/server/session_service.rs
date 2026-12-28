@@ -4371,7 +4371,7 @@ impl SessionService {
             .await
             .iter()
             .find(|i| i.id == id)
-            .and_then(|i| crate::acp::supervisor::enabled_container(i.sandbox_info.as_ref()));
+            .and_then(|i| crate::acp::supervisor::enabled_container(i.launch_sandbox().as_ref()));
         let Some(container) = container else {
             return Some(false);
         };

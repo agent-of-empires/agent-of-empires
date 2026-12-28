@@ -211,6 +211,7 @@ async fn sample_sandbox_health(
                     row.id.clone(),
                     row.lifecycle_generation,
                     sandbox.container_name.clone(),
+                    row.sandbox_pin.clone(),
                 )
             })
         })
@@ -219,10 +220,25 @@ async fn sample_sandbox_health(
         return Arc::default();
     }
     match tokio::task::spawn_blocking(move || {
-        let states = crate::containers::batch_container_health();
+        let pins = candidates.iter().map(|(.., pin)| pin.as_ref());
+        let runtimes = crate::containers::runtimes_in_use(pins);
+        let states: std::collections::HashMap<_, _> = std::thread::scope(|scope| {
+            let listed: Vec<_> = runtimes
+                .iter()
+                .map(|(key, runtime)| {
+                    let states = scope.spawn(|| crate::containers::batch_container_health(runtime));
+                    (key, states)
+                })
+                .collect();
+            listed
+                .into_iter()
+                .map(|(key, states)| (key, states.join().unwrap_or_default()))
+                .collect()
+        });
         candidates
             .into_iter()
-            .filter_map(|(id, generation, container_name)| {
+            .filter_map(|(id, generation, container_name, pin)| {
+                let states = states.get(&crate::containers::endpoint_key(pin.as_ref()))?;
                 states.get(&container_name).copied().map(|running| {
                     (
                         id,
@@ -310,7 +326,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
                 return Ok(());
             }
             let config = store.configuration(Some(store.storage().profile()))?;
-            let container = crate::containers::DockerContainer::from_session_id(&id);
+            let container = crate::containers::DockerContainer::for_session(&row);
             let command = row.get_tool_command();
             if row.predates_shared_credential(&container, &command, &config.session)? {
                 return Ok(());

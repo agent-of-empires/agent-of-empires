@@ -787,25 +787,20 @@ pub struct OneshotTarget {
 /// just to name a session.
 pub async fn resolve_oneshot_target(
     session_id: &str,
-    sandboxed: bool,
+    sandbox: Option<crate::containers::DockerContainer>,
     container_workdir: &str,
     project_path: &str,
     argv: Vec<String>,
 ) -> Option<OneshotTarget> {
-    if !sandboxed {
+    let Some(container) = sandbox else {
         return Some(OneshotTarget {
             argv,
             cwd: project_path.to_string(),
         });
-    }
+    };
     // `docker inspect` blocks; keep it off the caller's runtime thread, mirroring
     // the sandbox install path in `server::api::acp::install_in_container`.
-    let sid = session_id.to_string();
-    let probed = tokio::task::spawn_blocking(move || {
-        let container = crate::containers::DockerContainer::from_session_id(&sid);
-        (container.probe_running(), container)
-    })
-    .await;
+    let probed = tokio::task::spawn_blocking(move || (container.probe_running(), container)).await;
     let (probe, container) = match probed {
         Ok(pair) => pair,
         Err(e) => {
@@ -1209,7 +1204,7 @@ struct TerminalRenameWork {
     reservation: TerminalRenameReservation,
     baseline: String,
     argv: Vec<String>,
-    sandboxed: bool,
+    sandbox: Option<crate::containers::DockerContainer>,
     container_workdir: String,
     project_path: String,
 }
@@ -1297,7 +1292,7 @@ fn prepare_terminal_rename(
         },
         baseline,
         argv,
-        sandboxed,
+        sandbox: sandboxed.then(|| crate::containers::DockerContainer::for_session(&instance)),
         container_workdir,
         project_path: instance.project_path,
     }))
@@ -1321,18 +1316,12 @@ pub async fn compute_terminal_rename(
         reservation,
         baseline,
         argv,
-        sandboxed,
+        sandbox,
         container_workdir,
         project_path,
     } = work;
-    let Some(target) = resolve_oneshot_target(
-        session_id,
-        sandboxed,
-        &container_workdir,
-        &project_path,
-        argv,
-    )
-    .await
+    let Some(target) =
+        resolve_oneshot_target(session_id, sandbox, &container_workdir, &project_path, argv).await
     else {
         return Ok(None);
     };
@@ -1477,7 +1466,7 @@ mod tests {
     #[tokio::test]
     async fn host_session_spawns_the_agent_binary_in_the_project_dir() {
         let argv = vec!["claude".to_string(), "-p".to_string(), "hi".to_string()];
-        let target = resolve_oneshot_target("abc123", false, "/workspace", "/repo", argv.clone())
+        let target = resolve_oneshot_target("abc123", None, "/workspace", "/repo", argv.clone())
             .await
             .expect("host target");
         assert_eq!(target.argv, argv, "a host one-shot must not be wrapped");
@@ -1493,7 +1482,9 @@ mod tests {
         assert!(
             resolve_oneshot_target(
                 "nosuchsession",
-                true,
+                Some(crate::containers::DockerContainer::from_session_id(
+                    "nosuchsession",
+                )),
                 "/workspace",
                 "/repo",
                 vec!["claude".to_string()],

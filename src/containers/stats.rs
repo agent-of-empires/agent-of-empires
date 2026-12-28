@@ -48,8 +48,10 @@ impl Drop for RefreshGuard {
     }
 }
 
-/// Never blocks; returns the last completed map.
-pub fn cached_stats() -> Arc<StatsMap> {
+/// Never blocks; returns the last completed map, for the sessions with these pins.
+pub(crate) fn cached_stats<'a>(
+    pins: impl Iterator<Item = Option<&'a crate::session::SandboxPin>>,
+) -> Arc<StatsMap> {
     let (map, stale) = {
         let cache = cache();
         (
@@ -58,11 +60,15 @@ pub fn cached_stats() -> Arc<StatsMap> {
         )
     };
     if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
+        let runtimes = super::runtimes_in_use(pins);
         let spawned = std::thread::Builder::new()
             .name("aoe-container-stats".to_string())
-            .spawn(|| {
+            .spawn(move || {
                 let _guard = RefreshGuard;
-                let fresh = super::batch_container_stats();
+                let fresh = runtimes
+                    .values()
+                    .flat_map(super::batch_container_stats)
+                    .collect();
                 let mut cache = cache();
                 cache.map = Arc::new(fresh);
                 cache.fetched_at = Some(Instant::now());

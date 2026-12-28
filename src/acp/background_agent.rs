@@ -36,8 +36,8 @@ pub enum TranscriptSource {
     /// Read the transcript from inside the session's container via
     /// `<runtime> exec <container> …` (`docker` / `podman`).
     Container {
-        /// Container runtime binary, e.g. `docker`.
-        runtime: &'static str,
+        /// The runtime the container is on.
+        runtime: Box<crate::containers::ContainerRuntime>,
         /// The session's container name for `<runtime> exec`.
         container: String,
     },
@@ -49,7 +49,7 @@ impl TranscriptSource {
         match self {
             TranscriptSource::Host => tokio::fs::metadata(path).await.is_ok(),
             TranscriptSource::Container { runtime, container } => {
-                let mut cmd = tokio::process::Command::new(runtime);
+                let mut cmd = tokio::process::Command::from(runtime.base.command());
                 cmd.args(["exec", container, "test", "-e", path])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -83,7 +83,7 @@ impl TranscriptSource {
                 // `tail -c +N` prints bytes from the 1-based byte offset N to
                 // EOF, so a 0-based `offset` maps to `+(offset + 1)`.
                 let start = format!("+{}", offset.saturating_add(1));
-                let mut cmd = tokio::process::Command::new(runtime);
+                let mut cmd = tokio::process::Command::from(runtime.base.command());
                 cmd.args(["exec", container, "tail", "-c", &start, path])
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())

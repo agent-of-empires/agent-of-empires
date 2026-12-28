@@ -2876,6 +2876,8 @@ pub(crate) struct ContainerAgentSelection<'a> {
     selected_agent: Option<&'a str>,
     /// How the launch treats the credential file the agent's sandboxes share.
     credential_fold: CredentialFold,
+    /// Whether the runtime the container is for mounts read-only volumes as such.
+    read_only_volumes: bool,
     /// The providers the launch resolved (see
     /// [`crate::plugin::agent_integration::launch_agent_providers`]), kept as resolved even
     /// when they grant nothing; `None` applies the tool's own.
@@ -2889,6 +2891,8 @@ impl<'a> ContainerAgentSelection<'a> {
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
+            read_only_volumes: crate::containers::get_container_runtime()
+                .supports_read_only_volumes(),
             providers: None,
         }
     }
@@ -2906,6 +2910,12 @@ impl<'a> ContainerAgentSelection<'a> {
     /// [`CredentialFold`]).
     pub(crate) fn with_credential_fold(mut self, fold: CredentialFold) -> Self {
         self.credential_fold = fold;
+        self
+    }
+
+    /// Set the runtime the container is for, when it is not the configured one.
+    pub(crate) fn with_runtime(mut self, runtime: &crate::containers::ContainerRuntime) -> Self {
+        self.read_only_volumes = runtime.supports_read_only_volumes();
         self
     }
 
@@ -3721,7 +3731,7 @@ pub(crate) fn build_container_config(
         None => vec![project_path.to_path_buf()],
     };
     // A runtime that mounts read-only volumes read-write would get no-op overlays.
-    if crate::containers::get_container_runtime().supports_read_only_volumes() {
+    if agent_selection.read_only_volumes {
         volumes.extend(git_exec_surface_overlays(&volumes, &git_candidates)?);
     }
 
@@ -3812,7 +3822,7 @@ pub(crate) fn build_container_config(
         provider_mounts(
             provider.map(|(provider, _)| provider),
             &home,
-            crate::containers::get_container_runtime().supports_read_only_volumes(),
+            agent_selection.read_only_volumes,
         )
         .into_iter()
         .map(|(_, volume)| volume),

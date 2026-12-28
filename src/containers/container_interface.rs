@@ -120,6 +120,12 @@ pub struct RuntimeEnvArgs {
 /// touch the client's environment, where `HOME`, `LD_PRELOAD` or `SSL_CERT_FILE`
 /// would change the runtime CLI itself. Dedupes by key, first wins.
 pub fn docker_env_args(entries: &[EnvEntry]) -> RuntimeEnvArgs {
+    docker_env_args_on(entries, false)
+}
+
+/// [`docker_env_args`] for a client that is `pinned` to a recorded endpoint: a container's value
+/// for a variable that routes the client also stays off its environment.
+pub fn docker_env_args_on(entries: &[EnvEntry], pinned: bool) -> RuntimeEnvArgs {
     let mut argv = Vec::with_capacity(entries.len() * 2);
     let mut inherit = Vec::new();
     let mut target_env = Vec::new();
@@ -132,7 +138,8 @@ pub fn docker_env_args(entries: &[EnvEntry]) -> RuntimeEnvArgs {
         let is_proxy = RUNTIME_PROXY_KEYS
             .iter()
             .any(|proxy| key.eq_ignore_ascii_case(proxy));
-        if matches!(entry, EnvEntry::Inherit { .. }) && !is_proxy {
+        let routes_client = pinned && super::execution::RUNTIME_ROUTING_KEYS.contains(&key);
+        if matches!(entry, EnvEntry::Inherit { .. }) && !is_proxy && !routes_client {
             argv.push("-e".to_string());
             argv.push(key.to_string());
             inherit.push((key.to_string(), entry.value().to_string()));

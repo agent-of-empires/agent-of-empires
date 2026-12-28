@@ -107,6 +107,48 @@ pub struct SandboxPin {
     pub container_id: String,
 }
 
+/// A session's sandbox as a structured launch carries it: with the endpoint its container is on.
+#[derive(Debug, Clone)]
+pub struct LaunchSandbox {
+    info: SandboxInfo,
+    pin: Option<SandboxPin>,
+}
+
+impl LaunchSandbox {
+    /// Gives `session` this sandbox, which a launch may have changed.
+    pub fn apply_to(&self, session: &mut super::Instance) {
+        session.sandbox_info = Some(self.info.clone());
+        session.sandbox_pin.clone_from(&self.pin);
+    }
+
+    pub fn container(&self) -> crate::containers::DockerContainer {
+        crate::containers::DockerContainer::named(&self.info.container_name, self.pin.as_ref())
+    }
+}
+
+impl std::ops::Deref for LaunchSandbox {
+    type Target = SandboxInfo;
+
+    fn deref(&self) -> &SandboxInfo {
+        &self.info
+    }
+}
+
+#[cfg(test)]
+impl From<SandboxInfo> for LaunchSandbox {
+    fn from(info: SandboxInfo) -> Self {
+        Self { info, pin: None }
+    }
+}
+
+impl super::Instance {
+    pub fn launch_sandbox(&self) -> Option<LaunchSandbox> {
+        let info = self.sandbox_info.clone()?;
+        let pin = self.sandbox_pin.clone();
+        Some(LaunchSandbox { info, pin })
+    }
+}
+
 /// A directory's device and inode, so a path later pointing at another directory is detectable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryIdentity {

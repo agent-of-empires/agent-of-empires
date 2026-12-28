@@ -889,8 +889,10 @@ command = "agy-next"
         for (label, sandboxed, mounted, ep, want) in cases {
             use crate::session::mcp::daemon_endpoint::SandboxSocket;
             let ep = ep.map(|(url, socket)| DaemonEndpoint {
-                sandbox_socket: socket
-                    .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
+                sandbox_socket: socket.then_some(
+                    (|_: &crate::containers::DockerContainer| SandboxSocket::Reachable)
+                        as fn(&crate::containers::DockerContainer) -> SandboxSocket,
+                ),
                 ..endpoint(dir.path(), url)
             });
             let caller = FakeCaller::new(vec![Ok(

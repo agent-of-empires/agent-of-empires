@@ -217,7 +217,12 @@ pub(crate) fn purge_pinned_sandbox_container(
                 .release_stopped_slot(&name, &pin.container_id, true, true)
         });
     match removed {
-        Ok(removed) => removed.then(|| "Container removed".to_string()),
+        Ok(removed) => {
+            if remove {
+                DockerContainer::for_session(row).remove_named_ignore_volumes(&row.id);
+            }
+            removed.then(|| "Container removed".to_string())
+        }
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %row.id, %error,
                 "could not stop or remove the pinned sandbox container");

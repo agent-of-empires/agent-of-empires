@@ -68,11 +68,11 @@ pub fn get_container_runtime() -> ContainerRuntime {
         .unwrap_or_default()
 }
 
-/// Check running state of all aoe sandbox containers in a single subprocess call.
+/// Check running state of all aoe sandbox containers of `runtime` in a single subprocess call.
 /// Returns a map of container name -> is_running.
-pub fn batch_container_health() -> HashMap<String, bool> {
+pub fn batch_container_health(runtime: &ContainerRuntime) -> HashMap<String, bool> {
     let start = std::time::Instant::now();
-    let map = get_container_runtime().batch_running_states(SANDBOX_NAME_PREFIX);
+    let map = runtime.batch_running_states(SANDBOX_NAME_PREFIX);
     tracing::debug!(
         target: "containers.runtime",
         count = map.len(),
@@ -97,12 +97,32 @@ pub fn batch_container_states() -> HashMap<String, ContainerState> {
     map
 }
 
-/// Resource usage of every aoe sandbox container, in a single subprocess call.
+/// The endpoint a pin names, to group sessions by. `None` is the configured one.
+pub type EndpointKey = Option<(ContainerRuntimeName, String)>;
+
+/// The runtimes the sessions with these pins are on, each once.
+pub fn runtimes_in_use<'a>(
+    pins: impl Iterator<Item = Option<&'a crate::session::SandboxPin>>,
+) -> HashMap<EndpointKey, ContainerRuntime> {
+    let mut runtimes = HashMap::new();
+    for pin in pins {
+        runtimes
+            .entry(endpoint_key(pin))
+            .or_insert_with(|| ContainerRuntime::recorded_or_configured(pin));
+    }
+    runtimes
+}
+
+pub fn endpoint_key(pin: Option<&crate::session::SandboxPin>) -> EndpointKey {
+    pin.map(|pin| (pin.runtime.kind, pin.runtime.endpoint.clone()))
+}
+
+/// Resource usage of every aoe sandbox container of `runtime`, in a single subprocess call.
 /// Returns a map of container name -> stats; a container the runtime has no
 /// usable sample for is absent rather than zeroed.
-pub fn batch_container_stats() -> stats::StatsMap {
+pub fn batch_container_stats(runtime: &ContainerRuntime) -> stats::StatsMap {
     let start = std::time::Instant::now();
-    let map = get_container_runtime().batch_stats(SANDBOX_NAME_PREFIX);
+    let map = runtime.batch_stats(SANDBOX_NAME_PREFIX);
     tracing::debug!(
         target: "containers.runtime",
         count = map.len(),
@@ -199,8 +219,43 @@ impl DockerContainer {
         Self::new(session_id, "", get_container_runtime())
     }
 
+    /// The session's container, on the endpoint it was built on.
+    pub fn for_session(session: &crate::session::Instance) -> Self {
+        Self::named(
+            &Self::generate_name(&session.id),
+            session.sandbox_pin.as_ref(),
+        )
+    }
+
+    pub(crate) fn named(name: &str, pin: Option<&crate::session::SandboxPin>) -> Self {
+        Self {
+            name: name.to_string(),
+            image: String::new(),
+            runtime: ContainerRuntime::recorded_or_configured(pin),
+            aside: false,
+            stranded_volumes: None,
+        }
+    }
+
     pub fn runtime(&self) -> &ContainerRuntime {
         &self.runtime
+    }
+
+    /// `argv` run in the container.
+    pub fn exec_client(&self, argv: &[&str]) -> std::process::Command {
+        let mut command = self.runtime.base.command();
+        command.args(["exec", &self.name]).args(argv);
+        command
+    }
+
+    /// [`Self::exec_client`] for the user to run by hand. Blocking.
+    pub fn exec_text(&self, argv: &[&str]) -> String {
+        let base = &self.runtime.base;
+        let elsewhere = base.endpoint.as_ref().filter(|pin| pin.is_elsewhere());
+        let host = elsewhere.and_then(|pin| pin.host_flag());
+        let client = std::iter::once(base.binary.to_string()).chain(host);
+        let exec = ["exec", &self.name].into_iter().chain(argv.iter().copied());
+        shell_words::join(client.chain(exec.map(str::to_string)))
     }
 
     /// Best effort: an unpinned container is left running by a structured stop, never failed.

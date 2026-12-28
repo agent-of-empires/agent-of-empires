@@ -93,6 +93,8 @@ pub enum PullState {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PullKey {
     pub runtime: &'static str,
+    /// The recorded endpoint it pulls on; `None` for the configured one.
+    pub endpoint: Option<String>,
     pub image: String,
 }
 
@@ -495,6 +497,7 @@ mod tests {
 
     fn key(runtime: &'static str, image: &str) -> PullKey {
         PullKey {
+            endpoint: None,
             runtime,
             image: image.to_string(),
         }

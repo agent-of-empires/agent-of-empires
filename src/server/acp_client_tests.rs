@@ -723,6 +723,7 @@ async fn sandbox_image_status_pull_and_cancel_round_trip() {
     let runtime =
         crate::containers::ContainerRuntime::from(crate::session::ContainerRuntimeName::default());
     let key = image_pull::PullKey {
+        endpoint: None,
         runtime: runtime.display_name(),
         image: IMAGE.into(),
     };

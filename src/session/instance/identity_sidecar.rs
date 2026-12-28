@@ -107,7 +107,7 @@ impl Instance {
         {
             return None;
         }
-        let container = DockerContainer::from_session_id(&self.id);
+        let container = DockerContainer::for_session(self);
         let container_known = self
             .sandbox_info
             .as_ref()

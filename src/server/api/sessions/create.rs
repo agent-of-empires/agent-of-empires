@@ -1135,15 +1135,13 @@ pub(crate) fn run_create_hooks(
                 crate::server::session_service::CreationCancelled::or_error(cancel, error)
             })?;
         let workdir = instance.hook_container_workdir(plan.on_create_from_repo);
-        if let Some(sandbox) = instance.sandbox_info.as_ref() {
-            repo_config::execute_hooks_in_container_streamed(
-                plan.on_create(),
-                &sandbox.container_name,
-                &workdir,
-                progress,
-                &hook_env,
-            )?;
-        }
+        repo_config::execute_hooks_in_container_streamed(
+            plan.on_create(),
+            &crate::containers::DockerContainer::for_session(instance),
+            &workdir,
+            progress,
+            &hook_env,
+        )?;
     } else {
         let workdir = instance.hook_workdir(plan.on_create_from_repo);
         let refresh = plan

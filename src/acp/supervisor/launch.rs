@@ -29,7 +29,7 @@ use crate::acp::state::{AcpSessionId, Event, StartupErrorDetail, PROXY_DEGRADED_
 use crate::process::worker_registry;
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
 use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
-use crate::session::SandboxInfo;
+use crate::session::LaunchSandbox;
 use tokio_util::sync::CancellationToken;
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -913,7 +913,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         installation: (
             Option<RunnerIdentity>,
             Option<PendingContextReset>,
-            Option<String>,
+            Option<crate::containers::DockerContainer>,
             super::Classified,
         ),
         kind: WorkerKind,
@@ -1141,7 +1141,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf, String)>,
+        sandbox: Option<(LaunchSandbox, PathBuf, String)>,
     ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
@@ -1168,7 +1168,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf, String)>,
+        sandbox: Option<(LaunchSandbox, PathBuf, String)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let record = match reservation.attach_record.take() {
@@ -1370,10 +1370,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-pub fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+pub fn enabled_container(
+    sandbox: Option<&LaunchSandbox>,
+) -> Option<crate::containers::DockerContainer> {
     sandbox
         .filter(|sandbox| sandbox.enabled)
-        .map(|sandbox| sandbox.container_name.clone())
+        .map(LaunchSandbox::container)
 }
 
 /// Whether a launch failure comes from a proxy that never produced a valid hello. A launch
@@ -2313,7 +2315,7 @@ pub(super) struct McpPaths {
 /// The session's sandbox and workspace facts the `mcp.rewrite` hook sees.
 #[derive(Clone, Copy, Default)]
 pub(super) struct McpSandboxScope<'a> {
-    pub sandbox_info: Option<&'a crate::session::SandboxInfo>,
+    pub sandbox_info: Option<&'a LaunchSandbox>,
     pub workspace_info: Option<&'a crate::session::WorkspaceInfo>,
     pub runtime: crate::acp::mcp_rewrite::RuntimeUse,
 }
@@ -3232,7 +3234,7 @@ time.sleep(60)
             request.agent = "work-codex".into();
             request.tool = "work-codex".into();
             request.sandbox_info =
-                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex"));
+                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex").into());
             let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
@@ -3299,7 +3301,8 @@ time.sleep(60)
             request.agent = agent.into();
             request.tool = agent.into();
             request.source_profile = Some("default".into());
-            request.sandbox_info = sandboxed.then(|| store_sandboxed_row("codex-native", agent));
+            request.sandbox_info =
+                sandboxed.then(|| store_sandboxed_row("codex-native", agent).into());
             let (mut config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
             let launched = config.mcp_servers.clone();
             Drain::<VecSink>::refresh_launch_env("codex-native", &mut config, Default::default())
@@ -4228,7 +4231,7 @@ time.sleep(60)
         drop(endpoint);
         let credential = secret.oauth_proxy_credential_for("sess-s", &id);
         let var = credential_var_name(&credential);
-        let info = sandbox_info_for("oauth");
+        let info = sandbox_info_for("oauth").into();
         let resolve = || {
             resolve_mcp_servers(
                 McpAgent::own("claude"),
@@ -4246,7 +4249,8 @@ time.sleep(60)
                 "failed",
             )
         };
-        let reachable: fn(&str) -> SandboxSocket = |_| SandboxSocket::Reachable;
+        let reachable: fn(&crate::containers::DockerContainer) -> SandboxSocket =
+            |_| SandboxSocket::Reachable;
 
         let rewriter = ServingRewriter::new(Vec::new(), false);
         let _slot = SlotGuard::install(rewriter.clone());
@@ -4807,7 +4811,7 @@ time.sleep(60)
             },
             McpHostEnv::default(),
             McpSandboxScope {
-                sandbox_info: Some(&sandbox),
+                sandbox_info: Some(&sandbox.clone().into()),
                 workspace_info: None,
                 runtime: Default::default(),
             },
@@ -4896,7 +4900,7 @@ time.sleep(60)
             },
             McpHostEnv::default(),
             McpSandboxScope {
-                sandbox_info: Some(&sandbox),
+                sandbox_info: Some(&sandbox.clone().into()),
                 workspace_info: None,
                 runtime: Default::default(),
             },
@@ -4926,7 +4930,7 @@ time.sleep(60)
             r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
         )
         .unwrap();
-        let sandbox = sandbox_info_for("reach");
+        let sandbox = sandbox_info_for("reach").into();
         let resolve = |sandboxed: bool| {
             resolve_mcp_servers(
                 McpAgent::own("claude"),
@@ -5068,20 +5072,22 @@ time.sleep(60)
                         endpoint.sandbox_url = Some("http://host.containers.internal:4321".into());
                     }
                     use crate::session::mcp::daemon_endpoint::SandboxSocket;
-                    fn reachable(_: &str) -> SandboxSocket {
+                    fn reachable(_: &crate::containers::DockerContainer) -> SandboxSocket {
                         SandboxSocket::Reachable
                     }
-                    fn unmounted(_: &str) -> SandboxSocket {
+                    fn unmounted(_: &crate::containers::DockerContainer) -> SandboxSocket {
                         SandboxSocket::Unmounted
                     }
-                    fn other_kernel(_: &str) -> SandboxSocket {
+                    fn other_kernel(_: &crate::containers::DockerContainer) -> SandboxSocket {
                         SandboxSocket::OtherKernel
                     }
-                    fn unchecked(_: &str) -> SandboxSocket {
+                    fn unchecked(_: &crate::containers::DockerContainer) -> SandboxSocket {
                         SandboxSocket::Unchecked
                     }
                     endpoint.sandbox_socket = match kind {
-                        "socket" | "all" => Some(reachable as fn(&str) -> SandboxSocket),
+                        "socket" | "all" => Some(
+                            reachable as fn(&crate::containers::DockerContainer) -> SandboxSocket,
+                        ),
                         "unmounted" | "url+unmounted" => Some(unmounted),
                         "vm" => Some(other_kernel),
                         "unchecked" => Some(unchecked),
@@ -5417,7 +5423,7 @@ time.sleep(60)
             })
             .unwrap();
         let mut sandboxed = spawn_request("launch-sandboxed");
-        sandboxed.sandbox_info = Some(sandbox_info);
+        sandboxed.sandbox_info = Some(sandbox_info.into());
         sandboxed.workspace_info = Some(workspace_info(
             &sandboxed.cwd,
             &[("alpha", std::path::Path::new(OUTSIDE_MAIN))],
@@ -5656,7 +5662,7 @@ time.sleep(60)
     }
 
     /// Stores a sandboxed session whose native content is ready to launch.
-    fn seed_sandboxed_row(session_id: &str, sandbox: &SandboxInfo) {
+    fn seed_sandboxed_row(session_id: &str, sandbox: &crate::session::SandboxInfo) {
         let mut row = crate::session::Instance::new(session_id, "/tmp");
         row.id = session_id.into();
         row.tool = "claude-code".into();
@@ -5676,7 +5682,7 @@ time.sleep(60)
         session_id: &str,
         output_file: &str,
         open_task: Option<&str>,
-        sandbox: Option<(SandboxInfo, PathBuf, String)>,
+        sandbox: Option<(LaunchSandbox, PathBuf, String)>,
     ) -> AttachBackgroundAgentFixture {
         use crate::acp::control_protocol::{self, ControlBody};
         use crate::acp::state::BackgroundAgentStatus;

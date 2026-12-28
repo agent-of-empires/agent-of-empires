@@ -875,15 +875,17 @@ impl Instance {
         generation: u64,
         old_container: OldContainer,
     ) -> Result<bool> {
-        let planned = if self.is_structured() && self.sandbox_info.is_some() {
-            self.ensure_workspace_mount_is_project(storage, true)
+        let checks_mount = self.is_structured() && self.sandbox_info.is_some();
+        // First, since what follows asks the recorded endpoint.
+        let settled = if checks_mount || old_container != OldContainer::Keep {
+            self.settle_sandbox_endpoint(storage)
         } else {
             Ok(())
         };
-        planned
-            .and_then(|()| match old_container {
-                OldContainer::Keep => Ok(()),
-                _ => self.settle_sandbox_endpoint(storage),
+        settled
+            .and_then(|()| match checks_mount {
+                true => self.ensure_workspace_mount_is_project(storage, true),
+                false => Ok(()),
             })
             .and_then(|()| self.clear_old_sandbox_container(old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
@@ -1561,7 +1563,7 @@ impl Instance {
         old_container: OldContainer,
     ) -> Result<(Option<PrimeRootPublication>, bool)> {
         if matches!(old_container, OldContainer::Replace { .. }) {
-            DockerContainer::from_session_id(&self.id)
+            DockerContainer::for_session(self)
                 .yields_to_agent(&self.container_agent_identity()?)?;
         }
         let publication = self.prime_root_publication(true);
@@ -1576,7 +1578,7 @@ impl Instance {
         if !self.is_sandboxed() || old_container == OldContainer::Keep {
             return Ok(false);
         }
-        let mut container = DockerContainer::from_session_id(&self.id);
+        let mut container = DockerContainer::for_session(self);
         if let OldContainer::Replace { built_for } = old_container {
             let recorded = self
                 .sandbox_info

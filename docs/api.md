@@ -1624,6 +1624,8 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
+The same routes, the terminal and container-terminal routes, `/acp/restart`, and the agent and provider switches answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, when they would start the session's container and the address it was built on does not answer. The `message` asks whether to leave the container there. To agree, call `POST /api/sessions/{id}/leave-container`, then send the request again: it builds a new container on the configured runtime. A structured session that AoE starts by itself reports it as its startup error, with the cause `{"kind": "container_unreachable"}`.
+
 While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
 
 A message typed after a person's unsent text would merge with it and be
@@ -2022,6 +2024,10 @@ These three routes, and `POST /api/sessions/{id}/restore` when it has to move th
 `leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container` (a restore stays in the trash instead). One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
 
 A runtime that answers still refuses a running or replaced container. One that answers with an error instead of the container's state, or denies permission, gives `409` with `AoE-Error-Code: sandbox_unreachable` on the first three routes and `worktree_restore_failed` on restore, which no consent skips.
+
+## POST /api/sessions/{id}/leave-container
+
+Agree to leave the session's sandbox container on an address that does not answer. No body. AoE forgets the container without removing it, and `{"message"}` says where it stays; it may still be running on the session's folder. `message` is `null`, and nothing changes, when there is no container to leave or its address answers again: the next start then uses that container.
 
 ## PATCH /api/sessions/{id}/diff-base
 

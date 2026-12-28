@@ -430,10 +430,17 @@ pub enum SandboxCleanup {
 }
 
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
-    let container = DockerContainer::from_session_id(&instance.id);
+    let container = DockerContainer::for_session(instance);
     match container.exists() {
         Ok(true) => {}
         Ok(false) => return SandboxCleanup::Absent,
+        // The purge says where the container may remain, and goes on.
+        Err(_)
+            if crate::session::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref())
+                .is_some() =>
+        {
+            return SandboxCleanup::Absent
+        }
         Err(e) => {
             tracing::warn!(
                 target: "containers.runtime",
@@ -694,7 +701,7 @@ fn try_sandbox_dir_cleanup(
         }
     }
 
-    let container = DockerContainer::from_session_id(&instance.id);
+    let container = DockerContainer::for_session(instance);
     if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
         tracing::debug!(target: "git.worktree", %error, "container removal failed; cleanup retained");
         return false;

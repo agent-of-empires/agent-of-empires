@@ -1,5 +1,5 @@
 use super::container_interface::{
-    docker_env_args, ContainerConfig, RunFlag, TargetEnvFile, CGROUP_PARENT_LABEL,
+    docker_env_args_on, ContainerConfig, RunFlag, TargetEnvFile, CGROUP_PARENT_LABEL,
 };
 use super::error::{sanitize_stderr, DockerError, Result};
 use super::image_pull::{PullContext, PullFailureReason};
@@ -146,8 +146,10 @@ fn joins_user_slice(output: &str, rootless_marker: &str) -> bool {
         && words.any(|word| word.trim_matches(['[', ']']) == rootless_marker)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuntimeBase {
+    /// The recorded endpoint every command runs on; `None` follows the Daemon's environment.
+    pub endpoint: Option<std::sync::Arc<super::RuntimeExecutionSnapshot>>,
     pub binary: &'static str,
     pub name: &'static str,
     pub daemon_check_args: &'static [&'static str],
@@ -190,6 +192,7 @@ const ALL_RUN_FLAGS: &[RunFlag] = &[
 
 impl RuntimeBase {
     pub const DOCKER: Self = Self {
+        endpoint: None,
         binary: "docker",
         name: "Docker",
         daemon_check_args: &["info"],
@@ -222,6 +225,7 @@ impl RuntimeBase {
     };
 
     pub const APPLE_CONTAINER: Self = Self {
+        endpoint: None,
         binary: "container",
         name: "Apple Container",
         daemon_check_args: &["system", "status"],
@@ -248,6 +252,7 @@ impl RuntimeBase {
     };
 
     pub const PODMAN: Self = Self {
+        endpoint: None,
         binary: "podman",
         name: "Podman",
         daemon_check_args: &["info"],
@@ -341,7 +346,10 @@ impl RuntimeBase {
     }
 
     pub fn command(&self) -> Command {
-        let mut command = Command::new(self.binary);
+        let mut command = match &self.endpoint {
+            Some(endpoint) => endpoint.command(&[]),
+            None => Command::new(self.binary),
+        };
         if self.is_podman() {
             command.env_remove("INVOCATION_ID");
         }
@@ -360,7 +368,18 @@ impl RuntimeBase {
             return self.command();
         };
         let mut command = Command::new(&words[0]);
-        command.args(&words[1..]).arg(self.binary);
+        command.args(&words[1..]);
+        match &self.endpoint {
+            Some(endpoint) => {
+                command
+                    .arg(&endpoint.program)
+                    .args(&endpoint.global_arguments);
+                endpoint.route(&mut command);
+            }
+            None => {
+                command.arg(self.binary);
+            }
+        }
         command
     }
 
@@ -677,7 +696,7 @@ impl RuntimeBase {
             }
         }
 
-        args.extend(docker_env_args(&config.environment).argv);
+        args.extend(docker_env_args_on(&config.environment, self.endpoint.is_some()).argv);
 
         let network = match config.network.as_deref() {
             Some(n) if !self.supports_network_mode => {
@@ -818,7 +837,7 @@ impl RuntimeBase {
 
     pub fn run_create(&self, name: &str, image: &str, config: &ContainerConfig) -> Result<String> {
         // Inherited values reach docker via the child env, keeping them out of argv.
-        let environment = docker_env_args(&config.environment);
+        let environment = docker_env_args_on(&config.environment, self.endpoint.is_some());
         let inherit = environment.inherit;
         let explicit_mode = explicit_cgroups_mode(&config.run_policy.extra_run_args).is_some();
         let cgroup_parent = self.cgroup_placement(config, || {
@@ -1107,9 +1126,18 @@ impl RuntimeBase {
         cmd: &str,
         interactive: bool,
     ) -> String {
+        // A tmux pane runs this string, with the tmux server's environment.
+        let client = match &self.endpoint {
+            Some(endpoint) => endpoint
+                .routed_argv(&[])
+                .iter()
+                .map(|word| crate::session::environment::shell_escape(word))
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => self.binary.to_owned(),
+        };
         format!(
-            "{} exec{}{}{} {name} {cmd}",
-            self.binary,
+            "{client} exec{}{}{} {name} {cmd}",
             if interactive { " -it" } else { "" },
             if options.is_some() { " " } else { "" },
             options.unwrap_or_default()
@@ -1118,7 +1146,11 @@ impl RuntimeBase {
 
     /// No `-it` (stdout is piped, stdin closed) and argv, not a shell string, so the prompt is never shell-parsed.
     pub fn build_exec_argv(&self, name: &str, workdir: &str, cmd: &[String]) -> Vec<String> {
-        let mut argv = vec![self.binary.to_string(), "exec".to_string()];
+        let mut argv = match &self.endpoint {
+            Some(endpoint) => endpoint.routed_argv(&[]),
+            None => vec![self.binary.to_string()],
+        };
+        argv.push("exec".to_string());
         if !workdir.is_empty() {
             argv.push("-w".to_string());
             argv.push(workdir.to_string());
@@ -2267,7 +2299,7 @@ mod tests {
             .build();
             fake.runtime = RuntimeBase {
                 binary: fake.runtime.binary,
-                ..*base
+                ..base.clone()
             };
             let config = ContainerConfig {
                 run_policy: RunPolicy {

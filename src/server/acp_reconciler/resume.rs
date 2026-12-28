@@ -258,8 +258,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     let instances = state.instances.read().await;
                     instances.iter().find(|i| i.id == id).and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
-                        i.sandbox_info
-                            .clone()
+                        i.launch_sandbox()
                             .map(|info| (info, config_path, i.tool.clone()))
                     })
                 };

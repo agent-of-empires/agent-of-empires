@@ -94,30 +94,32 @@ thread_local! {
     static INSPECT_HOOK: std::cell::RefCell<Option<InspectHook>> = const { std::cell::RefCell::new(None) };
 }
 
-fn inspect_fresh(id: &str) -> Option<InspectedContainer> {
+fn inspect_fresh(session: &Instance) -> Option<InspectedContainer> {
     #[cfg(test)]
-    if let Some(inspected) = INSPECT_HOOK.with_borrow(|hook| hook.as_ref().map(|hook| hook(id))) {
+    if let Some(inspected) =
+        INSPECT_HOOK.with_borrow(|hook| hook.as_ref().map(|hook| hook(&session.id)))
+    {
         return inspected;
     }
-    crate::containers::DockerContainer::from_session_id(id)
+    crate::containers::DockerContainer::for_session(session)
         .inspect()
         .ok()
         .flatten()
 }
 
-fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
+fn inspect_container(session: &Instance, cached: bool) -> Option<InspectedContainer> {
     if !cached {
-        return inspect_fresh(id);
+        return inspect_fresh(session);
     }
-    if let Some((at, inspected)) = INSPECTS.lock().get(id) {
+    if let Some((at, inspected)) = INSPECTS.lock().get(&session.id) {
         if at.elapsed() < INSPECT_TTL {
             return inspected.clone();
         }
     }
-    let inspected = inspect_fresh(id);
+    let inspected = inspect_fresh(session);
     let mut inspects = INSPECTS.lock();
     inspects.retain(|_, (at, _)| at.elapsed() < INSPECT_TTL);
-    inspects.insert(id.into(), (Instant::now(), inspected.clone()));
+    inspects.insert(session.id.clone(), (Instant::now(), inspected.clone()));
     inspected
 }
 
@@ -133,7 +135,7 @@ pub(super) fn sandbox_reason(
     if !instance.is_sandboxed() {
         return None;
     }
-    let Some(container) = inspect_container(&instance.id, cached) else {
+    let Some(container) = inspect_container(instance, cached) else {
         return Some("Cannot verify this Sandbox's shared files");
     };
     if instance

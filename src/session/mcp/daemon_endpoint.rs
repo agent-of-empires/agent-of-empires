@@ -18,7 +18,7 @@ pub struct DaemonEndpoint {
     pub sandbox_url: Option<String>,
     /// Set while the daemon serves the plugin socket: how a session's container reaches it.
     /// Blocking.
-    pub sandbox_socket: Option<fn(&str) -> SandboxSocket>,
+    pub sandbox_socket: Option<fn(&crate::containers::DockerContainer) -> SandboxSocket>,
     /// Whether the daemon serves `/mcp`, so sessions get the `aoe` server.
     pub mcp: bool,
     pub secret: Arc<McpSessionSecret>,
@@ -267,8 +267,10 @@ mod tests {
         let endpoint = |url: Option<&str>, socket: bool| DaemonEndpoint {
             host_url: Some("http://127.0.0.1:1".into()),
             sandbox_url: url.map(str::to_string),
-            sandbox_socket: socket
-                .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
+            sandbox_socket: socket.then_some(
+                (|_: &crate::containers::DockerContainer| SandboxSocket::Reachable)
+                    as fn(&crate::containers::DockerContainer) -> SandboxSocket,
+            ),
             mcp: false,
             secret: secret.clone(),
             plugin_endpoints: true,

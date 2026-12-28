@@ -294,6 +294,13 @@ impl SwitchRefused {
         if let Some(refused) = Self::typed(id, Left::On(what), error) {
             return refused;
         }
+        use crate::containers::error::DockerError;
+        if let Some(DockerError::PinnedUnreachable(question)) = error.downcast_ref() {
+            let code = ApiErrorCode::ContainerLeaveRequired;
+            return Self(crate::server::api::api_error_with_code_header(
+                code, question,
+            ));
+        }
         tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");
         Self(crate::server::api::api_error_with_code_header(
             ApiErrorCode::StartFailed,

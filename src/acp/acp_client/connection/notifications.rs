@@ -189,7 +189,7 @@ impl Shared {
         // A sandboxed session's sub-agent transcripts live in the container.
         let bg_transcript_source = match sandbox {
             Some(sandbox) => TranscriptSource::Container {
-                runtime: crate::containers::get_container_runtime().base.binary,
+                runtime: Box::new(sandbox.runtime.clone()),
                 container: sandbox.container_name.clone(),
             },
             None => TranscriptSource::Host,
@@ -1942,7 +1942,7 @@ mod tests {
         use crate::acp::state::{AcpState, BackgroundTaskStatus};
         let (mut shared, mut event_rx) = echo_shared(false);
         shared.bg_transcript_source = TranscriptSource::Container {
-            runtime: "docker",
+            runtime: Box::new(crate::containers::ContainerRuntime::docker()),
             container: "box".into(),
         };
         shared.claude_home = Some("/nonexistent".into());

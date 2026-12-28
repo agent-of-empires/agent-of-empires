@@ -346,10 +346,13 @@ fn aggregate_agents(
             .any(|i| i.id == rec.session_id && sandbox_container_name(i).is_some())
     });
 
-    let container_stats = (eligible.iter().any(|i| sandbox_container_name(i).is_some())
-        || sandboxed_worker)
-        .then(crate::containers::stats::cached_stats)
-        .unwrap_or_default();
+    let container_stats =
+        if eligible.iter().any(|i| sandbox_container_name(i).is_some()) || sandboxed_worker {
+            let sandboxed = instances.iter().filter(|i| i.is_sandboxed());
+            crate::containers::stats::cached_stats(sandboxed.map(|i| i.sandbox_pin.as_ref()))
+        } else {
+            Default::default()
+        };
     for inst in &eligible {
         let Some(root) = roots.root_for(inst, &by_pid) else {
             continue;

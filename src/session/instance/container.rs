@@ -599,8 +599,7 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true)
     }
 
-    /// Refuses a start that would leave the pinned container behind on another endpoint and
-    /// build a second one. Changes nothing.
+    /// Where a start finds the session's container. Changes nothing.
     fn check_sandbox_endpoint(
         &self,
         config: &crate::session::LaunchConfig,
@@ -613,7 +612,7 @@ impl Instance {
         let environment =
             crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
         let inherit = containers::container_interface::docker_env_args(&environment).inherit;
-        Ok(pin.runtime.ensure_start_reaches(
+        Ok(pin.runtime.settle_start(
             &config.global.sandbox.container_runtime.into(),
             &inherit,
             &DockerContainer::generate_name(&self.id),
@@ -621,7 +620,15 @@ impl Instance {
         )?)
     }
 
-    /// Runs the recorded endpoint check for a caller that only needs it to pass.
+    /// The runtime of the session's container: where it was built, else what `global` configures.
+    fn container_runtime(&self, global: &crate::session::Config) -> containers::ContainerRuntime {
+        self.sandbox_pin.as_ref().map_or_else(
+            || global.sandbox.container_runtime.into(),
+            |pin| pin.runtime.runtime_here(),
+        )
+    }
+
+    /// [`Self::check_sandbox_endpoint`] for a caller that only asks.
     pub fn ensure_local_sandbox_endpoint(&self) -> Result<()> {
         self.check_sandbox_endpoint(&crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
@@ -685,11 +692,9 @@ impl Instance {
             .ok_or_else(|| anyhow::anyhow!("Cannot ensure container for non-sandboxed session"))?
             .image
             .clone();
-        let mut container = DockerContainer::new(
-            &self.id,
-            &image,
-            global_config.sandbox.container_runtime.into(),
-        );
+        let mut container =
+            DockerContainer::new(&self.id, &image, self.container_runtime(global_config));
+        let runtime = container.runtime().clone();
         let recorded = self
             .sandbox_info
             .as_ref()
@@ -709,13 +714,11 @@ impl Instance {
             if let Some(resolved) = &resolved_image {
                 return Ok(resolved.clone());
             }
-            let resolved =
-                containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
-                    .ensure_image(
-                        &image,
-                        launch_config.sandbox().picks_automatic_image(&image),
-                        cancel,
-                    )?;
+            let resolved = runtime.ensure_image(
+                &image,
+                launch_config.sandbox().picks_automatic_image(&image),
+                cancel,
+            )?;
             checkpoint()?;
             Ok(resolved_image.insert(resolved).clone())
         };
@@ -1192,7 +1195,7 @@ impl Instance {
     /// cannot keep the container of the agent the session has now.
     pub fn ensure_agent_can_change(&self) -> Result<()> {
         if self.is_sandboxed() {
-            DockerContainer::from_session_id(&self.id)
+            DockerContainer::for_session(self)
                 .ensure_agent_can_change(&self.container_agent_identity()?)?;
         }
         Ok(())
@@ -1235,7 +1238,7 @@ impl Instance {
             return Ok(());
         };
         sandbox.provider.clone_from(&switched.agent_provider);
-        let runtime = config.global.sandbox.container_runtime.into();
+        let runtime = self.container_runtime(&config.global);
         let container = DockerContainer::new(&self.id, &sandbox.image, runtime);
         if !container.exists()? {
             return Ok(());
@@ -1784,7 +1787,7 @@ impl Instance {
         }?;
         let gate = container_config::login_gate(
             mode,
-            containers::get_container_runtime().kind,
+            containers::ContainerRuntime::recorded_or_configured(self.sandbox_pin.as_ref()).kind,
             target.login,
             &self.launch_auth(
                 config,
@@ -1924,7 +1927,7 @@ impl Instance {
 
     /// Adopts the workdir of this session's live container without persisting it.
     pub fn adopt_live_container_workdir(&mut self) {
-        self.reconcile_container_workdir(&containers::DockerContainer::from_session_id(&self.id));
+        self.reconcile_container_workdir(&containers::DockerContainer::for_session(self));
     }
 
     /// Get the container working directory for this instance.
@@ -2101,7 +2104,8 @@ impl Instance {
             )
             .with_providers(&providers)
             .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            .with_credential_fold(fold)
+            .with_runtime(&self.container_runtime(&config.global)),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
@@ -2135,7 +2139,7 @@ impl Instance {
         let container = DockerContainer::new(
             &self.id,
             &sandbox.image,
-            launch_config.global.sandbox.container_runtime.into(),
+            self.container_runtime(&launch_config.global),
         );
         let exists = container.exists()?;
         // A replacement discards the old container, so its planned mount decides.

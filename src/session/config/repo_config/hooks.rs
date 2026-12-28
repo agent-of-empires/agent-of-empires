@@ -251,7 +251,7 @@ enum HookTarget<'a> {
         project_path: &'a Path,
     },
     Container {
-        container_name: &'a str,
+        container: &'a crate::containers::DockerContainer,
         workdir: &'a str,
     },
 }
@@ -311,11 +311,8 @@ fn build_hook_command(
             }
             command
         }
-        HookTarget::Container {
-            container_name,
-            workdir,
-        } => {
-            let mut command = std::process::Command::new(crate::containers::runtime_binary());
+        HookTarget::Container { container, workdir } => {
+            let mut command = container.runtime().base.command();
             command.arg("exec").arg("--workdir").arg(workdir);
             let pairs = extra_env
                 .iter()
@@ -325,7 +322,7 @@ fn build_hook_command(
                 command.arg("-e").arg(key).env(key, value);
             }
             command
-                .arg(container_name)
+                .arg(&container.name)
                 .arg("bash")
                 .arg("-c")
                 .arg(&shell_cmd);
@@ -592,14 +589,11 @@ pub fn execute_hooks(
 
 pub fn execute_hooks_in_container(
     commands: &[String],
-    container_name: &str,
+    container: &crate::containers::DockerContainer,
     workdir: &str,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
-    let target = HookTarget::Container {
-        container_name,
-        workdir,
-    };
+    let target = HookTarget::Container { container, workdir };
     run_hooks_captured(commands, &target, extra_env)
 }
 
@@ -834,15 +828,12 @@ pub fn execute_hooks_best_effort(
 /// `detach_tty`: true from TUI/web contexts, false from the CLI so prompts stay answerable.
 pub fn execute_hooks_in_container_best_effort(
     commands: &[String],
-    container_name: &str,
+    container: &crate::containers::DockerContainer,
     workdir: &str,
     detach_tty: bool,
     extra_env: &[(&'static str, String)],
 ) -> Vec<String> {
-    let target = HookTarget::Container {
-        container_name,
-        workdir,
-    };
+    let target = HookTarget::Container { container, workdir };
     run_hooks_best_effort(commands, &target, detach_tty, extra_env)
 }
 
@@ -858,15 +849,12 @@ pub fn execute_hooks_streamed(
 
 pub fn execute_hooks_in_container_streamed(
     commands: &[String],
-    container_name: &str,
+    container: &crate::containers::DockerContainer,
     workdir: &str,
     progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
-    let target = HookTarget::Container {
-        container_name,
-        workdir,
-    };
+    let target = HookTarget::Container { container, workdir };
     run_hooks_streamed(commands, &target, progress, extra_env)
 }
 
@@ -902,7 +890,7 @@ mod tests {
         env: &[(&'static str, String)],
     ) -> std::process::Command {
         let target = HookTarget::Container {
-            container_name: "test_container",
+            container: &crate::containers::DockerContainer::named("test_container", None),
             workdir: "/work",
         };
         build_hook_command("true", &target, opts, env)

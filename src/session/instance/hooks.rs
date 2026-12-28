@@ -448,26 +448,22 @@ impl Instance {
             if let Some(generation) = launch_generation {
                 self.set_launch_owner(store, generation, None)?;
             }
-            if let (Some((hook_cmds, from_repo)), Some(sandbox)) =
-                (on_launch_hooks.as_ref(), self.sandbox_info.as_ref())
-            {
+            if let Some((hook_cmds, from_repo)) = on_launch_hooks.as_ref() {
+                let container = crate::containers::DockerContainer::for_session(self);
                 let hook_env = crate::session::config::repo_config::lifecycle_env_vars(self);
                 let workdir = self.hook_container_workdir(*from_repo);
                 let result = match progress {
                     Some(progress) => {
                         crate::session::config::repo_config::execute_hooks_in_container_streamed(
                             hook_cmds,
-                            &sandbox.container_name,
+                            &container,
                             &workdir,
                             Some(progress),
                             &hook_env,
                         )
                     }
                     None => crate::session::config::repo_config::execute_hooks_in_container(
-                        hook_cmds,
-                        &sandbox.container_name,
-                        &workdir,
-                        &hook_env,
+                        hook_cmds, &container, &workdir, &hook_env,
                     ),
                 };
                 if let Err(error) = result {

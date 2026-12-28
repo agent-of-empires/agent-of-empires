@@ -1919,7 +1919,8 @@ async fn refuse_switch_before_stop(
                 | ContainerKept(_)
                 | CannotReplace(_)
                 | ProviderInputUnknown { .. }
-                | PinnedElsewhere(_)
+                | PinnedUnreachable(_)
+                | PinnedRefused(_)
         )
     ) {
         let what = provider.map_or("agent", |_| "provider");

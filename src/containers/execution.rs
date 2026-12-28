@@ -5,12 +5,12 @@ use serde_json::Value;
 use super::runtime::RuntimeKind;
 use super::ContainerRuntime;
 
-/// What a start that is not refused does with the recorded endpoint.
+/// What a start does with the recorded endpoint, which it otherwise runs on.
 pub(crate) enum PinMove {
     Keep,
     /// The container is gone there, so nothing is left to track.
     Forget,
-    /// The configured endpoint holds the same container: one engine under another address.
+    /// The configured endpoint is the same engine, under this address or with these settings.
     Repoint(Box<RuntimeExecutionSnapshot>),
 }
 
@@ -40,7 +40,7 @@ pub(crate) fn persisted_sample() -> Value {
     })
 }
 
-const RUNTIME_ROUTING_KEYS: &[&str] = &[
+pub(super) const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
     "XDG_CONFIG_HOME",
@@ -71,6 +71,13 @@ impl RuntimeExecutionSnapshot {
                 ContainerRuntime::apple_container()
             }
         }
+    }
+
+    /// This endpoint's runtime, with every command running here.
+    pub(crate) fn runtime_here(&self) -> ContainerRuntime {
+        let mut runtime = self.runtime();
+        runtime.base.endpoint = Some(std::sync::Arc::new(self.clone()));
+        runtime
     }
 
     fn value(&self, key: &str) -> Option<&str> {
@@ -144,48 +151,54 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
-    /// Refuses a start that would build a second container while `name`, built as `id`, is or
-    /// may be on this endpoint. A configured endpoint that cannot be identified does not count as
-    /// another one.
-    pub(crate) fn ensure_start_reaches(
+    /// Where a start finds `name`, built as `id`: still here, on the configured endpoint, or
+    /// nowhere. Refused when this endpoint cannot be asked, since a container built elsewhere
+    /// would be a second one.
+    pub(crate) fn settle_start(
         &self,
         configured: &ContainerRuntime,
         inherit: &[(String, String)],
         name: &str,
         id: &str,
     ) -> super::error::Result<PinMove> {
-        let Ok(now) = Self::capture_with(configured, inherit) else {
-            return Ok(PinMove::Keep);
-        };
-        if now.kind == self.kind && now.endpoint == self.endpoint {
-            return Ok(PinMove::Keep);
-        }
-        // Asked first: this needs nothing from an old address that may be gone.
-        if configured
-            .inspect_container_id_with_command(name, &mut now.command(&[]))
-            .is_ok_and(|found| found == id)
-        {
-            return Ok(PinMove::Repoint(Box::new(now)));
+        use super::error::DockerError;
+        let now = Self::capture_with(configured, inherit).ok();
+        if let Some(now) = &now {
+            // Asked before this endpoint: it needs nothing from an address that may be gone.
+            if (now.kind == self.kind && now.endpoint == self.endpoint)
+                || configured
+                    .inspect_container_id_with_command(name, &mut now.command(&[]))
+                    .is_ok_and(|found| found == id)
+            {
+                return Ok(if now == self {
+                    PinMove::Keep
+                } else {
+                    PinMove::Repoint(Box::new(now.clone()))
+                });
+            }
         }
         let place = self.place();
-        let refusal = match self.exists_under_any_name(name) {
-            Ok(false) => return Ok(PinMove::Forget),
-            Ok(true) => format!(
-                "AoE did not start this session. Its sandbox container is still on {place}, and \
-                 AoE now builds containers somewhere else. Nothing has changed. Point AoE back at \
-                 {place}, or remove the container there, then start the session again."
-            ),
-            Err(_) => format!(
-                "AoE did not start this session. Its sandbox container was built on {place}, AoE \
-                 now builds containers somewhere else, and it could not ask {place} about the \
-                 container. Nothing has changed. Check that {} is running there, or point AoE \
-                 back at it, then start the session again.",
-                self.runtime().display_name(),
-            ),
-        };
-        tracing::warn!(target: "containers.runtime", %name, endpoint = %self.endpoint,
-            "refused a start away from the pinned sandbox runtime");
-        Err(super::error::DockerError::PinnedElsewhere(refusal))
+        let runtime = self.runtime().display_name();
+        match self.exists_under_any_name(name) {
+            Ok(true) => Ok(PinMove::Keep),
+            Ok(false) => Ok(PinMove::Forget),
+            // Perhaps the configured endpoint itself, down: the start says so.
+            Err(_) if now.is_none() => Ok(PinMove::Keep),
+            Err(DockerError::PinnedUnreachable(_)) => Err(DockerError::PinnedUnreachable(format!(
+                "AoE did not start this session. It could not reach {place}, where the \
+                     session's sandbox container was built. The container stays there with its \
+                     files and may still be running on the session's folder. Nothing has changed. \
+                     To use it again, check that {runtime} is running there, then start the \
+                     session again. If you go on instead, AoE leaves it there and builds a new \
+                     container."
+            ))),
+            Err(DockerError::PinnedRefused(_)) => Err(DockerError::PinnedRefused(format!(
+                "AoE did not start this session. Its sandbox container was built on {place}, \
+                 which did not say whether the container is still there. Nothing has changed. \
+                 Check that you can use {runtime} there, then start the session again."
+            ))),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether this endpoint has a container under any of `name`'s names.
@@ -202,18 +215,70 @@ impl RuntimeExecutionSnapshot {
 
     pub(crate) fn command(&self, args: &[String]) -> std::process::Command {
         let mut command = std::process::Command::new(&self.program);
+        command.args(&self.global_arguments).args(args);
+        self.route(&mut command);
         command
-            .current_dir(&self.cwd)
-            .args(&self.global_arguments)
-            .args(args);
-        for (key, value) in &self.routing {
+    }
+
+    /// Points `command`, which runs this endpoint's client, at the endpoint.
+    pub(crate) fn route(&self, command: &mut std::process::Command) {
+        command.current_dir(self.working_dir());
+        for (key, value) in self.live_routing() {
             if let Some(value) = value {
                 command.env(key, value);
             } else {
                 command.env_remove(key);
             }
         }
-        command
+    }
+
+    /// The recorded directory can be a worktree that is gone, which would fail every command.
+    pub(crate) fn working_dir(&self) -> &std::path::Path {
+        if self.cwd.is_dir() {
+            &self.cwd
+        } else {
+            std::path::Path::new("/")
+        }
+    }
+
+    /// The recorded routing, except that the SSH agent's socket changes with every login.
+    pub(crate) fn live_routing(&self) -> Vec<(String, Option<String>)> {
+        let agent = std::env::var("SSH_AUTH_SOCK").ok();
+        self.routing
+            .iter()
+            .map(|(key, value)| match &agent {
+                Some(agent) if key == "SSH_AUTH_SOCK" => (key.clone(), Some(agent.clone())),
+                _ => (key.clone(), value.clone()),
+            })
+            .collect()
+    }
+
+    /// `argv[1..]` of a client command as one argv that needs nothing from its parent's
+    /// environment, for a launcher that must not take on the routing itself.
+    pub(crate) fn routed_argv(&self, args: &[String]) -> Vec<String> {
+        let (mut unset, mut set) = (Vec::new(), Vec::new());
+        for (key, value) in self.live_routing() {
+            match value {
+                Some(value) => set.push(format!("{key}={value}")),
+                None => unset.extend(["-u".to_owned(), key]),
+            }
+        }
+        let mut argv = vec!["env".to_owned()];
+        argv.extend(unset);
+        argv.extend(set);
+        argv.push(self.program.to_string_lossy().into_owned());
+        argv.extend(self.global_arguments.iter().cloned());
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    /// The client flag that names this endpoint, for a command shown to the user.
+    pub(crate) fn host_flag(&self) -> Option<String> {
+        let flag = match self.kind {
+            crate::session::ContainerRuntimeName::Docker => "--host",
+            _ => "--url",
+        };
+        (!self.endpoint.starts_with("local://")).then(|| format!("{flag}={}", self.endpoint))
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
@@ -355,6 +420,9 @@ impl RuntimeExecutionSnapshot {
         overrides: &[(String, String)],
     ) -> anyhow::Result<Self> {
         use crate::session::ContainerRuntimeName as Name;
+        if let Some(endpoint) = &runtime.base.endpoint {
+            return Ok((**endpoint).clone());
+        }
         let routing = RUNTIME_ROUTING_KEYS
             .iter()
             .map(|key| {

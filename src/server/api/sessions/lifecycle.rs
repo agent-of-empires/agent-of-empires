@@ -1328,7 +1328,7 @@ pub async fn force_smart_rename(
         return resp;
     }
 
-    let Some((profile, tool, command, config_path, sandboxed, title, structured)) = ({
+    let Some((profile, tool, command, config_path, sandbox, title, structured)) = ({
         let instances = state.instances.read().await;
         instances.iter().find(|i| i.id == id).map(|i| {
             (
@@ -1336,7 +1336,8 @@ pub async fn force_smart_rename(
                 i.tool.clone(),
                 i.command.clone(),
                 i.repo_config_path().to_path_buf(),
-                i.is_sandboxed(),
+                i.is_sandboxed()
+                    .then(|| crate::containers::DockerContainer::for_session(i)),
                 i.title.clone(),
                 i.is_structured(),
             )
@@ -1358,7 +1359,7 @@ pub async fn force_smart_rename(
         &title,
         &tool,
         &config.smart_rename_agent,
-        sandboxed,
+        sandbox.is_some(),
         &command,
         config,
     ) {
@@ -1370,13 +1371,9 @@ pub async fn force_smart_rename(
     // after the static gate passed. Without probing here this would answer 202
     // while nothing renames. The spawned try_smart_rename re-probes and stays
     // the authority.
-    if sandboxed {
+    if let Some(container) = sandbox {
         use crate::containers::Probe;
-        let sid = id.clone();
-        let probe = tokio::task::spawn_blocking(move || {
-            crate::containers::DockerContainer::from_session_id(&sid).probe_running()
-        })
-        .await;
+        let probe = tokio::task::spawn_blocking(move || container.probe_running()).await;
         // A failed inspection is not a stopped container: telling the user to
         // start one that may already be running sends them the wrong way, so the
         // runtime error is its own state. Same split as the TUI preflight.
@@ -3224,6 +3221,70 @@ pub async fn recreate_container(
     .await
 }
 
+/// `POST /api/sessions/{id}/leave-container`: the user's consent to leave the session's container
+/// on an address that does not answer, so the next start builds a new one. Changes nothing when
+/// the address answers again.
+pub async fn leave_container(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Some(response) = crate::server::api::read_only_block(&state)
+        .or_else(|| crate::server::api::cityhall_block(&state))
+    {
+        return response;
+    }
+    let _namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(&id).await;
+    let _guard = lock.lock().await;
+    let Some(row) = crate::server::api::find_instance(&state, &id).await else {
+        return crate::server::api::session_not_found();
+    };
+    let worker_state = state.clone();
+    let left = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
+        let store = crate::server::session_store::NativeSessionStore::open(
+            worker_state,
+            &row.source_profile,
+            Some(row.id.clone()),
+        )?;
+        let store: &dyn crate::session::SessionStore = &store;
+        let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&row.id)?;
+        let Some(mut row) = store.load()?.into_iter().find(|saved| saved.id == row.id) else {
+            return Err(LifecycleTargetError::Missing.into());
+        };
+        let pin = row.sandbox_pin.clone();
+        // Refused when the container is there after all: the start then uses it.
+        let left = crate::session::worktree_edit::leave_unreachable_pin(&mut row)
+            .ok()
+            .flatten();
+        if left.is_some() {
+            store.update(|rows, _| {
+                let saved = rows
+                    .iter_mut()
+                    .find(|saved| saved.id == row.id && saved.sandbox_pin == pin)
+                    .ok_or(LifecycleTargetError::Busy)?;
+                saved.forget_sandbox_pin();
+                Ok(())
+            })?;
+        }
+        Ok(left)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    match left {
+        Ok(message) => Json(crate::daemon::LeftContainer { message }).into_response(),
+        Err(error) => lifecycle_rejection(&state, &error).unwrap_or_else(|| {
+            tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"),
+                "could not leave the sandbox container behind");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "leave_container_failed",
+                "AoE could not record that the container stays behind. Nothing has changed. Try again.",
+            )
+        }),
+    }
+}
+
 /// `GET /api/sessions/{id}/account-targets`: the configured tool names this session can swap to
 /// without losing its conversation. Names only; `agent_config_dir` paths never leave the host.
 pub async fn session_account_targets(
@@ -3688,7 +3749,7 @@ fn undo_failed_switch_launch(
             crate::session::LifecycleReservationError::Superseded
         );
         if set_aside {
-            crate::containers::DockerContainer::from_session_id(&admitted.id)
+            crate::containers::DockerContainer::for_session(admitted)
                 .undo_switch(&admitted.container_agent_identity()?)?;
         }
         Ok(())
@@ -4294,11 +4355,8 @@ async fn finish_structured_restart(
                 started.repo_config_path(),
             )
             .await;
-        let mut request = crate::server::api::acp::spawn_request_for(
-            &started,
-            agent,
-            started.sandbox_info.clone(),
-        );
+        let mut request =
+            crate::server::api::acp::spawn_request_for(&started, agent, started.launch_sandbox());
         request.launch_admission = Some(crate::acp::supervisor::LaunchAdmission {
             store: native.clone(),
             generation,

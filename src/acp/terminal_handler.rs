@@ -11,12 +11,13 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::containers::container_interface::{
-    docker_env_args, EnvEntry, RuntimeEnvArgs, TargetEnvFile,
+    docker_env_args_on, EnvEntry, RuntimeEnvArgs, TargetEnvFile,
 };
 
 /// Routing target for a terminal command.
 #[derive(Debug, Clone)]
 pub struct TerminalSandbox {
+    pub runtime: crate::containers::ContainerRuntime,
     pub container_name: String,
     /// Resolved env entries to forward into the container for this command.
     pub env_entries: Vec<EnvEntry>,
@@ -60,7 +61,10 @@ pub(crate) fn build_sandbox_exec_args(
     command: &str,
     args: &[String],
 ) -> RuntimeEnvArgs {
-    let env = docker_env_args(&sandbox.env_entries);
+    let env = docker_env_args_on(
+        &sandbox.env_entries,
+        sandbox.runtime.base.endpoint.is_some(),
+    );
     let mut full_args: Vec<String> = vec![
         "exec".into(),
         "-w".into(),
@@ -104,10 +108,8 @@ impl TerminalManager {
 
         let mut child = match sandbox {
             Some(s) => {
-                let runtime = crate::containers::get_container_runtime();
-                let binary = runtime.base.binary;
                 let env = build_sandbox_exec_args(s, &cwd, command, &args);
-                let mut cmd = Command::new(binary);
+                let mut cmd = Command::from(s.runtime.base.command());
                 cmd.args(&env.argv)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -395,6 +397,7 @@ mod tests {
             };
             let (inherits, targets) = (pairs(inherits), pairs(targets));
             let sandbox = TerminalSandbox {
+                runtime: crate::containers::ContainerRuntime::docker(),
                 container_name: "aoe-sandbox-test".into(),
                 env_entries,
             };

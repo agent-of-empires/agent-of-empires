@@ -384,7 +384,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             client,
             WorkerKind::Attached,
             Some(identity),
-            Some(container.to_string()),
+            Some(crate::containers::DockerContainer::named(container, None)),
         )
         .await
     }
@@ -441,7 +441,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         client: AcpClient,
         kind: WorkerKind,
         identity: Option<RunnerIdentity>,
-        container: Option<String>,
+        container: Option<crate::containers::DockerContainer>,
     ) -> Lease {
         let mut workers = self.workers.lock().await;
         let lease = {

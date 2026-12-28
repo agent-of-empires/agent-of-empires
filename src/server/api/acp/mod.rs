@@ -281,7 +281,7 @@ async fn stop_unsaved_worker(
 pub(crate) fn spawn_request_for(
     instance: &crate::session::Instance,
     agent: String,
-    sandbox_info: Option<crate::session::SandboxInfo>,
+    sandbox_info: Option<crate::session::LaunchSandbox>,
 ) -> SpawnRequest {
     SpawnRequest {
         launch_admission: None,

@@ -189,8 +189,8 @@ pub use types::{
     MAX_INITIAL_PROMPT_BYTES,
 };
 pub use types::{
-    PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,
-    SessionSidecarSource,
+    LaunchSandbox, PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin,
+    SandboxStoreTransitionPath, SessionSidecarSource,
 };
 
 // Sibling items the submodules reach through `use super::*`.

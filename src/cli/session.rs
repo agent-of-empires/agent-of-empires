@@ -14,7 +14,7 @@ use crate::session::{is_terminated, Instance, Status, Storage};
 #[derive(Subcommand)]
 pub enum SessionCommands {
     /// Start a session's tmux process
-    Start(SessionIdArgs),
+    Start(StartArgs),
 
     /// Stop session process
     Stop(SessionIdArgs),
@@ -217,6 +217,16 @@ pub struct SessionIdArgs {
 }
 
 #[derive(Args)]
+pub struct StartArgs {
+    /// Session ID or title
+    identifier: String,
+    /// When the address the session's sandbox container was built on does not answer, leave the
+    /// container there and build a new one. The old one may still be running.
+    #[arg(long)]
+    leave_container: bool,
+}
+
+#[derive(Args)]
 pub struct RestoreArgs {
     /// Session ID or title
     identifier: String,
@@ -256,6 +266,11 @@ pub struct RestartArgs {
     /// the Daemon.
     #[arg(long, conflicts_with = "all")]
     pub to_profile: Option<String>,
+
+    /// When the address the session's sandbox container was built on does not answer, leave the
+    /// container there and build a new one. The old one may still be running.
+    #[arg(long, conflicts_with = "all")]
+    pub leave_container: bool,
 }
 
 #[derive(Args)]
@@ -738,6 +753,10 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
 fn refusal(error: DaemonClientError) -> anyhow::Error {
     match error {
         DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerLeaveRequired),
+            ..
+        } => container_leave_required(&error),
+        DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionTrashed),
             ..
         } => anyhow::anyhow!(crate::session::StartBlocked::Trashed),
@@ -760,13 +779,6 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
 /// Names the worktree reason the Daemon's refusal body carries, when it is readable.
 fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
     if let DaemonClientError::Status {
-        code: Some(ApiErrorCode::ContainerLeaveRequired),
-        ..
-    } = &error
-    {
-        return container_leave_required(&error);
-    }
-    if let DaemonClientError::Status {
         code: Some(ApiErrorCode::WorktreeRestoreFailed),
         body,
         ..
@@ -782,7 +794,7 @@ fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
     refusal(error)
 }
 
-async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+async fn start_session(profile: &str, args: StartArgs) -> Result<()> {
     use crate::acp::client::HttpClient;
     use crate::cli::daemon_start::require_config_daemon;
     use crate::daemon::{StartSessionBody, TerminalSize, TerminalStartOutcome};
@@ -821,6 +833,9 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
+    if args.leave_container {
+        leave_container(&daemon, &row.id).await?;
+    }
     let receipt = daemon
         .start_terminal_session(
             &row.id,
@@ -1213,11 +1228,13 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
             profile: args.to_profile,
             ..Default::default()
         };
-        let row = restart_through_daemon(Some(profile), &identifier, body, |_| Ok(())).await?;
+        let leave = args.leave_container;
+        let row =
+            restart_through_daemon(Some(profile), &identifier, body, leave, |_| Ok(())).await?;
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }
-    restart_terminal_session(profile, &identifier).await
+    restart_terminal_session(profile, &identifier, args.leave_container).await
 }
 
 /// Picks from the Daemon's rows after checking runtime readiness.
@@ -1307,6 +1324,7 @@ pub(super) async fn restart_through_daemon(
     profile: Option<&str>,
     identifier: &str,
     body: RestartSessionBody,
+    leave: bool,
     check: impl FnOnce(&SessionResponse) -> Result<()>,
 ) -> Result<SessionResponse> {
     let (daemon, info, row) = daemon_row(profile, |rows| {
@@ -1315,7 +1333,19 @@ pub(super) async fn restart_through_daemon(
         Ok(row)
     })
     .await?;
-    daemon.restart_session(&row.id, &body, &info.epoch).await?;
+    if leave {
+        leave_container(&daemon, &row.id).await?;
+    }
+    daemon
+        .restart_session(&row.id, &body, &info.epoch)
+        .await
+        .map_err(|error| match &error {
+            DaemonClientError::Status {
+                code: Some(ApiErrorCode::ContainerLeaveRequired),
+                ..
+            } => container_leave_required(&error),
+            _ => error.into(),
+        })?;
     Ok(row)
 }
 
@@ -1484,7 +1514,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     Ok(())
 }
 
-async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()> {
+async fn restart_terminal_session(profile: &str, identifier: &str, leave: bool) -> Result<()> {
     use crate::acp::client::HttpClient;
     use crate::cli::daemon_start::require_config_daemon;
 
@@ -1510,6 +1540,9 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
+    if leave {
+        leave_container(&daemon, &row.id).await?;
+    }
     let receipt = daemon
         .restart_session(
             &row.id,
@@ -1923,8 +1956,16 @@ fn container_removal_required(error: &DaemonClientError) -> anyhow::Error {
     )
 }
 
+/// Runs what `--leave-container` agrees to, before the start that would ask.
+pub(super) async fn leave_container(daemon: &DaemonClient, id: &str) -> Result<()> {
+    if let Some(message) = daemon.leave_container(id).await.map_err(refusal)?.message {
+        eprintln!("Warning: {}", super::terminal_text(&message));
+    }
+    Ok(())
+}
+
 /// The Daemon's refusal says what stays behind.
-fn container_leave_required(error: &DaemonClientError) -> anyhow::Error {
+pub(super) fn container_leave_required(error: &dyn std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!(
         "{} If you agree, run the command again, adding --leave-container.",
         super::terminal_text(&error.to_string())

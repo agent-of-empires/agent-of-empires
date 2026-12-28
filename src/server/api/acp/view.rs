@@ -495,8 +495,8 @@ async fn deferred_enable_request(
         }
     };
     // The container may have corrected the workdir that locates the transcript.
-    if sandbox_info.is_some() {
-        instance.sandbox_info.clone_from(&sandbox_info);
+    if let Some(sandbox) = &sandbox_info {
+        sandbox.apply_to(&mut instance);
     }
     let resume_sid = selected_conversation
         .as_ref()
@@ -843,8 +843,8 @@ fn pending_handoff_honours(
     conversation.is_none_or(|asked| asked == outcome)
 }
 
-async fn sandbox_stopped(id: &str, instance: &Instance) -> bool {
-    instance.is_sandboxed() && !super::install::container_running(id).await
+async fn sandbox_stopped(instance: &Instance) -> bool {
+    instance.is_sandboxed() && !super::install::container_running(instance).await
 }
 
 async fn terminal_plan(
@@ -857,7 +857,7 @@ async fn terminal_plan(
     let mut plan = agent_terminal_plan(state, id, instance, agent, source_event_seq).await?;
     // A stopped container's store can't be read, so starting fresh could drop a conversation
     // that exists inside it.
-    if matches!(plan, TerminalPlan::StartsFresh(_)) && sandbox_stopped(id, instance).await {
+    if matches!(plan, TerminalPlan::StartsFresh(_)) && sandbox_stopped(instance).await {
         plan = TerminalPlan::Blocked(TerminalSwitchReason::Sandboxed);
     }
     Ok(match plan {
@@ -895,7 +895,7 @@ async fn terminal_plan(
                 if instance.is_sandboxed() {
                     // A stopped container's store is unreadable until it starts, so the switch
                     // attests it after the pre-flight.
-                    if !crate::containers::DockerContainer::from_session_id(&instance.id)
+                    if !crate::containers::DockerContainer::for_session(&instance)
                         .is_running()
                         .unwrap_or(false)
                     {
@@ -1064,7 +1064,7 @@ pub async fn acp_terminal_check(
     };
     let TerminalExpected { context, reason } = plan.summary();
     let container = if instance.is_sandboxed() {
-        Some(if super::install::container_running(&id).await {
+        Some(if super::install::container_running(&instance).await {
             ContainerState::Running
         } else {
             ContainerState::Stopped
@@ -1740,7 +1740,7 @@ async fn terminal_handoff_request(
         // `fresh` over a conversation the plan keeps would discard what a stopped sandbox holds.
         if conversation == Some(TerminalConversation::Fresh)
             && !matches!(plan, TerminalPlan::Blocked(_))
-            && sandbox_stopped(&id, &instance).await
+            && sandbox_stopped(&instance).await
         {
             return terminal_refusal(TerminalSwitchReason::Sandboxed, &agent);
         }
@@ -1803,7 +1803,9 @@ async fn terminal_handoff_request(
                     // Under the launch exclusion, against the workdir the build pinned.
                     let attested = match attesting {
                         Some(mut launching) => {
-                            launching.sandbox_info = info;
+                            if let Some(sandbox) = info {
+                                sandbox.apply_to(&mut launching);
+                            }
                             tokio::task::spawn_blocking(move || {
                                 launching.terminal_resume_attested()
                             })

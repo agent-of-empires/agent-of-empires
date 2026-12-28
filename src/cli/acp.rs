@@ -115,6 +115,10 @@ pub enum AcpCommands {
     Restart {
         /// Session id whose worker to restart.
         session: String,
+        /// When the address the session's sandbox container was built on does not answer, leave
+        /// the container there and build a new one. The old one may still be running.
+        #[arg(long)]
+        leave_container: bool,
     },
     /// Print the persisted transcript for an agent session.
     ///
@@ -292,7 +296,10 @@ pub async fn run(command: AcpCommands) -> Result<()> {
         } => recover(&session, confirm_prime_stopped, confirm_worker_stopped),
         AcpCommands::Kill { session } => shut_down_worker(&session, WorkerShutdown::Kill).await,
         AcpCommands::Logs { session, follow } => logs(session, follow),
-        AcpCommands::Restart { session } => restart(&session).await,
+        AcpCommands::Restart {
+            session,
+            leave_container,
+        } => restart(&session, leave_container).await,
         AcpCommands::History {
             session,
             since,
@@ -1098,12 +1105,15 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
     Ok(())
 }
 
-async fn restart(session: &str) -> Result<()> {
+async fn restart(session: &str, leave_container: bool) -> Result<()> {
     if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
         let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
         anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
     }
     let client = HttpClient::new(require_daemon().await?)?;
+    if leave_container {
+        super::session::leave_container(&client.daemon_client().await?, session).await?;
+    }
     eprintln!("Restarting agent worker for {session}…");
     use crate::daemon::DaemonClientError;
     match client.restart_acp(session).await {
@@ -1318,7 +1328,7 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
         require_account_carry: true,
         ..Default::default()
     };
-    let row = super::session::restart_through_daemon(None, session, body, |row| {
+    let row = super::session::restart_through_daemon(None, session, body, false, |row| {
         anyhow::ensure!(
             row.view == crate::session::View::Structured,
             "'{}' is not a structured session; use `aoe session restart --tool {tool}`",

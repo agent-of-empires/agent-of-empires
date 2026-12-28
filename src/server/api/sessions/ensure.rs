@@ -793,12 +793,11 @@ pub async fn ensure_container_terminal(
             {
                 return response;
             }
-            use crate::containers::error::DockerError;
-            if let Some(cause @ DockerError::PinnedElsewhere(_)) = error.downcast_ref() {
-                return crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::StartFailed,
-                    cause.to_string(),
-                );
+            use crate::containers::error::DockerError::{PinnedRefused, PinnedUnreachable};
+            if let Some(PinnedUnreachable(_) | PinnedRefused(_)) = error.downcast_ref() {
+                if let Some(response) = crate::server::api::container_kept_response(&error) {
+                    return response;
+                }
             }
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "container terminal ensure failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

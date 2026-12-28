@@ -152,6 +152,8 @@ pub(crate) async fn prepare(
 }
 
 pub(crate) enum SessionRequest {
+    /// Leave the session's unreachable container where it is, then send the start that asked.
+    LeaveContainer(Box<SessionRequest>),
     Mutation(SessionMutation),
     Trash {
         body: crate::daemon::TrashSessionBody,
@@ -194,12 +196,35 @@ impl SessionRequest {
 
     /// This request with the user's consent to leave an unreachable container where it is.
     fn leaving_container(&self) -> Option<Self> {
-        match self {
-            Self::Restore { .. } => Some(Self::Restore {
-                leave_container: true,
-            }),
-            _ => self.consenting(|_, leave| *leave = true),
-        }
+        let start = match self {
+            Self::Restore { .. } => {
+                return Some(Self::Restore {
+                    leave_container: true,
+                })
+            }
+            Self::Mutation(SessionMutation::Start(body)) => {
+                Self::Mutation(SessionMutation::Start(body.clone()))
+            }
+            Self::Mutation(SessionMutation::Restart(body)) => {
+                Self::Mutation(SessionMutation::Restart(body.clone()))
+            }
+            Self::EnsureAgent { size, .. } | Self::StartAgent { size } => {
+                Self::StartAgent { size: *size }
+            }
+            Self::EnsureAuxiliary {
+                target,
+                size,
+                adoption,
+                only_if_running,
+            } => Self::EnsureAuxiliary {
+                target: target.clone(),
+                size: *size,
+                adoption: adoption.clone(),
+                only_if_running: *only_if_running,
+            },
+            _ => return self.consenting(|_, leave| *leave = true),
+        };
+        Some(Self::LeaveContainer(Box::new(start)))
     }
 
     pub(crate) fn leaves_container(&self) -> bool {
@@ -208,6 +233,7 @@ impl SessionRequest {
             Self::SetWorktreeName(body) => body.leave_container,
             Self::AttachProject(body) => body.leave_container,
             Self::Restore { leave_container } => *leave_container,
+            Self::LeaveContainer(_) => true,
             _ => false,
         }
     }
@@ -736,7 +762,7 @@ impl PendingCommand {
         }
         if let Some(terminal) = self.terminal.take() {
             let _ = terminal.result.send(Err(message.clone()));
-            if !unknown {
+            if !unknown && removing_container.is_none() {
                 return;
             }
             // An unknown outcome blocks the row until it is resolved, and the
@@ -922,6 +948,7 @@ async fn run_command_writer(
                     | SessionRequest::StartAgent { .. }
                     | SessionRequest::EnsureAuxiliary { .. }
                     | SessionRequest::AttachProject(_)
+                    | SessionRequest::LeaveContainer(_)
                     | SessionRequest::Mutation(
                         SessionMutation::Start(_) | SessionMutation::Restart(_)
                     ),
@@ -961,7 +988,36 @@ async fn run_queued_command(
         &request.request,
         CommandRequest::Session { request, .. } if request.changes_nothing()
     );
-    let result = if !allowed {
+    let mut left = Ok(());
+    let request = match request {
+        SessionCommand {
+            request:
+                CommandRequest::Session {
+                    id,
+                    request: SessionRequest::LeaveContainer(start),
+                },
+            native,
+            lease,
+            result,
+        } => {
+            if allowed {
+                left = client.leave_container(&id).await.map(|_| ());
+            }
+            SessionCommand {
+                request: CommandRequest::Session {
+                    id,
+                    request: *start,
+                },
+                native,
+                lease,
+                result,
+            }
+        }
+        request => request,
+    };
+    let result = if let Err(error) = left {
+        Err(CommandFailure::submitted(error))
+    } else if !allowed {
         Err(CommandFailure::Rejected(
             "Request not submitted: runtime permission changed or continuation was cancelled"
                 .into(),
@@ -981,6 +1037,7 @@ async fn run_queued_command(
                 .await
                 .map(CommandReply::Mutation),
             CommandRequest::Session { id, request } => match request {
+                SessionRequest::LeaveContainer(_) => unreachable!("sent above"),
                 SessionRequest::SmartRename => {
                     client
                         .smart_rename_session(&id, epoch)
@@ -3228,6 +3285,42 @@ mod tests {
         });
         assert!(result.is_none());
         assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    /// Opening a pane whose container cannot be reached asks, though the pane's own wait ends.
+    #[test]
+    fn a_start_that_must_leave_its_container_asks_and_then_starts() {
+        let request = SessionRequest::EnsureAgent {
+            size: None,
+            only_if_running: false,
+        };
+        let (result, mut waiting) = tokio::sync::oneshot::channel();
+        let mut pending = PendingCommand {
+            grant: Default::default(),
+            lease: 0,
+            result: tokio::sync::oneshot::channel().1,
+            reply: None,
+            terminal: Some(PendingTerminal {
+                target: None,
+                agent_origin: None,
+                cancelled: Default::default(),
+                result,
+            }),
+            marks_unread: false,
+            is_engagement: false,
+            changes_nothing: false,
+            consents: (request.removing_container(), request.leaving_container()),
+            deferred_native: None,
+            diff_save: None,
+        };
+        let mut errors = Vec::new();
+        let refused = CommandFailure::ContainerLeaveRequired("Leave it?".into());
+        pending.fail("s1", refused, &mut errors);
+        assert!(waiting.try_recv().unwrap().is_err());
+        let asked = errors.pop().unwrap().removing_container.unwrap();
+        assert!(asked.leaves_container());
+        assert!(matches!(asked, SessionRequest::LeaveContainer(start)
+            if matches!(*start, SessionRequest::StartAgent { .. })));
     }
 
     #[test]

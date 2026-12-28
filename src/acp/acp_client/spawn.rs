@@ -3,7 +3,7 @@
 
 use crate::acp::agent_compat::{DeclaredCompat, ProxyCompat};
 use crate::acp::agent_registry::AgentSpec;
-use crate::session::SandboxInfo;
+use crate::session::LaunchSandbox;
 use agent_client_protocol::v1::schema::McpServer;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -80,7 +80,7 @@ pub struct SpawnConfig {
     pub stored_acp_session_id: Option<String>,
     /// Parent id for a structured `session/fork` (`Instance.fork_pending`).
     pub fork_from: Option<String>,
-    pub sandbox_info: Option<SandboxInfo>,
+    pub sandbox_info: Option<LaunchSandbox>,
     /// Selects the workspace mount layout when re-resolving MCP servers on respawn.
     pub workspace_info: Option<crate::session::WorkspaceInfo>,
     /// Resolves profile-level `sandbox.environment` and settings.
@@ -487,13 +487,12 @@ pub(super) fn prime_runtime_for_spawn(
             r#"printf '%s\n' "${{PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}}"; command -v {}"#,
             crate::session::environment::shell_escape(&config.spec.command)
         );
-        let transport = crate::containers::RuntimeExecutionSnapshot::capture(
-            &crate::containers::get_container_runtime(),
-        )
-        .map_err(|e| AcpError::Spawn(e.to_string()))?;
+        let transport =
+            crate::containers::RuntimeExecutionSnapshot::capture(sandbox.container().runtime())
+                .map_err(|e| AcpError::Spawn(e.to_string()))?;
         let mut probe = transport.command(&[]);
         probe
-            .args(&argv.docker_args[..argv.exec_prefix_len])
+            .args(&argv.docker_args[argv.exec_start..argv.exec_prefix_len])
             .args(["sh", "-c", &script])
             .envs(argv.inherit_env.iter().map(|(key, value)| (key, value)));
         if let Some(file) = &argv.target_env {

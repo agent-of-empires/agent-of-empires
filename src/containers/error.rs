@@ -80,11 +80,6 @@ pub enum DockerError {
     #[error("{0}")]
     PinnedRefused(String),
 
-    /// A start refused because the session's container is, or may be, on an endpoint AoE no
-    /// longer builds on. The text says so in plain words.
-    #[error("{0}")]
-    PinnedElsewhere(String),
-
     #[error("Cancelled: {0}")]
     Cancelled(String),
 

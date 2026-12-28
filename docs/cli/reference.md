@@ -523,11 +523,15 @@ Manage session lifecycle (start, stop, attach, etc.)
 
 Start a session's tmux process
 
-**Usage:** `aoe session start <IDENTIFIER>`
+**Usage:** `aoe session start [OPTIONS] <IDENTIFIER>`
 
 ###### **Arguments:**
 
 * `<IDENTIFIER>` — Session ID or title
+
+###### **Options:**
+
+* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -561,6 +565,7 @@ Restart session (or all sessions with `--all`)
   Default value: `3`
 * `--tool <TOOL>` — Restart as this tool, through the Daemon. Swapping between tools that run the same agent under different `[session.agent_config_dir]` accounts keeps the conversation (Claude). Any other swap starts a fresh conversation. Use `aoe acp switch-account` to refuse instead
 * `--to-profile <TO_PROFILE>` — Move the session to this existing profile while restarting, through the Daemon
+* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2298,11 +2303,15 @@ Tail the runner's log file for an agent session
 
 Restart a worker, or start a stopped one through `aoe serve`
 
-**Usage:** `aoe acp restart <SESSION>`
+**Usage:** `aoe acp restart [OPTIONS] <SESSION>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Session id whose worker to restart
+
+###### **Options:**
+
+* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
