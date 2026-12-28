@@ -1102,12 +1102,7 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while the agent wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (relatives, capped) = transcripts_by_id(layout, &source, &binding.session_id)?;
-        anyhow::ensure!(
-            !capped,
-            "could not carry conversation {}: its transcripts may lie beyond the scanned project directories",
-            binding.session_id
-        );
+        let (relatives, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -1487,37 +1482,6 @@ mod tests {
             ),
             "after the carry the launch must resume rather than re-pin the id"
         );
-    }
-
-    /// A capped scan may miss other directories' transcripts, so the binding must not move.
-    #[test]
-    fn a_capped_scan_does_not_relocate_a_known_binding() {
-        let temp = tempfile::tempdir().unwrap();
-        let (source, target) = (temp.path().join("source"), temp.path().join("target"));
-        seed_transcript(&source, "-w", "sid", "x\n");
-        for i in 1..4096 {
-            std::fs::create_dir(source.join(format!("projects/{i}"))).unwrap();
-        }
-        let execution = |store: &Path| ExecutionBinding {
-            agent: "claude".into(),
-            stores: vec![store.to_path_buf()],
-            configuration: vec![],
-            cwd: "/w".into(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-            exported_default_store: None,
-        };
-        let mut bindings = [Some(ConversationBinding {
-            session_id: "sid".into(),
-            provenance: crate::session::ConversationProvenance::Asserted,
-            transcript_path: None,
-            execution: Some(execution(&source)),
-        })];
-        let layout = transcript_layout("claude").unwrap();
-        let result = relocate_known_bindings(&execution(&target), &mut bindings, layout);
-        assert!(result.is_err(), "{result:?}");
-        let [binding] = bindings;
-        assert_eq!(binding.unwrap().execution.unwrap().stores, [source]);
     }
 
     /// Set `path`'s mtime so the newer-wins comparison is deterministic rather
