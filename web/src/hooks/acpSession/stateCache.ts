@@ -299,7 +299,7 @@ function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
   // A new row also takes the place of this Session's own transcript: with an entry, no tab that evicts one can take the
   // row along. An edit doesn't, because the mark of its removal could then find no room.
-  const own = hasStored(key) ? storageKey(sessionId) : key;
+  const own = row.pendingEdit || hasStored(key) ? storageKey(sessionId) : key;
   const ok = safeSetItem(key, body) || (evictOldestPersistedAcpState(own) && safeSetItem(key, body));
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();

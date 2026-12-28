@@ -373,6 +373,9 @@ describe("pending queued rows", () => {
     cacheSet("pr-long", withRows(row("a", { text: "x".repeat(50) })));
     expect(localStorage.getItem(key("pr-long"))).not.toBeNull();
     expect(loadedPending("pr-long")).toEqual([{ id: "a", text: "short" }]);
+    // Nor when the row itself found no room.
+    cacheSet("pr-long", withRows(row("b", { text: "x".repeat(50), pendingEdit: true })));
+    expect(localStorage.getItem(key("pr-long"))).not.toBeNull();
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
