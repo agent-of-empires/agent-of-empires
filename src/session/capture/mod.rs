@@ -310,7 +310,10 @@ pub(crate) fn run_with_timeout_limit(
         .flatten()
         .unwrap_or_default();
     if stdout_bytes.len() > max_stdout_bytes {
-        anyhow::bail!("{} exceeded its stdout limit", label);
+        anyhow::bail!(
+            "{label}: {}, so AoE did not use its output",
+            crate::process::printed_too_much(cmd.get_program(), max_stdout_bytes)
+        );
     }
     if !status.success() {
         anyhow::bail!("{} command failed", label);

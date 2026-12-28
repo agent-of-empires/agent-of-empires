@@ -192,7 +192,7 @@ impl GitWorktree {
                     .current_dir(&self.repo_path)
                     .stdin(std::process::Stdio::null());
                 let remaining = timeout.saturating_sub(start.elapsed());
-                crate::process::run_with_timeout(&mut cmd, remaining)
+                crate::process::run_with_timeout_keeping_tail(&mut cmd, remaining)
             }
             None => Ok(None),
         };

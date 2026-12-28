@@ -582,6 +582,14 @@ impl AttachPlan {
         &self.workspace_dir
     }
 
+    /// The session's own worktree, when attaching moves it.
+    pub fn moved_worktree(&self) -> Option<&Path> {
+        match &self.conversion {
+            Conversion::MoveIn { from, .. } => Some(from),
+            _ => None,
+        }
+    }
+
     pub fn check_placement_filesystems(&self) -> Result<()> {
         placement(&self.workspace_dir, &self.conversion).map(|_| ())
     }

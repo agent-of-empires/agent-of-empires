@@ -733,10 +733,8 @@ pub(crate) const MAX_TERMINAL_INDEX: u32 = 31;
 /// range; not used elsewhere. See #1107.
 pub(crate) const CLOSE_CODE_PTY_DEAD: u16 = 4001;
 
-/// WebSocket close code 1001 ("going away"). Sent when the daemon is
-/// shutting down so the client can distinguish a server-side exit from
-/// a transient transport error and skip its reconnect backoff for one
-/// cycle. See #1198.
+/// WebSocket close code 1001 ("going away"). Sent when the Daemon shuts down or the login that
+/// opened the socket ends.
 pub(crate) const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
 /// WebSocket close code 1013 ("try again later"). Sent when the tmux

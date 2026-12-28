@@ -1259,6 +1259,7 @@ fn structured_fork_stays_structured_despite_terminal_default() {
         parent_acp_session_id: "acp-parent".into(),
         origin: None,
         source_id: None,
+        source_store: None,
     });
     assert!(dialog.structured_enabled);
     dialog.set_structured(false);
@@ -1293,6 +1294,7 @@ fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
             parent_acp_session_id: "acp-parent".into(),
             origin: None,
             source_id: None,
+            source_store: None,
         });
         dialog.focus_title();
         assert!(!dialog.sandbox_enabled, "after the seed");
@@ -1345,6 +1347,7 @@ fn structured_fork_without_a_structured_capable_agent_is_refused() {
         parent_acp_session_id: "acp-parent".into(),
         origin: None,
         source_id: None,
+        source_store: None,
     });
     assert!(!dialog.validate_structured());
     assert!(dialog

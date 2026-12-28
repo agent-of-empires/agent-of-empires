@@ -188,7 +188,7 @@ export interface SessionResponse {
   keeps_context?: boolean;
   /** The agent's capabilities and classifier data; absent from an older daemon. */
   agent_profile?: AgentProfile;
-  /** The agent implements ACP `session/fork` (resume-only agents do not) and the session isn't sandboxed. */
+  /** The agent implements ACP `session/fork` (resume-only agents do not) and, for a sandboxed session, AoE can copy its conversation. */
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;

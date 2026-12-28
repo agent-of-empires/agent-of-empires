@@ -1160,7 +1160,13 @@ function AppContent({
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
   const [showAddDevice, setShowAddDevice] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [sidebarOpen, setSidebarOpen] = useState(isMdUp);
+  // Turned upright, a phone starts with its drawer closed; turned back, the sidebar is as it was left when wide.
+  const [sidebarLayout, setSidebarLayout] = useState<{ isMdUp: boolean; wideOpen?: boolean }>({ isMdUp });
+  if (sidebarLayout.isMdUp !== isMdUp) {
+    setSidebarLayout({ isMdUp, wideOpen: isMdUp ? sidebarLayout.wideOpen : sidebarOpen });
+    setSidebarOpen(isMdUp ? (sidebarLayout.wideOpen ?? sidebarOpen) : false);
+  }
   const lastSidebarFocus = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const remember = (event: FocusEvent) => {
@@ -1944,7 +1950,7 @@ function AppContent({
   const handleSwitchView = useCallback(
     async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
       const target: Surface = toStructured ? "structured" : "terminal";
-      const seq = beginSwitchView();
+      const seq = beginSwitchView(sessionId);
       let session = readSessions().find((s) => s.id === sessionId);
       if (!session) return;
       const preferenceAtStart = readSurfacePreference();
@@ -2044,7 +2050,7 @@ function AppContent({
   // A stale dialog's late success must not close a dialog retargeted to another session.
   const handleSwitchedToTerminal = useCallback(
     (sessionId: string, preferenceAtOpen: SurfacePreference) => {
-      supersedeSwitchView();
+      supersedeSwitchView(sessionId);
       if (readSurfacePreference() === preferenceAtOpen) {
         setSurfacePreference(preferenceFor("terminal", "terminal"));
       }
@@ -4074,6 +4080,8 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
+                        // Earlier switch clicks, on any Session, are now stale.
+                        onConfirm: () => supersedeSwitchView(),
                         onSwitched: () =>
                           handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}

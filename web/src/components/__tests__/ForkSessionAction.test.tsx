@@ -36,4 +36,11 @@ describe("SessionRow Fork session", () => {
       },
     });
   });
+
+  it("asks for a sandbox when the source has one, so the fork never lands on the host", async () => {
+    openRowMenu(ws({ ...forkable, is_sandboxed: true }));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-fork"));
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    expect(firstRequest(fetchSpy).body).toMatchObject({ sandbox: true });
+  });
 });

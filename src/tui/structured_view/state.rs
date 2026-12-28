@@ -142,6 +142,9 @@ pub struct StructuredViewState {
     /// resolve the `u16::MAX` "stick to bottom" sentinel to a concrete position.
     /// Interior-mutable: the render borrows the state immutably. See `apply_scroll`.
     pub last_scroll_max: std::cell::Cell<u16>,
+    /// First line of the prompt that the last frame kept in a row at the top, if any.
+    /// Interior-mutable for the same reason.
+    pub prompt_above: Cell<Option<u16>>,
     /// Whether thoughts render in full instead of as one preview line
     /// (transcript `e`). Reasoning is often the part that explains a turn, so
     /// collapsing is a choice rather than the only option.
@@ -521,6 +524,7 @@ impl StructuredViewState {
             choice: None,
             auto_presented_elicitation: None,
             last_scroll_max: std::cell::Cell::new(0),
+            prompt_above: Cell::new(None),
             compaction_reminder_percent: None,
             accepted_submits: 0,
             submit_rejected: false,

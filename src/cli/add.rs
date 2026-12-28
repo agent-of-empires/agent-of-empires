@@ -524,7 +524,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         workspace: false,
         create_new_branch: args.create_branch,
         base_branch: args.base_branch,
-        sandbox,
+        sandbox: Some(sandbox),
         sandbox_image: args.sandbox_image,
         pull_latest_image: false,
         extra_args: args.extra_args.unwrap_or_default(),

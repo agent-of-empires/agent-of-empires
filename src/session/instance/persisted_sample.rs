@@ -307,6 +307,7 @@ pub(crate) fn instance() -> Value {
         "retroactive_capture_excludes": [conversation],
     });
     row["acp_fork_child"] = json!("child");
+    row["fork_source_store"] = json!("/store");
     for part in [rest, rest2] {
         row.as_object_mut()
             .unwrap()
