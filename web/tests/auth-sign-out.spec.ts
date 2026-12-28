@@ -29,7 +29,6 @@ test("topbar overflow menu signs the user out and clears the persisted ACP cache
     "aoe:acp-state:v1:sign-out-session",
     "aoe:acp-pending:v1:sign-out-session:queued",
     "aoe:acp-pending-done:v1:sign-out-session:confirmed",
-    "aoe:acp-rejected:v1:sign-out-session:rejected-7",
   ];
   await page.evaluate((keys) => {
     const entry = JSON.stringify({ savedAt: Date.now() });

@@ -28,7 +28,6 @@ import {
   loadPersistedState,
   persistQueueClearPause,
   persistState,
-  storedAcpSessionIds,
   useBackgroundAgents,
 } from "./stateCache";
 import { withOptimisticRows } from "../../components/acp/optimisticRows";
@@ -366,16 +365,21 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-edit")).toEqual([]);
   });
 
-  it("refuses an edit in full storage rather than evict its own transcript", () => {
-    cacheSet("pr-long", withRows(row("a", { text: "short" })));
-    flushPersist("pr-long");
+  it.each([
+    [300, ["a"]],
+    // Too little for the mark of its removal, without which a reload would send the dropped row.
+    [20, []],
+  ])("takes its own transcript's place in full storage when that leaves %i characters", (left, stored) => {
+    persistState("pr-full", withRows());
+    const freed = (key("pr-full") + localStorage.getItem(key("pr-full"))).length;
+    const edit = (text: string) => row("a", { text, pendingEdit: true });
+    const entry = `${PENDING_KEY_PREFIX}pr-full:a${JSON.stringify({ savedAt: Date.now(), row: edit("") })}`;
     leaveRoom(0);
-    cacheSet("pr-long", withRows(row("a", { text: "x".repeat(50) })));
-    expect(localStorage.getItem(key("pr-long"))).not.toBeNull();
-    expect(loadedPending("pr-long")).toEqual([{ id: "a", text: "short" }]);
-    // Nor when the row itself found no room.
-    cacheSet("pr-long", withRows(row("b", { text: "x".repeat(50), pendingEdit: true })));
-    expect(localStorage.getItem(key("pr-long"))).not.toBeNull();
+    cacheSet("pr-full", withRows(edit("x".repeat(freed - entry.length - left))));
+    expect(localStorage.getItem(key("pr-full"))).toBeNull();
+    expect(pendingKeys("pr-full")).toEqual(stored);
+    cacheSet("pr-full", withRows());
+    expect(pendingKeys("pr-full")).toEqual([]);
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
@@ -438,9 +442,6 @@ describe("pending queued rows", () => {
 
   const rejection = { id: "rejected-7", text: "again", reason: "", rejectedAt: "" };
   const rejected = { ...withRows(), rejectedPrompts: [rejection] };
-  const rejectedIds = (id: string) => loadPersistedState(id)?.rejectedPrompts.map((r) => r.id) ?? [];
-  // A transcript that a replay can bring back, with room to spare for a row.
-  const plain = { ...withRows(), activity: [{ id: "u", kind: "user_prompt", text: "x".repeat(900) }] } as AcpState;
 
   it("evicts a transcript only when a replay or entries of their own can bring everything back", () => {
     const { rejectedPrompts: _none, ...older } = withRows(row("a"));
@@ -452,114 +453,36 @@ describe("pending queued rows", () => {
     // Too old to load again, so it holds nothing.
     writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
     writeEntry("pr-malformed", { queuedPrompts: [null] });
-    cacheSet("pr-stored", { ...rejected, queuedPrompts: [row("b")], dismissedLabels: ["d"] });
+    cacheSet("pr-stored", { ...withRows(row("b")), dismissedLabels: ["d"] });
     flushPersist("pr-stored");
     while (evictOldestPersistedAcpState(""));
     const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
     expect(left.sort()).toEqual(["pr-label", "pr-rejected", "pr-row"].map(key));
-
-    const loaded = loadPersistedState("pr-stored")!;
-    expect(loaded).toMatchObject({ lastSeq: 0, queuedPrompts: [{ id: "b" }], dismissedLabels: ["d"] });
-    const event: AcpEvent = { PromptRejected: { text: "again", reason: "" } };
-    expect(applyEvent(loaded, { session_id: "pr-stored", seq: 7, event }).rejectedPrompts).toHaveLength(1);
+    expect(loadPersistedState("pr-stored")).toMatchObject({ queuedPrompts: [{ id: "b" }], dismissedLabels: ["d"] });
   });
 
-  it.each(["evicted", "refused when saved again"])("keeps a retried prompt away when its transcript is %s", (how) => {
-    writeEntry("pr-retry", rejected);
-    cacheSet("pr-retry", loadPersistedState("pr-retry")!);
-    flushPersist("pr-retry");
-    if (how !== "evicted") {
-      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-        throw quotaError();
-      });
-    }
-    cacheSet("pr-retry", withRows());
-    flushPersist("pr-retry");
-    if (how === "evicted") expect(evictOldestPersistedAcpState("")).toBe(true);
-    expect(rejectedIds("pr-retry")).toEqual([]);
+  it("keeps a transcript that shows a rejected prompt, and evicts it once Retry is saved", () => {
+    persistState("pr-retry", rejected);
+    expect(evictOldestPersistedAcpState("")).toBe(false);
+    persistState("pr-retry", withRows());
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(loadPersistedState("pr-retry")).toBeUndefined();
   });
 
-  it("removes only the rejected prompt that this tab retried, and no other tab writes it again", async () => {
+  it("keeps an edit that another tab saves while its transcript is evicted", async () => {
     vi.resetModules();
     const otherTab = await import("./stateCache");
-    cacheSet("pr-tabs", rejected);
-    const both = { ...rejected, rejectedPrompts: [rejection, { ...rejection, id: "rejected-9" }] };
-    otherTab.cacheSet("pr-tabs", both);
-    cacheSet("pr-tabs", withRows());
-    otherTab.cacheSet("pr-tabs", { ...both });
-    otherTab.flushPersist("pr-tabs");
-    expect(rejectedIds("pr-tabs")).toEqual(["rejected-9"]);
-  });
-
-  it("keeps the only copy that another tab saves while its transcript is evicted, also in its room", async () => {
-    vi.resetModules();
-    const otherTab = await import("./stateCache");
-    persistState("pr-race", plain);
+    persistState("pr-race", withRows());
     const { removeItem } = Storage.prototype;
     leaveRoom(0);
     // The transcript is read for the last time, and not yet removed.
     vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
-      otherTab.cacheSet("pr-race", { ...plain, queuedPrompts: [row("a")], rejectedPrompts: [rejection] });
+      otherTab.cacheSet("pr-race", withRows(row("a", { pendingEdit: true })));
       otherTab.flushPersist("pr-race");
       removeItem.call(this, k);
     });
     expect(evictOldestPersistedAcpState("")).toBe(true);
     expect(loadedIds("pr-race")).toEqual(["a"]);
-    expect(rejectedIds("pr-race")).toEqual(["rejected-7"]);
-  });
-
-  it.each(["before", "after"])("keeps a retried prompt away when a slower tab stores it %s the save", async (when) => {
-    vi.resetModules();
-    const slowTab = await import("./stateCache");
-    cacheSet("pr-late", { ...withRows(), lastSeq: 30 });
-    if (when === "before") slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
-    flushPersist("pr-late");
-    // Not in the room of the transcript that knows better either.
-    leaveRoom(0);
-    if (when === "after") slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
-    else evictOldestPersistedAcpState("");
-    expect(rejectedIds("pr-late")).toEqual([]);
-  });
-
-  it("throws nothing when the browser refuses storage", () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new DOMException("denied", "SecurityError");
-    });
-    expect(() => cacheSet("pr-denied", rejected)).not.toThrow();
-    expect(() => flushPersist("pr-denied")).not.toThrow();
-  });
-
-  it("removes a rejected prompt's entry with its Session, or once its transcript expires", async () => {
-    cacheSet("pr-gone", rejected);
-    expect(storedAcpSessionIds()).toEqual(["pr-gone"]);
-    clearAcpCache("pr-gone");
-    expect(localStorage).toHaveLength(0);
-
-    const sweep = async () => {
-      vi.resetModules();
-      (await import("./stateCache")).sweepExpiredStorage();
-    };
-    const save = (id: string, day: number) => {
-      vi.setSystemTime(T + day * DAY_MS);
-      cacheSet(id, { ...rejected, lastSeq: 7 + day });
-      flushPersist(id);
-    };
-    save("pr-evicted", 0);
-    save("pr-kept", 0);
-    save("pr-evicted", 6);
-    // Its entry lasts as long as the evicted transcript would have.
-    while (evictOldestPersistedAcpState(key("pr-kept")));
-    vi.setSystemTime(T + 13 * DAY_MS);
-    await sweep();
-    expect(rejectedIds("pr-evicted")).toEqual(["rejected-7"]);
-    save("pr-kept", 13);
-    expect(evictOldestPersistedAcpState("")).toBe(false);
-    vi.setSystemTime(T + 19 * DAY_MS);
-    await sweep();
-    expect([rejectedIds("pr-evicted"), rejectedIds("pr-kept")]).toEqual([[], ["rejected-7"]]);
-    vi.setSystemTime(T + 21 * DAY_MS);
-    await sweep();
-    expect(localStorage).toHaveLength(0);
   });
 
   it("never stores attachment rows, and clearAcpCache removes the entries", () => {

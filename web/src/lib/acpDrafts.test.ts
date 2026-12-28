@@ -859,6 +859,23 @@ describe("drafts in full storage (#7961)", () => {
     clearSentDraft("s-1");
   });
 
+  it.each([
+    ["save", 1, [img("ONE")]],
+    ["clear with no state to evict", 0, []],
+  ])("leaves another tab's newer clear when it lands during a refused %s", async (_, states, files) => {
+    const marker = "acp:draft-attachments-v2:s-1";
+    const newer = `C:${Date.now() + 10_000}:other-tab`;
+    if (states) saveState(1);
+    const { setItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, key) {
+      setItem.call(this, key, newer);
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    });
+    await setDraftAttachments("s-1", files);
+    expect(localStorage.getItem(marker)).toBe(newer);
+    expect(await getDraftAttachments("s-1")).toEqual([]);
+  });
+
   it("says storage is full, removing no other key, once no saved state is left to evict", () => {
     const errors = toastErrors();
     setDraft("s-2", "another draft");

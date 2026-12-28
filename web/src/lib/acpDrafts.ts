@@ -53,9 +53,14 @@ function writeMarker(sessionId: string, saved: boolean, rev: Revision): boolean 
   const current = readMarker(sessionId);
   if (current && compareRevisions(current.rev, rev) > 0) return true;
   const value = `${saved ? "S" : "C"}:${rev[0]}:${rev[1]}`;
-  if (storeWithEviction(attachmentKey(sessionId), value)) return true;
-  // Storage refused the write; a leftover saved marker would keep the draft dot up, so drop it.
-  if (!saved) safeRemoveItem(attachmentKey(sessionId));
+  const key = attachmentKey(sessionId);
+  if (safeSetItem(key, value)) return true;
+  // Another tab can write while this one makes room, so each try checks again.
+  if (evictOldestPersistedAcpState(key)) return writeMarker(sessionId, saved, rev);
+  // Storage refused the write; a leftover saved marker would keep the draft dot up, so drop it unless it is newer.
+  const left = readMarker(sessionId);
+  if (left && compareRevisions(left.rev, rev) > 0) return true;
+  if (!saved) safeRemoveItem(key);
   return false;
 }
 
