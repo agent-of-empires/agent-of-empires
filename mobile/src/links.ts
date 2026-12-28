@@ -31,10 +31,12 @@ export function linkTarget(
 /**
  * The same for a new window, which the app does not have.
  * `save`: a file the page has made.
+ * `page`: another address of this server, which loads its page again.
  * `wait`: the empty tab of web/src/lib/openInNewTab.ts. It opens the file itself once it sees that it got no tab.
  */
 export function windowTarget(url: string, origin: string, servers: readonly Server[], inFront: boolean) {
   if (url === "about:blank") return "wait";
-  if (url.startsWith(`blob:${origin}/`)) return inFront ? "save" : "nowhere";
+  if (!inFront) return "nowhere";
+  if (url.startsWith(`blob:${origin}/`)) return "save";
   return linkTarget(url, origin, true, servers, inFront);
 }

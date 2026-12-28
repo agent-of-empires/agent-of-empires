@@ -18,6 +18,7 @@ import { parseServer, readStoredServers } from "./servers.ts";
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
+import { loadAgain } from "./unsaved.ts";
 
 const HOME = { origin: "https://mini.example.ts.net", name: "mini" };
 const LIGHT = {
@@ -99,7 +100,7 @@ test("a new window saves the page's own file, and an empty one leaves the dashbo
     ["https://github.com/a/b", "browser"],
   ] as const;
   for (const [url, want] of cases) assert.equal(windowTarget(url, HOME.origin, [HOME], true), want, url);
-  assert.equal(windowTarget(`blob:${HOME.origin}/1-2`, HOME.origin, [HOME], false), "nowhere");
+  for (const [url] of cases.slice(1)) assert.equal(windowTarget(url, HOME.origin, [HOME], false), "nowhere", url);
   const opener = dashboard("lib/openInNewTab.ts");
   assert.ok(opener.includes('window.open("about:blank"') && opener.includes("window.open(objectUrl"));
 });
@@ -133,6 +134,7 @@ test("files that the page opens in new tabs keep their own names, also when a la
   assert.equal(save('blob:"'), "", "a file without a name");
   cut = true;
   await assert.rejects(open("/api/sessions/1/artifacts/late.txt"));
+  await fetch("/api/sessions");
   const again = await fetch("/api/sessions/1/artifacts/late.txt");
   assert.equal(save(context.URL.createObjectURL(await again.blob())), "late.txt", "the second try after a cut");
 });
@@ -279,6 +281,23 @@ test("a page is asked whether something is not saved, and stores its drafts then
   for (dirty of [false, true]) {
     vm.runInContext(unsavedScript, context);
     assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", unsaved: dirty });
+  }
+});
+
+test("a page with something unsaved loads again only after a yes", async () => {
+  for (const [unsaved, yes, loads] of [
+    [false, false, 1],
+    [true, false, 0],
+    [true, true, 1],
+  ] as const) {
+    let loaded = 0;
+    let asked = 0;
+    const ask = (load: () => void) => {
+      asked++;
+      if (yes) load();
+    };
+    await loadAgain({ unsaved: async () => unsaved }, ask, () => loaded++);
+    assert.deepEqual([asked, loaded], [unsaved ? 1 : 0, loads]);
   }
 });
 

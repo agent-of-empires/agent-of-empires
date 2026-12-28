@@ -1,6 +1,6 @@
 import { uuid } from "expo";
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
-import { AppState, Linking, Pressable, StyleSheet, Text, View } from "react-native";
+import { Alert, AppState, Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import {
   bridgeScript,
@@ -18,6 +18,7 @@ import { linkTarget, windowTarget } from "./links.ts";
 import type { Server } from "./servers.ts";
 import type { ServerState } from "./sessions.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
+import { loadAgain } from "./unsaved.ts";
 
 export interface ServerPageHandle {
   /** Loads the page again when it never loaded, because the server was asleep for example. */
@@ -28,6 +29,13 @@ export interface ServerPageHandle {
 }
 
 const ANSWER_LIMIT_MS = 1000;
+
+/** For `loadAgain`. */
+export const askToLoad = (title: string, how: string, button: string) => (load: () => void) =>
+  Alert.alert(title, `Something there may not be saved yet. ${how} loads its page again, and that is lost.`, [
+    { text: "Cancel", style: "cancel" },
+    { text: button, style: "destructive", onPress: load },
+  ]);
 
 /** One server's own dashboard. It signs in by itself; its sign-in never leaves this page. */
 export function ServerPage(props: {
@@ -168,7 +176,10 @@ export function ServerPage(props: {
         onOpenWindow={(event) => {
           const url = event.nativeEvent.targetUrl;
           const target = windowTarget(url, origin, props.servers, inFront);
-          if (target === "page") web.current?.injectJavaScript(`location.assign(${JSON.stringify(url)}); true;`);
+          if (target === "page")
+            void loadAgain({ unsaved }, askToLoad(`Open this in ${name}?`, "Opening it", "Open"), () =>
+              web.current?.injectJavaScript(`location.assign(${JSON.stringify(url)}); true;`),
+            );
           else if (target === "save") web.current?.injectJavaScript(saveScript(url));
           else leaveTo(target, url);
         }}

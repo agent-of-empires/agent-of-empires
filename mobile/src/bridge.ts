@@ -49,6 +49,8 @@ export function bridgeScript(key: string, serverName: string): string {
   // is the file, and only that request has its name. It goes along with the blob to its address, for saveScript.
   var open = window.open;
   var opens = false;
+  // The dashboard asks once more when the network failed.
+  var cut = {};
   window.open = function (url) {
     opens = url === "about:blank";
     return open.apply(window, arguments);
@@ -71,8 +73,7 @@ export function bridgeScript(key: string, serverName: string): string {
           return blob;
         });
       };
-      // The dashboard asks once more when the network failed.
-    }, function () { opens = true; }).catch(function () {});
+    }, function () { cut[url.href] = true; }).catch(function () {});
   }
   window.fetch = function (input, init) {
     var path = "";
@@ -83,7 +84,10 @@ export function bridgeScript(key: string, serverName: string): string {
       method = String((init && init.method) || input.method || "GET").toUpperCase();
     } catch (e) {}
     var answer = original.apply(window, arguments);
-    if (opens && url) keepName(answer, url);
+    if (url && (opens || cut[url.href])) {
+      delete cut[url.href];
+      keepName(answer, url);
+    }
     opens = false;
     // Once Trash was open, the dashboard reads it from the same address after every list.
     var list = path === "/api/sessions" && method === "GET" && url.searchParams.get("state") !== "trashed";

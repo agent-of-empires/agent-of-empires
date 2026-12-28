@@ -16,12 +16,13 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { ScanScreen, type Found } from "./src/ScanScreen";
-import { ServerPage, type ServerPageHandle } from "./src/ServerPage";
+import { askToLoad, ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { parseServer, readStoredServers, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
+import { loadAgain } from "./src/unsaved.ts";
 
 const SERVERS_KEY = "servers";
 const LAST_KEY = "last-server";
@@ -105,10 +106,11 @@ function Home() {
     pages.current[origin]?.retry();
   };
 
-  const remove = (server: Server) =>
+  const remove = async (server: Server) => {
+    const unsaved = (await pages.current[server.origin]?.unsaved()) ? "Something there may not be saved yet. " : "";
     Alert.alert(
       `Remove ${server.name}?`,
-      "This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.",
+      `${unsaved}This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.`,
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -130,6 +132,7 @@ function Home() {
         },
       ],
     );
+  };
 
   const add = (address: string, name: string): string | null => {
     const parsed = parseServer(address, name, servers ?? []);
@@ -151,15 +154,8 @@ function Home() {
       if (!known) save([...(servers ?? []), server]);
       mountAgain(server.origin);
     };
-    if (!(await pages.current[server.origin]?.unsaved())) return signIn();
-    Alert.alert(
-      `Sign in to ${server.name} again?`,
-      "Something there may not be saved yet. Signing in with the code loads its page again, and that is lost.",
-      [
-        { text: "Cancel", style: "cancel" },
-        { text: "Sign in", style: "destructive", onPress: signIn },
-      ],
-    );
+    const ask = askToLoad(`Sign in to ${server.name} again?`, "Signing in with the code", "Sign in");
+    await loadAgain(pages.current[server.origin], ask, signIn);
   };
 
   const scan = () => {
