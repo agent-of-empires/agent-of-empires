@@ -17,14 +17,16 @@ export function useCurrentTheme(): ResolvedTheme | null {
   return useSyncExternalStore(subscribeTheme, getResolvedTheme);
 }
 
-/** Keeps the store in sync with the Daemon and other windows. Mount once, at the app root. */
-export function useResolvedTheme(): ResolvedTheme | null {
+/** Keeps the store in sync with the Daemon and other windows. Mount once, at the app root. The Daemon refuses
+ *  the theme before a sign-in, so it is asked again once `signedOut` ends. */
+export function useResolvedTheme(signedOut: boolean): ResolvedTheme | null {
   useEffect(() => {
     // Apply only responses newer than the last applied, so a slow fetch can't override a pick.
     let nextSeq = 0;
     let lastAppliedSeq = 0;
     let unmounted = false;
     const load = () => {
+      if (signedOut) return;
       const seq = ++nextSeq;
       fetchCurrentTheme().then((next) => {
         if (unmounted || !next || seq <= lastAppliedSeq) return;
@@ -56,7 +58,7 @@ export function useResolvedTheme(): ResolvedTheme | null {
       unmounted = true;
       stops.forEach((stop) => stop());
     };
-  }, []);
+  }, [signedOut]);
 
   return useCurrentTheme();
 }
