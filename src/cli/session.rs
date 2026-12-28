@@ -1333,6 +1333,69 @@ pub(super) async fn with_left_container_warning<T>(
     outcome
 }
 
+/// Prompts a structured session. A queued prompt can wait for a worker that the Daemon starts
+/// only after its answer, so this waits for that start to report what it left behind.
+pub(super) async fn prompt_from_cli(
+    client: &crate::acp::client::HttpClient,
+    id: &str,
+    text: &str,
+    no_revive: bool,
+) -> std::result::Result<crate::acp::client::http::PromptDispatchWire, crate::acp::client::HttpError>
+{
+    let origin = crate::daemon::PromptOrigin::Cli;
+    with_left_container_warning(None, Some(id), async {
+        let answer = client.prompt(id, text, None, no_revive, origin).await?;
+        let queued = crate::acp::client::http::PromptDispositionWire::Queued;
+        if answer.disposition == queued {
+            let worker = || async {
+                let row = daemon_row(None, |rows| Ok(super::resolve_session(id, rows)?.clone()));
+                let (_, _, row) = row.await.ok()?;
+                row.is_sandboxed.then_some(row.acp_worker_state)
+            };
+            if !queued_start_ended(worker).await {
+                eprintln!(
+                    "The session has not started yet. If its start leaves the old sandbox \
+                     container behind, the dashboard and the TUI will show it."
+                );
+            }
+        }
+        Ok(answer)
+    })
+    .await
+}
+
+/// Waits until the worker runs, or until it is clear that none is about to. `worker` is `None`
+/// when there is nothing to wait for.
+async fn queued_start_ended<F>(worker: impl Fn() -> F) -> bool
+where
+    F: std::future::Future<Output = Option<crate::daemon::AcpWorkerState>>,
+{
+    use crate::daemon::AcpWorkerState;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let begun = Instant::now();
+    let mut starting = begun;
+    let mut told = false;
+    loop {
+        match worker().await {
+            None | Some(AcpWorkerState::Running) => return true,
+            Some(AcpWorkerState::Resuming) => starting = Instant::now(),
+            Some(AcpWorkerState::Absent | AcpWorkerState::Stopping) => {}
+        }
+        // An image pull can take the longer one.
+        if starting.elapsed() >= Duration::from_secs(10)
+            || begun.elapsed() >= Duration::from_secs(120)
+        {
+            return false;
+        }
+        if !std::mem::replace(&mut told, true) {
+            eprintln!("Message queued. Waiting for the session to start...");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Restart through the Daemon's epoch-checked route, the only path that can swap the tool.
 pub(super) async fn restart_through_daemon(
     profile: Option<&str>,
@@ -2770,9 +2833,35 @@ mod wait_decision_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, row_from_snapshot};
+    use super::{pick_trashed, queued_start_ended, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_prompt_waits_only_for_a_start_that_can_come() {
+        use crate::daemon::AcpWorkerState::{Absent, Resuming, Running};
+        // (states read one second apart, the last one repeated, ended, seconds waited)
+        for (states, ended, waited) in [
+            (vec![Some(Running)], true, 0),
+            // Not sandboxed, or gone.
+            (vec![None], true, 0),
+            (vec![Some(Absent), Some(Resuming), Some(Running)], true, 2),
+            (vec![Some(Absent)], false, 10),
+            // Started and failed.
+            (vec![Some(Absent), Some(Resuming), Some(Absent)], false, 11),
+            (vec![Some(Resuming)], false, 120),
+        ] {
+            let reads = std::cell::Cell::new(0);
+            let begun = tokio::time::Instant::now();
+            let worker = || {
+                let state = states[reads.get().min(states.len() - 1)];
+                reads.set(reads.get() + 1);
+                std::future::ready(state)
+            };
+            assert_eq!(queued_start_ended(worker).await, ended, "{states:?}");
+            assert_eq!(begun.elapsed().as_secs(), waited, "{states:?}");
+        }
+    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {
