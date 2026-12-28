@@ -259,6 +259,15 @@ impl ResolvedAcpAgent {
     pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
     }
+
+    /// Every name [`super::AgentRegistry::resolved`] may find this row by.
+    pub fn launch_names(&self) -> impl Iterator<Item = &str> {
+        let tool = self.paired_tool.as_deref();
+        std::iter::once(self.id.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .chain(tool)
+            .chain((tool == Some("claude")).then_some("claude-code"))
+    }
 }
 
 /// The adapter a proxy wraps: the declared upstream package's binary (its unscoped name, a
