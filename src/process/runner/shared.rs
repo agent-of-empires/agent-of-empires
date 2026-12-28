@@ -113,10 +113,16 @@ impl NativeWriteAuthority {
         match &self.scope {
             NativeWriteScope::Pending(attempt) => {
                 matches!(&row.acp_establishment,
-                    Some(crate::acp::establishment::AcpEstablishment::Pending {
-                        attempt: current,
-                        dispatch: Some(crate::acp::establishment::EstablishmentDispatch::MayHaveIssued),
-                    }) if current.as_ref() == attempt.as_ref())
+                Some(crate::acp::establishment::AcpEstablishment::Pending {
+                    attempt: current,
+                    dispatch: Some(dispatch),
+                }) if current.as_ref() == attempt.as_ref()
+                    && match dispatch {
+                        crate::acp::establishment::EstablishmentDispatch::MayHaveIssued => true,
+                        crate::acp::establishment::EstablishmentDispatch::MayHaveIssuedBy(owner) =>
+                            *owner == self.owner,
+                        crate::acp::establishment::EstablishmentDispatch::Unissued => false,
+                    })
                     && attempt.allows_effects()
                     && attempt.destination.matches(row)
             }
@@ -3458,7 +3464,7 @@ impl RunnerShared {
                     }
                     _ => anyhow::bail!("native establishment cache changed"),
                 }
-                original.persist_dispatch(&storage)?;
+                original.persist_dispatch(&storage, Some(owner))?;
                 let scope = crate::acp::establishment::NativeRequestScope::Original {
                     attempt: Arc::clone(&original),
                     owner,
@@ -3478,7 +3484,7 @@ impl RunnerShared {
                     receipt: Arc::new(NativeEstablishmentReceipt {
                         attempt: Arc::clone(&original),
                         transcript_shared_with_cli: Some(
-                            self.transcript_cli_agent.as_deref().is_some_and(|agent| {
+                            shared.transcript_cli_agent.as_deref().is_some_and(|agent| {
                                 store.as_ref().is_none_or(|store| store.agent == agent)
                             }),
                         ),
@@ -4217,91 +4223,91 @@ mod tests {
         assert_eq!(row.acp_session_id.as_deref(), Some("sealed-load"));
         assert_eq!(
             row.acp_establishment,
-            async fn sealed_fork_keeps_terminal_binding_if_launch_does_not_share_transcripts() {
-                use super::super::test_support::OwnedNativeFixture;
-                use crate::acp::event_sender::{EventSender, ProjectionState};
-                use crate::acp::event_store::{EventStore, ReplayCommit};
-
-                for shared in [false, true] {
-                    let mut fixture =
-                        OwnedNativeFixture::fork_with_terminal_conversation("acp-parent", shared);
-                    fixture.begin().await;
-                    let request = fixture.read_request().await;
-                    fixture
-                .deliver(&serde_json::json!({
-                    "jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "acp-child"}
-                }))
-                .await;
-                    let ControlBody::SessionReady {
-                        receipt,
-                        delivery,
-                        original_delivery,
-                        ..
-                    } = fixture
-                        .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
-                        .await
-                    else {
-                        unreachable!()
-                    };
-                    let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
-                    assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
-                    projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
-                    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                    let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
-                    let completed = sender.close_establishment(None).await.unwrap();
-                    let replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
-                    let db = tempfile::tempdir().unwrap();
-                    let journal =
-                        EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default())
-                            .unwrap();
-                    let id = &fixture.attempt.session_id;
-                    let _guard = fixture.storage.acquire_instance_lifecycle_lock(id).unwrap();
-                    journal.seal_establishment(&replay, &completed).unwrap();
-                    let seal = journal.establishment_seal(&receipt).unwrap();
-                    fixture
-                        .storage
-                        .update(|rows, _| {
-                            let row = rows.iter_mut().find(|row| &row.id == id).unwrap();
-                            row.commit_acp_establishment(
-                                &fixture.storage,
-                                &receipt,
-                                &seal,
-                                receipt.attempt.context,
-                            )?;
-                            Ok(())
-                        })
-                        .unwrap();
-                    let row = fixture
-                        .storage
-                        .load_instances_complete()
-                        .unwrap()
-                        .into_iter()
-                        .find(|row| &row.id == id)
-                        .unwrap();
-                    assert_eq!(row.acp_session_id.as_deref(), Some("acp-child"));
-                    let terminal_sid = if shared {
-                        "acp-child"
-                    } else {
-                        "terminal-original"
-                    };
-                    assert_eq!(row.agent_session_id.as_deref(), Some(terminal_sid));
-                    assert_eq!(
-                        row.agent_session_binding
-                            .as_ref()
-                            .map(|binding| binding.session_id.as_str()),
-                        Some(terminal_sid),
-                    );
-                    receipt
-                        .current_applied_postimage(&row, &fixture.storage, &receipt.owner)
-                        .unwrap();
-                }
-            },
-            #[tokio::test]
-            #[serial_test::serial]
             Some(AcpEstablishment::Applied {
                 attempt_id: receipt.attempt.id
             })
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sealed_fork_keeps_terminal_binding_if_launch_does_not_share_transcripts() {
+        use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::event_sender::{EventSender, ProjectionState};
+        use crate::acp::event_store::{EventStore, ReplayCommit};
+
+        for shared in [false, true] {
+            let mut fixture =
+                OwnedNativeFixture::fork_with_terminal_conversation("acp-parent", shared);
+            fixture.begin().await;
+            let request = fixture.read_request().await;
+            fixture
+                .deliver(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "acp-child"}
+                }))
+                .await;
+            let ControlBody::SessionReady {
+                receipt,
+                delivery,
+                original_delivery,
+                ..
+            } = fixture
+                .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
+                .await
+            else {
+                unreachable!()
+            };
+            let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
+            assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
+            projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
+            let completed = sender.close_establishment(None).await.unwrap();
+            let replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+            let db = tempfile::tempdir().unwrap();
+            let journal =
+                EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default()).unwrap();
+            let id = &fixture.attempt.session_id;
+            let _guard = fixture.storage.acquire_instance_lifecycle_lock(id).unwrap();
+            journal.seal_establishment(&replay, &completed).unwrap();
+            let seal = journal.establishment_seal(&receipt).unwrap();
+            fixture
+                .storage
+                .update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| &row.id == id).unwrap();
+                    row.commit_acp_establishment(
+                        &fixture.storage,
+                        &receipt,
+                        &seal,
+                        receipt.attempt.context,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let row = fixture
+                .storage
+                .load_instances_complete()
+                .unwrap()
+                .into_iter()
+                .find(|row| &row.id == id)
+                .unwrap();
+            assert_eq!(row.acp_session_id.as_deref(), Some("acp-child"));
+            let terminal_sid = if shared {
+                "acp-child"
+            } else {
+                "terminal-original"
+            };
+            assert_eq!(row.agent_session_id.as_deref(), Some(terminal_sid));
+            assert_eq!(
+                row.agent_session_binding
+                    .as_ref()
+                    .map(|binding| binding.session_id.as_str()),
+                Some(terminal_sid),
+            );
+            receipt
+                .current_applied_postimage(&row, &fixture.storage, &receipt.owner)
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -5260,7 +5266,6 @@ mod tests {
 
     fn ready_frame(fixture: &super::super::test_support::OwnedNativeFixture) -> ControlBody {
         let replay = crate::acp::establishment::NativeReplayClosure {
-            transcript_shared_with_cli: Some(true),
             notifications: 0,
             closed: true,
             lost: false,
@@ -5269,6 +5274,7 @@ mod tests {
             attempt: Arc::clone(&fixture.attempt),
             owner: crate::acp::runner_lifecycle::RunnerIdentity::from_record(&fixture.record),
             store: Some(fixture.store.clone()),
+            transcript_shared_with_cli: Some(true),
             outcome: NativeEstablishmentOutcome::Succeeded {
                 session_id: "s".into(),
             },

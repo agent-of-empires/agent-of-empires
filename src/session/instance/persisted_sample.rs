@@ -283,6 +283,8 @@ pub(crate) fn instance() -> Value {
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+    });
+    let rest3 = json!({
         "mcp_links": ["peer"],
         "notify_on_waiting": true,
         "notify_on_idle": true,
@@ -307,7 +309,7 @@ pub(crate) fn instance() -> Value {
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
     });
-    for part in [rest, rest2] {
+    for part in [rest, rest2, rest3] {
         row.as_object_mut()
             .unwrap()
             .extend(part.as_object().unwrap().clone());

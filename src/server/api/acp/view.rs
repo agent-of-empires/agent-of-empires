@@ -2,9 +2,7 @@
 
 use serde::Serialize;
 
-use crate::acp::establishment::{
-    EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction, EstablishmentRefusal,
-};
+use crate::acp::establishment::EstablishmentRefusal;
 use crate::acp::protocol::{
     ContainerState, TerminalCheckResponse, TerminalContext, TerminalConversation, TerminalExpected,
     TerminalSwitchReason, TerminalSwitchRequest,
@@ -406,11 +404,7 @@ async fn commit_structured_view(
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;
             if start_new {
-                let recovery = EstablishmentRecovery {
-                    expected: EstablishmentExpected::capture(slot, storage.storage())?,
-                    action: EstablishmentRecoveryAction::Fresh,
-                };
-                slot.arm_acp_establishment(storage.storage(), Some(&recovery))?;
+                slot.arm_acp_establishment_for_view_switch(storage.storage())?;
             }
             let mut committed = slot.clone();
             committed.source_profile.clone_from(&profile);
@@ -5739,7 +5733,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn switch_without_saved_conversation_commits_new_but_keeps_saved_load() {
-        use crate::acp::establishment::EstablishmentTarget;
+        use crate::acp::establishment::{
+            EstablishmentTarget, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
+            NativeReplayClosure,
+        };
 
         let _app = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
@@ -5748,7 +5745,23 @@ mod tests {
         fresh.view = View::Terminal;
         fresh.tool = "codex".into();
         fresh.terminal_scopes = Some(Vec::new());
-        fresh.agent_session_id = Some("terminal-codex".into());
+        let terminal_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let terminal_binding = crate::session::ConversationBinding {
+            session_id: terminal_id.into(),
+            execution: Some(crate::session::ExecutionBinding {
+                agent: "codex".into(),
+                stores: vec![project.path().join("codex-home").display().to_string()],
+                configuration: Vec::new(),
+                cwd: fresh.project_path.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+        fresh.agent_session_id = Some(terminal_id.into());
+        fresh.agent_session_binding = Some(terminal_binding.clone());
         let mut retained = Instance::new("retained load", project.path().to_str().unwrap());
         retained.source_profile = fresh.source_profile.clone();
         retained.view = View::Terminal;
@@ -5786,13 +5799,43 @@ mod tests {
                 );
                 assert!(reservation.establishment.is_none());
             } else {
-                assert!(persisted.agent_session_id.is_none());
+                assert_eq!(persisted.agent_session_id.as_deref(), Some(terminal_id));
+                assert_eq!(
+                    persisted.agent_session_binding.as_ref(),
+                    Some(&terminal_binding)
+                );
                 let attempt = reservation
                     .establishment
                     .as_ref()
                     .expect("new launch authority");
                 assert_eq!(attempt.target, EstablishmentTarget::New);
                 assert!(attempt.matches_pending(&persisted, &storage).unwrap());
+
+                // The native receipt's postimage is the durable selection after session/new.
+                let context = attempt.context;
+                let receipt = NativeEstablishmentReceipt {
+                    attempt: Arc::clone(attempt),
+                    owner: crate::acp::runner_lifecycle::RunnerIdentity {
+                        pid: std::process::id(),
+                        generation: 1,
+                        birth_fingerprint: None,
+                    },
+                    store: None,
+                    transcript_shared_with_cli: Some(false),
+                    outcome: NativeEstablishmentOutcome::Succeeded {
+                        session_id: "structured-codex".into(),
+                    },
+                    replay: NativeReplayClosure {
+                        notifications: 0,
+                        closed: true,
+                        lost: false,
+                    },
+                };
+                let choice = receipt.postimage(context).unwrap().choice;
+                assert_eq!(choice.acp_session_id.as_deref(), Some("structured-codex"));
+                assert_eq!(choice.choice.session_id.as_deref(), Some(terminal_id));
+                assert_eq!(choice.choice.binding.as_ref(), Some(&terminal_binding));
+                assert_eq!(choice.choice.intent, ResumeIntent::Default);
             }
         }
     }
@@ -7539,6 +7582,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn an_enable_leaves_unresolved_establishment_evidence_in_terminal() {
+        use crate::acp::establishment::{
+            EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
+        };
+
         let home = crate::session::test_support::isolate_app_dir();
         let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
         let mut row = terminal_claude_conversation(home.path(), false);

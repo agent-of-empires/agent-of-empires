@@ -151,6 +151,9 @@ const PROVIDER_TURN_TABLE: &str = "acp_provider_turns";
 /// Idle read connections kept open; concurrent reads beyond this open more.
 const MAX_IDLE_READERS: usize = 4;
 
+// Keep a few automatic checkpoints' worth of WAL space for reuse after a reset.
+const WAL_REUSE_BYTES: i64 = 16 * 1024 * 1024;
+
 /// SQLite-backed structured view event log.
 pub struct EventStore {
     conn: Mutex<Connection>,
@@ -502,6 +505,8 @@ impl EventStore {
                 anyhow::bail!("ACP event database requires a scoped event migration before opening")
             }
         }
+        conn.pragma_update(None, "journal_size_limit", WAL_REUSE_BYTES)
+            .context("limit the recycled ACP WAL size")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
              ON acp_events(session_id, discriminant, created_at)",
@@ -1746,6 +1751,25 @@ mod tests {
             );
         }
         assert!(NON_SUBSTANTIVE_EVENT_DISCRIMINANTS.contains(&"PromptHandoffFailed"));
+    }
+
+    #[test]
+    fn wal_releases_space_after_recycling() {
+        use crate::acp::state::test_support::chunk;
+
+        let (dir, store) = open_store(0);
+        let wal = dir.path().join("acp.db-wal");
+        let wal_size = || wal.metadata().unwrap().len();
+        let limit = WAL_REUSE_BYTES as usize;
+        let metadata = EventMetadata::history();
+        store
+            .record("s-1", 1, &chunk(&"x".repeat(limit)), &metadata)
+            .unwrap();
+        assert!(wal_size() > limit as u64);
+
+        store.record("s-1", 2, &chunk("next"), &metadata).unwrap();
+        assert!(wal_size() <= limit as u64);
+        assert_eq!(seqs(&store.replay_from("s-1", 0).unwrap()), [1, 2]);
     }
 
     #[test]

@@ -1349,7 +1349,7 @@ impl Session {
                 warn!(target: "acp.establishment", %error, "live Fresh arm refused");
                 return Err(if proposal.old_is_current().await {
                     state.record_usable();
-                    ResetFailure::Failed("native Fresh was not issued".into())
+                    ResetFailure::Failed("The agent did not start a new conversation. Your current conversation was not replaced.".into())
                 } else {
                     shared.ingress.revoke_requests();
                     state.decline_establishment();
@@ -1385,7 +1385,7 @@ impl Session {
                 Self::settle_unissued_fresh(&shared, &control, &proposal, None).await
             } else if proposal.old_is_current().await {
                 state.record_usable();
-                ResetFailure::Failed("native Fresh was not issued".into())
+                ResetFailure::Failed("The agent did not start a new conversation. Your current conversation was not replaced.".into())
             } else {
                 shared.ingress.revoke_requests();
                 state.decline_establishment();

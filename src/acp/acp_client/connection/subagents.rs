@@ -272,10 +272,14 @@ impl Shared {
             return;
         }
         if !self.aoe.is_loading_history() {
-            self.subagent_seen
-                .lock()
-                .expect("subagent seen mutex poisoned")
-                .insert(child.0.to_string(), now_ms());
+            if self.control.is_none() {
+                self.subagent_seen
+                    .lock()
+                    .expect("subagent seen mutex poisoned")
+                    .entry(child.0.to_string())
+                    .or_default()
+                    .last = now_ms();
+            }
             self.publish_subagent(sender, route, &parent, &child, |record| {
                 merge_update(record, &parent, update);
             })

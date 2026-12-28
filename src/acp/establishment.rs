@@ -180,6 +180,8 @@ pub enum EstablishmentBlockReason {
 pub enum EstablishmentDispatch {
     Unissued,
     MayHaveIssued,
+    /// The exact runner that could issue this Load, retained with the attempt across Stop.
+    MayHaveIssuedBy(crate::acp::runner_lifecycle::RunnerIdentity),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2342,7 +2344,7 @@ pub enum EstablishmentRefusal {
     )]
     Unresolved,
     #[error(
-        "We could not confirm a saved conversation. Your saved messages are unchanged. Open the dashboard and choose Start fresh to begin without the earlier context."
+        "We could not confirm a saved conversation. Your saved messages are unchanged. Open the web dashboard and choose Retry if it is offered, or Start fresh to begin without the earlier context."
     )]
     NoSelection,
     #[error("The conversation changed while this was running. Check the conversation before trying again.")]
@@ -2479,13 +2481,17 @@ impl EstablishmentAttempt {
         )
     }
     /// Caller holds native lifecycle exclusion before making the establishment RPC possible.
-    pub(crate) fn persist_dispatch(&self, storage: &Storage) -> anyhow::Result<()> {
+    pub(crate) fn persist_dispatch(
+        &self,
+        storage: &Storage,
+        owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    ) -> anyhow::Result<()> {
         storage.update_complete(|rows, _| {
             let row = rows
                 .iter_mut()
                 .find(|row| row.id == self.session_id)
                 .ok_or(crate::session::SessionGone)?;
-            row.claim_acp_dispatch(storage, self)
+            row.claim_acp_dispatch(storage, self, owner)
         })
     }
 
@@ -2561,7 +2567,7 @@ pub fn insert_created_instance(
         EstablishmentRefusal::Superseded
     );
     if row.is_structured() {
-        row.arm_establishment(storage, true, None)?;
+        row.arm_establishment(storage, true, None, false)?;
         let Some(AcpEstablishment::Pending { attempt, .. }) = row.acp_establishment.as_mut() else {
             unreachable!("absent-row creation was armed");
         };
@@ -2679,8 +2685,21 @@ impl Instance {
                 };
                 Ok(attempt.as_ref().clone())
             }
-            _ => self.arm_establishment(storage, false, recovery),
+            _ => self.arm_establishment(storage, false, recovery, false),
         }
+    }
+
+    /// Start a Structured conversation without replacing the saved Terminal conversation.
+    pub(crate) fn arm_acp_establishment_for_view_switch(
+        &mut self,
+        storage: &Storage,
+    ) -> anyhow::Result<()> {
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(self, storage)?,
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        self.arm_establishment(storage, false, Some(&recovery), true)?;
+        Ok(())
     }
 
     fn arm_establishment(
@@ -2688,6 +2707,7 @@ impl Instance {
         storage: &Storage,
         creation: bool,
         recovery: Option<&EstablishmentRecovery>,
+        retain_terminal_conversation: bool,
     ) -> anyhow::Result<EstablishmentAttempt> {
         if let Some(recovery) = recovery {
             anyhow::ensure!(
@@ -2755,7 +2775,8 @@ impl Instance {
             || unissued_new
             || recovery.is_some_and(|r| r.action == EstablishmentRecoveryAction::Fresh);
         if fresh {
-            self.clear_acp_selection_for_fresh();
+            // An unissued retry keeps the original destination's Terminal context, if any.
+            self.clear_acp_selection_for_fresh(retain_terminal_conversation || unissued_new);
         }
         let target = if fresh {
             EstablishmentTarget::New
@@ -2986,7 +3007,11 @@ impl Instance {
         }
         let unissued = match self.acp_establishment.as_ref() {
             Some(AcpEstablishment::Pending {
-                dispatch: Some(EstablishmentDispatch::MayHaveIssued),
+                dispatch:
+                    Some(
+                        EstablishmentDispatch::MayHaveIssued
+                        | EstablishmentDispatch::MayHaveIssuedBy(_),
+                    ),
                 ..
             }) => false,
             Some(AcpEstablishment::Blocked {
@@ -3038,11 +3063,13 @@ impl Instance {
         Ok(())
     }
 
-    fn clear_acp_selection_for_fresh(&mut self) {
+    fn clear_acp_selection_for_fresh(&mut self, retain_terminal_conversation: bool) {
         self.acp_session_id = None;
         self.fork_pending = None;
         self.import_pending = None;
-        self.set_agent_conversation(None, None, None);
+        if !retain_terminal_conversation {
+            self.set_agent_conversation(None, None, None);
+        }
         self.resume_binding = None;
         self.active_execution = None;
         self.resume_intent = crate::session::ResumeIntent::Cleared;
@@ -3076,7 +3103,7 @@ impl Instance {
                     Some(AcpEstablishment::Applied { attempt_id }) if attempt_id != proposed.id),
             EstablishmentRefusal::Superseded
         );
-        self.clear_acp_selection_for_fresh();
+        self.clear_acp_selection_for_fresh(false);
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(proposed.clone())));
         anyhow::ensure!(
             proposed.matches_pending(self, storage)?,
@@ -3287,6 +3314,7 @@ impl Instance {
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
+        owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             expected.producer.is_some() && expected.matches_pending(self, storage)?,
@@ -3297,10 +3325,26 @@ impl Instance {
             unreachable!("checked pending effect");
         };
         anyhow::ensure!(
-            *dispatch != Some(EstablishmentDispatch::MayHaveIssued),
+            !matches!(
+                *dispatch,
+                Some(
+                    EstablishmentDispatch::MayHaveIssued
+                        | EstablishmentDispatch::MayHaveIssuedBy(_)
+                )
+            ),
             EstablishmentRefusal::Unconfirmed
         );
-        *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+        *dispatch = Some(
+            owner
+                .filter(|owner| {
+                    owner.birth_fingerprint.is_some()
+                        && matches!(&expected.target, EstablishmentTarget::Load { .. })
+                })
+                .map_or(
+                    EstablishmentDispatch::MayHaveIssued,
+                    EstablishmentDispatch::MayHaveIssuedBy,
+                ),
+        );
         Ok(())
     }
 
@@ -3533,7 +3577,7 @@ mod tests {
         assert_eq!(row.unissued_acp_switch(), Some(&bound));
 
         let mut issued = row.clone();
-        issued.claim_acp_dispatch(&storage, &bound).unwrap();
+        issued.claim_acp_dispatch(&storage, &bound, None).unwrap();
         issued
             .release_unissued_acp_agent_switch(&storage, &bound, producer)
             .unwrap();
@@ -3778,9 +3822,9 @@ mod tests {
             .unwrap();
         assert_eq!(current.id, original.id);
         assert_eq!(current.target, original.target);
-        assert!(original.persist_dispatch(&storage).is_err());
-        current.persist_dispatch(&storage).unwrap();
-        assert!(current.persist_dispatch(&storage).is_err());
+        assert!(original.persist_dispatch(&storage, None).is_err());
+        current.persist_dispatch(&storage, None).unwrap();
+        assert!(current.persist_dispatch(&storage, None).is_err());
         let mut reopened = read();
         assert!(reopened.prepared_acp_retry().is_none());
         assert!(reopened

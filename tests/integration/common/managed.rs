@@ -59,14 +59,6 @@ use crate::server::{AcpBroadcastFrame, AppState};
 mod shim;
 pub use shim::{shim_path, shim_ready};
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IssuedOriginal {
-    pub(crate) request_id: i64,
-    pub(crate) scope: crate::acp::establishment::NativeRequestScope,
-    pub(crate) receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
-}
-
 pub struct ManagedClient {
     client: Arc<AcpClient>,
     supervisor: Arc<Supervisor<ChannelSink>>,
@@ -1824,91 +1816,6 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             .retirement
             .active
             .store(false, std::sync::atomic::Ordering::Release);
-        adopted
-    }
-
-    pub(crate) async fn adopt_pending(
-        &mut self,
-        original: ManagedClient,
-        inspection: &RunnerInspection,
-        issued: IssuedOriginal,
-        in_flight_turn: bool,
-    ) -> ManagedClient {
-        use crate::acp::establishment::{AcpEstablishment, NativeRequestScope};
-        let options = self.options.lock().unwrap().take().unwrap_or_default();
-        let expected = &issued.receipt.attempt;
-        let storage = crate::session::Storage::open_unwatched("test").unwrap();
-        let row = storage
-            .load_instances_complete()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.id == original.id)
-            .expect("actual pending native row");
-        assert!(matches!(&row.acp_establishment,
-        Some(AcpEstablishment::Pending { attempt, .. })
-            if attempt.same_source(expected) && attempt.destination == expected.destination
-                && attempt.matches_pending(&row, &storage).unwrap()));
-        assert_eq!(expected.session_id, row.id);
-        assert_eq!(expected.producer, Some(original.lease.producer_id()));
-        let owner = original
-            .lease
-            .spawned_runner()
-            .expect("original launched owner");
-        assert!(owner.birth_fingerprint.is_some());
-        assert_eq!(issued.receipt.owner, owner);
-        assert_eq!(original.actual().connected_runner(), Some(owner));
-        assert!(
-            matches!(&issued.scope, NativeRequestScope::Original { attempt, owner: actual, store, .. }
-        if attempt.as_ref() == expected.as_ref() && *actual == owner
-            && issued.receipt.same_store(store.as_deref()))
-        );
-        let verify_owner = || async {
-            let record = {
-                let registry = crate::process::worker_registry::registry_lock_until(
-                    &row.id,
-                    tokio::time::Instant::now() + Duration::from_secs(10),
-                )
-                .await
-                .expect("the actual producer releases registry admission");
-                registry
-                    .record()
-                    .unwrap()
-                    .expect("original registry custody still exists")
-            };
-            assert_eq!(
-                crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
-                owner
-            );
-            let birth = crate::process::process_birth_identity(owner.pid)
-                .unwrap()
-                .expect("original physical runner is still live");
-            assert_eq!(
-                Some(crate::process::process_birth_fingerprint(&birth)),
-                owner.birth_fingerprint
-            );
-        };
-        verify_owner().await;
-        let before: IssuedOriginal =
-            serde_json::from_value(inspection.query("pending-original").await).unwrap();
-        assert_eq!(before.request_id, issued.request_id);
-        assert_eq!(before.scope, issued.scope);
-        assert_eq!(before.receipt.as_ref(), issued.receipt.as_ref());
-        original.supervisor.detach_all().await;
-        verify_owner().await;
-        let after: IssuedOriginal =
-            serde_json::from_value(inspection.query("pending-original").await).unwrap();
-        assert_eq!(after.request_id, issued.request_id);
-        assert_eq!(after.scope, issued.scope);
-        assert_eq!(after.receipt.as_ref(), issued.receipt.as_ref());
-        let adopted = self
-            .attach_retained_parent(original, row, options, in_flight_turn)
-            .await;
-        assert_eq!(adopted.actual().connected_runner(), Some(owner));
-        let attached: IssuedOriginal =
-            serde_json::from_value(inspection.query("pending-original").await).unwrap();
-        assert_eq!(attached.request_id, issued.request_id);
-        assert_eq!(attached.scope, issued.scope);
-        assert_eq!(attached.receipt.as_ref(), issued.receipt.as_ref());
         adopted
     }
 

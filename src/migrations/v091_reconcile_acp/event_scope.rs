@@ -50,7 +50,7 @@ pub(super) fn apply(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     EventStore::validate_scope_rows(tx)?;
     EventStore::validate_auxiliary_tables(tx)?;
     EventStore::preserve_legacy_budgets(tx, &schema)?;
-    tracing::info!(target: "migrations.v090", "Historical ACP events remain unqualified");
+    tracing::info!(target: "migrations.v091", "Historical ACP events remain unqualified");
     Ok(())
 }
 

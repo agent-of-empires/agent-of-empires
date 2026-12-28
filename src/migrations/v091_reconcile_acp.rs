@@ -13,7 +13,7 @@ pub fn run() -> anyhow::Result<()> {
     let app = crate::session::get_app_dir()?;
     establishment::validate_session_authority(&app)?;
     migrate_database(&app.join("acp_events.db"))?;
-    tracing::info!(target: "migrations.v090", "Migrated native ACP history");
+    tracing::info!(target: "migrations.v091", "Migrated native ACP history");
     Ok(())
 }
 

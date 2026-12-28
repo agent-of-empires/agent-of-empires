@@ -1304,7 +1304,7 @@ impl AcpClient {
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let storage = crate::session::Storage::open_reference(&dispatch.profile)?;
             let _lifecycle = storage.acquire_instance_lifecycle_lock(&dispatch.session_id)?;
-            dispatch.persist_dispatch(&storage)
+            dispatch.persist_dispatch(&storage, None)
         })
         .await
         .map_err(|error| AcpError::Spawn(error.to_string()))?

@@ -770,7 +770,7 @@ impl ControlStateCache {
         current: Option<&crate::acp::state::CurrentNativeAvailability>,
     ) -> bool {
         use crate::acp::establishment::{
-            AcpEstablishment, EstablishmentBlockReason, EstablishmentTarget,
+            AcpEstablishment, EstablishmentBlockReason, EstablishmentDispatch, EstablishmentTarget,
         };
         use crate::acp::state::NativeEventOrigin;
 
@@ -802,6 +802,25 @@ impl ControlStateCache {
             } => return false,
             _ => {}
         }
+        let owner_exited = |owner: crate::acp::runner_lifecycle::RunnerIdentity| {
+            owner.birth_fingerprint.is_some()
+                && (matches!(crate::process::process_executing(owner.pid), Ok(false))
+                    || crate::process::process_birth_identity(owner.pid).is_ok_and(|birth| {
+                        birth.is_some_and(|birth| {
+                            Some(crate::process::process_birth_fingerprint(&birth))
+                                != owner.birth_fingerprint
+                        })
+                    }))
+        };
+        // The dispatch claim committed this registry owner with this exact attempt.
+        // Stop rebases that attempt in place without replacing its dispatch claim.
+        if let AcpEstablishment::Pending {
+            dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(owner)),
+            ..
+        } = authority
+        {
+            return owner_exited(*owner);
+        }
         let observed = current.and_then(|current| {
             let owner = current
                 .owner
@@ -811,6 +830,11 @@ impl ControlStateCache {
         });
         let same_attempt = |origin: &NativeEventOrigin| {
             NativeEventOrigin::owned_attempt(attempt, origin.owner).as_ref() == Some(origin)
+                || (row.status == crate::session::Status::Stopped
+                    && origin.generation.checked_add(1) == Some(attempt.generation)
+                    && origin.attempt_id == attempt.id
+                    && Some(origin.producer) == attempt.producer
+                    && origin.same_physical_row(row, storage).unwrap_or(false))
         };
         // Missing control or registry state does not prove that the exact runner exited.
         let owner = {
@@ -824,15 +848,7 @@ impl ControlStateCache {
                 .filter(same_attempt)
                 .and_then(|origin| origin.owner)
         };
-        owner.is_some_and(|owner| {
-            matches!(crate::process::process_executing(owner.pid), Ok(false))
-                || crate::process::process_birth_identity(owner.pid).is_ok_and(|birth| {
-                    birth.is_some_and(|birth| {
-                        Some(crate::process::process_birth_fingerprint(&birth))
-                            != owner.birth_fingerprint
-                    })
-                })
-        })
+        owner.is_some_and(owner_exited)
     }
 
     pub fn native_projection(
@@ -1406,9 +1422,74 @@ mod tests {
         lock_slot(&slot).load_owner = NativeEventOrigin::owned_attempt(&attempt, Some(owner));
         assert!(cache.retry_same_load(&row, &storage, None));
 
+        row.status = crate::session::Status::Starting;
+        row.lifecycle_generation += 1;
+        row.rebase_acp_generation(&storage).unwrap();
+        assert!(!cache.retry_same_load(&row, &storage, None));
+        row.status = crate::session::Status::Stopped;
+        assert!(cache.retry_same_load(&row, &storage, None));
+
         attempt.producer = Some(uuid::Uuid::new_v4());
         lock_slot(&slot).load_owner = NativeEventOrigin::owned_attempt(&attempt, Some(owner));
         assert!(!cache.retry_same_load(&row, &storage, None));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[serial_test::serial]
+    fn durable_load_dispatch_distinguishes_live_runner_from_previous_boot_after_stop() {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::session::{Instance, ResumeIntent, Status, Storage, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let pid = std::process::id();
+        let birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .unwrap();
+        let mut previous_boot = birth.clone();
+        previous_boot.boot_id.push_str("-previous");
+
+        for (birth, can_retry) in [(birth, false), (previous_boot, true)] {
+            let mut row = Instance::new("recover", home.path().to_str().unwrap());
+            row.view = View::Structured;
+            row.source_profile = "default".into();
+            row.resume_intent = ResumeIntent::Use("saved".into());
+            let attempt = row.arm_acp_establishment(&storage, None).unwrap();
+            let attempt = row
+                .bind_acp_producer(&storage, &attempt, uuid::Uuid::new_v4())
+                .unwrap();
+            let owner = RunnerIdentity {
+                pid,
+                generation: 1,
+                birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
+            };
+            let id = row.id.clone();
+            storage
+                .update_complete(|rows, _| {
+                    *rows = vec![row];
+                    Ok(())
+                })
+                .unwrap();
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+            attempt.persist_dispatch(&storage, Some(owner)).unwrap();
+
+            let reopened = Storage::open_reference("default").unwrap();
+            let row = reopened.load_instances_complete().unwrap().remove(0);
+            let cache = ControlStateCache::new();
+            assert_eq!(cache.retry_same_load(&row, &reopened, None), can_retry);
+
+            reopened
+                .update_complete(|rows, _| {
+                    let row = &mut rows[0];
+                    row.status = Status::Stopped;
+                    row.lifecycle_generation += 1;
+                    row.rebase_acp_generation(&reopened)
+                })
+                .unwrap();
+            let stopped = reopened.load_instances_complete().unwrap().remove(0);
+            assert_eq!(cache.retry_same_load(&stopped, &reopened, None), can_retry);
+        }
     }
 
     fn approval() -> Event {

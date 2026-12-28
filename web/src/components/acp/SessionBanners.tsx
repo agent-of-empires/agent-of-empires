@@ -575,7 +575,7 @@ function StartupFreshDialog({
       <p className="text-meta text-text-secondary">
         {unresolved
           ? "Start a new conversation? Your saved messages stay visible, but the new conversation starts without the old context."
-          : `Start a fresh ${agent} conversation? This stops the current start.`}
+          : `Start a fresh ${agent} conversation? This stops the current start. Any saved messages stay visible, but the new conversation starts without the old context.`}
         {cost && ` ${cost}`}
       </p>
     </Dialog>

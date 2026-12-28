@@ -821,12 +821,18 @@ describe("StartupWaitLine", () => {
     );
     act(() => vi.advanceTimersByTime(30_000));
     const fresh = screen.getByRole("button", { name: "Start fresh Claude Code" });
+    expect(screen.queryByRole("button", { name: "Retry", exact: true })).toBeNull();
     const describedBy = fresh.getAttribute("aria-describedby");
     expect(describedBy ? document.getElementById(describedBy)?.textContent : "").toBe(description);
     expect(screen.queryByTestId("startup-wait-restart-cost")?.textContent ?? "").toBe(description);
     fireEvent.click(fresh);
     expect(screen.getByRole("dialog").querySelector("p")?.textContent?.trim()).toBe(
-      ["Start a fresh Claude Code conversation? This stops the current start.", description].filter(Boolean).join(" "),
+      [
+        "Start a fresh Claude Code conversation? This stops the current start. Any saved messages stay visible, but the new conversation starts without the old context.",
+        description,
+      ]
+        .filter(Boolean)
+        .join(" "),
     );
   });
 });
