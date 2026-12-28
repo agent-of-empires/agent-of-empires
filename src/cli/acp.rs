@@ -1825,6 +1825,33 @@ mod tests {
         assert!(adds(|c| c.host_hooks.before_session = vec!["mint".into()]));
     }
 
+    #[test]
+    fn doctor_marks_a_possibly_outdated_agent_neither_ok_nor_failed() {
+        let issue = AgentVersionIssue {
+            reason: "installed 1.0.0".into(),
+            install_command: None,
+        };
+        for (version_issue, maybe_too_old, mark) in [
+            (None, false, "[OK]"),
+            (None, true, "[-- ]"),
+            (Some(issue), true, "[!! ]"),
+        ] {
+            let entry = AgentDoctorEntry {
+                name: "opencode".into(),
+                source: "builtin".into(),
+                command_present: true,
+                description: String::new(),
+                lifecycle: crate::agents::AgentLifecycle::Active,
+                version_issue,
+                maybe_too_old,
+                problems: vec![],
+                notes: vec![],
+                install_hint: None,
+            };
+            assert_eq!(agent_mark(&entry), mark);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
