@@ -521,7 +521,8 @@ it("takes back every save of a row, and has no Undo for a word that was made aga
   press(/^Edit Ratatui/);
   press("Delete");
   const undoDelete = await restore.promise;
-  await waitFor(() => expect(rows()).toEqual([]));
+  // The toast can come before the list is drawn without the word.
+  await screen.findByText("No words yet.");
   undoDelete();
   await waitFor(() => expect(rows()).toHaveLength(1));
   press(/^Suggested/);
