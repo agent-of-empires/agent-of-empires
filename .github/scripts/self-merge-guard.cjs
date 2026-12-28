@@ -255,16 +255,20 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
 // workflow, which runs the default branch's code.
 const trusted = ({ path, event }) => path === WORKFLOW_PATH && event === 'pull_request_target';
 
+// A guard that waits for a runner has read nothing yet, so it will read the
+// current state. GitHub gives it the time it was queued as its start.
+const waiting = status => !['in_progress', 'completed'].includes(status.toLowerCase());
+
 // Whether an open PR needs a fresh guard result: no trusted one on its head,
 // or every one started before the guard inputs last changed, or before its
 // latest review or CodeRabbit summary edit. A running guard that started
-// before them may have read the old state, so it is stale too; a queued one
-// has read nothing yet.
+// before them may have read the old state, so it is stale too. A cancelled one
+// may never have started, so it does not count.
 function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns, codeChangedAt }) {
   if (isDraft) return null;
-  const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r));
+  const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r) && r.conclusion !== 'CANCELLED');
   if (!runs.length) return 'missing';
-  const started = Math.max(...runs.map(r => (r.startedAt ? Date.parse(r.startedAt) : Infinity)));
+  const started = Math.max(...runs.map(r => (waiting(r.status) ? Infinity : Date.parse(r.startedAt))));
   if (codeChangedAt && Date.parse(codeChangedAt) > started) return 'outdated';
   return latestReviewAt && Date.parse(latestReviewAt) > started ? 'stale' : null;
 }
@@ -299,7 +303,7 @@ async function headSuites(github, context, sha) {
       repository(owner: $owner, name: $repo) { object(oid: $sha) { ... on Commit {
         checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
           workflowRun { event file { path } }
-          checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
+          checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status conclusion startedAt } }
         } }
       } } }
     }`, { ...context.repo, sha });
@@ -375,7 +379,8 @@ async function warnIfStuck(core, refreshing) {
 }
 
 // Gives `sha` a guard result that read the current reviews with the current
-// guard code: a re-run checks out the base branch tip. GitHub refuses
+// guard code: a re-run checks out the base branch tip. A guard that still
+// waits for a runner is left alone. GitHub refuses
 // re-runs while the run is open or of a superseded attempt, so with `wait`
 // this polls until the newest trusted job can be re-run, and fails if it
 // cannot by the deadline; without it, a busy run is left to the next sweep.
@@ -392,6 +397,10 @@ async function refresh({ github, context, core, number, sha, wait, now, sleep, e
   for (;;) {
     const { job, run } = await trustedGuard(github, context, sha);
     if (!job) throw stuck(`#${number} has no guard job at ${sha} to re-run`);
+    if (waiting(job.status)) {
+      core.info(`Guard job ${job.id} for #${number} has not started, so it will read the current state.`);
+      return;
+    }
     if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
       try {
         await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
