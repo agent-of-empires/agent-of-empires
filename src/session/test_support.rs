@@ -898,6 +898,13 @@ pub fn use_config_dir_first(tool: &str) {
     container_config::take_launch_config_dirs(selection, &session, "first").unwrap();
 }
 
+/// Free every config directory [`use_config_dir_first`] or a launch took.
+#[cfg(test)]
+pub(crate) fn forget_config_dir_uses() {
+    let app = crate::session::get_app_dir().unwrap();
+    crate::migrations::v033_isolate_sandbox_content::forget_first_users(&app);
+}
+
 #[cfg(unix)]
 pub struct BlockedFolder(pub PathBuf);
 

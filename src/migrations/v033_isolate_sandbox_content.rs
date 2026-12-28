@@ -743,6 +743,14 @@ pub(crate) fn record_first_user(app: &Path, host: &Path, agent: &str) -> Result<
     write_receipt(&first_use_path(app, host)?, &first)
 }
 
+#[cfg(test)]
+pub(crate) fn forget_first_users(app: &Path) {
+    let records = glob::glob(app.join(RECEIPTS).join("first-use-*").to_str().unwrap());
+    for record in records.unwrap() {
+        fs::remove_file(record.unwrap()).unwrap();
+    }
+}
+
 /// Prove ownership of the pinned directory, independently of role readiness.
 pub(crate) fn owns_content_root(app: &Path, instance: &str, root: &AnchoredDir) -> Result<bool> {
     let path = canonical_expected_path(root.path())?;
@@ -2816,11 +2824,11 @@ fn reconcile_in_with(
                     refused.insert(id);
                     continue;
                 }
-                // A launch of another tool, and a sweep of an agent that shares
-                // another's directory, leave this store pending.
-                if !needed(&tool)
-                    && (planned.is_some() || error.is::<container_config::SharedConfigDir>())
-                {
+                // A launch of another tool, and any agent but the launched one that
+                // shares another's directory, leave this store pending. The latter
+                // has no journal left to block the launch.
+                let shared = error.is::<container_config::SharedConfigDir>();
+                if (shared && !launched(&tool)) || (planned.is_some() && !needed(&tool)) {
                     progress::sandbox_deferred(&id, format_args!("{error:#}"));
                     continue;
                 }
@@ -3078,7 +3086,6 @@ fn ensure_fresh_content_with(
                 }
             }
             ensure_private_recovery(app, instance, &migration_targets(app, &planned)?, exposure)?;
-            container_config::take_config_dirs(app, roots, home, &config.session)?;
             // The receipt carries this launch's command, so staging, a replay
             // included, seeds its rows.
             let row = serde_json::json!({"id":instance,"tool":tool,"command":selection.command});
@@ -3126,8 +3133,6 @@ fn ensure_fresh_content_with(
     if !roots_ready(app, instance, tool, roots)? {
         bail!("native content roots changed during launch admission");
     }
-    // A store that was ready may be in a directory with no record yet.
-    container_config::take_config_dirs(app, roots, home, &config.session)?;
     Ok(transition)
 }
 
@@ -5775,6 +5780,53 @@ mod tests {
         sweep().unwrap();
         assert!(instance_ready(second).unwrap());
         assert_eq!(kept(), b"claude");
+    }
+
+    /// A session switched away from an agent that may not use the folder still
+    /// launches, dropping what an interrupted move planned for that agent.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_does_not_fail_for_the_agent_its_session_left() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::config::update_config(|config| {
+            for tool in ["antigravity", "claude"] {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.into(), home.join("shared").to_str().unwrap().into());
+            }
+        })
+        .unwrap();
+        crate::session::test_support::use_config_dir_first("antigravity");
+        // Beside the config folder: a mount above it would defer the move.
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("s", project.to_str().unwrap());
+        instance.tool = "antigravity".into();
+        let prior = &mut instance.prior_tool_session_ids;
+        prior.insert("claude".into(), Default::default());
+        let root = instance_roots(&instance).unwrap().remove(0);
+        fs::create_dir_all(&root.path).unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] =
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "c"});
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&[&row]).unwrap(),
+        )
+        .unwrap();
+        let config = crate::session::Config::load().unwrap();
+        let left = row_roots(&row, "claude", &home, &config).unwrap();
+        checked_receipt(&app, &row, "claude", &left).unwrap();
+
+        let planned =
+            container_config::LaunchDeclaration::resolve("antigravity", None, &config.session);
+        let id = Some(instance.id.as_str());
+        let exposure = |_: &str| Ok(Vec::new());
+        let probes: ReconcileProbes<'_> = (&|_| Ok(false), &|_| Ok(true), &exposure);
+        reconcile_in_with(&app, &home, id, true, probes, Some(&planned)).unwrap();
+        assert!(roots_ready(&app, &instance.id, "antigravity", &[root]).unwrap());
     }
 
     #[test]

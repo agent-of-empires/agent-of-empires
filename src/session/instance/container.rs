@@ -655,8 +655,6 @@ impl Instance {
                 if container.is_running()? && self.must_replace(&container)? {
                     container.stop()?;
                 }
-            } else if moves {
-                self.take_config_dirs(&plan.declaration, &profile_config.session)?;
             }
             if moves && self.move_sandbox_store_in(store, &container, &plan.declaration)? {
                 self.reconcile_from_store(store)?;
@@ -819,6 +817,7 @@ impl Instance {
             );
             let config =
                 self.build_container_config_with(&launch_config, fold, Some(&declaration))?;
+            self.take_config_dirs(&declaration, &profile_config.session)?;
             self.finish_container_reuse(
                 &container,
                 &config,
@@ -874,6 +873,7 @@ impl Instance {
                 // launch must replace may be running here.
                 let force = wrong_tool && self.must_replace(&container)?;
                 checkpoint()?;
+                self.take_config_dirs(&declaration, &profile_config.session)?;
                 container.remove(force)?;
             } else {
                 if acp_workspace_guard {
@@ -893,6 +893,7 @@ impl Instance {
                     &self.container_workdir(),
                     self.is_yolo_mode(),
                 )?;
+                self.take_config_dirs(&declaration, &profile_config.session)?;
                 container.start()?;
                 self.finish_container_reuse(
                     &container,
@@ -970,6 +971,7 @@ impl Instance {
                 .and_then(|sandbox| sandbox.container_workdir.as_deref()),
         );
         checkpoint()?;
+        self.take_config_dirs(&declaration, &profile_config.session)?;
         container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
@@ -2153,7 +2155,9 @@ impl Instance {
         )
     }
 
-    /// [`Self::check_config_dirs`], and keep the directories for this agent.
+    /// [`Self::check_config_dirs`], and keep the directories for this agent. Runs
+    /// once nothing else can refuse the launch, before it stops, removes, starts or
+    /// creates its container.
     fn take_config_dirs(
         &self,
         declaration: &container_config::LaunchDeclaration,
@@ -3764,6 +3768,7 @@ sandbox = "always"
             for stale in ["calls", "removed", "no-image", "during"] {
                 let _ = std::fs::remove_file(path(stale));
             }
+            crate::session::test_support::forget_config_dir_uses();
             let recovery = path(crate::migrations::v033_isolate_sandbox_content::RECOVERY);
             for stale in [&path(".claude"), &recovery] {
                 let _ = std::fs::remove_dir_all(stale);
@@ -4031,6 +4036,14 @@ sandbox = "always"
             assert_eq!(path("removed").exists(), removed || absent, "{case}");
             let created = calls.lines().any(|call| call.starts_with("run "));
             assert_eq!(created, removed, "{case}");
+            if instance.tool == "claude" {
+                // A refused launch does not take the folder.
+                use crate::migrations::v033_isolate_sandbox_content as content;
+                let host = content::instance_roots(&instance).unwrap().remove(0).host;
+                let app = crate::session::get_app_dir().unwrap();
+                let first = content::first_user(&app, &host).unwrap();
+                assert_eq!(first.as_deref() == Some("claude"), removed, "{case}");
+            }
             let stopped = calls.lines().any(|call| call.starts_with("stop"));
             assert!(removed || !stopped, "{case}");
             let deferred = ["legacy peer", "exposed ", "recovery ", "orphan "];
