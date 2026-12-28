@@ -1410,17 +1410,28 @@ describe("sendPrompt outcomes", () => {
       return undefined;
     });
     const { result } = await openSession("s-1");
-    await act(() => result.current.sendPrompt("same content"));
+    const sent = await act(() => result.current.sendPrompt("same content", [SHOT]));
     await flushAsync();
     const [first, retry] = posts("/acp/prompt");
     const id = JSON.parse(first!.body!).prompt_id;
     expect(id).toBeTruthy();
     expect(retry?.body).toEqual(first!.body);
-    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([{ id, text: "same content" }]);
+    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([
+      { id, text: "same content", attachments: [{ name: SHOT.name, data: SHOT.dataB64 }] },
+    ]);
     expect(result.current.state.queuedPrompts).toEqual([]);
     if (outcome === "delivery_unknown") {
-      expect(result.current.state.interactionError?.message).toMatch(/could not confirm delivery/i);
+      expect(sent).toMatchObject({
+        kind: "uncertain",
+        rowId: id,
+        message: expect.stringMatching(/could not confirm delivery/i),
+      });
+      expect(result.current.state.optimisticRows).toMatchObject([
+        { id, text: "same content", unconfirmed: true, attachments: [{ name: SHOT.name, size: 3 }] },
+      ]);
     } else {
+      expect(sent).toMatchObject({ kind: "refused" });
+      expect(result.current.state.optimisticRows).toEqual([]);
       expect(result.current.state.interactionError).toBeNull();
     }
 
@@ -1431,6 +1442,41 @@ describe("sendPrompt outcomes", () => {
     expect(nextId).not.toBe(id);
     expect(JSON.parse(posts("/queue")[1]!.body!)).toMatchObject({ id: nextId, text: "same content" });
   });
+
+  it.each(["removed", "cleared"] as const)(
+    "does not revive a %s fallback after a late unknown receipt",
+    async (action) => {
+      const reply = Promise.withResolvers<Response>();
+      const started = Promise.withResolvers<string>();
+      const removed = Promise.withResolvers<void>();
+      calls = installAcpFakes(({ url, method, body }) => {
+        if (url.includes("/acp/prompt")) return new Response("worker_not_ready", { status: 503 });
+        if (url.endsWith("/queue") && method === "POST") {
+          started.resolve(JSON.parse(body!).id);
+          return reply.promise;
+        }
+        if (method === "DELETE" || method === "PATCH") return new Response(null, { status: 204 });
+      });
+      const sessionId = `s-late-unknown-${action}`;
+      const hook = await openSession(sessionId);
+      onTestFinished(subscribeQueueDrops(sessionId, () => removed.resolve()));
+      let sending!: Promise<PromptSendOutcome>;
+      act(() => void (sending = hook.result.current.sendPrompt("hello")));
+      const id = await started.promise;
+      await waitFor(() => expect(hook.result.current.state.queuedPrompts).toMatchObject([{ id, text: "hello" }]));
+      act(() =>
+        action === "removed" ? hook.result.current.removeQueuedPrompt(id) : hook.result.current.clearQueue([id]),
+      );
+      // The Daemon has confirmed the removal before the earlier queue response reaches the browser.
+      await removed.promise;
+      await act(async () => reply.resolve(json({ id, delivery_unknown: true })));
+      expect(await sending).toMatchObject({ kind: "refused" });
+      expect(hook.result.current.state.queuedPrompts).toEqual([]);
+      expect(hook.result.current.state.optimisticRows).toEqual([]);
+      expect(hook.result.current.state.interactionError).toBeNull();
+      hook.unmount();
+    },
+  );
 
   describe("auto-wake (#1581)", () => {
     const failingWake =

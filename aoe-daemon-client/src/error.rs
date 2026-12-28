@@ -68,6 +68,8 @@ pub enum ApiErrorCode {
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    ResumeTargetRefused,
+    ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
@@ -95,6 +97,7 @@ pub enum ApiErrorCode {
     PinNamespaceBusy,
     OutcomeUnconfirmed,
     CleanupInventoryUnavailable,
+    MaintenanceUnavailable,
     CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
@@ -260,6 +263,8 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::ResumeTargetRefused => "resume_target_refused",
+            Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
@@ -279,6 +284,7 @@ impl ApiErrorCode {
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::MaintenanceUnavailable => "maintenance_unavailable",
             Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
@@ -465,6 +471,8 @@ impl ApiErrorCode {
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
+            | Self::ResumeTargetRefused
+            | Self::ImportRefused
             | Self::WorkingDirMissing
             | Self::BranchNotFound
             | Self::AttachProjectRefused
@@ -523,6 +531,7 @@ impl ApiErrorCode {
             }
             Self::OutcomeUnconfirmed
             | Self::CleanupInventoryUnavailable
+            | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
             | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
@@ -600,12 +609,15 @@ impl ApiErrorCode {
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"maintenance_unavailable" => Self::MaintenanceUnavailable,
             b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"resume_target_refused" => Self::ResumeTargetRefused,
+            b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
@@ -1158,6 +1170,8 @@ mod tests {
             ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
+            ResumeTargetRefused,
+            ImportRefused,
             WorkerNotReady,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
@@ -1173,6 +1187,7 @@ mod tests {
             OutcomeUnconfirmed,
             AcpWorkerRetirementPending,
             CleanupInventoryUnavailable,
+            MaintenanceUnavailable,
             CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,

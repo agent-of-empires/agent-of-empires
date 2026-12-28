@@ -397,6 +397,13 @@ export function SettingsView({
   useEffect(countSuggestedWords, []);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
+  const [wasPhoneList, setWasPhoneList] = useState(phoneList);
+  if (wasPhoneList !== phoneList) {
+    // Values belong to this list visit, not to the hidden Settings page.
+    setWasPhoneList(phoneList);
+    setDeviceCount(null);
+    setThemeLabels(null);
+  }
   useEffect(() => {
     if (!phoneList) return;
     let live = true;
