@@ -752,10 +752,14 @@ impl ConversationCarry {
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
                 if self.required {
-                    let copied = recorded.execute().and_then(|copied| {
-                        anyhow::ensure!(copied.contains(sid), "no transcript of {sid} was found");
+                    let copied = (|| {
+                        // A later segment may lie beyond the cap, even with one found.
+                        let source = AnchoredDir::open(&recorded.source_root)?;
+                        let (_, capped) = claude_transcripts_for(&source, claude_pattern()?, sid)?;
+                        anyhow::ensure!(!capped, "the transcripts of {sid} may exceed the scan");
+                        anyhow::ensure!(recorded.execute()?.contains(sid), "{sid} was not copied");
                         Ok(())
-                    });
+                    })();
                     if let Err(error) = copied {
                         tracing::warn!(
                             target: "session.store",
