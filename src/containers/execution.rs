@@ -35,6 +35,14 @@ pub(crate) fn persisted_sample() -> Value {
 /// 15 s a client waits for a rename or a restore, so it gets the question and not a timeout.
 const RECORDED_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The routing keys that pick which store a local Podman uses.
+const PODMAN_STORE_KEYS: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "CONTAINERS_STORAGE_CONF",
+];
+
 const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
@@ -101,11 +109,21 @@ impl RuntimeExecutionSnapshot {
             return true;
         }
         // `local://podman` names no store: the environment picks it.
-        self.endpoint == "local://podman"
-            && ambient != *self
-            && self
-                .store()
-                .is_none_or(|store| ambient.store() != Some(store))
+        if self.endpoint != "local://podman"
+            || PODMAN_STORE_KEYS
+                .iter()
+                .all(|key| self.value(key) == ambient.value(key))
+        {
+            return false;
+        }
+        // With today's program and folder: the recorded ones may be gone.
+        let mut saved = ambient.clone();
+        for key in PODMAN_STORE_KEYS {
+            saved.set(key, self.value(key).map(str::to_owned));
+        }
+        saved
+            .store()
+            .is_none_or(|store| ambient.store() != Some(store))
     }
 
     /// The local Podman store this route reaches, when it answers.

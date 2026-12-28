@@ -912,12 +912,14 @@ mod tests {
         for (key, store, elsewhere) in [
             ("CONTAINERS_CONF", "default", false),
             ("CONTAINERS_STORAGE_CONF", "other", true),
+            // The same store, recorded with a program and folder since removed.
+            ("SSH_AUTH_SOCK", "default", false),
         ] {
             // Only this row's store has the container.
             let _ = std::fs::remove_file(root.path().join("default").join(&name));
             std::fs::create_dir_all(root.path().join(store)).unwrap();
             std::fs::write(root.path().join(store).join(&name), "true").unwrap();
-            let pin = SandboxPin {
+            let mut pin = SandboxPin {
                 runtime: crate::containers::RuntimeExecutionSnapshot::capture_with(
                     &crate::containers::get_container_runtime(),
                     &[(key.into(), store.into())],
@@ -925,6 +927,10 @@ mod tests {
                 .unwrap(),
                 container_id: name.clone(),
             };
+            if key == "SSH_AUTH_SOCK" {
+                pin.runtime.cwd = root.path().join("gone");
+                pin.runtime.program = root.path().join("gone/podman");
+            }
             assert_eq!(pinned_elsewhere(Some(&pin)).is_some(), elsewhere, "{key}");
             assert!(
                 has_sandbox_container(id, true, Some(&pin)).unwrap(),

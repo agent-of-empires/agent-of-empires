@@ -985,7 +985,16 @@ pub async fn trash_session(
             Ok(()) => {
                 let outcome = crate::session::trash::prepare_trashed_worktree(&mut instance);
                 if retrying && !matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. }) {
-                    crate::session::trash::recover_trashed_worktree_move(&mut instance).unwrap_or(outcome)
+                    use crate::session::trash::{RelocateOutcome, STOP_FAILED};
+                    match (crate::session::trash::recover_trashed_worktree_move(&mut instance), outcome) {
+                        // The move had landed; the stop warning still has to reach the user.
+                        (Some(RelocateOutcome::Relocated { from, to, .. }), RelocateOutcome::Failed { reason })
+                            if reason == STOP_FAILED =>
+                        {
+                            RelocateOutcome::Relocated { from, to, warning: Some(reason) }
+                        }
+                        (recovered, outcome) => recovered.unwrap_or(outcome),
+                    }
                 } else {
                     outcome
                 }

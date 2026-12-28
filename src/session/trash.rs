@@ -421,6 +421,11 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
     })
 }
 
+/// What a client shows when the sandbox container of a trashed session did not stop.
+pub const STOP_FAILED: &str =
+    "AoE could not stop the session's sandbox container, so it may still \
+                               run. Check its container runtime.";
+
 /// Stop, but retain, the sandbox container of a trashed session. `Err` is for the user.
 pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
     crate::session::worktree_edit::stop_sandbox_container(
@@ -431,9 +436,7 @@ pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
     .map_err(|error| {
         tracing::warn!(target: "session.trash", session = %inst.id,
             "stopping the sandbox container of a trashed session failed: {error}");
-        "AoE could not stop the session's sandbox container, so it may still run. Check its \
-         container runtime."
-            .to_string()
+        STOP_FAILED.to_string()
     })
 }
 
