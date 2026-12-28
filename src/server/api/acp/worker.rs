@@ -1384,13 +1384,13 @@ async fn check_switch_target(
 /// long one, so this ends only an agent that hangs.
 const SWITCH_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// Waits until the agent of a switch runs, and returns the conversation it reported. Answering
+/// Waits until the agent of a switch runs, and returns the conversation it opened. Answering
 /// `initialize` is not enough: a missing sign-in shows only after it.
 async fn agent_started(
     state: &AppState,
     id: &str,
     started: tokio::sync::oneshot::Receiver<crate::acp::runner_lifecycle::SwitchStart>,
-) -> Result<String, SupervisorError> {
+) -> Result<crate::acp::runner_lifecycle::SwitchConversation, SupervisorError> {
     let start = tokio::select! {
         biased;
         start = started => start,
@@ -1736,7 +1736,7 @@ async fn switch_agent(
             &state,
             native,
             &id,
-            (launch_epoch, conversation),
+            (launch_epoch, conversation.id),
             container,
             agent_change(&target, model.as_deref()),
         )
@@ -2213,9 +2213,6 @@ async fn switch_provider_checked(
         .map(|container| (container, native.clone()));
 
     let model_cleared = instance.agent_model.is_some() && instance.agent_model != model;
-    // A session that never started a conversation has none to lose.
-    let context_reset =
-        instance.acp_session_id.is_some() && instance.acp_load_session_capable == Some(false);
     let change = provider_change(&provider, model);
     let mut switched = instance.clone();
     change(&mut switched);
@@ -2257,7 +2254,8 @@ async fn switch_provider_checked(
                 .await)
         }
     };
-    let launched = (launch_epoch, conversation);
+    let context_reset = conversation.context_reset;
+    let launched = (launch_epoch, conversation.id);
     let _exclusion = match complete_switch(&state, native, &id, launched, container, change).await {
         Ok(exclusion) => exclusion,
         Err(error) => {
@@ -4623,6 +4621,50 @@ mod tests {
             assert_eq!(row.is_idle_dormant(), status == Stopped, "{case}");
             let fenced = crate::process::worker_registry::stop_requested(&id);
             assert_eq!(fenced, status == Stopped, "{case}");
+        }
+    }
+
+    /// The answer tells what the agent did, not what the old one could do.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_provider_switch_answers_whether_the_conversation_was_reset() {
+        use crate::acp::state::Event;
+        use crate::server::test_support as support;
+        for (capable, reset) in [(true, true), (true, false), (false, false)] {
+            let case = format!("capable={capable} reset={reset}");
+            let _app = crate::session::test_support::isolate_app_dir();
+            let mut row = crate::session::Instance::new("claude", "/tmp");
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            row.acp_session_id = Some("acp-old".into());
+            row.acp_load_session_capable = Some(capable);
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let (start, senders) = support::succeeding_launcher_with_senders();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, session| {
+                let (start, senders) = (start(config, session), senders.clone());
+                Box::pin(async move {
+                    let client = start.await?;
+                    let sender = senders.lock().unwrap().last().cloned().unwrap();
+                    // What the client reports for a load that failed, or that worked.
+                    if reset {
+                        let reason = "session/load failed".into();
+                        let reset = Event::SessionContextReset { reason };
+                        sender.try_send(reset).unwrap();
+                    }
+                    let acp_session_id = if reset { "acp-new" } else { "acp-old" }.into();
+                    let assigned = Event::AcpSessionAssigned { acp_session_id };
+                    sender.try_send(assigned).unwrap();
+                    Ok(client)
+                })
+            });
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let answer = switch_for_test(state, id, "provider", "vertex").await;
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+            let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            assert_eq!(body["context_reset"], reset, "{case}: {body}");
         }
     }
 

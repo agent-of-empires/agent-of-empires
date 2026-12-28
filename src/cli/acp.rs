@@ -245,8 +245,8 @@ pub enum AcpCommands {
     /// Re-route a session to another LLM provider its agent declares, such
     /// as Claude's api, bedrock or vertex, keeping the transcript. Refused
     /// mid-turn; once idle the worker restarts and resumes the same
-    /// conversation, with a warning when it starts a new one because its
-    /// adapter cannot load it. Credentials are not provisioned by
+    /// conversation, with a warning when it had to start a new one because
+    /// it could not load it. Credentials are not provisioned by
     /// this: the target provider's own variables must already be set on the
     /// host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`
     /// for vertex). The session's chosen model resets, because model ids differ

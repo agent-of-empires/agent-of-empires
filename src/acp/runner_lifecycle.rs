@@ -168,9 +168,17 @@ pub enum StopTerminal {
     Published,
 }
 
+/// The conversation that the agent of a switch opened.
+#[derive(Debug)]
+pub struct SwitchConversation {
+    pub id: String,
+    /// Whether the transcript got a context reset for it.
+    pub context_reset: bool,
+}
+
 /// How the agent of a switch started: the conversation it reported, or why it ended before that,
 /// `None` when it was stopped or replaced.
-pub type SwitchStart = Result<String, Option<crate::acp::acp_client::AcpError>>;
+pub type SwitchStart = Result<SwitchConversation, Option<crate::acp::acp_client::AcpError>>;
 
 struct Construction {
     id: uuid::Uuid,
@@ -2853,8 +2861,11 @@ mod tests {
         assert!(respawn.switched_from().is_some());
         assert_eq!(respawn.switched_from(), first.switched_from());
         assert!(table.switch_is_unsaved(respawn.epoch(), &row));
-        respawn.answer_switch(Ok("acp-1".into()));
-        assert!(matches!(started.try_recv(), Ok(Ok(id)) if id == "acp-1"));
+        respawn.answer_switch(Ok(SwitchConversation {
+            id: "acp-1".into(),
+            context_reset: false,
+        }));
+        assert!(matches!(started.try_recv(), Ok(Ok(opened)) if opened.id == "acp-1"));
         assert_eq!(respawn.epoch(), 11);
         assert_eq!(previous, Some(identity(1, 10)));
         assert_eq!(table.phase(ID), WorkerPhase::Resuming);
