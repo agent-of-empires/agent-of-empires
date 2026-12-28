@@ -259,18 +259,20 @@ const trusted = ({ path, event }) => path === WORKFLOW_PATH && event === 'pull_r
 // current state. GitHub gives it the time it was queued as its start.
 const waiting = status => !['in_progress', 'completed'].includes(status.toLowerCase());
 
-// Whether an open PR needs a fresh guard result: no trusted one on its head,
-// or every one started before the guard inputs last changed, or before its
-// latest review or CodeRabbit summary edit. A running guard that started
-// before them may have read the old state, so it is stale too. A cancelled one
-// may never have started, so it does not count.
+// Whether an open PR needs a fresh guard result: the trusted one that started
+// last on its head is missing or cancelled, or it started before the guard
+// inputs last changed, or before its latest review or CodeRabbit summary edit.
+// A running guard that started before them may have read the old state, so it
+// is stale too.
 function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns, codeChangedAt }) {
   if (isDraft) return null;
-  const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r) && r.conclusion !== 'CANCELLED');
-  if (!runs.length) return 'missing';
-  const started = Math.max(...runs.map(r => (waiting(r.status) ? Infinity : Date.parse(r.startedAt))));
-  if (codeChangedAt && Date.parse(codeChangedAt) > started) return 'outdated';
-  return latestReviewAt && Date.parse(latestReviewAt) > started ? 'stale' : null;
+  const start = r => (waiting(r.status) ? Infinity : Date.parse(r.startedAt) || 0);
+  const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r));
+  const last = runs.reduce((a, b) => (a && start(a) > start(b) ? a : b), null);
+  // GitHub shows the newest result, so an older good one does not help.
+  if (!last || last.conclusion === 'CANCELLED') return 'missing';
+  if (codeChangedAt && Date.parse(codeChangedAt) > start(last)) return 'outdated';
+  return latestReviewAt && Date.parse(latestReviewAt) > start(last) ? 'stale' : null;
 }
 
 const COMMENT_TIMES = 'createdAt lastEditedAt author { __typename login }';
@@ -473,7 +475,7 @@ async function rerun({ github, context, core, sleep = ms => new Promise(r => set
   if (issue) {
     const facts = await prFacts(github, context, issue.number);
     if (!needsGuard({ ...facts, codeChangedAt })) {
-      core.info(`#${issue.number} has a current guard result at ${facts.headRefOid}.`);
+      core.info(`#${issue.number} needs no new guard result at ${facts.headRefOid}.`);
       return;
     }
     await warnIfStuck(core, refresh({ ...opts, number: issue.number, sha: facts.headRefOid, wait: true }));
@@ -514,7 +516,7 @@ async function rerun({ github, context, core, sleep = ms => new Promise(r => set
   if (!matching.length) core.info(`No open PR has head ${sha}.`);
   for (const { number } of matching) {
     if (!reviewed && !needsGuard({ ...await prFacts(github, context, number), codeChangedAt })) {
-      core.info(`#${number} has a current guard result at ${sha}.`);
+      core.info(`#${number} needs no new guard result at ${sha}.`);
       continue;
     }
     await warnIfStuck(core, refresh({ ...opts, number, sha, wait: true }));

@@ -279,8 +279,10 @@ test('needsGuard', () => {
     ['guard running since after the review', { latestReviewAt: at(1), guardRuns: [run('IN_PROGRESS', at(2))] }, null],
     ['queued guard has read nothing yet', { latestReviewAt: at(3),
       guardRuns: [run('COMPLETED', at(1)), run('QUEUED', at(2))] }, null],
-    ['guard cancelled while it was queued', { latestReviewAt: at(2),
-      guardRuns: [run('COMPLETED', at(1)), { ...run('COMPLETED', at(3)), conclusion: 'CANCELLED' }] }, 'stale'],
+    ['newest guard cancelled', { latestReviewAt: at(1),
+      guardRuns: [run('COMPLETED', at(2)), { ...run('COMPLETED', at(3)), conclusion: 'CANCELLED' }] }, 'missing'],
+    ['older guard cancelled', { latestReviewAt: at(1),
+      guardRuns: [{ ...run('COMPLETED', at(2)), conclusion: 'CANCELLED' }, run('COMPLETED', at(3))] }, null],
     ['draft', { isDraft: true, guardRuns: [] }, null],
   ]) assert.equal(guard.needsGuard({ isDraft: false, headRefOid: head, latestReviewAt: null, ...facts }), reason, name);
 });
