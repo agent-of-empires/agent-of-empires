@@ -623,6 +623,36 @@ jobs:
         run: cargo nextest run --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
         run: cargo nextest run --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
+      # A login shell that a test leaves behind keeps one of the Mac's 511 terminals
+      # until a restart.
+      - name: End shells the tests left (self-hosted Mac)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          LC_ALL: C
+          TZ: UTC
+        run: |
+          start=$(stat -f %m "$RUNNER_TEMP/job-start") || exit 0
+          # This account's login shells that lead a session, have no parent and started
+          # after this job. A background job of an open shell leads no session.
+          left() {
+            ps -U "$(id -u)" -o pid=,ppid=,stat=,lstart=,comm= |
+              while read -r pid ppid stat _ month day time year name; do
+                case "$ppid $stat $name" in '1 '*s*' -zsh' | '1 '*s*' -bash' | '1 '*s*' -sh') ;; *) continue ;; esac
+                began=$(date -j -f '%b %d %T %Y' "$month $day $time $year" +%s)
+                if [ "$began" -gt "$start" ]; then echo "$pid"; fi
+              done
+          }
+          # As below: a match is another runner's job, and a shell may be its own.
+          if pgrep -x -u "$(id -u)" Runner.Worker > /dev/null; then
+            echo "Another job is running, no shell ended."
+            exit 0
+          fi
+          found=$(left)
+          for pid in $found; do kill -HUP "$pid" || true; done
+          sleep 2
+          echo "Leftover shells: $(($(wc -w <<< "$found"))), still there: $(($(left | wc -l)))"
       # Covers what emptying RUNNER_TEMP does not: mounted disk images, and the
       # tests that always use /tmp.
       - name: Remove what the tests left (self-hosted Mac)
