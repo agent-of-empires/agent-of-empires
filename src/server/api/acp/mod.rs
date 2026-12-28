@@ -1567,7 +1567,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn terminal_handoff_does_not_lock_other_sessions_during_storage_contention() {
+    async fn contended_handoff_keeps_the_old_identity_visible_until_commit() {
         use anyhow::Context as _;
         use futures_util::FutureExt as _;
         use std::time::Duration;
@@ -1778,20 +1778,19 @@ mod tests {
             Ok(result) => result.expect("listener drained before cleanup"),
             Err(panic) => std::panic::resume_unwind(panic),
         }
-        let rows = state.instances.read().await;
-        let row = rows.iter().find(|row| row.id == id).unwrap();
-        assert_eq!(row.view, crate::session::View::Terminal);
-        assert_eq!(row.acp_session_id, None);
-        assert!(expected.matches(row));
-        drop(rows);
-        let rows = crate::session::Storage::new_unwatched(profile)
-            .unwrap()
-            .load()
-            .unwrap();
-        let row = rows.iter().find(|row| row.id == id).unwrap();
-        assert_eq!(row.view, crate::session::View::Terminal);
-        assert_eq!(row.acp_session_id, None);
-        assert!(expected.matches(row));
+        let assert_committed = |rows: &[crate::session::Instance]| {
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.view, crate::session::View::Terminal);
+            assert_eq!(row.acp_session_id, None);
+            assert!(expected.matches(row));
+        };
+        assert_committed(&state.instances.read().await);
+        assert_committed(
+            &crate::session::Storage::new_unwatched(profile)
+                .unwrap()
+                .load()
+                .unwrap(),
+        );
     }
 
     /// Shared by the agent switch and the selector picks: names the operation,

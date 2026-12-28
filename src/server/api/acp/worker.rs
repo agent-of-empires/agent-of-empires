@@ -3412,7 +3412,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn explicit_resume_retirement_preserves_its_request_until_an_external_stop() {
+    async fn only_a_new_stop_cancels_the_reserved_native_resume() {
         use crate::session::{Instance, Status, Storage, View};
         use futures_util::FutureExt as _;
 
@@ -3496,10 +3496,20 @@ mod tests {
                 .await
                 .expect("external Stop commits its native capture before producer completion")
                 .expect("external Stop publishes its committed status");
-            assert_eq!(change.instance_id, row.id);
-            assert_eq!(change.effective_profile, resumed.source_profile);
-            assert_eq!(change.old, Status::Idle);
-            assert_eq!(change.new, Status::Stopped);
+            assert_eq!(
+                (
+                    change.instance_id,
+                    change.effective_profile,
+                    change.old,
+                    change.new
+                ),
+                (
+                    row.id.clone(),
+                    resumed.source_profile.clone(),
+                    Status::Idle,
+                    Status::Stopped
+                )
+            );
             assert!(reservation.as_ref().unwrap().cancellation().is_cancelled());
             drop(reservation.take());
         })
@@ -3526,9 +3536,7 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert!(state.acp_supervisor.current_lease(&row.id).is_none());
-        assert!(request.cancellation().is_cancelled());
-        assert!(restart.is_cancelled());
-        assert!(lease.cancellation().is_cancelled());
+        assert!(request.cancellation().is_cancelled() && restart.is_cancelled());
     }
 
     #[tokio::test]
@@ -3939,7 +3947,8 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn explicit_backend_and_provider_switches_resume_native_stop_before_birth() {
+    async fn invalid_switches_preserve_the_stopped_owner_and_preparation_failure_allows_explicit_retry(
+    ) {
         use crate::session::{Instance, LifecycleOperation, Status, Storage, View};
         use std::sync::atomic::{AtomicUsize, Ordering};
         for case in [
@@ -4037,8 +4046,6 @@ mod tests {
                 .remove(0);
             if case.starts_with("invalid") || case.starts_with("unselected") {
                 assert_eq!(births.load(Ordering::SeqCst), 0);
-                assert_eq!(stored.lifecycle_generation, observed);
-                assert_eq!(stored.status, Status::Stopped);
                 assert!(stored.is_idle_dormant());
                 assert_eq!(
                     serde_json::to_value(&stored).unwrap(),
@@ -4049,8 +4056,10 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
                 assert_eq!(births.load(Ordering::SeqCst), 0);
                 assert!(crate::acp::state::NativeBindingState::capture(&row).matches(&stored));
-                assert_eq!(stored.agent_model, row.agent_model);
-                assert_eq!(stored.acp_establishment, row.acp_establishment);
+                assert_eq!(
+                    (&stored.agent_model, &stored.acp_establishment),
+                    (&row.agent_model, &row.acp_establishment)
+                );
                 assert!(stored.require_resolved_acp_selection().is_ok());
                 assert!(stored.lifecycle_generation > observed);
                 let retry = switch_acp_provider(

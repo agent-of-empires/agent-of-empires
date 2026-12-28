@@ -1271,7 +1271,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn creation_boundary_preserves_negotiated_acp_capability() {
+    async fn creation_commit_persists_native_load_capability_over_the_launch_snapshot() {
         use crate::server::managed::with_managed;
         use crate::session::Status;
         use std::time::Duration;
@@ -1323,6 +1323,10 @@ mod tests {
                         let native = NativeSessionStore::open(producer_state, "test", Some(producer_id)).unwrap();
                         launching.commit_created_launch(&native, generation, Status::Idle)
                     }).await.unwrap().unwrap();
+                    let rows = crate::session::Storage::open_unwatched("test").unwrap()
+                        .load_instances_complete().unwrap();
+                    let committed = rows.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(committed.acp_load_session_capable, Some(capable));
                     assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
                     listener.abort();
                     let _ = listener.await;

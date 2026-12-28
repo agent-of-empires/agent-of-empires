@@ -8760,7 +8760,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
     /// after publication must still close the turn it opened.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_forwarded_clear_that_fails_after_publication_closes_its_turn() {
+    async fn native_eof_retires_a_published_clear_without_forwarding_it() {
         use crate::server::managed::with_managed;
         use crate::server::test_support::managed_control_session;
         use std::time::Duration;
@@ -8813,24 +8813,26 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 let _pause = live.client.pause_drain().await;
                 live.native.close_stdout().await;
                 tokio::time::timeout(Duration::from_secs(10), async {
-                    while service
-                        .prompt_native_unavailability(&id)
-                        .await
-                        .unwrap()
-                        .is_none()
-                    {
+                    loop {
+                        if service
+                            .prompt_native_unavailability(&id)
+                            .await
+                            .unwrap()
+                            .is_some()
+                        {
+                            break;
+                        }
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .expect("physical EOF before forwarding");
-                tokio::time::timeout(Duration::from_secs(10), published.wait())
-                    .await
-                    .unwrap();
-                let outcome = tokio::time::timeout(Duration::from_secs(10), send)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let (_, outcome) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(published.wait(), send)
+                })
+                .await
+                .unwrap();
+                let outcome = outcome.unwrap();
                 assert!(matches!(outcome, Err(ref e) if e.published()));
                 assert_eq!(live.native.requests(), before);
                 assert!(!service.fold_control_state(&id).await.unwrap().turn_active);

@@ -4873,7 +4873,7 @@ mod tests {
     /// Publication holds its owner through persistence, before the reaper's final sweep.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_start_in_flight_in_the_drain_cannot_outlive_the_reap_sweep() {
+    async fn reap_fences_replacement_until_the_old_owner_finishes_publishing() {
         let _home = isolate_home();
         let mut p = parked(|event| matches!(event, Event::BackgroundTaskStarted { .. }));
         let id = "s-reap-inflight-start";
@@ -4933,11 +4933,10 @@ mod tests {
         let (observed, activity) = p
             .sup
             .idle_observation(id)
-            .expect("the try-only observer need not retain another publication's mutex");
-        assert_eq!(observed, lease);
+            .expect("owned observation during store IO");
         assert_eq!(
-            Some(activity),
-            super::super::try_activity_seq(&p.sup.next_seqs, id)
+            (observed, Some(activity)),
+            (lease, super::super::try_activity_seq(&p.sup.next_seqs, id))
         );
         let reaping = Arc::clone(&p.sup);
         let reaper = reaping.reap_user_stopped();

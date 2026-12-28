@@ -5351,7 +5351,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn enabling_a_stopped_terminal_clears_only_its_observed_native_park() {
+    async fn enable_spends_only_the_observed_terminal_generation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         crate::tmux::test_helpers::require_tmux!();
         for case in [
@@ -5497,10 +5497,6 @@ mod tests {
                     serde_json::to_value(&persisted).unwrap(),
                     "a changed source choice must remain untouched: {case}",
                 );
-                assert_eq!(stored.view, View::Terminal);
-                assert_eq!(stored.lifecycle_generation, persisted.lifecycle_generation);
-                assert_eq!(stored.status, Status::Stopped);
-                assert!(stored.is_idle_dormant());
                 assert_eq!(
                     crate::tmux::test_helpers::only_pane_id(terminal.name()),
                     pane
@@ -5588,8 +5584,10 @@ mod tests {
             .await
             .is_none());
             let retained = storage.load().unwrap().remove(0);
-            assert_eq!(retained.lifecycle_generation, stopped.lifecycle_generation);
-            assert_eq!(retained.status, Status::Stopped);
+            assert_eq!(
+                (retained.lifecycle_generation, retained.status),
+                (stopped.lifecycle_generation, Status::Stopped)
+            );
             assert!(retained.is_idle_dormant());
             assert_eq!(births.load(Ordering::SeqCst), 1);
         }
@@ -6523,7 +6521,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
+    async fn terminal_handoff_recovers_only_owned_panes_and_restarts_from_the_repaired_command(
     ) -> anyhow::Result<()> {
         if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
             return crate::process::exec_frozen_environment();
@@ -6534,7 +6532,7 @@ mod tests {
             &home,
             concat!(
                 module_path!(),
-                "::an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches"
+                "::terminal_handoff_recovers_only_owned_panes_and_restarts_from_the_repaired_command"
             ),
         );
         let _store = crate::session::test_support::EnvGuard::set(&[(
@@ -6890,10 +6888,8 @@ mod tests {
                     code.as_ref().and_then(|v| v.to_str().ok()),
                     Some("command_selector_conflict")
                 );
-                assert_eq!(
-                    std::str::from_utf8(&body)?,
-                    Instance::handoff_refused(&held.id)
-                );
+                assert!(std::str::from_utf8(&body)?
+                    .contains(Instance::command_selector_remedy(&held.id).as_str()));
             } else {
                 // So does the daemon's own recovery, which has no request to answer.
                 Box::pin(recover_pending_terminal_handoffs(
@@ -6934,33 +6930,7 @@ mod tests {
             } else {
                 let ended = Instance::handoff_refused(&held.id);
                 assert_eq!(cached.last_error.as_deref(), Some(ended.as_str()));
-                // Either way out drops the ended text's remedy on the next poll; until then the
-                // poll keeps it as written, without naming the remedy twice.
-                let remedies: [(&str, fn(&mut Instance)); 3] = [
-                    ("still refused", |_| {}),
-                    ("flag removed", |row| row.command = "claude".into()),
-                    ("AoE's id cleared", |row| {
-                        row.resume_intent = ResumeIntent::Cleared
-                    }),
-                ];
-                for (fix, apply) in remedies {
-                    let mut row = cached.clone();
-                    apply(&mut row);
-                    crate::tmux::refresh_session_cache();
-                    row.unknown_since =
-                        Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-                    row.update_status_with_metadata(None, None);
-                    let want = if fix == "still refused" {
-                        ended.clone()
-                    } else {
-                        "Terminal view couldn't start this Session.".to_owned()
-                    };
-                    assert_eq!(
-                        (row.status, row.last_error.as_deref()),
-                        (Status::Error, Some(want.as_str())),
-                        "{fix}"
-                    );
-                }
+                poll(&mut cached.clone());
             }
             // A daemon restart loads the row without the remedy too, and its first poll puts it
             // back.

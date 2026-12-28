@@ -1820,7 +1820,7 @@ while True:
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn prompt_wake_closes_an_orphaned_turn_before_resuming() {
+    async fn wake_closes_the_attested_dead_owners_prompt_or_autonomous_turn() {
         use crate::acp::event_store::ControlKnowledge::Known;
         use crate::server::managed::with_managed;
         for agent_initiated in [false, true] {
@@ -1838,8 +1838,7 @@ while True:
                         if matches!(live.client.next_event().await, Some(crate::acp::Event::AgentMessageChunk { text, .. }) if text == "woken") { break; }
                     }
                 }).await.expect("the actual Native's autonomous turn reaches its durable projection");
-                assert_eq!(live.state.acp_event_store.has_open_turn(live.id()).unwrap(), Known(true),
-                    "the negotiated original start is durably admitted before losing its observer");
+                assert_eq!(live.state.acp_event_store.has_open_turn(live.id()).unwrap(), Known(true));
                 } else {
                     let _request = live.start_prompt("keep going").await;
                 }
@@ -1870,12 +1869,13 @@ while True:
                 assert!(matches!(trigger, ResumeTrigger::Started));
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
-                        let events = live.state.acp_event_store.replay_from(&id, 0).unwrap();
-                        if events.iter().any(|stored| matches!(stored.event.as_ref(),
-                            crate::acp::Event::Stopped { reason, .. } if reason == "orphaned_at_restart")) { break; }
+                        let closed = live.state.acp_event_store.replay_from(&id, 0).unwrap()
+                            .iter().any(|stored| matches!(stored.event.as_ref(),
+                                crate::acp::Event::Stopped { reason, .. } if reason == "orphaned_at_restart"));
+                        if closed { break; }
                         tokio::task::yield_now().await;
                     }
-                }).await.expect("the admitted wake closes the genuine orphan before replacement");
+                }).await.expect("wake settles the original orphan");
                 assert_eq!(live.state.acp_event_store.has_open_turn(&id).unwrap(), Known(false));
             })).await;
         }
@@ -2065,14 +2065,10 @@ while True:
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn reconciler_attach_timeout_rearms_same_runner_without_orphaning_its_turn() {
-        retained_attach_timeouts_preserve_original_turn(false).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reconciler_stops_retrying_a_retained_attach_at_its_bound() {
-        retained_attach_timeouts_preserve_original_turn(true).await;
+    async fn retained_attach_retries_the_original_until_success_or_exhaustion() {
+        for exhaust in [false, true] {
+            retained_attach_timeouts_preserve_original_turn(exhaust).await;
+        }
     }
 
     async fn retained_attach_timeouts_preserve_original_turn(exhaust: bool) {

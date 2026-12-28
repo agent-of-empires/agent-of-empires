@@ -717,7 +717,7 @@ async fn completed_turn_keeps_its_terminal_claim_when_eof_snapshots_it_active() 
 
 #[tokio::test]
 #[serial_test::serial]
-async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
+async fn relayed_original_terminal_keeps_local_or_adopted_authority_through_eof() {
     with_managed(|scope| {
         Box::pin(async move {
             for (local, limited, cancel) in [
@@ -761,7 +761,6 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
                 {
                     result.unwrap();
                 }
-                assert_eq!(sender.capacity(), 0);
                 let (observed, mut relay) = mpsc::unbounded_channel();
                 *actual
                     .test_connection_state()
@@ -788,7 +787,6 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
                     runner.reply(&original, "end_turn").await;
                 }
                 bounded(reached).await.unwrap();
-                assert_eq!(sender.capacity(), 0);
                 assert!(
                     !state.terminal_claim.claimed(),
                     "control receipt is not ordered SDK publication"

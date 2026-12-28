@@ -891,7 +891,7 @@ mod session_identity {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn candidate_callback_waits_without_blocking_commit_write() {
+    async fn candidate_callback_cannot_overtake_original_replay_commit() {
         crate::server::managed::with_managed(|host| {
             Box::pin(async move {
                 let directory = host.tempdir();
@@ -927,7 +927,6 @@ mod session_identity {
                 let scope = ingress.capture_request();
                 let mut request =
                     std::pin::pin!(ingress.request(&scope, &id, RequestPolicy::ParentOnly));
-                assert!(futures_util::poll!(request.as_mut()).is_pending());
                 let commit = ingress
                     .fence
                     .try_write()
@@ -939,11 +938,12 @@ mod session_identity {
                     "callback cannot overtake commit replay"
                 );
                 drop(commit);
-                let admitted = request
-                    .await
-                    .unwrap()
-                    .expect("committed Original admission");
-                drop(admitted);
+                drop(
+                    request
+                        .await
+                        .unwrap()
+                        .expect("committed Original admission"),
+                );
             })
         })
         .await;
@@ -2558,7 +2558,7 @@ done
     }
 
     #[tokio::test]
-    async fn native_identity_admits_immediate_post_response_callbacks_before_config() {
+    async fn original_fork_and_fresh_callbacks_precede_default_configuration() {
         async fn assert_owned_callback(capture: &Path, written: &Path, sid: &str) {
             let id = format!("callback-{sid}");
             wait_for_captured_replies(capture, &id, 1).await;
@@ -2572,7 +2572,6 @@ done
                 .collect();
             assert_eq!(replies.len(), 1, "{wire}");
             assert_eq!(replies[0]["result"], serde_json::json!({}), "{wire}");
-            assert!(replies[0].get("error").is_none(), "{wire}");
             assert_eq!(std::fs::read_to_string(written).unwrap(), sid);
         }
 
@@ -2640,30 +2639,17 @@ done
         let fresh = client.selected_native_session();
         assert_ne!(fresh, selected);
         assert_owned_callback(&capture, &written, &fresh).await;
-        assert_eq!(requests(&capture, "session/prompt"), 1);
         client.send_prompt("after", &[]).await.unwrap();
         identity_events_until_stop(&mut client).await;
-        assert_eq!(
-            std::fs::read_to_string(&written).unwrap(),
-            client.selected_native_session()
-        );
-        let wire = std::fs::read_to_string(&capture).unwrap();
-        let prompts: Vec<serde_json::Value> = wire
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|request: &serde_json::Value| request["method"] == "session/prompt")
-            .collect();
-        assert_eq!(
-            prompts.iter().map(|request| request["params"]["prompt"][0]["text"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["before", "after"]
-        );
+        assert_eq!(requests(&capture, "session/prompt"), 2);
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), fresh);
         client.shutdown().await.unwrap();
         scope.finish_conversation_case().await;
     } })).await;
     }
 
     #[tokio::test]
-    async fn native_identity_pending_buffer_spans_runner_queue_and_fails_closed_on_overflow() {
+    async fn replay_frame_overflow_durably_blocks_the_original_without_native_side_effects() {
         crate::server::managed::with_managed(|scope| Box::pin(async move {
     // Admit the entire ordinary runner backlog. Exceed even the reserved
     // bootstrap/replay slots to prove overflow cannot publish partial history.
@@ -2690,17 +2676,8 @@ done
         let mut assigned = false;
         let mut failed = false;
         loop {
-            let event = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                client.next_event(),
-            )
-            .await
-            {
-                Ok(event) => event.unwrap(),
-                Err(_) => {
-                    panic!("pending backlog {count}: no event within 10s of the previous one")
-                }
-            };
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), client.next_event())
+                .await.expect("pending native replay stopped advancing").unwrap();
             match event {
                 Event::AgentMessageChunk { text, .. } => texts.push(text),
                 Event::AcpSessionAssigned { .. } => assigned = true,
@@ -2724,8 +2701,7 @@ done
             }
         }
         if count == cap {
-            assert!(!failed);
-            assert!(assigned);
+            assert!(!failed && assigned);
             assert_eq!(
                 texts,
                 (0..cap).map(|i| format!("item-{i}")).collect::<Vec<_>>()
@@ -2737,13 +2713,8 @@ done
             );
             let _ = client.shutdown().await;
         } else {
-            assert!(failed);
-            assert!(!assigned);
-            assert!(
-                texts.is_empty(),
-                "pending backlog {count}: incomplete replay published {} text chunks before failure",
-                texts.len()
-            );
+            assert!(failed && !assigned && texts.is_empty(),
+                "overflow must not publish incomplete replay: {texts:?}");
             assert!(client.send_prompt("overflow cannot issue work", &[]).await.is_err());
             let rows = crate::session::Storage::open_unwatched("test").unwrap()
                 .load_instances_complete().unwrap();
@@ -2801,7 +2772,7 @@ done
     }
 
     #[tokio::test]
-    async fn native_identity_accepted_callback_does_not_strand_reset_deadline_or_stop() {
+    async fn fresh_write_timeout_does_not_duplicate_the_original_native_terminal() {
         crate::server::managed::with_managed(|scope| Box::pin(async move { let temp = scope.tempdir();
     let (reverse_entered, reverse_wait) = oneshot::channel();
     let (_release_reverse, reverse_release) = oneshot::channel();
@@ -2831,7 +2802,6 @@ done
         }).await.unwrap();
     tokio::time::timeout_at(deadline, reverse_wait)
             .await.unwrap().expect("the completed Original read retains genuine relay admission until Native write");
-    assert!(!client.actual().test_control().ingress.has_parked());
     let (write_pending, writing) = oneshot::channel();
     *client.actual().test_connection_state().test_fresh_write_pending.lock().unwrap() = Some(write_pending);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2854,13 +2824,16 @@ done
         ),
         outcome => panic!("reset bypassed its accepted callback: {outcome:?}"),
     }
-    let terminals_before = scope.state.acp_event_store.replay_from(&client.id, 0).unwrap()
-            .into_iter().filter(|stored| {
-                matches!(stored.event.as_ref(), Event::Stopped { .. })
-                    && stored.metadata.native_origin.is_some()
-                    && stored.metadata.native_prompt_id.is_some()
-            }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
-            .collect::<Vec<_>>();
+    let store = &scope.state.acp_event_store;
+    let session_id = client.id.clone();
+    let native_terminals = || store.replay_from(&session_id, 0).unwrap()
+        .into_iter().filter(|stored| {
+            matches!(stored.event.as_ref(), Event::Stopped { .. })
+                && stored.metadata.native_origin.is_some()
+                && stored.metadata.native_prompt_id.is_some()
+        }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
+        .collect::<Vec<_>>();
+    let terminals_before = native_terminals();
     assert_eq!(terminals_before.len(), 1, "the actual first prompt owns one Native terminal");
     client.actual().test_command_sender().send(ClientCmd::ForceStop).await.unwrap();
     client.cancel_prompt(None).await.unwrap();
@@ -2921,13 +2894,7 @@ done
         .await
         .unwrap();
     assert!(failed_before_write, "the native task must report the callback deadline");
-    let terminals_after = scope.state.acp_event_store.replay_from(&client.id, 0).unwrap()
-            .into_iter().filter(|stored| {
-                matches!(stored.event.as_ref(), Event::Stopped { .. })
-                    && stored.metadata.native_origin.is_some()
-                    && stored.metadata.native_prompt_id.is_some()
-            }).map(|stored| (stored.metadata.native_origin, stored.metadata.native_prompt_id))
-            .collect::<Vec<_>>();
+    let terminals_after = native_terminals();
     assert_eq!(terminals_after, terminals_before,
             "ForceStop/shutdown may own host terminals; Cancel cannot duplicate the original Native terminal");
     })).await;

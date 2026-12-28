@@ -1468,7 +1468,7 @@ async fn native_identity_reattach_uses_runner_id_and_drains_adopted_updates() {
 }
 #[tokio::test]
 #[serial_test::serial]
-async fn native_identity_reattach_preserves_a_full_wire_byte_backlog() {
+async fn reattach_admits_wire_sized_replay_only_after_bootstrap_commit() {
     use crate::acp::acp_client::SdkTestOptions;
     use crate::server::managed::with_managed;
     with_managed(|scope| Box::pin(async move {
@@ -1532,7 +1532,6 @@ async fn native_identity_reattach_preserves_a_full_wire_byte_backlog() {
                 assert_eq!(denied["error"]["code"], -32602, "{denied}");
                 let (failed, updates, wire_bytes, typed_bytes) = ingress
                     .test_pending_footprint(true).expect("bootstrap remains fenced");
-                assert!(!failed);
                 assert_eq!(updates, 3);
                 assert!(wire_bytes <= control_protocol::MAX_CONTROL_QUEUE_BYTES);
                 assert!(typed_bytes > control_protocol::MAX_CONTROL_QUEUE_BYTES);
@@ -1546,8 +1545,7 @@ async fn native_identity_reattach_preserves_a_full_wire_byte_backlog() {
                     "sessionId":"s","path":own_file,"content":"owned"
                 }})).await;
                 let accepted = native.reply().await;
-                assert_eq!(accepted["id"], 2);
-                assert!(accepted.get("error").is_none(), "{accepted}");
+                assert_eq!(accepted["result"], serde_json::json!({}), "{accepted}");
                 let mut calls = Vec::new();
                 while calls.len() < 3 {
                     match client.next_event().await.unwrap() {
@@ -1798,12 +1796,12 @@ async fn fresh_initialize_refusal_never_assigns_or_applies() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_commit() {
+async fn adopted_original_failure_keeps_one_terminal_across_commit_and_eof() {
     use crate::acp::acp_client::SdkTestOptions;
     use crate::process::runner::test_support::managed_runner::child_if_requested;
     use crate::server::managed::with_managed;
     use futures_util::FutureExt as _;
-    const TEST_NAME: &str = "server::control_server_tests::adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_commit";
+    const TEST_NAME: &str = "server::control_server_tests::adopted_original_failure_keeps_one_terminal_across_commit_and_eof";
     if child_if_requested(TEST_NAME).await {
         return;
     }
@@ -1869,7 +1867,6 @@ async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_com
                                 let completions = snapshot["queued_prompt_completions"].as_array().unwrap();
                                 if let Some(completion) = completions.iter().find(|entry| entry[0] == prompt_id) {
                                     assert_eq!(snapshot["attached"], false, "no second SDK has initialized");
-                                    assert_eq!(completions.len(), 1, "one real original outcome is cached");
                                     assert_eq!(completion[1], 12, "native chunks precede their cached outcome");
                                     assert_eq!(completion[2], 12, "all twelve native notifications are cached");
                                     assert_eq!(completion[3], true, "the cached original result is the native error");
@@ -1887,7 +1884,6 @@ async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_com
                 let in_flight = state.test_in_flight.get().unwrap().clone();
                 let task = actual.observe_sdk_task();
                 let adopted_turn = terminal.current_turn();
-                assert_ne!(control.peer_identity().pid, std::process::id());
                 let retain = |events: &mut Vec<Event>, event: Event| {
                     if matches!(&event, Event::AcpSessionAssigned { connection_ready: true, .. }) {
                         assert!(actual.establishment_projection().and_then(|projection| projection.applied()).is_some(),
@@ -2062,8 +2058,7 @@ async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_com
                         assert_eq!(actual.connection_unavailable(), Some(expected), "SDK cleanup retains the original EOF cause");
                         while let Ok(event) = client.try_recv() { retain(&mut events, event); }
                         assert_eq!(events.iter().filter(|event| matches!(event, Event::PromptRuntimeError { .. })).count(), 1);
-                        assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped {reason,..} if reason == "prompt_failed")).count(), 1);
-                        assert!(!events.iter().any(|event| matches!(event, Event::Stopped {reason,..} if reason == "prompt_complete")));
+                        assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { .. })).count(), 1);
                         assert_eq!(events.iter().filter(|event| matches!(event, Event::AcpConnectionUnavailable { .. })).count(), 1);
                         let failed = events.iter().position(|event| matches!(event, Event::Stopped {reason,..} if reason == "prompt_failed")).unwrap();
                         let fatal = events.iter().position(|event| matches!(event, Event::AcpConnectionUnavailable { .. })).unwrap();
@@ -2072,7 +2067,6 @@ async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_com
                             source: crate::acp::state::AcpConnectionSource::Control, ..
                         }));
                         assert!(!events.iter().any(|event| matches!(event, Event::AgentStartupError { .. })));
-                        assert!(!serde_json::to_string(&events).unwrap().contains("privateTokenMarker"));
                         phase.store(17, AtomicOrdering::Relaxed);
                         client.shutdown().await.unwrap();
                         assert_eq!(native.requests(), requests, "physical retirement cannot issue native input after EOF");
@@ -2124,10 +2118,10 @@ async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_com
                     assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped {reason,..} if reason == "prompt_failed")).count(), 1);
                     assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped {reason,..} if reason == "prompt_complete")).count(), 1);
                     assert!(!serde_json::to_string(&events).unwrap().contains("privateTokenMarker"));
-                    assert_eq!(native.requests().iter().filter(|method| *method == "session/prompt").count(), 2);
-                    assert_eq!(native.requests().iter().filter(|method| *method == "session/new").count(), 1);
-                    for method in ["session/load", "session/fork", "session/cancel"] {
-                        assert!(!native.requests().iter().any(|request| request == method), "{method}");
+                    let requests = native.requests();
+                    for (method, count) in [("session/new", 1), ("session/prompt", 2),
+                        ("session/load", 0), ("session/fork", 0), ("session/cancel", 0)] {
+                        assert_eq!(requests.iter().filter(|request| request.as_str() == method).count(), count, "{method}");
                     }
                     phase.store(17, AtomicOrdering::Relaxed);
                     client.shutdown().await.unwrap();

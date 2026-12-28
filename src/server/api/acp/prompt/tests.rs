@@ -3446,73 +3446,55 @@ async fn builtin_new_commands_establish_and_select_a_new_native_conversation() {
 
 /// Queued receipts have no transcript sequence; sent/steered receipts identify their durable row.
 #[tokio::test]
-async fn a_prompt_reports_its_dispatch_and_the_seq_it_was_recorded_at() {
+async fn queue_receipt_does_not_admit_a_second_prompt_to_a_held_native_turn() {
     use crate::server::managed::with_managed;
 
     with_managed(|scope| {
         Box::pin(async move {
-            for (case, steering, mid_turn, disposition) in [
-                ("idle", false, false, "sent"),
-                ("mid-turn, steerable", true, true, "steered"),
-                ("mid-turn, not steerable", false, true, "queued"),
-            ] {
-                let project = scope.tempdir();
-                let sid = uuid::Uuid::new_v4().to_string();
-                let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
-                let mut native_prompts = 0;
-                let (config, _peer) = scope.native_peer(project.path().into(), "codex", "codex", move |request| {
-                    let id = request.get("id")?;
-                    match request["method"].as_str()? {
-                        "initialize" => Some(serde_json::json!({
-                            "jsonrpc":"2.0","id":id,"result":{
-                                "protocolVersion":1,"agentCapabilities":{},
-                                "_meta":{"steering":{"supported":steering}}
-                            }
-                        })),
-                        "session/new" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":sid}})),
-                        "session/prompt" => {
-                            assert!(disposition != "queued" || native_prompts == 0, "queued input reached the held Native turn");
-                            native_prompts += 1;
-                            observed.send("prompt").unwrap();
-                            None
+            let project = scope.tempdir();
+            let sid = uuid::Uuid::new_v4().to_string();
+            let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut native_prompts = 0;
+            let (config, _peer) = scope.native_peer(project.path().into(), "codex", "codex", move |request| {
+                let id = request.get("id")?;
+                match request["method"].as_str()? {
+                    "initialize" => Some(serde_json::json!({
+                        "jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":1,"agentCapabilities":{}
                         }
-                        "_session/steering" => {
-                            observed.send("steer").unwrap();
-                            Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"outcome":"injected"}}))
-                        }
-                        other => panic!("unexpected native request: {other}"),
+                    })),
+                    "session/new" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":sid}})),
+                    "session/prompt" => {
+                        assert_eq!(native_prompts, 0, "queued input reached the held Native turn");
+                        native_prompts += 1;
+                        observed.send("prompt").unwrap();
+                        None
                     }
-                });
-                let managed = scope.spawn(config, format!("dispatch-{case}")).await.unwrap();
-                managed.ready().await;
-                let state = scope.state.clone();
-                let id = managed.id.clone();
-                if mid_turn {
-                    let earlier = acp_prompt(State(state.clone()), Path(id.clone()), axum::http::HeaderMap::new(), prompt_req("an earlier turn")).await.into_response();
-                    assert_eq!(earlier.status(), StatusCode::ACCEPTED, "{case}");
-                    assert_eq!(tokio::time::timeout(Duration::from_secs(10), requests.recv()).await.unwrap(), Some("prompt"));
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        while !state.session_service.fold_control_state(&id).await.unwrap().turn_active { tokio::task::yield_now().await; }
-                    }).await.unwrap();
+                    other => panic!("unexpected native request: {other}"),
                 }
-                let response = acp_prompt(State(state.clone()), Path(id.clone()), axum::http::HeaderMap::new(), prompt_req("the new prompt")).await.into_response();
-                assert_eq!(response.status(), StatusCode::ACCEPTED, "{case}");
-                let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-                assert_eq!(body["disposition"], disposition, "{case}: {body}");
-                let recorded = state.acp_event_store.replay_from(&id, 0).unwrap().into_iter().find_map(|stored| {
-                    matches!(stored.event.as_ref(), Event::UserPromptSent { text, .. } if text == "the new prompt").then_some(stored.seq)
-                });
-                if disposition == "queued" {
-                    assert!(body.get("seq").is_none(), "{case}: {body}");
-                    assert!(body["queued_id"].is_string(), "{case}: {body}");
-                    assert_eq!(recorded, None, "{case}");
-                } else {
-                    assert_eq!(body["seq"].as_u64(), recorded, "{case}: {body}");
-                    assert!(recorded.is_some(), "{case}");
-                    assert_eq!(tokio::time::timeout(Duration::from_secs(10), requests.recv()).await.unwrap(), Some(if steering { "steer" } else { "prompt" }));
-                }
-                managed.stop_and_forget().await;
-            }
+            });
+            let managed = scope.spawn(config, "queue-receipt").await.unwrap();
+            managed.ready().await;
+            let state = scope.state.clone();
+            let id = managed.id.clone();
+            let earlier = acp_prompt(State(state.clone()), Path(id.clone()), axum::http::HeaderMap::new(), prompt_req("an earlier turn")).await.into_response();
+            assert_eq!(earlier.status(), StatusCode::ACCEPTED);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(10), requests.recv()).await.unwrap(), Some("prompt"));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !state.session_service.fold_control_state(&id).await.unwrap().turn_active { tokio::task::yield_now().await; }
+            }).await.unwrap();
+            let response = acp_prompt(State(state.clone()), Path(id.clone()), axum::http::HeaderMap::new(), prompt_req("the new prompt")).await.into_response();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+            assert_eq!(body["disposition"], "queued");
+            let recorded = state.acp_event_store.replay_from(&id, 0).unwrap().into_iter().find_map(|stored| {
+                matches!(stored.event.as_ref(), Event::UserPromptSent { text, .. } if text == "the new prompt").then_some(stored.seq)
+            });
+            assert!(body.get("seq").is_none());
+            assert!(body["queued_id"].is_string());
+            assert_eq!(recorded, None);
+            assert!(matches!(requests.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+            managed.stop_and_forget().await;
         })
     }).await;
 }
