@@ -253,9 +253,6 @@ mod tests {
     /// The local config may name another default than the connected Daemon's.
     #[tokio::test]
     async fn an_omitted_profile_is_the_connected_daemons_default() {
-        use std::io::{Read, Write};
-        use std::time::{Duration, Instant};
-
         // Capture the daemon client's transport error if this test flakes again.
         let _subscriber = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
@@ -264,64 +261,24 @@ mod tests {
                 .finish(),
         );
 
-        // Serve the mock daemon on a dedicated OS thread. On macOS an accepted
-        // socket inherits the listener's nonblocking mode, so restore blocking
-        // mode after accept; otherwise a read before the request arrives returns
-        // WouldBlock and the mock answers without reading the request.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let app = axum::Router::new().route(
+            "/api/runtime/snapshot",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "cursor": {"epoch": "e", "revision": 1},
+                    "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": true},
+                    "default_profile": "remote",
+                    "sessions": [],
+                    "profiles": [],
+                    "workspace_ordering": [],
+                    "global_projects": [],
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
-        let handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline
-                && shutdown_rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty)
-            {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buffer = [0u8; 4096];
-                        let mut request = Vec::new();
-                        loop {
-                            match stream.read(&mut buffer) {
-                                Ok(0) => break,
-                                Ok(read) => {
-                                    request.extend_from_slice(&buffer[..read]);
-                                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        let body = serde_json::json!({
-                            "cursor": {"epoch": "e", "revision": 1},
-                            "health": {"state": "healthy"},
-                            "capabilities": {"mutations": true, "native_interaction": true},
-                            "default_profile": "remote",
-                            "sessions": [],
-                            "profiles": [],
-                            "workspace_ordering": [],
-                            "global_projects": [],
-                        })
-                        .to_string();
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                    }
-                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
 
         for (given, expected) in [("", "remote"), ("work", "work")] {
@@ -340,7 +297,7 @@ mod tests {
         });
         assert!(is_expected, "expected InvalidMutationReceipt, got: {err:?}");
 
-        let _ = shutdown_tx.send(());
-        let _ = handle.join();
+        server.abort();
+        let _ = server.await;
     }
 }
