@@ -32,35 +32,40 @@ const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp d
 
 /** Copy for the failures a reinstall won't fix, keyed off the message text. */
 /** The fix for each `adapter_unavailable` reason; none of them is an npm install. */
-function unavailableRemediation(adapter: string, reason: AdapterUnavailableReason, repair?: string) {
+function unavailableRemediation(
+  adapter: string,
+  reason: AdapterUnavailableReason,
+  retryAfter: string,
+  repair?: string,
+) {
   const doctor = <Code>{repairCommand(adapter, repair)}</Code>;
   switch (reason) {
     case "auto_install_off":
       return (
         <>
           AoE's copy of <Code>{adapter}</Code> isn't installed, and <Code>acp.auto_install_adapters</Code> is off. Run{" "}
-          {doctor} where the Daemon runs, or turn the setting on, then Retry.
+          {doctor} where the Daemon runs, or turn the setting on{retryAfter}.
         </>
       );
     case "not_in_adapters_dir":
       return (
         <>
           <Code>{adapter}</Code> isn't in <Code>AOE_ACP_ADAPTERS_DIR</Code>, which replaces AoE's own installs. Add it
-          there, or unset the variable, then Retry.
+          there, or unset the variable{retryAfter}.
         </>
       );
     case "node_too_old":
       return (
         <>
           <Code>{adapter}</Code> needs a newer Node than the Daemon found. Run {doctor} where the Daemon runs, which
-          downloads one, then Retry.
+          downloads one{retryAfter}.
         </>
       );
     case "node_override_too_old":
       return (
         <>
           <Code>{adapter}</Code> needs a newer Node than <Code>AOE_ACP_NODE</Code> points at. Point it at a newer Node
-          or unset it, then Retry.
+          or unset it{retryAfter}.
         </>
       );
     default:
@@ -68,7 +73,7 @@ function unavailableRemediation(adapter: string, reason: AdapterUnavailableReaso
   }
 }
 
-function unreadableConfigRemediation(path: string, repair?: string) {
+function unreadableConfigRemediation(path: string, retryAfter: string, repair?: string) {
   const folder = (
     <p className="my-1 wrap-anywhere">
       <Code>{path}</Code>
@@ -80,7 +85,7 @@ function unreadableConfigRemediation(path: string, repair?: string) {
       <>
         AoE can't open this folder: permission denied.
         {folder}
-        Give the user the Daemon runs as access to it, then Retry.
+        Give the user the Daemon runs as access to it{retryAfter}.
       </>
     );
   }
@@ -88,8 +93,8 @@ function unreadableConfigRemediation(path: string, repair?: string) {
     <>
       AoE can't open a folder in this Session's Sandbox config: permission denied.
       {folder}
-      The Sandbox container runs as root and can leave folders only root can open. Run this where the Daemon runs, then
-      Retry:
+      The Sandbox container runs as root and can leave folders only root can open. Run this where the Daemon runs
+      {retryAfter}:
       <CommandBlock command={repair} testId="startup-error-banner-command" />
     </>
   );
@@ -103,12 +108,23 @@ function specificRemediation(
   sandboxed: boolean | undefined,
   /** The Daemon diagnosed a missing sign-in, so the message need not say so. */
   signedOut: boolean,
+  retryHere: boolean,
 ): React.ReactNode {
+  const clickRetry = retryHere && (
+    <>
+      , then click <strong>Retry</strong>
+    </>
+  );
   if (STOP_FENCE.test(message)) {
     return (
       <>
-        This Session was stopped (<Code>aoe acp stop</Code>). Your queued message is waiting. Click{" "}
-        <strong>Retry</strong> to start it.
+        This Session was stopped (<Code>aoe acp stop</Code>). Your queued message is waiting.
+        {retryHere && (
+          <>
+            {" "}
+            Click <strong>Retry</strong> to start it.
+          </>
+        )}
       </>
     );
   }
@@ -120,12 +136,13 @@ function specificRemediation(
         The connector is installed but {name} isn't signed in.{" "}
         {steps.command ? (
           <>
-            Run <Code>{steps.command}</Code> in a {sandboxed ? "Container" : "host"} terminal, then click{" "}
-            <strong>Retry</strong>. <ApiKeyAlternative apiKeyEnv={steps.apiKeyEnv} then={RETRY} />
+            Run <Code>{steps.command}</Code> in a {sandboxed ? "Container" : "host"} terminal{clickRetry}.{" "}
+            <ApiKeyAlternative apiKeyEnv={steps.apiKeyEnv} then={retryHere ? RETRY : "restart the agent"} />
           </>
         ) : (
           <>
-            Sign in to {name}, then click <strong>Retry</strong>. <ApiKeyAlternative apiKeyEnv={null} then={RETRY} />
+            Sign in to {name}
+            {clickRetry}. <ApiKeyAlternative apiKeyEnv={null} then={retryHere ? RETRY : "restart the agent"} />
           </>
         )}
       </>
@@ -135,8 +152,8 @@ function specificRemediation(
     return (
       <>
         All structured view worker slots are in use. Either raise <Code>[acp] max_concurrent_workers</Code> in{" "}
-        <Code>config.toml</Code> and restart <Code>aoe serve</Code>, or stop another Structured view session, then
-        retry.
+        <Code>config.toml</Code> and restart <Code>aoe serve</Code>, or stop another Structured view session
+        {retryHere ? ", then retry" : ""}.
       </>
     );
   }
@@ -155,8 +172,8 @@ function specificRemediation(
         Reinstalling the connector won't help; the connector is fine, the cwd is gone. Two paths forward:
         <ol className="mt-1 list-decimal space-y-0.5 pl-5">
           <li>
-            Restore the directory at the path above (e.g. <Code>git worktree move</Code> it back, or recreate it), then
-            click <strong>Retry</strong>.
+            Restore the directory at the path above (e.g. <Code>git worktree move</Code> it back, or recreate it)
+            {clickRetry}.
           </li>
           <li>
             Stop <Code>aoe serve</Code>, edit <Code>project_path</Code> for this session in{" "}
@@ -202,6 +219,7 @@ export function StartupErrorBanner({
   message,
   acpWorkerState,
   canRecover,
+  recoveryLineOwnsRetry = false,
   retriedError = null,
   restartFailed = false,
   restartEpoch = 0,
@@ -218,6 +236,8 @@ export function StartupErrorBanner({
   acpWorkerState: AcpWorkerState;
   /** Parent policy and current Native uncertainty gate actions, not Details or logs. */
   canRecover: boolean;
+  /** The recovery line, not this card, offers the current retry choices. */
+  recoveryLineOwnsRetry?: boolean;
   /** The error a Retry was for, when this error ended that Retry. */
   retriedError?: string | null;
   /** A restart's replacement failed to start, which stops the messages the restart carried. */
@@ -270,22 +290,25 @@ export function StartupErrorBanner({
   const knownName = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1];
   const name = knownName ?? "the Agent";
   const nameStart = knownName ?? "The Agent";
+  const retryHere = !recoveryLineOwnsRetry;
+  const retryAfter = retryHere ? ", then Retry" : "";
   // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
   const pinned =
     cause?.kind === "agent_cli_missing" ? (
       <>
         {cause.agent} isn't installed where the Daemon runs. Its connector drives the {cause.agent} CLI, so install it
-        there, then Retry.
+        there{retryAfter}.
       </>
     ) : cause?.kind === "adapter_setup_failed" ? (
       <>
-        AoE couldn't install its copy of <Code>{cause.adapter}</Code>. Retry; if it fails again, run{" "}
-        <Code>{repairCommand(cause.adapter, cause.repair)}</Code> where the Daemon runs.
+        AoE couldn't install its copy of <Code>{cause.adapter}</Code>.{" "}
+        {retryHere ? "Retry; if it fails again, run" : "Run"} <Code>{repairCommand(cause.adapter, cause.repair)}</Code>{" "}
+        where the Daemon runs.
       </>
     ) : cause?.kind === "adapter_unavailable" ? (
-      unavailableRemediation(cause.adapter, cause.reason, cause.repair)
+      unavailableRemediation(cause.adapter, cause.reason, retryAfter, cause.repair)
     ) : cause?.kind === "sandbox_config_unreadable" ? (
-      unreadableConfigRemediation(cause.path, cause.repair)
+      unreadableConfigRemediation(cause.path, retryAfter, cause.repair)
     ) : null;
   const launchRefused =
     refusalCode === "worker_capacity_full" || refusalCode === "agent_not_allowed" || refusalCode === "sandbox_required";
@@ -299,9 +322,10 @@ export function StartupErrorBanner({
         name,
         info ? info.sandboxed === true : undefined,
         cause?.kind === "auth_required",
+        retryHere,
       ));
   const notFound = ADAPTER_NOT_FOUND.test(message);
-  const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
+  const canInstall = retryHere && !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 
   const retry = async () => {
@@ -334,16 +358,17 @@ export function StartupErrorBanner({
     testId: "startup-error-banner-login",
     disabled: busy,
   };
-  const switchAction: RecoveryAction[] = onSwitchToTerminal
-    ? [
-        {
-          label: "Use Terminal view",
-          onClick: onSwitchToTerminal,
-          testId: "startup-error-banner-terminal",
-          disabled: !canRecover,
-        },
-      ]
-    : [];
+  const switchAction: RecoveryAction[] =
+    retryHere && onSwitchToTerminal
+      ? [
+          {
+            label: "Use Terminal view",
+            onClick: onSwitchToTerminal,
+            testId: "startup-error-banner-terminal",
+            disabled: !canRecover,
+          },
+        ]
+      : [];
 
   const errorLine = startupErrorCause(message);
   const firstLine = errorLine.split("\n")[0]!.replace(CLIENT_ERROR_PREFIX, "");
@@ -411,12 +436,16 @@ export function StartupErrorBanner({
           )}
         </div>
       </div>
-      {!loginCase && !specific && !canInstall && <InstallSteps info={info} notFound={notFound} />}
-      <RecoveryActionRow
-        primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}
-        secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...switchAction]}
-        install={install}
-      />
+      {!loginCase && !specific && !canInstall && (
+        <InstallSteps info={info} notFound={notFound} retryAfter={retryAfter} />
+      )}
+      {(retryHere || loginRequired) && (
+        <RecoveryActionRow
+          primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}
+          secondary={[...(canInstall || (loginRequired && retryHere) ? [retryAction] : []), ...switchAction]}
+          install={install}
+        />
+      )}
       {restartFailed && (
         <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-meta text-text-secondary">
           Any message you sent was stopped. Send it again once {name} is ready.
@@ -462,12 +491,20 @@ export function StartupErrorBanner({
 }
 
 /** What to run where, for an adapter the dashboard can't install itself. */
-function InstallSteps({ info, notFound }: { info: AgentInstallInfo | null; notFound: boolean }) {
+function InstallSteps({
+  info,
+  notFound,
+  retryAfter,
+}: {
+  info: AgentInstallInfo | null;
+  notFound: boolean;
+  retryAfter: string;
+}) {
   if (!info?.install_command) {
     return (
       <p className="mt-2 text-meta text-text-secondary">
         {notFound ? "Run" : "If the connector is missing or out of date, run"} <Code>aoe acp doctor --fix</Code> where
-        the Daemon runs, then Retry.
+        the Daemon runs{retryAfter}.
       </p>
     );
   }
@@ -476,7 +513,7 @@ function InstallSteps({ info, notFound }: { info: AgentInstallInfo | null; notFo
     return (
       <div className="mt-2 text-meta text-text-secondary" data-testid="startup-error-banner-sandbox-note">
         <p>The connector lives inside the sandbox container, so installing it on the host won't reach it.</p>
-        <p className="mt-2">Run this inside the container, then Retry:</p>
+        <p className="mt-2">Run this inside the container{retryAfter}:</p>
         <CommandBlock {...hint} testId="startup-error-banner-command" />
         <p className="mt-2">
           This updates the running container only. To keep new Sessions from hitting this, refresh the Sandbox image.
@@ -489,7 +526,7 @@ function InstallSteps({ info, notFound }: { info: AgentInstallInfo | null; notFo
   return (
     <div className="mt-2 text-meta text-text-secondary">
       <CommandBlock {...hint} testId="startup-error-banner-command" />
-      <p className="mt-2">Run this where the Daemon runs, then Retry.</p>
+      <p className="mt-2">Run this where the Daemon runs{retryAfter}.</p>
     </div>
   );
 }

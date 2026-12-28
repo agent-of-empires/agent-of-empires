@@ -5,6 +5,69 @@ use super::*;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 use crate::server::unused::{still_unused, ArchivedBy};
 
+/// Retry only a retirement capture that has not acquired registry authority.
+/// Attempts must drop native and store exclusion on contention, before waiting.
+pub(super) async fn await_retirement_capture<T>(
+    id: &str,
+    deadline: tokio::time::Instant,
+    mut attempt: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    loop {
+        match attempt() {
+            Err(error) if is_retirement_capture_busy(&error) => {
+                wait_for_retirement_registry(id, deadline).await?;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn wait_for_retirement_registry(
+    id: &str,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    use crate::acp::supervisor::SupervisorError;
+    use crate::process::worker_registry;
+
+    worker_registry::registry_lock_until(id, deadline)
+        .await
+        .map(drop)
+        .map_err(|error| {
+            if error.is::<worker_registry::RegistryBusy>() {
+                SupervisorError::RegistryBusy.into()
+            } else {
+                error
+            }
+        })
+}
+
+pub(super) fn retirement_capture_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(3)
+}
+
+fn blocking_retirement_capture<T>(
+    id: &str,
+    mut attempt: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let deadline = retirement_capture_deadline();
+    loop {
+        // The native store enters the runtime itself; only the wait belongs inside block_on.
+        match attempt() {
+            Err(error) if is_retirement_capture_busy(&error) => {
+                tokio::runtime::Handle::current()
+                    .block_on(wait_for_retirement_registry(id, deadline))?;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn is_retirement_capture_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::acp::supervisor::SupervisorError>()
+        .is_some_and(|error| error.is_registry_busy())
+}
+
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -643,50 +706,60 @@ pub(super) async fn set_archived(
             worker_state.clone(), &profile, Some(worker_id.clone()),
         )?;
         let store: &dyn crate::session::SessionStore = &native;
-        let _title = crate::session::acquire_session_title_lock(&worker_id)?;
-        let mut lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
-        tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
-        let mut candidate = None;
-        let mut binding = None;
-        let reserved = store.update(|rows, groups| {
-            if let Some(by) = if_unused {
-                let unused = still_unused(&worker_state, &worker_id, by, rows, groups)?;
-                anyhow::ensure!(unused, LifecycleTargetError::Missing);
-            }
-            let row = rows.iter_mut().find(|row| row.id == worker_id)
-                .ok_or(LifecycleTargetError::Missing)?;
-            if worker_state.cityhall_mode && !row.is_structured() {
-                return Err(LifecycleTargetError::CityHall.into());
-            }
-            if row.has_pending_trash() {
-                return Err(crate::session::LifecycleReservationError::Busy(LifecycleOperation::Trash).into());
-            }
-            if row.is_trashed() {
-                return Err(LifecycleTargetError::Blocked(crate::session::StartBlocked::Trashed).into());
-            }
-            let now = crate::time::Timestamp::now();
-            if matches!(row.status, Status::Creating | Status::Deleting)
-                || row.has_fresh_lifecycle_reservation(now) {
-                return Err(LifecycleTargetError::Busy.into());
-            }
-            if !body.archived {
-                row.unarchive();
-                return Ok(None);
-            }
-            if row.is_structured() {
-                binding = Some(crate::server::acp_events::BindingRetirement::prepare(
-                    &worker_state, row, store.storage(),
-                )?);
-            }
-            let generation = row.try_acquire_lifecycle_reservation(
-                LifecycleOperation::Stop, Instance::LIFECYCLE_RESERVATION_TTL, now,
-            )?;
-            row.archive();
-            row.rebase_acp_generation(store.storage())?;
-            if let Some(binding) = binding.as_mut() { binding.promote(row, store.storage())?; }
-            candidate = Some((generation, row.created_at));
-            Ok(Some((generation, row.clone())))
-        });
+        let (_title, mut lifecycle, candidate, binding, reserved) =
+            blocking_retirement_capture(&worker_id, || {
+                let title = crate::session::acquire_session_title_lock(&worker_id)?;
+                let lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
+                tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
+                let mut candidate = None;
+                let mut binding = None;
+                let mut capture_busy = false;
+                let reserved = store.update(|rows, groups| {
+                    if let Some(by) = if_unused {
+                        let unused = still_unused(&worker_state, &worker_id, by, rows, groups)?;
+                        anyhow::ensure!(unused, LifecycleTargetError::Missing);
+                    }
+                    let row = rows.iter_mut().find(|row| row.id == worker_id)
+                        .ok_or(LifecycleTargetError::Missing)?;
+                    if worker_state.cityhall_mode && !row.is_structured() {
+                        return Err(LifecycleTargetError::CityHall.into());
+                    }
+                    if row.has_pending_trash() {
+                        return Err(crate::session::LifecycleReservationError::Busy(LifecycleOperation::Trash).into());
+                    }
+                    if row.is_trashed() {
+                        return Err(LifecycleTargetError::Blocked(crate::session::StartBlocked::Trashed).into());
+                    }
+                    let now = crate::time::Timestamp::now();
+                    if matches!(row.status, Status::Creating | Status::Deleting)
+                        || row.has_fresh_lifecycle_reservation(now) {
+                        return Err(LifecycleTargetError::Busy.into());
+                    }
+                    if !body.archived {
+                        row.unarchive();
+                        return Ok(None);
+                    }
+                    if row.is_structured() {
+                        let capture = crate::server::acp_events::BindingRetirement::prepare(
+                            &worker_state, row, store.storage(),
+                        );
+                        capture_busy = capture.as_ref().is_err_and(is_retirement_capture_busy);
+                        binding = Some(capture?);
+                    }
+                    let generation = row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Stop, Instance::LIFECYCLE_RESERVATION_TTL, now,
+                    )?;
+                    row.archive();
+                    row.rebase_acp_generation(store.storage())?;
+                    if let Some(binding) = binding.as_mut() { binding.promote(row, store.storage())?; }
+                    candidate = Some((generation, row.created_at));
+                    Ok(Some((generation, row.clone())))
+                });
+                if capture_busy {
+                    return Err(crate::acp::supervisor::SupervisorError::RegistryBusy.into());
+                }
+                Ok((title, lifecycle, candidate, binding, reserved))
+            })?;
         let reserved = match reserved {
             Ok(reserved) => reserved,
             Err(error) => {
@@ -950,45 +1023,55 @@ pub async fn trash_session(
         };
         let native = &retirement.native;
         let store: &dyn crate::session::SessionStore = native;
-        let title = crate::session::acquire_session_title_lock(&worker_id)?;
-        let mut lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
-        let mut binding = None;
-        let updated = store.update(|rows, _| {
-            let row = rows.iter_mut().find(|row| row.id == worker_id)
-                .ok_or(LifecycleTargetError::Missing)?;
-            if worker_state.cityhall_mode && !row.is_structured() {
-                return Err(LifecycleTargetError::CityHall.into());
-            }
-            if body.expected_profile.as_deref().is_some_and(|profile| profile != store.storage().profile()) {
-                return Err(crate::session::LifecycleReservationError::Superseded.into());
-            }
-            if body.expected_generation.is_some_and(|generation| generation != row.lifecycle_generation) {
-                return Err(crate::session::LifecycleReservationError::Superseded.into());
-            }
-            super::delete::release_orphaned_launch(&worker_state, row);
-            let retrying = row.is_trashed();
-            if retrying {
-                if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
-                    return Err(LifecycleTargetError::Busy.into());
+        let (title, mut lifecycle, binding, updated) =
+            blocking_retirement_capture(&worker_id, || {
+                let title = crate::session::acquire_session_title_lock(&worker_id)?;
+                let lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
+                let mut binding = None;
+                let mut capture_busy = false;
+                let updated = store.update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| row.id == worker_id)
+                        .ok_or(LifecycleTargetError::Missing)?;
+                    if worker_state.cityhall_mode && !row.is_structured() {
+                        return Err(LifecycleTargetError::CityHall.into());
+                    }
+                    if body.expected_profile.as_deref().is_some_and(|profile| profile != store.storage().profile()) {
+                        return Err(crate::session::LifecycleReservationError::Superseded.into());
+                    }
+                    if body.expected_generation.is_some_and(|generation| generation != row.lifecycle_generation) {
+                        return Err(crate::session::LifecycleReservationError::Superseded.into());
+                    }
+                    super::delete::release_orphaned_launch(&worker_state, row);
+                    let retrying = row.is_trashed();
+                    if retrying {
+                        if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+                            return Err(LifecycleTargetError::Busy.into());
+                        }
+                        if !row.lifecycle_reservation_is_owned(LifecycleOperation::Trash, row.lifecycle_generation) {
+                            return Ok(None);
+                        }
+                    }
+                    if row.is_structured() {
+                        let capture = crate::server::acp_events::BindingRetirement::prepare(
+                            &worker_state, row, store.storage(),
+                        );
+                        capture_busy = capture.as_ref().is_err_and(is_retirement_capture_busy);
+                        binding = Some(capture?);
+                    }
+                    row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Trash, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
+                    )?;
+                    retirement.generation = Some(row.lifecycle_generation);
+                    row.trash();
+                    row.rebase_acp_generation(store.storage())?;
+                    if let Some(binding) = binding.as_mut() { binding.promote(row, store.storage())?; }
+                    Ok(Some((row.clone(), retrying)))
+                });
+                if capture_busy {
+                    return Err(crate::acp::supervisor::SupervisorError::RegistryBusy.into());
                 }
-                if !row.lifecycle_reservation_is_owned(LifecycleOperation::Trash, row.lifecycle_generation) {
-                    return Ok(None);
-                }
-            }
-            if row.is_structured() {
-                binding = Some(crate::server::acp_events::BindingRetirement::prepare(
-                    &worker_state, row, store.storage(),
-                )?);
-            }
-            row.try_acquire_lifecycle_reservation(
-                LifecycleOperation::Trash, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
-            )?;
-            retirement.generation = Some(row.lifecycle_generation);
-            row.trash();
-            row.rebase_acp_generation(store.storage())?;
-            if let Some(binding) = binding.as_mut() { binding.promote(row, store.storage())?; }
-            Ok(Some((row.clone(), retrying)))
-        });
+                Ok((title, lifecycle, binding, updated))
+            })?;
         let instance = match updated {
             Ok(instance) => instance,
             Err(error) => {
@@ -1958,44 +2041,57 @@ fn commit_structured_user_stop(
             None,
         ),
     };
-    let _title = crate::session::acquire_session_title_lock(id)?;
-    if worker.is_some() {
-        native
-            .storage()
-            .verify_bound_profile()
-            .map_err(|_| crate::session::SessionGone)?;
-    }
-    let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
-    // Capture after the birth flock: a child born before this fence is ours to settle.
     let exact = worker.is_some();
-    let (target, worker_fence) = if let Some((runner, term_grace, profile_retention)) = worker {
-        native
-            .storage()
-            .verify_bound_profile()
-            .map_err(|_| crate::session::SessionGone)?;
-        // The orphan sweep can see the Stopped row before the supervisor takes ownership.
-        let claim =
-            crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(&state, id, runner)
-                .ok_or(LifecycleTargetError::Busy)?;
-        let target = state
-            .acp_supervisor
-            .capture_worker_retirement(id, profile, runner, term_grace)?;
-        let fence = ExactWorkerStopFence {
-            _claim: claim,
-            _profile: profile_retention,
-        };
-        (target, Some(fence))
-    } else {
-        let target = state.acp_supervisor.capture_retirement(id)?;
-        let epoch = target
-            .lease
-            .as_ref()
-            .map(crate::acp::runner_lifecycle::Lease::epoch);
-        if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
-            return Err(StaleStopTarget.into());
+    let (_title, _lifecycle, target, claim) = blocking_retirement_capture(id, || {
+        let title = crate::session::acquire_session_title_lock(id)?;
+        if exact {
+            native
+                .storage()
+                .verify_bound_profile()
+                .map_err(|_| crate::session::SessionGone)?;
         }
-        (target, None)
-    };
+        let lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
+        // Capture after the birth flock: a child born before this fence is ours to settle.
+        let (target, claim) = if let Some((runner, term_grace, _)) = &worker {
+            native
+                .storage()
+                .verify_bound_profile()
+                .map_err(|_| crate::session::SessionGone)?;
+            // The orphan sweep can see the Stopped row before the supervisor takes ownership.
+            let claim = crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(
+                &state, id, *runner,
+            )
+            .ok_or(LifecycleTargetError::Busy)?;
+            let target = state.acp_supervisor.capture_worker_retirement(
+                id,
+                profile,
+                *runner,
+                *term_grace,
+            )?;
+            (target, Some(claim))
+        } else {
+            let target = state.acp_supervisor.capture_retirement(id)?;
+            let epoch = target
+                .lease
+                .as_ref()
+                .map(crate::acp::runner_lifecycle::Lease::epoch);
+            if turn
+                .as_ref()
+                .is_some_and(|turn| !turn_is_owned(turn, epoch))
+            {
+                return Err(StaleStopTarget.into());
+            }
+            (target, None)
+        };
+        Ok((title, lifecycle, target, claim))
+    })?;
+    let worker_fence =
+        claim
+            .zip(worker)
+            .map(|(claim, (_, _, profile_retention))| ExactWorkerStopFence {
+                _claim: claim,
+                _profile: profile_retention,
+            });
     let through = state.acp_event_store.highest_seq(id)?;
     let observed = state
         .acp_event_store
@@ -7448,6 +7544,29 @@ pub(super) mod launch_hook_gate {
 mod durable_stop_tests {
     use super::*;
     use crate::process::worker_registry::{self, WorkerRecord};
+
+    #[tokio::test]
+    async fn retirement_capture_waits_for_registry_and_respects_deadline() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let id = "retirement-capture";
+        let held = worker_registry::try_registry_lock(id).unwrap().unwrap();
+        let capture = || Ok(state.acp_supervisor.capture_retirement(id)?);
+
+        let pending = await_retirement_capture(id, retirement_capture_deadline(), capture);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        let timed_out = await_retirement_capture(id, tokio::time::Instant::now(), capture).await;
+        assert!(timed_out.err().is_some_and(|error| {
+            error
+                .downcast_ref::<crate::acp::supervisor::SupervisorError>()
+                .is_some_and(|error| error.is_registry_busy())
+        }));
+
+        drop(held);
+        assert!(pending.await.unwrap().is_unowned());
+    }
+
     type AdoptionGate = (
         String,
         tokio::sync::oneshot::Sender<()>,

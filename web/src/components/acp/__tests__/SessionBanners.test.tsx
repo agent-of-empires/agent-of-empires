@@ -1328,17 +1328,29 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     expect(screen.queryByRole("button", { name: /^(Retry|Start fresh)/ })).toBeNull();
   });
 
-  it("retries an attested saved load and hides Retry when the daemon withdraws eligibility", async () => {
+  it("leaves a refused saved load's Retry to the recovery line while the daemon permits it", async () => {
     const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
-    vi.stubGlobal("fetch", post);
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      init?.method === "POST" ? post(url, init) : Promise.resolve(json(null)),
+    );
     const initial = currentControlSnapshot(emptyAcpState(), { ready: false }, 2);
     initial.state.establishment_revision = revision;
     initial.state.retry_same = true;
     const recovery = (state: AcpState) => (
-      <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" />
+      <SessionBanners
+        {...props}
+        state={{ ...state, startupError: "Saved Load refused" }}
+        startingAgent={null}
+        acpWorkerState="absent"
+        onSwitchToTerminal={vi.fn()}
+      />
     );
     const eligible = reducer(emptyAcpState(), initial);
     const view = render(recovery(eligible));
+    const banner = screen.getByRole("region", { name: "Structured view startup error" });
+    expect(banner.textContent).toContain("Saved Load refused");
+    expect(banner.textContent).not.toMatch(/retry/i);
+    expect(screen.queryByRole("button", { name: "Use Terminal view" })).toBeNull();
     expect(screen.getByText(/start fresh without the earlier context/)).toBeTruthy();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry", exact: true })));
     expect(post).toHaveBeenCalledTimes(1);

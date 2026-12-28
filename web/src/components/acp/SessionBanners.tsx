@@ -144,6 +144,7 @@ export function SessionBanners({
             message={startupError}
             acpWorkerState={acpWorkerState}
             canRecover={canRestart && !needsRecovery && state.connectionUnavailable === null}
+            recoveryLineOwnsRetry={needsRecovery}
             retriedError={state.retriedError}
             restartFailed={state.restartFailedStart}
             restartEpoch={state.restartEpoch}

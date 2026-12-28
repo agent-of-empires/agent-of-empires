@@ -91,7 +91,12 @@ async fn purge_session_artifacts_inner(
     if body.drop_failed || abandon_attach {
         let _retirement_admission = (abandon_attach && instance.is_structured())
             .then(|| state.acp_supervisor.fence_spawn_admission(id));
-        let retirement = state.acp_supervisor.capture_retirement(id)?;
+        let retirement = super::lifecycle::await_retirement_capture(
+            id,
+            super::lifecycle::retirement_capture_deadline(),
+            || Ok(state.acp_supervisor.capture_retirement(id)?),
+        )
+        .await?;
         let worker_state = state.clone();
         let status_id = id.to_owned();
         let worker_profile = profile.clone();
@@ -154,15 +159,17 @@ async fn purge_session_artifacts_inner(
     }
     // A later admission must not replace the construction frozen for this purge.
     let (_retirement_admission, retirement) = if instance.is_structured() {
-        let capture_retirement = || {
-            #[cfg(test)]
-            if let Some(observe) = observe {
-                observe(PurgeCheckpoint::CaptureRetirement);
-            }
-            state.acp_supervisor.capture_retirement(id)
-        };
         let admission = state.acp_supervisor.fence_spawn_admission(id);
-        let retirement = capture_retirement()?;
+        #[cfg(test)]
+        if let Some(observe) = observe {
+            observe(PurgeCheckpoint::CaptureRetirement);
+        }
+        let retirement = super::lifecycle::await_retirement_capture(
+            id,
+            super::lifecycle::retirement_capture_deadline(),
+            || Ok(state.acp_supervisor.capture_retirement(id)?),
+        )
+        .await?;
         (Some(admission), Some(retirement))
     } else {
         (None, None)
@@ -1249,7 +1256,13 @@ pub async fn abandon_purge(
         };
         row.source_profile.clone()
     };
-    let retirement = match state.acp_supervisor.capture_retirement(&id) {
+    let capture = super::lifecycle::await_retirement_capture(
+        &id,
+        super::lifecycle::retirement_capture_deadline(),
+        || Ok(state.acp_supervisor.capture_retirement(&id)?),
+    )
+    .await;
+    let retirement = match capture {
         Ok(retirement) => retirement,
         Err(error) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "purge abandon retirement capture failed");

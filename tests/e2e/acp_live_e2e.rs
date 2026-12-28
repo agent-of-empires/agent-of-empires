@@ -216,7 +216,7 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     } else {
         assert!(
             body.contains("We could not confirm which conversation can receive messages")
-                && body.contains("choose Start fresh"),
+                && body.contains("Start fresh"),
             "{body}"
         );
     }
