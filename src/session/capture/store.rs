@@ -108,7 +108,7 @@ pub fn host_store(agent: &str, declared: Option<&Path>, host_env: &[String]) -> 
 /// sandboxed session is the container's workspace path rather than the host's,
 /// so this scans instead of recomputing it. A session that moved between
 /// directories has one transcript per cwd it spoke in.
-/// The second value says the scan stopped at [`PROJECT_DIR_SCAN_MAX`], so a transcript may
+/// The second value says the scan stopped at `PROJECT_DIR_SCAN_MAX`, so a transcript may
 /// exist beyond it.
 pub fn transcripts_by_id(
     layout: TranscriptLayout,
