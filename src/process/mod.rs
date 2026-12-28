@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -1276,6 +1276,17 @@ const OUTPUT_TAIL: usize = 1024 * 1024;
 /// wait loop's deadline and cancel checks.
 const READ_PASS_LIMIT: usize = 64 * 1024;
 
+/// The start of every over-limit output error: which command, and the limit it passed.
+pub(crate) fn printed_too_much(program: &OsStr, limit: usize) -> String {
+    let name = Path::new(program).file_name().unwrap_or(program);
+    let size = match (limit >> 20, limit >> 10) {
+        (0, 0) => format!("{limit} bytes"),
+        (0, kib) => format!("{kib} KiB"),
+        (mib, _) => format!("{mib} MiB"),
+    };
+    format!("`{}` printed more than {size}", name.to_string_lossy())
+}
+
 /// How much of a stream its caller gets.
 #[derive(Clone, Copy)]
 pub enum Retain {
@@ -1296,7 +1307,7 @@ struct StreamCapture {
     kept: VecDeque<u8>,
     retain: Retain,
     /// Names the command in the over-limit error.
-    program: String,
+    program: OsString,
 }
 
 impl StreamCapture {
@@ -1310,11 +1321,7 @@ impl StreamCapture {
             writer,
             kept: VecDeque::new(),
             retain,
-            program: Path::new(program)
-                .file_name()
-                .unwrap_or(program)
-                .to_string_lossy()
-                .into_owned(),
+            program: program.to_owned(),
         })
     }
 
@@ -1349,16 +1356,11 @@ impl StreamCapture {
             self.kept.extend(&buf[..n]);
             match self.retain {
                 Retain::All(limit) if self.kept.len() > limit => {
-                    let size = match limit >> 20 {
-                        0 => format!("{limit} bytes"),
-                        mib => format!("{mib} MiB"),
-                    };
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::FileTooLarge,
                         format!(
-                            "`{}` printed more than {size}, so AoE stopped it and did not use \
-                             its output. Run it in a terminal to see what it prints.",
-                            self.program
+                            "{}, so AoE stopped it and did not use its output",
+                            printed_too_much(&self.program, limit)
                         ),
                     ));
                 }
@@ -4718,7 +4720,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
         assert!(error
             .to_string()
-            .starts_with("`yes` printed more than 4096 bytes"));
+            .starts_with("`yes` printed more than 4 KiB"));
     }
 
     #[test]
