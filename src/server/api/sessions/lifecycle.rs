@@ -4063,16 +4063,29 @@ async fn finish_structured_restart(
                 Ok(prepared) => prepared,
                 Err(error) => {
                     drop(ownership);
-                    let refusal =
-                        started.reacquire_launch_locks_after_hooks(&native, generation, Err(error));
-                    native.adopt_runtime_fields(&started)?;
-                    let carry_failed = refusal.as_ref().is_err_and(|error| {
-                        error.is::<crate::session::conversation_carry::CarryFailed>()
-                    });
+                    let carry_failed =
+                        error.is::<crate::session::conversation_carry::CarryFailed>();
+                    let refusal = started
+                        .reacquire_launch_locks_after_hooks(&native, generation, Err(error))
+                        .err()
+                        .expect("a failed launch is refused");
+                    // Nothing here may return early: the account still has to go back.
+                    if let Err(error) = native.adopt_runtime_fields(&started) {
+                        tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not publish the failed launch");
+                    }
                     if let Some((before, admitted)) = admission.filter(|_| carry_failed) {
                         restore_failed_carry(&native, &started, &before, &admitted);
                     }
-                    return Err(refusal.err().expect("a failed launch is refused"));
+                    // Retaking the locks can fail on its own; the copy is still what failed.
+                    return Err(
+                        if carry_failed
+                            && !refusal.is::<crate::session::conversation_carry::CarryFailed>()
+                        {
+                            refusal.context(crate::session::conversation_carry::CarryFailed)
+                        } else {
+                            refusal
+                        },
+                    );
                 }
             };
             started.status = Status::Starting;
@@ -5683,8 +5696,29 @@ async fn prepare_agent_session_inner(
                     started.replaced_extra_args = None;
                     started.replaced_command = None;
                 }
-                let title = crate::session::acquire_session_title_lock(&started.id)?;
-                let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
+                let carry_failed = outcome.as_ref().is_err_and(|error| {
+                    error.is::<crate::session::conversation_carry::CarryFailed>()
+                });
+                let locks = crate::session::acquire_session_title_lock(&started.id).and_then(
+                    |title| {
+                        let storage = native.storage();
+                        Ok((title, storage.acquire_instance_lifecycle_lock(&started.id)?))
+                    },
+                );
+                let (title, lifecycle) = match locks {
+                    Ok(locks) => locks,
+                    Err(error) => {
+                        // A failed copy still gives the account back, and stays the answer.
+                        if let (true, Err(copy), Some((before, admitted))) =
+                            (carry_failed, outcome, restart_admission.take())
+                        {
+                            tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not lock the session after a failed copy");
+                            restore_failed_carry(&native, &started, &before, &admitted);
+                            return Err(copy);
+                        }
+                        return Err(error);
+                    }
+                };
                 if refused_before_removal && pending.is_none() {
                     if let Some((before, admitted)) = restart_admission.take() {
                         if let Some(mut restored) = restore_refused_restart(&native, &before, &admitted, Status::Starting)? {
@@ -5693,9 +5727,6 @@ async fn prepare_agent_session_inner(
                         }
                     }
                 }
-                let carry_failed = outcome.as_ref().is_err_and(|error| {
-                    error.is::<crate::session::conversation_carry::CarryFailed>()
-                });
                 if carry_failed {
                     if let Some((before, admitted)) = restart_admission.take() {
                         if let Some(mut restored) = restore_failed_carry(&native, &started, &before, &admitted) {
