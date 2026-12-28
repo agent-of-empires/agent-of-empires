@@ -114,6 +114,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     expect(old.readyState).toBe(FakeWS.CLOSED);
     view.rerender(<TerminalView session={{ ...session, status: "Starting" }} readOnly={false} />);
     expect(FakeWS.sockets).toHaveLength(1);
+    expect(screen.queryByLabelText("Live terminal input")).toBeNull();
     view.rerender(<TerminalView session={{ ...session, status: "Error" }} readOnly={false} />);
     view.rerender(<TerminalView session={session} readOnly={false} />);
     const fresh = FakeWS.sockets[1]!;
@@ -240,25 +241,25 @@ describe("read-only live consumers with the real socket and terminal", () => {
     expect(ensureSession).not.toHaveBeenCalled();
   });
   it.each([
-    { initial: running, close: "before launch" },
-    { initial: starting, close: "during launch" },
-    { initial: running, close: "after launch" },
-    { initial: running, close: "after launch", capture: true },
-    { initial: running, close: "after launch", retry: "before launch" },
-    { initial: running, close: "after launch", retry: "after launch" },
-  ])("reconnects once ($close, retry $retry, capture $capture)", async ({ initial, close, retry, capture }) => {
-    const view = render(<TerminalView session={initial} readOnly />);
+    { close: "before launch" },
+    { close: "before launch", launched: { ...replacement, status: "Idle" as const } },
+    { close: "during launch" },
+    { close: "after launch" },
+    { close: "after launch", capture: true, launched: { ...replacement, lifecycle_generation: 6 } },
+    { close: "after launch", retry: "before launch" },
+    { close: "after launch", retry: "after launch" },
+  ])("reconnects once ($close, case %#)", async ({ close, retry, capture, launched = replacement }) => {
+    const terminal = (session: SessionResponse) => <TerminalView session={session} readOnly />;
+    const { rerender } = render(terminal(close === "during launch" ? starting : running));
     const old = FakeWS.sockets[0]!;
     old.open();
     if (close === "after launch")
       old.deliver({ type: "transport", grid: false, agent_launch_at: running.agent_launch_at });
-    else {
-      old.disconnect(4001);
-      if (close === "before launch") {
-        view.rerender(<TerminalView session={{ ...running, status: "Error" }} readOnly />);
-        view.rerender(<TerminalView session={running} readOnly />);
-        expect(FakeWS.sockets).toHaveLength(1);
-      }
+    else old.disconnect(4001);
+    if (close === "before launch") {
+      rerender(terminal({ ...running, status: "Error" }));
+      rerender(terminal(running));
+      expect(FakeWS.sockets).toHaveLength(1);
     }
     if (retry) {
       old.disconnect(1013);
@@ -266,11 +267,8 @@ describe("read-only live consumers with the real socket and terminal", () => {
       if (retry === "before launch") FakeWS.sockets[1]!.open();
     }
     const before = FakeWS.sockets.length;
-    const launched = capture ? { ...replacement, lifecycle_generation: 6 } : replacement;
     const reserved = { op: "capture" as const, generation: 6, at: "2026-01-01T00:01:01Z" };
-    view.rerender(
-      <TerminalView session={capture ? { ...launched, lifecycle_reservation: reserved } : launched} readOnly />,
-    );
+    rerender(terminal(capture ? { ...launched, lifecycle_reservation: reserved } : launched));
     if (close === "after launch") {
       expect(FakeWS.sockets).toHaveLength(before);
       if (retry === "after launch") FakeWS.sockets[1]!.open();
@@ -278,14 +276,14 @@ describe("read-only live consumers with the real socket and terminal", () => {
     }
     if (capture) {
       expect(FakeWS.sockets).toHaveLength(before);
-      view.rerender(<TerminalView session={launched} readOnly />);
+      rerender(terminal(launched));
     }
     expect(FakeWS.sockets).toHaveLength(before + 1);
     const fresh = FakeWS.sockets.at(-1)!;
     fresh.open();
     expect(mutationControls(fresh)).toEqual([]);
     fresh.disconnect(4001);
-    view.rerender(<TerminalView session={{ ...launched }} readOnly />);
+    rerender(terminal({ ...launched }));
     expect(FakeWS.sockets).toHaveLength(before + 1);
     expect(ensureSession).not.toHaveBeenCalled();
   });

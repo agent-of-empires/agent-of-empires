@@ -167,18 +167,22 @@ describe("mouse forwarding", () => {
   });
 });
 
+function mountAgent(onClipboard?: (text: string) => void) {
+  return renderHook(
+    (launchAt) =>
+      useLiveTerminal("s", false, "live-ws", onClipboard, undefined, undefined, {
+        errorHeld: false,
+        starting: false,
+        launchAt,
+      }),
+    { initialProps: "2026-01-01T00:00:00Z" },
+  );
+}
+
 describe("clipboard", () => {
   it("accepts a replacement's early copy before transport but not an outgoing copy", () => {
     const copy = vi.fn();
-    const { rerender } = renderHook(
-      (launchAt) =>
-        useLiveTerminal("s", false, "live-ws", copy, undefined, undefined, {
-          errorHeld: false,
-          starting: false,
-          launchAt,
-        }),
-      { initialProps: "2026-01-01T00:00:00Z" },
-    );
+    const { rerender } = mountAgent(copy);
     const socket = FakeWS.sockets[0]!;
     socket.open();
     const agent_launch_at = "2026-01-01T00:01:00Z";
@@ -375,17 +379,20 @@ describe("reconnect", () => {
     }
   });
 
-  it("replays the desired grid, window and cadence on the new socket", () => {
+  it("replays the desired grid, window and cadence after the listed launch changes", () => {
     vi.useFakeTimers();
     try {
-      const { result, ws } = mount();
+      const { result, rerender } = mountAgent();
+      const ws = FakeWS.sockets[0]!;
+      ws.open();
       act(() => {
         result.current.sendResize(100, 30);
         result.current.setWindow(500);
         result.current.setCadence(false);
       });
+      rerender("2026-01-01T00:01:00Z");
       ws.readyState = FakeWS.CLOSED;
-      act(() => ws.onclose?.(new CloseEvent("close", { code: 1006 })));
+      act(() => ws.onclose?.(new CloseEvent("close", { code: 1013 })));
       act(() => vi.advanceTimersByTime(60_000));
       const next = FakeWS.sockets[1]!;
       next.open();

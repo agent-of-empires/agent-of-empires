@@ -151,6 +151,7 @@ export function LiveTerminalView(props: Props) {
     (readOnly || ensureState === "ready") &&
     (session.status === "Starting" || !!agent?.lifecycle_reservation);
   if (wasErrored !== errorHeld && !waitForLaunch) setWasErrored(errorHeld);
+  const terminalHeld = errorHeld || waitForLaunch;
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
   const receiveAgentClipboard = useCallback((text: string) => {
     const armed = clipboardArmRef.current;
@@ -221,7 +222,7 @@ export function LiveTerminalView(props: Props) {
     },
     agent
       ? {
-          errorHeld: errorHeld || waitForLaunch,
+          errorHeld: terminalHeld,
           starting: agent.status === "Starting",
           launchAt: agent.agent_launch_at,
         }
@@ -593,9 +594,9 @@ export function LiveTerminalView(props: Props) {
   // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (readOnly || errorHeld || !active || ensureState !== "ready") return;
+    if (readOnly || terminalHeld || !active || ensureState !== "ready") return;
     if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-  }, [ensureState, readOnly, errorHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [ensureState, readOnly, terminalHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
 
   // A focus request (Cmd+`, a sidebar select) for this terminal focuses it. A kept hidden view leaves the latch for its activation.
   useEffect(() => {
@@ -658,7 +659,7 @@ export function LiveTerminalView(props: Props) {
 
   if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
-  if (!readOnly && ensureState === "pending") {
+  if (waitForLaunch || (!readOnly && ensureState === "pending")) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />

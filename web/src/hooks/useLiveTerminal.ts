@@ -141,7 +141,7 @@ export function useLiveTerminal(
     readOnlyRef.current = readOnly || !!agent?.errorHeld || !!replaced;
     if (readOnlyRef.current) {
       pendingInputRef.current = [];
-      desiredRef.current.resize = null;
+      if (readOnly) desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }

@@ -4571,17 +4571,12 @@ mod tests {
             tokio_tungstenite::connect_async(format!("ws://{address}/{id}")).await?;
         let launched = std::time::SystemTime::now();
         state.instances.write().await[0].capture_started_at = Some(launched);
-        crate::tmux::Session::from_name(guard.name()).create(
-            "/tmp",
-            Some("exec cat"),
-            "default",
-        )?;
-        let transport = until(
-            &mut client,
-            crate::tmux::TMUX_COMMAND_TIMEOUT * 3,
-            "transport",
-            |value| value["type"] == "transport",
-        )
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let limit = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        let transport = until(&mut client, limit, "transport", |value| {
+            value["type"] == "transport"
+        })
         .await;
         assert_eq!(
             transport["agent_launch_at"],

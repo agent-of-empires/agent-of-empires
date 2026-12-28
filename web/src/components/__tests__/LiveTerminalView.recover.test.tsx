@@ -116,53 +116,6 @@ describe("LiveTerminalView after the agent exits", () => {
     expect(live.ensureSession).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["close first", "launch first", "launch into Idle"])(
-    "redials once after an external restart (%s)",
-    async (order) => {
-      const original = makeSession({ status: "Running", lifecycle_generation: 4 });
-      const launched = makeSession({
-        status: order === "launch into Idle" ? "Idle" : "Running",
-        lifecycle_generation: 5,
-      });
-      const view = (session: typeof original) => <LiveTerminalView session={session} readOnly={false} />;
-      const setDead = (dead: boolean) => {
-        live.state.connected = !dead;
-        live.state.paneDead = dead;
-      };
-      setDead(false);
-      const { rerender } = render(view(original));
-      await screen.findByLabelText("Live terminal input");
-      if (order !== "launch first") {
-        setDead(true);
-        rerender(view(original));
-        rerender(view({ ...original, status: "Error" }));
-        rerender(view(original));
-        expect(live.manualReconnect).not.toHaveBeenCalled();
-      }
-      if (order !== "close first") {
-        rerender(view({ ...original, status: "Starting" }));
-        rerender(view(original));
-      }
-      rerender(
-        view({ ...launched, lifecycle_reservation: { op: "launch", generation: 5, at: "2026-01-01T00:00:00Z" } }),
-      );
-      expect(live.manualReconnect).not.toHaveBeenCalled();
-      rerender(view(launched));
-      if (order === "launch first") {
-        expect(live.manualReconnect).not.toHaveBeenCalled();
-        setDead(true);
-        rerender(view(launched));
-      }
-      expect(live.manualReconnect).toHaveBeenCalledTimes(1);
-      setDead(false);
-      rerender(view(launched));
-      setDead(true);
-      rerender(view(launched));
-      expect(live.manualReconnect).toHaveBeenCalledTimes(1);
-      expect(live.ensureSession).toHaveBeenCalledTimes(1);
-    },
-  );
-
   it("keeps the Start edge until the dead-pane close arrives", async () => {
     live.state.paneDead = false;
     live.state.connected = true;
