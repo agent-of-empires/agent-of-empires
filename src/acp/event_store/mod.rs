@@ -788,6 +788,18 @@ impl EventStore {
             .transpose()
     }
 
+    /// Whether the log holds an agent switch.
+    pub fn agent_switched(&self, session_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched')",
+                self.schema.events_table()
+            ),
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn delete_session_checked(&self, session_id: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
