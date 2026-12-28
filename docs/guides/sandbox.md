@@ -267,8 +267,9 @@ does not say what a custom agent ran. Only a terminal conversation that AoE stil
 recorded for the custom agent in that store does. Without one, AoE refuses that store to
 the custom agent, even if its settings never changed, and to every other agent without a
 record of its own. Start a new session, or give the agent its own directory as above.
-The old files are kept. A built-in agent's own record always counts, and so does a record
-that names a single agent.
+The old files are kept. A record that names a single agent always counts, and so does a
+built-in agent's own record, unless `session.agent_detect_as` mapped the session's current
+built-in agent to another one.
 
 An agent that already has a conversation in the session cannot find it after its
 directory changes. In Structured view it starts a new conversation. In a terminal,
