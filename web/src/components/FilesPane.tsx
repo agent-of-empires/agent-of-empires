@@ -333,10 +333,12 @@ function ProjectTree({
             e.preventDefault();
             e.stopPropagation();
             setDropTarget(null);
-            // Only an entry this page started dragging moves; its row may be gone before dragend.
+            // Only an entry this page started dragging moves, and only on its own drop: a row gone before dragend
+            // leaves `dragging` set for a drop from another page.
             const dragged = dragging;
             dragging = null;
-            if (dragged?.sessionId !== sessionId || isWithin(dragged.path, folder)) return;
+            if (dragged?.sessionId !== sessionId || e.dataTransfer.getData(DRAG_TYPE) !== dragged.path) return;
+            if (isWithin(dragged.path, folder)) return;
             void move(dragged.path, joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)));
           },
         }
