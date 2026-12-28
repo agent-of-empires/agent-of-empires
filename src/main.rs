@@ -425,11 +425,7 @@ async fn run(
             );
         }
         Some(Commands::Worktree {
-            command:
-                command @ cli::worktree::WorktreeCommands::Cleanup {
-                    sessions_only: true,
-                    ..
-                },
+            command: command @ cli::worktree::WorktreeCommands::Cleanup { .. },
         }) => {
             return exit_zero(
                 cli::worktree::run(cli.profile.as_deref().unwrap_or_default(), command).await,
@@ -451,7 +447,9 @@ async fn run(
                 | cli::session::SessionCommands::Rename(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
                 | cli::session::SessionCommands::Start(_)
-                | cli::session::SessionCommands::Stop(_)),
+                | cli::session::SessionCommands::Stop(_)
+                | cli::session::SessionCommands::Import(_)
+                | cli::session::SessionCommands::SetSessionId(_)),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,

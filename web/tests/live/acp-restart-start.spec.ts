@@ -50,8 +50,23 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   await expect(restart).toHaveCount(0);
   await hello;
 
-  // The line is hidden while the page's session list is behind the Worker, and its count starts again when it is
-  // back. Once the page has read "running", only another restart hides it, so cross the threshold after that.
+  // The clock is paused around restart. A transient list row can hide the line
+  // without resetting its elapsed time, so allow polls while waiting for it.
+  const whilePolling = async (check: () => Promise<void>) => {
+    await expect(async () => {
+      await page.clock.runFor(1_000);
+      await check();
+    }).toPass({ timeout: 15_000 });
+  };
+  // Let list polling continue while one actual click waits for actionability.
+  const clickRestart = async () => {
+    await page.clock.resume();
+    try {
+      await restart.click();
+    } finally {
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+    }
+  };
   const waitForRestartOffer = async () => {
     await expect(async () => {
       const [list] = await Promise.all([
@@ -61,9 +76,9 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
       const { sessions } = (await list.json()) as { sessions: { id: string; acp_worker_state?: string }[] };
       expect(sessions.find((s) => s.id === session!.id)?.acp_worker_state).toBe("running");
     }).toPass({ timeout: 15_000 });
-    await expect(line).toBeVisible();
+    await whilePolling(() => expect(line).toBeVisible({ timeout: 500 }));
     await page.clock.fastForward(31_000);
-    await expect(restart).toBeVisible();
+    await whilePolling(() => expect(restart).toBeVisible({ timeout: 500 }));
   };
 
   // The line says the composer is open; a prompt the daemon accepts now is carried across a restart.
@@ -84,21 +99,22 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   // Freeze the page clock so the replacement's line cannot reach 30 s on its own before the checks below.
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   const restarted = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
-  await restart.click();
+  await clickRestart();
   const res = await restarted;
   expect(res.request().postDataJSON()).toEqual({});
   expect(res.status(), await res.text()).toBe(200);
 
   // The replacement is stuck as well.
   await expect.poll(stalls, { timeout: 30_000 }).toBe(2);
-  await expect(line).toBeVisible();
+  await whilePolling(() => expect(line).toBeVisible({ timeout: 500 }));
   await expect(page.locator('[data-testid="state-card"][data-state="stopped"]')).toHaveCount(0);
   await expect(restart).toHaveCount(0);
-  // The page clock is frozen past 0:30, so 0:00 means the browser has handled the restart answer.
-  await expect(line.getByTestId("startup-wait-elapsed")).toHaveText("0:00");
+  // The previous start crossed 0:30. This replacement's clock must have reset,
+  // even if reaching the next list poll advanced it a few seconds.
+  await expect(line.getByTestId("startup-wait-elapsed")).toHaveText(/^0:[012]\d$/);
   await waitForRestartOffer();
   const again = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
-  await restart.click();
+  await clickRestart();
   expect((await again).status()).toBe(200);
 
   await expect

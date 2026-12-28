@@ -1994,6 +1994,14 @@ fn validate_acp_declaration(
             ),
         );
     }
+    if let Some(model) = &acp.provider_switch_model {
+        check(
+            !model.trim().is_empty() && declaration_value_ok(model),
+            format!(
+                "{at}.provider_switch_model must be nonblank printable text of at most {DECLARATION_VALUE_MAX} bytes"
+            ),
+        );
+    }
     if let Some(initial) = &acp.profile.initial_mode {
         check(
             modes.contains(initial.as_str()),
@@ -3252,6 +3260,12 @@ impl PluginManifest {
                             .is_none_or(|adapter| adapter.agent_cli.is_none()),
                     format!(
                         "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || acp.provider_switch_model.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.provider_switch_model requires api_version >= 75"
                     ),
                 );
                 check(

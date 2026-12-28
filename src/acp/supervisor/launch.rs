@@ -129,7 +129,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let observed_stop = match observed_stop {
             Some(observed) => observed,
             None => worker_registry::stop_intent(session_id)
-                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?,
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(format!("{error:#}"))))?,
         };
         // Hold the worker gate while claiming the matching durable stop token.
         let _workers = self.workers.lock().await;
@@ -166,14 +166,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             if error.is::<worker_registry::StopSuperseded>() {
                 SupervisorError::StopSuperseded(session_id.to_string())
             } else {
-                SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                SupervisorError::Acp(AcpError::Spawn(format!("{error:#}")))
             }
         })?;
         // Freeze the observed runner under the same gate as stop and installation.
         // Later registry contents may describe a replacement, not this attach.
         let attach_record = if kind == ResumeKind::Attach {
             worker_registry::load_strict(session_id)
-                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(format!("{error:#}"))))?
                 .map(Box::new)
         } else {
             None
@@ -1990,6 +1990,7 @@ fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     } else if error.is::<crate::session::LifecycleReservationError>() {
         SupervisorError::spawn_cancelled(session_id)
     } else if error.is::<crate::session::NativeStoreUnavailable>() {
+        warn!(target: "acp.supervisor", session = %session_id, error = %format_args!("{error:#}"), "session store unavailable for a launch");
         SupervisorError::NativeStoreUnavailable
     } else {
         SupervisorError::Acp(AcpError::Spawn(format!("launch admission: {error:#}")))

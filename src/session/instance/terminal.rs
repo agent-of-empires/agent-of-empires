@@ -442,8 +442,6 @@ impl Instance {
             return Ok((session, false));
         }
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
-        // Refuse before the reservation, which ends the launch of a starting worker.
-        anyhow::ensure!(!self.agent_starting, crate::session::AgentStillStarting);
         let existing = containers::DockerContainer::from_session_id(&self.id);
         let exists = existing.exists()?;
         // A running container of this tool is only attached to, with no reservation: one
@@ -451,6 +449,11 @@ impl Instance {
         let attach = exists
             && existing.is_running()?
             && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false);
+        // Refuse before the reservation, which ends the launch of a starting worker.
+        anyhow::ensure!(
+            !self.agent_starting || attach,
+            crate::session::AgentStillStarting
+        );
         anyhow::ensure!(
             !self.keep_container || !exists || attach,
             crate::session::ContainerHeldByWorker

@@ -613,7 +613,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
         };
         let record = worker_registry::load_strict(session_id).map_err(|error| {
-            SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(error.to_string()))
+            SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(format!(
+                "{error:#}"
+            )))
         })?;
         let constructed = lease.as_ref().map(Lease::constructed_ownership);
         let identity = constructed
@@ -894,7 +896,9 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         let record_before = if expected.is_none() {
             worker_registry::load_strict(session_id).map_err(|error| {
-                SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(error.to_string()))
+                SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(format!(
+                    "{error:#}"
+                )))
             })?
         } else {
             None

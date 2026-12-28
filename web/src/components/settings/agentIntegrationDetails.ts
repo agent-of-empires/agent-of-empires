@@ -228,6 +228,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
     if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
+    if (acp.provider_switch_model) {
+      details.push(`ACP model after a provider switch: ${acp.provider_switch_model}`);
+    }
     if (acp.adapter) {
       details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
       details.push(

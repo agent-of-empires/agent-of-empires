@@ -217,6 +217,169 @@ async fn assert_ready_policy(socket: &std::path::Path, port: u16) {
 #[cfg(unix)]
 #[test]
 #[parallel]
+fn last_local_writers_refuse_an_unreachable_daemon() {
+    use std::{io::Write, process::Stdio};
+
+    let h = TuiTestHarness::new_in_tmp("cli-writers-offline");
+    let rows = seed_orphan_cleanup(&h, &["orphan"]);
+    let store = h.home_path().join(".claude/projects/import");
+    std::fs::create_dir_all(&store).unwrap();
+    let transcript = serde_json::json!({"cwd": h.home_path(), "type": "user", "message": {"content": "Import me"}});
+    std::fs::write(store.join("conversation.jsonl"), transcript.to_string()).unwrap();
+
+    let before = std::fs::read(&rows).unwrap();
+    for command in [
+        &["session", "import", "--all", "--yes"][..],
+        &["session", "set-session-id", "orphan", ""],
+        &["worktree", "cleanup", "--force"],
+    ] {
+        let mut child = h
+            .cli_command(&[&["--daemon-url", "http://127.0.0.1:0"][..], command].concat())
+            .current_dir(h.home_path())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"yes\n");
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command:?}");
+        assert!(
+            error.contains("endpoint")
+                || error.contains("transport")
+                || error.contains("unreachable"),
+            "{command:?}: {error}"
+        );
+        assert_eq!(std::fs::read(&rows).unwrap(), before, "{command:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_import_and_resume_target_commit_through_the_running_daemon() {
+    use agent_of_empires::session::{Instance, ResumeIntent};
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli-import-resume");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    let daemon_store = h.home_path().join("daemon-claude");
+    h.set_env("CLAUDE_CONFIG_DIR", daemon_store.to_str().unwrap());
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.remove_env("CLAUDE_CONFIG_DIR");
+    let store = h.home_path().join(".claude");
+    let transcripts = store.join("projects/import");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let transcript = serde_json::json!({"cwd": h.home_path(), "type": "user", "message": {"content": "Import me"}});
+    std::fs::write(
+        transcripts.join("conversation.jsonl"),
+        transcript.to_string(),
+    )
+    .unwrap();
+
+    let preview = h.run_cli_ok(&["session", "import", "--all", "--dry-run"]);
+    assert!(
+        preview.contains("Import me")
+            && preview.contains("Dry run")
+            && preview.contains(store.to_str().unwrap())
+    );
+    let rows = h.try_read_sessions();
+    assert!(rows.is_null() || rows.as_array().is_some_and(Vec::is_empty));
+    h.run_cli_ok(&["session", "import", "--all", "--yes", "--group", "imports"]);
+    let row: Instance = serde_json::from_value(h.read_sessions()[0].clone()).unwrap();
+    assert_eq!(row.resume_intent, ResumeIntent::Use("conversation".into()));
+    assert_eq!(row.group_path, "imports");
+    let duplicate = h.run_cli_ok(&["session", "import", "--all", "--yes"]);
+    assert!(duplicate.contains("1 already imported"));
+
+    h.run_cli_ok(&["session", "set-session-id", &row.id, ""]);
+    let row: Instance = serde_json::from_value(h.read_sessions()[0].clone()).unwrap();
+    assert_eq!(row.resume_intent, ResumeIntent::Cleared);
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn full_worktree_cleanup_confirms_rows_and_checkouts_on_the_daemon() {
+    use agent_of_empires::git::GitWorktree;
+    use std::{io::Write, process::Stdio};
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli-worktree-cleanup");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    std::fs::write(h.home_path().join("blocked"), b"not a directory").unwrap();
+    let rows = seed_orphan_cleanup(&h, &["orphan", "with-history", "blocked/checkout"]);
+    let mut existing = h.read_sessions();
+    existing[1]["agent_session_id"] = serde_json::json!("retained-conversation");
+    let retained_id = existing[1]["id"].as_str().unwrap().to_owned();
+    std::fs::write(&rows, serde_json::to_vec(&existing).unwrap()).unwrap();
+    let repo = h.project_path();
+    crate::harness::init_git_repo(&repo);
+    let checkout = h.home_path().join("checkout");
+    GitWorktree::new(repo.clone())
+        .unwrap()
+        .create_worktree("feature", &checkout, true, None)
+        .unwrap();
+    h.run_cli_ok(&["serve", "--core-only"]);
+
+    let run = |consent: &str| {
+        let mut child = h
+            .cli_command(&["worktree", "cleanup", "--force"])
+            .current_dir(&repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(consent.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = std::fs::read(&rows).unwrap();
+    assert!(run("no\n").contains("Cleanup cancelled"));
+    assert_eq!(std::fs::read(&rows).unwrap(), before);
+    assert!(checkout.is_dir());
+    let applied = run("yes\n");
+    assert!(
+        applied.contains("Cleanup complete: 2 items removed"),
+        "{applied}"
+    );
+    assert!(
+        applied.contains(&format!(
+            r#"Kept "with-history" ({retained_id}): it has a saved conversation"#
+        )) && applied.contains(&format!("aoe rm --purge {retained_id}")),
+        "{applied}"
+    );
+    assert!(
+        applied.contains("checkout could not be verified"),
+        "{applied}"
+    );
+    let remaining = h.read_sessions();
+    let remaining: Vec<_> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, ["with-history", "blocked/checkout"]);
+    assert!(!checkout.exists());
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
 fn orphan_cleanup_cli_previews_declines_and_applies() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("orphan-cleanup-cli");

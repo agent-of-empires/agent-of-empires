@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import { emptyAcpState } from "../../../lib/acpTypes";
+import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
+import { emptyAcpState, type AcpState } from "../../../lib/acpTypes";
+
+let sessionState: AcpState | undefined;
+const sendPrompt = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("../../../hooks/useAcpSession", () => ({
   useAcpSession: () => ({
-    state: emptyAcpState(),
+    state: sessionState ?? emptyAcpState(),
     status: "open",
     hasEverOpened: true,
     replayedWhileDown: false,
@@ -18,7 +23,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
     manualReconnect: () => {},
     resolveApproval: async () => {},
     resolveElicitation: async () => {},
-    sendPrompt: async () => {},
+    sendPrompt,
     retryRejectedPrompt: async () => {},
     pendingAttachments: [],
     setPendingAttachments: () => {},
@@ -125,4 +130,88 @@ describe("StructuredView feed-only surface", () => {
 
     expect(document.activeElement).toBe(screen.getByTestId("acp-viewport"));
   });
+});
+
+it("prefills the replacement composer after a rate-limit handoff without sending", async () => {
+  const agent = (name: string) => ({
+    name,
+    display_name: name,
+    kind: "builtin",
+    binary: name,
+    installed: true,
+    acp_capable: true,
+    acp_installed: true,
+  });
+  const switchBodies: unknown[] = [];
+  const primerRequested = Promise.withResolvers<string | null>();
+  const primer = Promise.withResolvers<void>();
+  const server = setupServer(
+    http.get("/api/agents", () => HttpResponse.json([agent("claude"), agent("codex")])),
+    http.get("/api/acp/agents", () =>
+      HttpResponse.json(["claude", "codex"].map((name) => ({ name, description: name, command: name }))),
+    ),
+    http.get("/api/sessions/s1/account-targets", () => HttpResponse.json({ targets: [] })),
+    http.post("/api/sessions/s1/acp/switch-agent", async ({ request }) => {
+      switchBodies.push(await request.json());
+      return HttpResponse.json({
+        session_id: "s1",
+        agent: "codex",
+        before_seq: 41,
+        switch_seq: 42,
+        status: "switched",
+      });
+    }),
+    http.get("/api/sessions/s1/acp/context-primer", async ({ request }) => {
+      primerRequested.resolve(new URL(request.url).searchParams.get("before_seq"));
+      await primer.promise;
+      return HttpResponse.json({ primer: "Prior conversation", unprocessed_prompt: "Finish the task" });
+    }),
+    http.all("*/api/*", () => new HttpResponse(null, { status: 404 })),
+  );
+  server.listen({ onUnhandledRequest: "error" });
+  onTestFinished(() => {
+    primer.resolve();
+    cleanup();
+    server.close();
+    sessionState = undefined;
+    localStorage.removeItem("acp:draft:s1");
+  });
+  sendPrompt.mockClear();
+  sessionState = {
+    ...emptyAcpState(),
+    agent: "claude",
+    sessionAssigned: true,
+    rateLimit: { status: "limited", resets_at: null, kind: "usage" },
+    activity: [{ id: "prior", kind: "user_prompt", text: "Prior conversation", at: "2026-01-01T00:00:00Z" }],
+  };
+  const props = { ...baseProps, acpWorkerState: "running" as const, rateLimitAutoResume: false };
+  const view = render(<StructuredView {...props} />);
+  const composer = () => view.container.querySelector<HTMLTextAreaElement>('textarea[name="input"]')!;
+  const old = composer();
+  expect(old).toBeTruthy();
+  fireEvent.change(old, { target: { value: "My draft" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Switch Agent", exact: true }));
+  fireEvent.click(await screen.findByRole("button", { name: "Continue in codex" }));
+  expect(await primerRequested.promise).toBe("41");
+
+  // The actual RuntimeHost key changes on the new transcript boundary.
+  sessionState = {
+    ...sessionState,
+    agent: "codex",
+    rateLimit: null,
+    activity: [
+      ...sessionState.activity,
+      { id: "clear-1", kind: "session_cleared", text: "Conversation cleared", at: "2026-01-01T00:00:00Z" },
+    ],
+  };
+  view.rerender(<StructuredView {...props} acpAgent="codex" tool="codex" />);
+  expect(old.isConnected).toBe(false);
+  expect(composer()).not.toBe(old);
+  expect(screen.queryByTestId("switch-agent-modal")).toBeNull();
+  await act(async () => primer.resolve());
+  await waitFor(() =>
+    expect(composer().value).toMatch(/CONTEXT HANDOFF[\s\S]*Prior conversation[\s\S]*Finish the task\n\nMy draft$/),
+  );
+  expect(switchBodies).toEqual([{ target: "codex", reason: "rate_limited" }]);
+  expect(sendPrompt).not.toHaveBeenCalled();
 });

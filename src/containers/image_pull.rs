@@ -32,14 +32,19 @@ pub enum PullFailureReason {
 impl PullFailureReason {
     /// The wording both clients show.
     pub fn user_text(self) -> String {
-        let why = match self {
+        let why = self.known().unwrap_or("see aoe logs");
+        format!("Couldn't download the sandbox image: {why}.")
+    }
+
+    /// The reason in words, unless only the runtime's output has it.
+    pub fn known(self) -> Option<&'static str> {
+        Some(match self {
             Self::Timeout => "it took longer than 10 minutes",
             Self::Network => "no network connection",
             Self::DiskSpace => "not enough disk space",
             Self::Auth => "the registry needs you to sign in",
-            Self::Other => "see aoe logs",
-        };
-        format!("Couldn't download the sandbox image: {why}.")
+            Self::Other => return None,
+        })
     }
 
     /// Network is checked before auth, so a connection error can't read as a sign-in problem.

@@ -62,6 +62,9 @@ pub struct ResolvedAcpAgent {
     pub initial_mode: Option<String>,
     pub failure_policy: ProxyFailurePolicy,
     pub adapter: Option<AcpAdapter>,
+    /// The model a provider switch picks, as the adapter declares it; `None` clears the pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_switch_model: Option<String>,
     /// The plugin proxy the runner launches ahead of `spec`.
     pub proxy: Option<ProxySpec>,
     /// Why an approved takeover that declares `refuse` cannot launch; the row refuses every
@@ -88,6 +91,10 @@ impl ResolvedAcpAgent {
             "claude-code" => (crate::acp::display_name_for(id), Some("claude")),
             _ => (crate::acp::display_name_for(id), Some(id)),
         };
+        // An `acp` table needs a proxy, so the bundled declarations cannot carry this. Claude's
+        // adapter applies a pinned model again on load, so a cleared pick would not reset it.
+        let provider_switch_model =
+            matches!(id, "claude" | "claude-code").then(|| "default".to_string());
         ResolvedAcpAgent {
             id: id.into(),
             aliases: Vec::new(),
@@ -112,6 +119,7 @@ impl ResolvedAcpAgent {
             initial_mode: None,
             failure_policy: ProxyFailurePolicy::Refuse,
             adapter: None,
+            provider_switch_model,
             proxy: None,
             unavailable: None,
             declared_profile: None,
@@ -209,6 +217,7 @@ impl ResolvedAcpAgent {
             initial_mode: acp.profile.initial_mode.clone(),
             failure_policy,
             adapter: acp.adapter.clone(),
+            provider_switch_model: acp.provider_switch_model.clone(),
             proxy: Some(ProxySpec {
                 plugin_id: plugin_id.to_string(),
                 command: proxy_command,

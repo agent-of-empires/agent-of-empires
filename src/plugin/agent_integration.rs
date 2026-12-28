@@ -1996,6 +1996,12 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .join(" ")
         ));
     }
+    if let Some(model) = &acp.provider_switch_model {
+        lines.push(format!(
+            "    ACP model after a provider switch: {}",
+            display_command(model)
+        ));
+    }
     if let Some(adapter) = &acp.adapter {
         lines.push(format!(
             "    ACP adapter: {}@{}",
@@ -5658,6 +5664,7 @@ api_version = 36
                 },
                 adapter: None,
                 adapter_args: Vec::new(),
+                provider_switch_model: None,
                 env: Default::default(),
                 compat: None,
                 profile: Default::default(),
@@ -5778,6 +5785,7 @@ api_version = 36
                     agent_cli: None,
                 }),
                 adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
+                provider_switch_model: Some("auto\u{1b}".into()),
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into(), "HELPER_HOME".into()],
                     host_only: vec!["HELPER_HOME".into()],
@@ -5804,6 +5812,7 @@ api_version = 36
             "Provides ACP agent helper-acp (Helper\\u{202e}) through proxy bin/pro\\u{1b}xy",
             "ACP aliases: helper-cli",
             "ACP adapter arguments: --stdio 'a\\u{1b}b' 'c d'",
+            "ACP model after a provider switch: auto\\u{1b}",
             "ACP adapter: @acme/helper-acp@2.1.0",
             "ACP env forwarded: HELPER_KEY, HELPER_HOME (host only)",
             "ACP env defaults: HELPER_REGION=eu",
@@ -5932,6 +5941,7 @@ api_version = 36
                 },
                 adapter: None,
                 adapter_args: Vec::new(),
+                provider_switch_model: None,
                 env: Default::default(),
                 compat: None,
                 profile: Default::default(),
@@ -6696,11 +6706,9 @@ switches = ["--verbose", "--session"]
                     Vec::new()
                 }
             };
-            assert_eq!(
-                crate::acp::AgentRegistry::with_defaults().launches_claude_adapter(agent, &session),
-                acp,
-                "{agent}"
-            );
+            let reset =
+                crate::acp::AgentRegistry::with_defaults().provider_switch_model(agent, &session);
+            assert_eq!(reset.as_deref(), acp.then_some("default"), "{agent}");
             let ran = crate::session::config::container_config::resolve_active_agent(
                 agent,
                 Some(command),
@@ -6797,60 +6805,51 @@ switches = ["--verbose", "--session"]
             );
         }
         // A configured base routes through the row the launch runs, an empty one included,
-        // and so does whether that row runs Claude's adapter.
-        // (registry, agent, base, expected, claude adapter)
-        for (plugins, agent, base, expected, claude_adapter) in [
+        // and so does the model a provider switch picks.
+        // (registry, agent, base, expected, model)
+        for (plugins, agent, base, expected, model) in [
             (
                 &registry,
                 "helper-acp",
                 "claude",
                 Some(claude.clone()),
-                true,
+                Some("default"),
             ),
-            (&registry, "helper-acp", "codex", Some(Vec::new()), false),
+            (&registry, "helper-acp", "codex", Some(Vec::new()), None),
             (
                 &registry,
                 "claude",
                 "helper-acp",
                 Some(claude.clone()),
-                true,
+                Some("default"),
             ),
             (
                 &replaced,
                 "claude",
                 "helper-acp",
                 Some(vec!["cloud".to_string()]),
-                false,
+                None,
             ),
-            (&replaced, "claude-code", "codex", Some(Vec::new()), false),
+            (&replaced, "claude-code", "codex", Some(Vec::new()), None),
         ] {
             let mut based = session.clone();
             based.agent_detect_as.insert(agent.into(), base.into());
             assert_eq!(lookup(plugins, agent, &based), expected, "{agent} {base}");
-            assert_eq!(
-                crate::acp::AgentRegistry::with_snapshot(plugins)
-                    .launches_claude_adapter(agent, &based),
-                claude_adapter,
-                "{agent} {base}"
-            );
+            let reset = crate::acp::AgentRegistry::with_snapshot(plugins)
+                .provider_switch_model(agent, &based);
+            assert_eq!(reset.as_deref(), model, "{agent} {base}");
         }
-        // The takeover keeps the bundled adapter behind its proxy; the user's command does not.
+        // The user's own command declares no model, whatever it inherits.
         let mut own = session.clone();
         own.agent_acp_cmd
             .insert("helper-acp".into(), "my-acp --stdio".into());
         own.agent_detect_as
             .insert("helper-acp".into(), "claude".into());
-        for (plugins, agent, session, claude_adapter) in [
-            (&replaced, "claude", &session, true),
-            (&registry, "helper-acp", &own, false),
-        ] {
-            assert_eq!(
-                crate::acp::AgentRegistry::with_snapshot(plugins)
-                    .launches_claude_adapter(agent, session),
-                claude_adapter,
-                "{agent}"
-            );
-        }
+        let registry_of = crate::acp::AgentRegistry::with_snapshot;
+        assert_eq!(
+            registry_of(&registry).provider_switch_model("helper-acp", &own),
+            None
+        );
         session
             .custom_agents
             .insert("helper".into(), "my-helper".into());

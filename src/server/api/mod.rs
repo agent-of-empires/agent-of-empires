@@ -95,19 +95,23 @@ pub use sandbox_login::{
     cancel_sandbox_login, get_sandbox_login, get_sandbox_login_outcome, leave_sandbox_login,
     start_sandbox_login, submit_sandbox_login_code,
 };
+#[cfg(test)]
+pub(crate) use sessions::set_session_id_for_test;
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry,
-    create_session_progress, creation_outcome, delete_session, delete_session_entry,
-    delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
-    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
-    list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs, read_output,
-    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
-    resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    abandon_purge, apply_session_import, apply_worktree_cleanup, attach_session_project,
+    cancel_creation, create_session, create_session_entry, create_session_progress,
+    creation_outcome, delete_session, delete_session_entry, delete_workspace, empty_trash,
+    ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
+    get_recent_projects, kill_terminal, launch_session_import, list_session_dir, list_sessions,
+    move_session_entry, paste_image, plan_session_import, plan_worktree_cleanup,
+    preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
+    remove_session_link, rename_session, resolve_access_request, resolve_plugin_prompt,
+    restart_all_sessions, restart_session, restore_session, review_creation_trust,
+    save_session_file, search_sessions, select_session_diff_base, send_message,
+    serve_session_artifact, session_account_targets, session_diff_file, session_diff_file_raw,
+    session_diff_files, session_file, session_file_raw, session_surfaces, set_resume_target,
+    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
     update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
     update_session_ignored, update_session_mcp_access, update_session_notifications,
     update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
@@ -117,6 +121,7 @@ pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
+pub(in crate::server) use sessions::{CleanupPlan, ImportPlan};
 pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
@@ -379,18 +384,25 @@ pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) ->
         Some(cause @ (DaemonNotRunning | ProviderInputUnknown { .. })) => {
             Some(format!("{cause}. Then switch again"))
         }
-        Some(ImagePullFailed { runtime, image, .. }) => Some(format!(
-            "{runtime} couldn't pull image {image}. Check the image name and the network, then \
-             switch again"
-        )),
+        Some(ImagePullFailed {
+            runtime,
+            image,
+            reason,
+            ..
+        }) => {
+            let why = reason.known().map(|why| format!(": {why}"));
+            Some(format!(
+                "{runtime} couldn't pull image {image}{}. The Daemon log has the output of the pull",
+                why.unwrap_or_default()
+            ))
+        }
         _ => None,
     };
     match fix {
         Some(fix) => format!("The session stays on its current {what}. {fix}."),
         None => format!(
             "The session stays on its current {what}, because AoE could not start the new {what}. \
-             Check the {what} and sandbox settings, then switch again. The Daemon log has the \
-             cause."
+             The Daemon log has the cause."
         ),
     }
 }
@@ -644,6 +656,21 @@ mod tests {
             "sessions/restart_all.rs",
             include_str!("sessions/restart_all.rs"),
             &["restart_all_sessions"],
+        ),
+        (
+            "sessions/import.rs",
+            include_str!("sessions/import.rs"),
+            &["apply_session_import", "launch_session_import"],
+        ),
+        (
+            "sessions/resume_target.rs",
+            include_str!("sessions/resume_target.rs"),
+            &["set_resume_target"],
+        ),
+        (
+            "sessions/worktree_cleanup.rs",
+            include_str!("sessions/worktree_cleanup.rs"),
+            &["apply_worktree_cleanup"],
         ),
         (
             "sessions/rename.rs",
@@ -997,6 +1024,18 @@ mod tests {
             "/api/sessions/orphan-cleanup/plan",
             "super::orphan_session_cleanup::plan_orphan_sessions",
             "Preview reads Session rows; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/sessions/import/plan",
+            "api::plan_session_import",
+            "Read-only Daemons allow local peer previews, but cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/sessions/worktree-cleanup/plan",
+            "api::plan_worktree_cleanup",
+            "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
         ),
         (
             "POST",

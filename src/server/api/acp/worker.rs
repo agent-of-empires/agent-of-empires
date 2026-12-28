@@ -201,8 +201,8 @@ pub async fn spawn_acp(
                 native.clone(),
                 instance.clone(),
                 exclusion,
-                Some(agent.clone()),
-                request_env,
+                (Some(agent.clone()), request_env),
+                false,
             )
             .await
         }
@@ -695,8 +695,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 native.clone(),
                 instance.clone(),
                 exclusion,
-                Some(agent.clone()),
-                Vec::new(),
+                (Some(agent.clone()), Vec::new()),
+                false,
             )
             .await
         }
@@ -1315,7 +1315,7 @@ fn ensure_sandbox_policy(
     what: &str,
 ) -> Result<(), SwitchRefused> {
     crate::session::config::enforce_sandbox(instance.is_sandboxed())
-        .map_err(|error| SwitchRefused::sandbox_policy(Left::On(what), &error))
+        .map_err(|error| SwitchRefused::sandbox_policy(&instance.id, Left::On(what), &error))
 }
 
 /// [`refuse_if_stored_row_shelved`] for a switch.
@@ -1327,7 +1327,14 @@ async fn ensure_stored_row_startable(
     crate::server::api::load_persisted_instance(state, &instance.source_profile, &instance.id)
         .await
         .map_err(|_| {
-            SwitchRefused::store_failed(left, StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            SwitchRefused::failed(
+                &instance.id,
+                left,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "read its session data",
+                "loading the stored session failed, as logged just before",
+            )
         })?
         .ok_or_else(SwitchRefused::gone)?
         .ensure_startable()
@@ -1383,6 +1390,7 @@ async fn complete_agent_switch(
     target: &str,
     model: Option<&str>,
     launch_epoch: u64,
+    container: Option<crate::server::acp_sandbox::UnsavedContainer>,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
@@ -1393,7 +1401,7 @@ async fn complete_agent_switch(
             .await,
         crate::session::LifecycleReservationError::Superseded
     );
-    persist_agent_switch(store, id, target, model, exclusion).await
+    persist_agent_switch(store, id, target, model, container, exclusion).await
 }
 
 async fn persist_agent_switch(
@@ -1401,6 +1409,7 @@ async fn persist_agent_switch(
     id: &str,
     target: &str,
     model: Option<&str>,
+    container: Option<crate::server::acp_sandbox::UnsavedContainer>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
@@ -1423,8 +1432,14 @@ async fn persist_agent_switch(
             instance.acp_model_config.clear();
             instance.agent_model = model.clone();
             instance.terminal_rebind_pending = true;
+            if let Some(container) = &container {
+                container.record(instance);
+            }
             Ok(())
         })?;
+        if let Some(container) = container {
+            container.settle();
+        }
         Ok(exclusion)
     })
     .await?
@@ -1478,6 +1493,7 @@ async fn switch_agent(
     let (native, exclusion) =
         switch_store_for(&state, &instance, exclusion, Left::On("agent")).await?;
     let mut before = BeforeSwitch::capture(&state, &instance).await;
+    let mut unsaved = None;
     // Admitting `target` stores it on the row: a failure below leaves the row's agent the
     // outgoing one, so the admission must not keep steering its container to the target.
     let switched = async {
@@ -1507,8 +1523,7 @@ async fn switch_agent(
             .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
             .await
         {
-            tracing::warn!(target: "acp.switch", session = %id, error = %e, "the agent did not stop for a switch");
-            return Err(before.not_stopped(&state, "agent"));
+            return Err(before.not_stopped(&state, "agent", &e));
         }
         {
             let mut instances = state.instances.write().await;
@@ -1519,22 +1534,24 @@ async fn switch_agent(
 
         // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
         // changes only after the spawn, in `persist_agent_switch`.
-        let (sandbox_info, exclusion) =
-            match crate::server::acp_sandbox::ensure_container_holding_exclusion(
+        let (sandbox_info, container, exclusion) =
+            match crate::server::acp_sandbox::ensure_container_for_agent_switch(
                 native.clone(),
                 instance.clone(),
                 exclusion,
-                Some(target.clone()),
-                Vec::new(),
+                target.clone(),
             )
             .await
             {
-                Ok(info) => info,
-                Err(failed) => {
+                Ok(ensured) => ensured,
+                Err(error) => {
                     before.ask_back(&state);
-                    return Err(SwitchRefused::undone(&id, "agent", &failed.0));
+                    return Err(SwitchRefused::undone(&id, "agent", &error));
                 }
             };
+        unsaved = container
+            .clone()
+            .map(|container| (container, native.clone()));
 
         let model = req.model.clone();
         let mut switched = instance.clone();
@@ -1606,6 +1623,7 @@ async fn switch_agent(
             &target,
             model.as_deref(),
             launch_epoch,
+            container,
         )
         .await
         {
@@ -1657,28 +1675,13 @@ async fn switch_agent(
         {
             inst.forget_switch_admission(&target);
         }
+        // Before the reconciler, which this request holds off, starts the old agent.
+        if let Some((container, native)) = unsaved {
+            container.undo(&state, native).await;
+        }
         before.put_stop_back(&state).await;
     }
     switched
-}
-
-/// Claude's adapter's always-present model entry, which the CLI resolves to the
-/// running provider's own default.
-const PROVIDER_DEFAULT_MODEL: &str = "default";
-
-/// The model a provider switch stores for `agent` under `session`, by the adapter its
-/// launch runs. The switch resets only the session's own choice: Claude's adapter gets
-/// its default entry, since it re-applies a settings pin on load; any other adapter may
-/// lack that entry, so its pick is cleared and the adapter's configured default or a pin
-/// can still choose the next model.
-fn provider_default_model(
-    agents: &crate::acp::AgentRegistry,
-    agent: &str,
-    session: &crate::session::config::SessionConfig,
-) -> Option<&'static str> {
-    agents
-        .launches_claude_adapter(agent, session)
-        .then_some(PROVIDER_DEFAULT_MODEL)
 }
 
 /// Changes the row of a switch with `change` if it is still `expected`, whose launch
@@ -1772,15 +1775,10 @@ impl BeforeSwitch {
         }
     }
 
-    /// The answer to a switch that did nothing yet, because the old agent did not stop in time.
-    fn not_stopped(&self, state: &AppState, what: &str) -> SwitchRefused {
+    /// The answer to a switch that did nothing yet, because the old agent did not stop.
+    fn not_stopped(&self, state: &AppState, what: &str, error: &SupervisorError) -> SwitchRefused {
         self.ask_back(state);
-        SwitchRefused::new(
-            Left::On(what),
-            StatusCode::CONFLICT,
-            "worker_not_stopped",
-            "because its agent did not stop in time. Switch again in a moment.",
-        )
+        SwitchRefused::not_stopped(&self.row.id, Left::On(what), "worker_not_stopped", error)
     }
 
     /// Undoes a provider switch whose container did not come up.
@@ -1830,7 +1828,6 @@ impl BeforeSwitch {
     /// `error`, unless another operation has the session.
     fn keep_agent(&self, state: &AppState, error: &SupervisorError) -> SwitchRefused {
         use SupervisorError::*;
-        tracing::warn!(target: "acp.switch", session = %self.row.id, %error, "the new agent of a switch did not start");
         if !matches!(
             error,
             SpawnCancelled(_)
@@ -1875,23 +1872,24 @@ impl BeforeSwitch {
             return SwitchRefused::unfinished(id, Left::MovedTo("agent", target), error);
         }
         if !stopped {
+            tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "could not save an agent switch, and the new agent may still run; restart the session, fix the cause, then switch again");
             return SwitchRefused::new(
                 Left::On("agent"),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "persist_failed",
                 "but the new one may still be running, because AoE could not save the switch. \
-                 Restart the session, then switch again. The Daemon log has the cause.",
+                 Restart the session. The Daemon log has the cause and what to do.",
             );
         }
         let left = Left::On("agent");
-        SwitchRefused::typed(left, error).unwrap_or_else(|| {
-            tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "could not save an agent switch");
-            SwitchRefused::new(
+        SwitchRefused::typed(id, left, error).unwrap_or_else(|| {
+            SwitchRefused::failed(
+                id,
                 left,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "persist_failed",
-                "because AoE could not save the switch. Switch again. The Daemon log has the \
-                 cause.",
+                "save the switch",
+                format_args!("{error:#}"),
             )
         })
     }
@@ -2061,7 +2059,7 @@ async fn switch_provider(
         ));
     }
     refuse_switch_before_stop(&instance, &agent, Some(&provider)).await?;
-    let model = provider_default_model(&agents, &agent, &session);
+    let model = agents.provider_switch_model(&agent, &session);
     let mut before = BeforeSwitch::capture(&state, &instance).await;
     let switched = switch_provider_checked(
         state.clone(),
@@ -2083,7 +2081,7 @@ async fn switch_provider_checked(
     state: Arc<AppState>,
     id: String,
     (agent, provider): (String, String),
-    model: Option<&'static str>,
+    model: Option<String>,
     before: &mut BeforeSwitch,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Result<Json<SwitchProviderResponse>, SwitchRefused> {
@@ -2097,17 +2095,17 @@ async fn switch_provider_checked(
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
         .await
     {
-        tracing::warn!(target: "acp.switch", session = %id, error = %e, "the agent did not stop for a switch");
-        return Err(before.not_stopped(&state, "provider"));
+        return Err(before.not_stopped(&state, "provider", &e));
     }
     // No provider mutation until the previous runner is proven absent.
     if state.acp_supervisor.worker_state(&id).await != crate::daemon::AcpWorkerState::Absent {
-        return Err(before.not_stopped(&state, "provider"));
+        let pending = SupervisorError::TeardownPending(id);
+        return Err(before.not_stopped(&state, "provider", &pending));
     }
 
     let moved = Left::MovedTo("provider", &provider);
-    let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
-    let pick = (provider.clone(), model.map(str::to_owned));
+    let model_cleared = instance.agent_model.is_some() && instance.agent_model != model;
+    let pick = (provider.clone(), model);
     let exclusion = match persist_switch(native.clone(), &instance, exclusion, move |row| {
         row.agent_provider = Some(pick.0.clone());
         row.agent_model.clone_from(&pick.1);
@@ -2143,8 +2141,8 @@ async fn switch_provider_checked(
             native.clone(),
             updated.clone(),
             exclusion,
-            Some(agent.clone()),
-            Vec::new(),
+            (Some(agent.clone()), Vec::new()),
+            true,
         )
         .await
         {
@@ -2188,7 +2186,6 @@ async fn switch_provider_checked(
     }
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        tracing::warn!(target: "acp.switch", session = %id, error = %e, "the agent did not start on its new provider");
         return Err(SwitchRefused::start_failed(&id, moved, &e));
     }
     tracing::info!(
@@ -3915,7 +3912,7 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
-            let _exclusion = persist_agent_switch(native, &id, "codex", requested, exclusion)
+            let _exclusion = persist_agent_switch(native, &id, "codex", requested, None, exclusion)
                 .await
                 .unwrap();
 
@@ -4428,12 +4425,8 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
                 .await
                 .unwrap();
-            let model = provider_default_model(
-                &crate::acp::AgentRegistry::with_defaults(),
-                "claude",
-                &crate::session::config::SessionConfig::default(),
-            )
-            .map(str::to_owned);
+            let model = crate::acp::AgentRegistry::with_defaults()
+                .provider_switch_model("claude", &crate::session::config::SessionConfig::default());
             persist_switch(native, &expected, exclusion, move |row| {
                 row.agent_provider = Some(provider.to_owned());
                 row.agent_model.clone_from(&model);
@@ -4448,14 +4441,14 @@ mod tests {
                 Some(provider),
                 "the disk row is what a restart reads"
             );
-            assert_eq!(stored.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+            assert_eq!(stored.agent_model.as_deref(), Some("default"));
             assert_eq!(stored.acp_session_id.as_deref(), Some("acp-old"));
             assert_eq!(stored.acp_effort.as_deref(), Some("high"));
 
             let memory = state.instances.read().await;
             let live = memory.iter().find(|i| i.id == id).expect("instance");
             assert_eq!(live.agent_provider.as_deref(), Some(provider));
-            assert_eq!(live.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+            assert_eq!(live.agent_model.as_deref(), Some("default"));
         }
     }
 

@@ -264,6 +264,9 @@ async fn stop_unsaved_worker(
         .acp_supervisor
         .shutdown_and_wait(id, std::time::Duration::from_secs(5))
         .await
+        .inspect_err(|error| {
+            tracing::warn!(target: "http.api.acp", session = %id, %error, "could not stop the worker after a failed save");
+        })
         .is_ok();
     let worker_state = state.acp_supervisor.worker_state(id).await;
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;

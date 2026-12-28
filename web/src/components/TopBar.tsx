@@ -69,7 +69,7 @@ interface Props {
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
   isDevBuild: boolean;
-  /** The app's own items, ending the ⋯ menu: Help, the symbol legend, Tips, About, Sign out. */
+  /** The app's own items, ending the ⋯ menu: Help, Docs, Tips, About, Sign out. */
   appMenu: OverflowItem[];
   onGoDashboard: () => void;
   /** Set in a focus-mode window: an "All Sessions" button replaces the sidebar toggle and the dashboard logo. */
@@ -409,12 +409,7 @@ export function TopBar({
         {activeWorkspace && activeSession && panels && <PanelControl {...panels} />}
 
         <ErrorCount />
-        <OverflowMenu
-          items={menuItems}
-          appMenu
-          phoneFloating
-          openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined}
-        />
+        <OverflowMenu items={menuItems} phoneFloating openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined} />
       </div>
     </header>
   );
