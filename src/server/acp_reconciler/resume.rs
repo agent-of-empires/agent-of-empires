@@ -231,17 +231,25 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
 
+    let (sandboxed, journal_held) = {
+        let instances = state.instances.read().await;
+        let row = instances.iter().find(|i| i.id == id);
+        (
+            row.is_some_and(Instance::is_sandboxed),
+            row.is_some_and(|i| state.unstored_session_changes.holds_back(i)),
+        )
+    };
+    // Before anything adopts or ends a runner. The hold can outlast the respawn budget.
+    if journal_held {
+        tracing::debug!(target: "acp.supervisor", session = %id, "unsaved session changes unreadable; not resuming");
+        return ResumeOutcome::AdmissionDeferred;
+    }
+
     // Take the lease before any preparation so a stop landing from here on is honored.
     let record = worker_registry::load(&id).unwrap_or_else(|error| {
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
         None
     });
-    let sandboxed = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|i| i.id == id && i.is_sandboxed());
     let decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
         adopt_decision(
             worker_registry::is_record_live(r),
@@ -809,12 +817,16 @@ pub(crate) async fn trigger_resume_observing(
     .flatten() else {
         return Err(SupervisorError::EventStoreUnavailable(id.to_string()));
     };
-    let has_stored_id = service
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|i| i.id == id && i.acp_session_id.is_some());
+    let (has_stored_id, journal_held) = {
+        let instances = service.instances.read().await;
+        let row = instances.iter().find(|i| i.id == id);
+        let state = service.native_state().ok();
+        (
+            row.is_some_and(|i| i.acp_session_id.is_some()),
+            row.zip(state)
+                .is_some_and(|(i, state)| state.unstored_session_changes.holds_back(i)),
+        )
+    };
     let reservation = match service
         .acp_supervisor
         .begin_resume_observing(
@@ -836,8 +848,9 @@ pub(crate) async fn trigger_resume_observing(
         "acp.prompt_wake_resume",
         crate::task_util::PanicPolicy::Log,
         async move {
-            // Close a turn a dead worker left open before a new prompt lands (#3686).
-            if orphaned_turn {
+            // Close a turn a dead worker left open before a new prompt lands (#3686). A held launch
+            // is refused below, and its runner may still be in that turn.
+            if orphaned_turn && !journal_held {
                 service
                     .acp_supervisor
                     .synthesize_stopped_for_orphan(&target.id, "orphaned_at_restart");
@@ -1593,6 +1606,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.holds_live_work(id), Some(false));
+        state.acp_supervisor.detach_all().await;
+    }
+
+    /// An unreadable journal of unsaved changes keeps a surviving runner unadopted on every tick,
+    /// and the first tick after its removal adopts it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreadable_journal_holds_every_adoption_until_removed() {
+        use super::super::test_fixtures::Tick;
+        use crate::acp::supervisor::test_support::{HeldAttachRunner, ObservedProcessControl};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "reconciler-journal-hold";
+        let runner = HeldAttachRunner::ready(id, project.path(), 17, Some("default"));
+        let mut row = structured_instance(id, project.path().to_str().unwrap());
+        row.acp_session_id = runner.record.stored_acp_session_id.clone();
+        let journal = crate::session::get_app_dir()
+            .unwrap()
+            .join("unsaved-session-changes.json");
+        std::fs::write(&journal, b"{").unwrap();
+        let control = Arc::new(ObservedProcessControl::default());
+        let state = crate::server::test_support::build_test_app_state_impl(
+            vec![row],
+            vec![],
+            vec![],
+            None,
+            false,
+            |state| {
+                state.unstored_session_changes =
+                    crate::server::acp_events::UnstoredSessionChanges::load();
+            },
+            |supervisor| supervisor.with_process_control(control.clone()),
+        );
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+
+        let mut tick = Tick::default();
+        // Past the respawn budget, which a held session must not spend.
+        for attempt in 0..7 {
+            tick.run(&state).await;
+            let row = state.instances.read().await[0].clone();
+            assert!(!state.unstored_session_changes.owes_log_match(&row));
+            assert!(!state.acp_supervisor.is_running(id).await, "{attempt}");
+            assert_eq!(state.acp_event_store.highest_seq(id), 0, "{attempt}");
+        }
+        std::fs::remove_file(journal.with_extension("json.corrupt")).unwrap();
+        tick.run(&state).await;
+        assert!(state.acp_supervisor.is_running(id).await);
         state.acp_supervisor.detach_all().await;
     }
 

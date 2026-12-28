@@ -1474,7 +1474,7 @@ impl UnstoredSessionChanges {
     }
 
     /// Whether `row` may not resume yet: an unreadable journal may hold a clear for it.
-    fn holds_back(&self, row: &Instance) -> bool {
+    pub(crate) fn holds_back(&self, row: &Instance) -> bool {
         self.unreadable.load(std::sync::atomic::Ordering::Acquire)
             && (row.acp_session_id.is_some() || row.fork_pending.is_some())
     }
