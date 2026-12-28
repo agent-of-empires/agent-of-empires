@@ -56,7 +56,7 @@ export interface GroupFlagMove {
  *  empty and hidden ones too), and their parents. */
 export function groupPathTaken(
   sessions: readonly SessionResponse[],
-  stored: Readonly<Record<string, readonly string[]>> = {},
+  stored: ReadonlyMap<string, readonly string[]> = new Map(),
 ): (profile: string, path: string) => boolean {
   const taken = new Set<string>();
   const add = (profile: string, path: string) => {
@@ -64,12 +64,12 @@ export function groupPathTaken(
     for (let i = 1; i <= parts.length; i++) taken.add(`${profile}\n${parts.slice(0, i).join("/")}`);
   };
   for (const s of sessions) add(s.profile, normalizeGroupPath(s.group_path));
-  for (const [profile, paths] of Object.entries(stored)) for (const path of paths) add(profile, path);
+  for (const [profile, paths] of stored) for (const path of paths) add(profile, path);
   return (profile, path) => taken.has(`${profile}\n${path}`);
 }
 
-/** A profile a rename hasn't confirmed: the Sessions it covered there, by id with the path each had, and the path the
- *  profile stores the Group under. A retry renames these Sessions, not whatever is at the old path by then. */
+/** A profile a rename hasn't confirmed: the Sessions it covered there, by id with the path each had as stored, and the
+ *  path the profile stores the Group under. A retry renames these Sessions, not whatever is at the old path by then. */
 export interface RenameLeft {
   profile: string;
   ids: ReadonlyMap<string, string>;
@@ -87,10 +87,11 @@ export interface RenameOutcome {
 }
 
 /** Each profile's stored Groups in one listing: the Custom order holds every one, the hidden list repeats some. */
-function storedGroups(all: SessionsEnvelope): Record<string, string[]> {
-  const stored: Record<string, string[]> = {};
+function storedGroups(all: SessionsEnvelope): Map<string, string[]> {
+  const stored = new Map<string, string[]>();
   for (const lists of [all.group_order ?? {}, all.hidden_groups ?? {}])
-    for (const [profile, paths] of Object.entries(lists)) (stored[profile] ??= []).push(...paths);
+    for (const [profile, paths] of Object.entries(lists))
+      stored.set(profile, [...(stored.get(profile) ?? []), ...paths]);
   return stored;
 }
 
@@ -98,23 +99,23 @@ const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1
 export const inProfiles = (names: readonly string[]) =>
   `the ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)} profiles` : `${names[0]} profile`}`;
 
-/** Whether a profile's write moved its Sessions, read back from the Daemon in every state, as the captured Sessions
- *  can include trashed ones: only each listed in this profile at its moved path settles it. A list still showing the
- *  old paths may have been published before the write, so it says nothing. */
+/** Whether a profile's write moved exactly its Sessions, read back from the Daemon in every state, as the captured
+ *  Sessions can include trashed ones: each listed in this profile at its moved path, and no other there, since nothing
+ *  was at the new path before. A list still showing the old paths may have been published before the write, so it says
+ *  nothing. */
 async function readBack(
   profile: string,
   ids: ReadonlyMap<string, string>,
   from: string,
   to: string,
-): Promise<"moved" | "unknown"> {
+): Promise<{ moved: boolean; now: SessionsEnvelope | null }> {
   const now = await fetchAllSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
-  if (!now) return "unknown";
-  const at = new Map(now.sessions.filter((s) => s.profile === profile).map((s) => [s.id, s]));
-  const moved = (id: string, was: string) => {
-    const s = at.get(id);
-    return !!s && normalizeGroupPath(s.group_path) === movedPath(was, from, to);
-  };
-  return [...ids].every(([id, was]) => moved(id, was)) ? "moved" : "unknown";
+  if (!now) return { moved: false, now };
+  const mine = now.sessions.filter((s) => s.profile === profile);
+  const at = new Map(mine.map((s) => [s.id, normalizeGroupPath(s.group_path)]));
+  const moved = [...ids].every(([id, was]) => at.get(id) === movedPath(normalizeGroupPath(was), from, to));
+  const extra = mine.some((s) => !ids.has(s.id) && movedPath(normalizeGroupPath(s.group_path), to, to) !== null);
+  return { moved: moved && !extra, now };
 }
 
 const outcome = (refusal: string | null, notice: string | null = null, left: RenameLeft[] = [], moved = false) => ({
@@ -134,7 +135,7 @@ function inventory(all: SessionsEnvelope, from: string, to: string): RenameLeft[
     const was = normalizeGroupPath(raw);
     if (movedPath(was, from, to) === null) continue;
     if (!ids.has(s.profile)) ids.set(s.profile, new Map());
-    ids.get(s.profile)!.set(s.id, was);
+    ids.get(s.profile)!.set(s.id, raw);
     forms.set(s.profile, (forms.get(s.profile) ?? new Set()).add(`${raw.match(/^\/*/)![0]}${from}`));
   }
   const order = [...ids.keys()].sort();
@@ -151,10 +152,13 @@ function inventory(all: SessionsEnvelope, from: string, to: string): RenameLeft[
  *  under the old Group, or anything else, which a retry leaves alone. */
 function whereNow(all: SessionsEnvelope, left: RenameLeft, from: string, to: string) {
   const mine = all.sessions.filter((s) => s.profile === left.profile);
-  const at = new Map(mine.map((s) => [s.id, normalizeGroupPath(s.group_path)]));
+  const at = new Map(mine.map((s) => [s.id, (s.group_path ?? "").trim()]));
   const ids = [...left.ids];
-  if (ids.every(([id, was]) => at.get(id) === movedPath(was, from, to))) return "renamed";
+  const moved = ([id, was]: [string, string]) =>
+    normalizeGroupPath(at.get(id)) === movedPath(normalizeGroupPath(was), from, to);
+  if (ids.every(moved)) return "renamed";
   const under = mine.filter((s) => movedPath(normalizeGroupPath(s.group_path), from, to) !== null);
+  // The Daemon moves what is stored under the path as spelled, so a respelled Session would be left behind.
   return under.length === ids.length && ids.every(([id, was]) => at.get(id) === was) ? "intact" : "changed";
 }
 
@@ -162,7 +166,7 @@ function whereNow(all: SessionsEnvelope, left: RenameLeft, from: string, to: str
  * Renames `from` to `to` in each profile with a Session in it or under it, in turn, or, retrying, the Sessions a
  * notice's `retry` recorded. The Sessions and stored Groups come from one read of every state, so the trash being
  * loaded or not changes nothing. A name a profile to be written already has is refused before anything is sent, so
- * the Group isn't left split. A write with no answer or a server error is read back by its Sessions' ids.
+ * the Group isn't left split. Each write is read back by its Sessions' ids.
  */
 export async function renameGroupInProfiles(
   from: string,
@@ -182,40 +186,51 @@ export async function renameGroupInProfiles(
   const told = (failure: string, left: RenameLeft[], unsure: boolean) => {
     const renamed = done.length ? `Renamed ${from} to ${to} in ${inProfiles(done)}.` : "";
     const names = changed.map((r) => r.profile);
+    const verb = retry ? "retried" : "renamed";
     const moved = names.length
-      ? `${capitalize(inProfiles(names))} changed since, so ${names.length > 1 ? "they weren't" : "it wasn't"} retried.`
+      ? `${capitalize(inProfiles(names))} changed since, so ${names.length > 1 ? "they weren't" : "it wasn't"} ${verb}.`
       : "";
     const said = [renamed, moved, failure].filter(Boolean).join(" ");
     return outcome(null, said, [...changed, ...left], done.length > 0 || unsure);
   };
+  // The Daemon moves whatever is stored at the path when the write runs, so every write is read back, and that read
+  // checks the next profile before its write.
+  let latest = all;
+  const settle = async (r: RenameLeft) => {
+    const back = await readBack(r.profile, r.ids, from, to);
+    if (back.now) latest = back.now;
+    return back.moved ? "moved" : "unknown";
+  };
   for (const [i, r] of writes.entries()) {
     const { profile } = r;
-    if (state.get(profile) === "renamed") {
+    const now = whereNow(latest, r, from, to);
+    if (now === "renamed") {
       done.push(profile);
       continue;
     }
-    const result = await renameGroup(profile, r.form, to);
-    if (result.ok) {
-      done.push(profile);
+    if (now === "changed") {
+      changed.push(r);
       continue;
     }
+    // The new path keeps the stored spelling of the parent: the Daemon tells /team from team.
+    const result = await renameGroup(profile, r.form, `${r.form.slice(0, r.form.length - from.length)}${to}`);
     // With no answer or a server error the Daemon may have committed, so the Sessions say whether this profile moved.
-    const lost = result.status === 0 || result.status >= 500;
-    const back = lost ? await readBack(profile, r.ids, from, to) : "stayed";
+    const lost = !result.ok && (result.status === 0 || result.status >= 500);
+    const back = result.ok || lost ? await settle(r) : "stayed";
     if (back === "moved") {
       done.push(profile);
       continue;
     }
     const rest = writes.slice(i + 1);
-    const reason = renameRefusal(result);
-    if (done.length === 0 && changed.length === 0 && back === "stayed") return outcome(reason);
+    if (!result.ok && done.length === 0 && changed.length === 0 && back === "stayed")
+      return outcome(renameRefusal(result));
     const there = inProfiles([profile]);
     const failed =
-      back === "unknown"
+      back === "unknown" || result.ok
         ? `Couldn't confirm ${done.length ? "it" : `renaming ${from} to ${to}`} in ${there}`
         : result.status === 409
           ? `${capitalize(there)} refused it`
-          : `Not renamed in ${there}: ${reason.replace(/\.$/, "")}`;
+          : `Not renamed in ${there}: ${renameRefusal(result).replace(/\.$/, "")}`;
     const names = rest.map((x) => x.profile);
     const skipped = rest.length ? `, so ${inProfiles(names)} ${rest.length > 1 ? "weren't" : "wasn't"} tried` : "";
     return told(`${failed}${skipped}.`, [r, ...rest], back === "unknown");

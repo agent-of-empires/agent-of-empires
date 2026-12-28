@@ -55,9 +55,19 @@ beforeEach(() => {
   window.localStorage.clear();
   fetchSpy = stubFetch();
   const answer = fetchSpy.getMockImplementation()!;
-  fetchSpy.mockImplementation(async (url, init) =>
-    String(url) === "/api/sessions?state=all" ? listing(listed) : answer(url, init),
-  );
+  fetchSpy.mockImplementation(async (url, init) => {
+    if (String(url) === "/api/sessions?state=all") return listing(listed);
+    if (String(url) !== "/api/groups" || init?.method !== "PATCH") return answer(url, init);
+    // The Daemon moves what is stored at the path or under it, spelled as sent.
+    const { source, target } = JSON.parse(init.body as string);
+    const under = (path: string) => path === source.path || path.startsWith(`${source.path}/`);
+    listed = listed.map((s) =>
+      s.profile === source.profile && under(s.group_path ?? "")
+        ? { ...s, group_path: `${target.path}${(s.group_path ?? "").slice(source.path.length)}` }
+        : s,
+    );
+    return new Response(null, { status: 204 });
+  });
 });
 afterEach(() => {
   cleanup();
@@ -531,8 +541,12 @@ describe("Rename group", () => {
       if (init?.method === "PATCH") return new Response(null, { status: statuses[n++] });
       // The first read is the rename's inventory; the later ones read a lost write back.
       if (!String(url).startsWith("/api/sessions?") || reads() === 1) return answer(url, init);
-      if (midNow === null) return stall(init?.signal);
-      const paths: Record<string, string> = { default: "app", mid: midNow, zed: "web" };
+      if (midNow === null && n >= 2) return stall(init?.signal);
+      const paths: Record<string, string> = {
+        default: n >= 1 ? "app" : "web",
+        mid: n >= 2 ? (midNow ?? "web") : "web",
+        zed: n >= 3 ? "app" : "web",
+      };
       const gone = trashed ? { trashed_at: "2026-01-01T00:00:00Z" } : {};
       const now = Object.entries(paths).map(([p, g]) => ws(p, { group_path: g, profile: p, ...(p === "mid" && gone) }));
       const shown = (x: { trashed_at?: string | null }) => !x.trashed_at || String(url).includes("state=all");
@@ -543,7 +557,7 @@ describe("Rename group", () => {
     fireEvent.change(field, { target: { value: "app" } });
     fireEvent.keyDown(field, { key: "Enter" });
     if (midNow === null) {
-      await waitFor(() => expect(reads()).toBe(2));
+      await waitFor(() => expect(reads()).toBe(3));
       deadline.abort();
     }
     await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
@@ -556,7 +570,7 @@ describe("Rename group", () => {
     const answer = fetchSpy.getMockImplementation()!;
     let patches = 0;
     fetchSpy.mockImplementation(async (url, init) =>
-      init?.method === "PATCH" ? new Response(null, { status: patches++ % 2 ? 409 : 204 }) : answer(url, init),
+      init?.method === "PATCH" && patches++ % 2 ? new Response(null, { status: 409 }) : answer(url, init),
     );
   };
   const rename = async (name: string, to: string) => {
@@ -571,6 +585,7 @@ describe("Rename group", () => {
   it.each<[string, Record<string, string>, string | null]>([
     ["leaves a profile whose Sessions moved elsewhere", { mid: "other" }, RETRIED],
     ["leaves a profile with another Session now in the Group", { mid: "web", mid2: "web" }, RETRIED],
+    ["leaves a profile whose Sessions are stored under another spelling now", { mid: "/web" }, RETRIED],
     ["counts a profile whose Sessions reached the new name", { mid: "app" }, null],
   ])("Retry after an unconfirmed write %s, and renames the profile not tried", async (_n, midNow, said) => {
     const answer = fetchSpy.getMockImplementation()!;
@@ -581,7 +596,8 @@ describe("Rename group", () => {
     fetchSpy.mockImplementation(async (url, init) => {
       if (init?.method === "PATCH") return new Response(null, { status: [204, 500, 204][n++] });
       if (!String(url).startsWith("/api/sessions?") || reads() === 1) return answer(url, init);
-      const at = Object.entries(now).map(([id, g]) => ws(id, { group_path: g, profile: id.replace(/\d$/, "") }));
+      const paths = { ...now, ...(n < 2 ? { mid: "web" } : {}), ...(n >= 3 ? { zed: "app" } : {}) };
+      const at = Object.entries(paths).map(([id, g]) => ws(id, { group_path: g, profile: id.replace(/\d$/, "") }));
       return listing(at.flatMap((w) => w.sessions));
     });
     renderSidebar(["default", "mid", "zed"].map((profile) => ws(profile, { group_path: "web", profile })));
@@ -593,6 +609,34 @@ describe("Rename group", () => {
     await waitFor(() => expect(notices()).toEqual(said ? [said] : []));
     // The mid profile is never written again: only its recorded Sessions count, and they aren't where they were.
     expect(renames().map((x) => x.source.profile)).toEqual(["default", "mid", "zed"]);
+  });
+
+  it.each<[string, (s: SessionResponse[]) => SessionResponse[]]>([
+    ["respelled", (s) => s.map((x) => ({ ...x, group_path: "/web" }))],
+    ["joined by another Session", (s) => [...s, ...ws("x", { group_path: "web" }).sessions]],
+  ])("reports an answered rename as unconfirmed when the Group was %s just before it", async (_n, change) => {
+    const answer = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH" && renames().length === 1) listed = change(listed);
+      return answer(url, init);
+    });
+    renderSidebar(["default", "work"].map((profile) => ws(profile, { group_path: "web", profile })));
+    await rename("web", "app");
+    const said = "Couldn't confirm renaming web to app in the default profile, so the work profile wasn't tried.";
+    expect(notices()).toEqual([said]);
+  });
+
+  it("leaves a later profile whose Group changed while an earlier one was renamed", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") listed = [...listed, ...ws("x", { group_path: "web", profile: "work" }).sessions];
+      return answer(url, init);
+    });
+    renderSidebar(["default", "work"].map((profile) => ws(profile, { group_path: "web", profile })));
+    await rename("web", "app");
+    const said = "Renamed web to app in the default profile. The work profile changed since, so it wasn't renamed.";
+    expect(notices()).toEqual([said]);
+    expect(renames().map((r) => r.source.profile)).toEqual(["default"]);
   });
 
   it("keeps each partial rename's notice until that rename finishes or it is dismissed", async () => {
@@ -609,8 +653,8 @@ describe("Rename group", () => {
     await rename("web", "app");
     rerender(sidebar(at("crew", "app"), sidebarProps(at("crew", "app"))));
     expect(notices()).toEqual([expect.stringMatching(/^Renamed web/), expect.stringMatching(/^Renamed team/)]);
-    // Renaming what is left of team to another name is another rename: both results stay.
-    await rename("team", "squad");
+    // Renaming what is left of team, even to the same name, is another rename: both results stay.
+    await rename("team", "crew");
     expect(notices()).toHaveLength(2);
     fireEvent.click(within(screen.getAllByTestId("sidebar-rename-notice")[0]).getByRole("button", { name: "Dismiss" }));
     expect(notices()).toEqual([expect.stringMatching(/^Renamed team/)]);
@@ -648,7 +692,8 @@ describe("Rename group", () => {
   });
 
   it.each([
-    ["sends the stored path when the Group is stored with a leading slash", ["/web"], "/web", null],
+    ["sends the stored path when the Group is stored with a leading slash", ["/web"], ["/web", "/app"], null],
+    ["keeps the stored parent of a nested Group", ["/team/web", "team/x"], ["/team/web", "/team/app"], null],
     ["refuses a Group stored under two spellings in one profile", ["web", "/web"], null, "stored as both web and /web"],
   ])("%s", async (_n, paths, sent, refused) => {
     renderSidebar(paths.map((group_path, i) => ws(`w${i}`, { group_path })));
@@ -657,7 +702,7 @@ describe("Rename group", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     if (refused) expect((await screen.findByRole("alert")).textContent).toContain(refused);
     else await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
-    expect(renames().map((r) => r.source.path)).toEqual(sent ? [sent] : []);
+    expect(renames().map((r) => [r.source.path, r.target.path])).toEqual(sent ? [sent] : []);
   });
 
   it("moves the folds, keeping the old ones, when the first write can't be confirmed", async () => {
@@ -686,7 +731,8 @@ describe("Rename group", () => {
     let patches = 0;
     fetchSpy.mockImplementation(async (url, init) => {
       if (init?.method !== "PATCH") return answer(url, init);
-      return patches++ === 0 ? new Response(null, { status: 204 }) : new Promise<Response>((done) => (finish = done));
+      if (patches++ === 0) return answer(url, init);
+      return new Promise<Response>((done) => (finish = done)).then(() => answer(url, init));
     });
     const before = [ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })];
     const { rerender } = render(sidebar(before, sidebarProps(before)));
@@ -706,7 +752,9 @@ describe("Rename group", () => {
     const answer = fetchSpy.getMockImplementation()!;
     const writes: ((r: Response) => void)[] = [];
     fetchSpy.mockImplementation(async (url, init) =>
-      init?.method === "PATCH" ? new Promise<Response>((done) => writes.push(done)) : answer(url, init),
+      init?.method === "PATCH"
+        ? new Promise<Response>((done) => writes.push(done)).then(() => answer(url, init))
+        : answer(url, init),
     );
     const before = [ws("a", { group_path: "alpha" }), ws("b", { group_path: "beta" })];
     const { rerender } = render(sidebar(before, sidebarProps(before)));
@@ -751,7 +799,7 @@ describe("Rename group", () => {
     const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })];
     const answer = fetchSpy.getMockImplementation()!;
     // Made by another client since the sidebar's last list: only the rename's own read knows it.
-    const stored = { default: ["web"], work: ["web", "app"] };
+    const stored = { constructor: ["other"], default: ["web"], work: ["web", "app"] };
     fetchSpy.mockImplementation(async (url, init) =>
       String(url) === "/api/sessions?state=all"
         ? Response.json({ sessions: listed, workspace_ordering: [], group_order: stored }, { headers: LISTED })

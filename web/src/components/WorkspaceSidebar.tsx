@@ -307,7 +307,7 @@ export function WorkspaceSidebar(props: Props) {
           return retry ? was.map((n) => (n.id === retry.id ? next : n)) : [next, ...was];
         }
         if (refusal) return retry ? was.map((n) => (n.id === retry.id ? { ...n, text: refusal } : n)) : was;
-        return was.filter((n) => n.from !== from || n.to !== to);
+        return retry ? was.filter((n) => n.id !== retry.id) : was;
       });
       onRefresh?.();
       return refusal;
