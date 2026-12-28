@@ -4730,22 +4730,13 @@ impl HomeView {
             return;
         }
 
-        match DiffView::new_for_session(
+        self.diff_view = Some(DiffView::new_for_session(
             repo_path,
             Some(session_id_owned),
             profile,
             base_override,
             worktree_base,
-        ) {
-            Ok(view) => self.diff_view = Some(view),
-            Err(e) => {
-                tracing::error!(target: "tui.input", "Failed to open diff view: {}", e);
-                self.info_dialog = Some(InfoDialog::new(
-                    "Error",
-                    &format!("Failed to open diff view: {}", e),
-                ));
-            }
-        }
+        ));
     }
 
     /// Ask the daemon to auto-name the selected canonical session.

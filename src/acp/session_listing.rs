@@ -57,6 +57,7 @@ async fn list_with_spec(
         agent,
         profile.to_string(),
         tmp.path().to_path_buf(),
+        None,
     )
     .await
     .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
