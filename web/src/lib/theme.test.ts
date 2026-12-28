@@ -10,7 +10,13 @@ import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ClockStrip } from "../components/ClockStrip";
-import { readCachedResolvedTheme, setResolvedTheme, withCountFallbacks, type ResolvedTheme } from "./theme";
+import {
+  fillCachedCountColours,
+  readCachedResolvedTheme,
+  setResolvedTheme,
+  withCountFallbacks,
+  type ResolvedTheme,
+} from "./theme";
 
 const STORAGE_KEY = "aoe-resolved-theme";
 
@@ -71,8 +77,19 @@ describe("withCountFallbacks", () => {
       },
       null,
     ],
+    ["skips colours that aren't strings", { "--color-surface-900": 7, "--color-status-unread": 5 }, null],
   ])("%s", (_, vars, want) => {
-    expect(withCountFallbacks(vars)).toEqual(want ?? vars);
+    const input = vars as Record<string, string>;
+    expect(withCountFallbacks(input)).toEqual(want ?? input);
+  });
+
+  it.each([
+    ["a colour that isn't a string", { "--color-surface-900": 7 }],
+    ["cssVars that aren't an object", "#7c7c7c"],
+  ])("leaves the page alone before the first render for a cached theme with %s", (_, cssVars) => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...theme(), web: { cssVars } }));
+    fillCachedCountColours();
+    expect(document.documentElement.getAttribute("style")).toBeNull();
   });
 });
 

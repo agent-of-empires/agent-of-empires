@@ -77,9 +77,9 @@ const COUNT_VARS = [
   ["--color-status-waiting", "--color-status-waiting-count", "--color-status-waiting-count-text"],
 ] as const;
 
-/** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else. */
-function blackReads(color: string | undefined): boolean | null {
-  const m = color?.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
+/** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else, as a cache may hold. */
+function blackReads(color: unknown): boolean | null {
+  const m = typeof color === "string" && color.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
   if (!m) return null;
   const hex = m.length === 3 ? [...m].map((c) => c + c).join("") : m;
   const [r, g, b] = [0, 2, 4].map((i) => {
@@ -89,7 +89,7 @@ function blackReads(color: string | undefined): boolean | null {
   const lum = 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
   return (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05);
 }
-const readableOn = (color: string | undefined) => {
+const readableOn = (color: unknown) => {
   const black = blackReads(color);
   return black === null ? null : black ? "#000000" : "#ffffff";
 };
@@ -115,9 +115,9 @@ export function withCountFallbacks(vars: Record<string, string>): Record<string,
 
 /** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks. */
 export function fillCachedCountColours(): void {
-  const vars = readCachedResolvedTheme()?.web?.cssVars;
-  if (!vars) return;
-  for (const [name, value] of Object.entries(withCountFallbacks(vars))) {
+  const vars: unknown = readCachedResolvedTheme()?.web?.cssVars;
+  if (!vars || typeof vars !== "object") return;
+  for (const [name, value] of Object.entries(withCountFallbacks(vars as Record<string, string>))) {
     if (!(name in vars)) document.documentElement.style.setProperty(name, value);
   }
 }
