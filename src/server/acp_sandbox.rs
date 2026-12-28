@@ -925,6 +925,9 @@ mod tests {
             ("answers after a failed start", Some(PINNED), true, true, Some(HERE), false, Keep, "reused"),
             ("recreate, back on the left one", Some(PINNED), true, true, Some(HERE), false, Discard, "reused"),
             ("recreate, back, the newer one dead", Some(PINNED), true, false, Some(HERE), false, Discard, "reused"),
+            ("recreate, back, the newer one gone", Some(PINNED), false, true, Some(HERE), false, Discard, "reused"),
+            ("recreate, back, second try", Some(PINNED), false, true, Some(HERE), false, Discard, "reused"),
+            ("recreate, moved on by choice", Some(PINNED), true, true, Some(HERE), false, Discard, "built"),
             ("gone", Some(PINNED), false, true, Some(HERE), false, Keep, "built"),
             ("same endpoint", Some(HERE), false, true, Some(HERE), false, Keep, "built"),
             ("other address", Some(PINNED), true, true, Some(HERE), true, Keep, "reused"),
@@ -981,6 +984,15 @@ mod tests {
                         left.runtime.endpoint = HERE.into();
                         left.container_id = "left".into();
                         instance.left_sandbox_pins = vec![left];
+                    }
+                    // The first try removed the newer container, and its start failed.
+                    if case.contains("second try") {
+                        instance.sandbox_pin = None;
+                    }
+                    if case.contains("moved on") {
+                        instance
+                            .left_sandbox_pins
+                            .extend(instance.sandbox_pin.clone());
                     }
                     if case.starts_with("second") {
                         let mut left = instance.sandbox_pin.clone().unwrap();

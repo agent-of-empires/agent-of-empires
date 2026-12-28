@@ -805,8 +805,10 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
-    let receipt = daemon
-        .start_terminal_session(
+    let receipt = with_left_container_warning(
+        None,
+        Some(&row.id),
+        daemon.start_terminal_session(
             &row.id,
             StartSessionBody {
                 size,
@@ -814,12 +816,12 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
             },
             row.profile,
             &info.epoch,
-        )
-        .await
-        .map_err(|error| start_refusal(error, &row.id))?;
+        ),
+    )
+    .await
+    .map_err(|error| start_refusal(error, &row.id))?;
     let title = super::terminal_text(&row.title);
     println!("✓ Started session: {title}");
-    warn_left_containers(None, Some(&row.id)).await;
     if let TerminalStartOutcome::AssociationReplaced {
         prior_session_id,
         after_failed_resume,
@@ -1199,16 +1201,19 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
             discard_sandbox_container: args.recreate_container,
             ..Default::default()
         };
-        let row = restart_through_daemon(Some(profile), &identifier, body, |row| {
-            anyhow::ensure!(
-                !args.recreate_container || row.is_sandboxed,
-                "Only a sandboxed session has a container to recreate"
-            );
-            Ok(())
-        })
+        let row = with_left_container_warning(
+            Some(profile),
+            Some(&identifier),
+            restart_through_daemon(Some(profile), &identifier, body, |row| {
+                anyhow::ensure!(
+                    !args.recreate_container || row.is_sandboxed,
+                    "Only a sandboxed session has a container to recreate"
+                );
+                Ok(())
+            }),
+        )
         .await?;
         println!("✓ Restarted session: {}", row.title);
-        warn_left_containers(None, Some(&row.id)).await;
         return Ok(());
     }
     restart_terminal_session(profile, &identifier).await
@@ -1296,9 +1301,12 @@ fn pick_trashed(rows: &[SessionResponse], identifier: &str) -> Result<SessionRes
         .map_err(|_| anyhow::anyhow!("No trashed session matching '{identifier}'"))
 }
 
-/// Says where the old sandbox container is when a start had to build a new one. `identifier`
-/// names one session; `None` covers every session of `profile`.
-pub(super) async fn warn_left_containers(profile: Option<&str>, identifier: Option<&str>) {
+/// The left sandbox container warnings, by session id, with the title. `identifier` names one
+/// session; `None` covers every session of `profile`.
+async fn left_containers(
+    profile: Option<&str>,
+    identifier: Option<&str>,
+) -> std::collections::HashMap<String, (String, String)> {
     let rows = daemon_row(profile, |rows| {
         Ok(match identifier {
             Some(identifier) => vec![super::resolve_session(identifier, rows)?.clone()],
@@ -1306,16 +1314,32 @@ pub(super) async fn warn_left_containers(profile: Option<&str>, identifier: Opti
         })
     })
     .await;
-    // The start itself went through, so a failed read is not its failure.
-    for row in rows.map(|(_, _, rows)| rows).unwrap_or_default() {
-        if let Some(warning) = &row.left_container {
+    // Only the warning needs them, so a failed read fails no start.
+    (rows.map(|(_, _, rows)| rows).unwrap_or_default())
+        .into_iter()
+        .filter_map(|row| Some((row.id, (row.title, row.left_container?))))
+        .collect()
+}
+
+/// Runs `start` and says where the old sandbox container is when it had to build a new one,
+/// also when it failed after that.
+pub(super) async fn with_left_container_warning<T>(
+    profile: Option<&str>,
+    identifier: Option<&str>,
+    start: impl std::future::Future<Output = T>,
+) -> T {
+    let before = left_containers(profile, identifier).await;
+    let outcome = start.await;
+    for (id, (title, warning)) in left_containers(profile, identifier).await {
+        if before.get(&id).is_none_or(|(_, known)| *known != warning) {
             eprintln!(
                 "Warning: {}: {}",
-                super::terminal_text(&row.title),
-                super::terminal_text(warning)
+                super::terminal_text(&title),
+                super::terminal_text(&warning)
             );
         }
     }
+    outcome
 }
 
 /// Restart through the Daemon's epoch-checked route, the only path that can swap the tool.
@@ -1385,8 +1409,8 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
         }),
     };
     const INSPECT: &str = "Inspect the same Daemon and profile before retrying";
-    let outcome = daemon
-        .restart_all(&body, &info.epoch)
+    let restart = daemon.restart_all(&body, &info.epoch);
+    let outcome = with_left_container_warning(Some(profile), None, restart)
         .await
         .map_err(|error| {
             use reqwest::StatusCode;
@@ -1493,7 +1517,6 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
             }
         }
     }
-    warn_left_containers(Some(&outcome.profile), None).await;
     anyhow::ensure!(
         failures == 0,
         "{failures} session restart(s) failed or unconfirmed"
@@ -1527,8 +1550,10 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
-    let receipt = daemon
-        .restart_session(
+    let receipt = with_left_container_warning(
+        None,
+        Some(&row.id),
+        daemon.restart_session(
             &row.id,
             &RestartSessionBody {
                 size,
@@ -1536,9 +1561,10 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
                 ..Default::default()
             },
             &info.epoch,
-        )
-        .await
-        .map_err(|error| restart_terminal_refusal(error, &row.id))?;
+        ),
+    )
+    .await
+    .map_err(|error| restart_terminal_refusal(error, &row.id))?;
     let title = super::terminal_text(&row.title);
     if let Some(sid) = receipt.outcome.prior_session_id {
         let sid = super::terminal_text(&sid);
@@ -1555,7 +1581,6 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
     } else {
         println!("✓ Restarted session: {title}");
     }
-    warn_left_containers(None, Some(&row.id)).await;
     Ok(())
 }
 

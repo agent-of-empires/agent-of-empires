@@ -367,13 +367,35 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
     }
 }
 
-/// Slow maintenance never delays the native terminal sampler.
-pub(super) async fn maintenance_loop(
+/// On its own, since a container engine that does not answer holds it up for seconds.
+pub(super) async fn sandbox_health_loop(
     state: Arc<AppState>,
     health: tokio::sync::watch::Sender<
         Arc<std::collections::HashMap<String, super::reload::SandboxHealth>>,
     >,
 ) {
+    loop {
+        health.send_replace(sample_sandbox_health(&state).await);
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+        }
+    }
+}
+
+/// On its own for the same reason, with up to a minute for each session on such an engine.
+pub(super) async fn sandbox_store_loop(state: Arc<AppState>) {
+    loop {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1800)) => {}
+        }
+        refresh_sandbox_stores(&state).await;
+    }
+}
+
+/// Slow maintenance never delays the native terminal sampler.
+pub(super) async fn maintenance_loop(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut attempted_acp_spawns: std::collections::HashSet<String> =
@@ -388,8 +410,6 @@ pub(super) async fn maintenance_loop(
     let mut acp_capacity_deferred: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut acp_stop_notified = std::collections::HashSet::new();
-    let mut last_container_check: Option<std::time::Instant> = None;
-    let mut last_credential_refresh = std::time::Instant::now();
     let mut last_purge_recovery = std::time::Instant::now() - std::time::Duration::from_secs(30);
     loop {
         let mut rate_limit_parked = false;
@@ -414,20 +434,10 @@ pub(super) async fn maintenance_loop(
                 &mut acp_capacity_deferred,
             );
         }
-        if last_container_check
-            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
-        {
-            health.send_replace(sample_sandbox_health(&state).await);
-            last_container_check = Some(std::time::Instant::now());
-        }
         if last_purge_recovery.elapsed() >= std::time::Duration::from_secs(30) {
             super::api::sessions::recover_pending_purges(&state).await;
             super::attach_project::recover_pending_moves(&state).await;
             last_purge_recovery = std::time::Instant::now();
-        }
-        if last_credential_refresh.elapsed() >= std::time::Duration::from_secs(1800) {
-            refresh_sandbox_stores(&state).await;
-            last_credential_refresh = std::time::Instant::now();
         }
         drain_session_id_updates_in_state(&state).await;
         acp_reconciler::reconcile_acp_workers(

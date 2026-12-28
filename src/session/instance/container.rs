@@ -366,6 +366,16 @@ pub fn forget_before_start_resolution(session_id: &str) {
     }
 }
 
+/// What a create would route by, as `DockerContainer::pin` records it.
+fn endpoint_overrides(
+    config: &crate::session::LaunchConfig,
+    sandbox: &crate::session::SandboxInfo,
+) -> Vec<(String, String)> {
+    let environment =
+        crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
+    containers::container_interface::docker_env_args(&environment).inherit
+}
+
 impl Instance {
     /// Resolve the effective `environment` list for this session's profile,
     /// falling back to the global list when the profile has no override.
@@ -608,13 +618,9 @@ impl Instance {
         let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) else {
             return containers::PinMove::Keep;
         };
-        // What a create would route by, as `DockerContainer::pin` records it.
-        let environment =
-            crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
-        let inherit = containers::container_interface::docker_env_args(&environment).inherit;
         pin.runtime.settle_start(
             &config.global.sandbox.container_runtime.into(),
-            &inherit,
+            &endpoint_overrides(config, sandbox),
             &DockerContainer::generate_name(&self.id),
             &pin.container_id,
         )
@@ -629,9 +635,32 @@ impl Instance {
     }
 
     /// Decides it before anything is removed, renamed or built, and saves the decision. `true`
-    /// when the old container stays on an endpoint that gives no answer: a container of the same
-    /// name on the configured one is then another container, which no restart may clear away.
+    /// when the container of this name on the configured endpoint is not the one the session ran
+    /// in last, but perhaps one an earlier start left there: no restart may clear that away.
     pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<bool> {
+        Ok(self.move_sandbox_pin(store)? || self.returns_to_left_container(store)?)
+    }
+
+    /// Whether the session, on no endpoint now, goes to one where a start left its container.
+    fn returns_to_left_container(&self, store: &dyn SessionStore) -> Result<bool> {
+        let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) else {
+            return Ok(false);
+        };
+        if self.sandbox_pin.is_some() || self.left_sandbox_pins.is_empty() {
+            return Ok(false);
+        }
+        let config = store.launch_configuration(self.repo_config_path())?;
+        let configured = containers::RuntimeExecutionSnapshot::capture_with(
+            &config.global.sandbox.container_runtime.into(),
+            &endpoint_overrides(&config, sandbox),
+        );
+        Ok(configured.map_or(true, |now| {
+            (self.left_sandbox_pins.iter()).any(|left| left.runtime.place() == now.place())
+        }))
+    }
+
+    /// `true` when the old container stays on an endpoint that gives no answer.
+    fn move_sandbox_pin(&mut self, store: &dyn SessionStore) -> Result<bool> {
         use containers::PinMove::{Forget, Keep, Leave, Repoint};
         let mut left = self.left_sandbox_pins.clone();
         let recorded = (self.sandbox_info.as_ref()).and_then(|info| info.container_id.as_deref());

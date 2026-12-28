@@ -1106,7 +1106,13 @@ async fn restart(session: &str) -> Result<()> {
     let client = HttpClient::new(require_daemon().await?)?;
     eprintln!("Restarting agent worker for {session}…");
     use crate::daemon::DaemonClientError;
-    match client.restart_acp(session).await {
+    match super::session::with_left_container_warning(
+        None,
+        Some(session),
+        client.restart_acp(session),
+    )
+    .await
+    {
         Err(
             err @ HttpError::Daemon(
                 DaemonClientError::InvalidMutationReceipt
@@ -1120,7 +1126,6 @@ async fn restart(session: &str) -> Result<()> {
         result => result?,
     }
     println!("Agent worker for {session} is running.");
-    super::session::warn_left_containers(None, Some(session)).await;
     Ok(())
 }
 
@@ -1305,12 +1310,14 @@ the worker is restarted automatically and the transcript is preserved. If the se
 async fn switch_agent(session: &str, target: &str, model: Option<&str>) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    let resp = client
-        .switch_agent(session, target, model, Some("manual"))
-        .await
-        .map_err(map_http)?;
+    let resp = super::session::with_left_container_warning(
+        None,
+        Some(session),
+        client.switch_agent(session, target, model, Some("manual")),
+    )
+    .await
+    .map_err(map_http)?;
     println!("switched agent for {session} -> {}", resp.agent);
-    super::session::warn_left_containers(None, Some(session)).await;
     Ok(())
 }
 
@@ -1320,14 +1327,18 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
         require_account_carry: true,
         ..Default::default()
     };
-    let row = super::session::restart_through_daemon(None, session, body, |row| {
-        anyhow::ensure!(
-            row.view == crate::session::View::Structured,
-            "'{}' is not a structured session; use `aoe session restart --tool {tool}`",
-            row.title
-        );
-        Ok(())
-    })
+    let row = super::session::with_left_container_warning(
+        None,
+        Some(session),
+        super::session::restart_through_daemon(None, session, body, |row| {
+            anyhow::ensure!(
+                row.view == crate::session::View::Structured,
+                "'{}' is not a structured session; use `aoe session restart --tool {tool}`",
+                row.title
+            );
+            Ok(())
+        }),
+    )
     .await?;
     let (_, _, now) = super::session::daemon_row(None, |rows| {
         rows.iter()
@@ -1342,17 +1353,19 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
     } else {
         println!("switched account for {} -> {account}", row.title);
     }
-    super::session::warn_left_containers(None, Some(&row.id)).await;
     Ok(())
 }
 
 async fn switch_provider(session: &str, provider: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    let resp = client
-        .switch_provider(session, provider)
-        .await
-        .map_err(map_http)?;
+    let resp = super::session::with_left_container_warning(
+        None,
+        Some(session),
+        client.switch_provider(session, provider),
+    )
+    .await
+    .map_err(map_http)?;
     println!("switched provider for {session} -> {}", resp.provider);
     if resp.model_cleared {
         println!("model pick replaced by the provider's default; model ids are provider-specific");
@@ -1363,7 +1376,6 @@ async fn switch_provider(session: &str, provider: &str) -> Result<()> {
             resp.provider
         );
     }
-    super::session::warn_left_containers(None, Some(session)).await;
     Ok(())
 }
 
