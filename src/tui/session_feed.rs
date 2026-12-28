@@ -1805,13 +1805,13 @@ impl SessionFeed {
 
     fn pump_batch(&mut self) {
         while self.pending.len() < COMMAND_CAPACITY {
-            let Some((id, mutation)) = self.bulk_queue.pop_front() else {
+            let Some((id, request)) = self.bulk_queue.pop_front() else {
                 break;
             };
             if !self.mutations_available() {
                 self.bulk_errors.push(SessionCommandError {
                     id,
-                    operation: mutation_label(&mutation),
+                    operation: request.operation_label(),
                     message: "Runtime permission revoked before bulk submission".into(),
                     marks_unread: false,
                     outcome_unknown: false,
@@ -1820,9 +1820,9 @@ impl SessionFeed {
                     .extend(
                         self.bulk_queue
                             .drain(..)
-                            .map(|(id, mutation)| SessionCommandError {
+                            .map(|(id, request)| SessionCommandError {
                                 id,
-                                operation: mutation_label(&mutation),
+                                operation: request.operation_label(),
                                 message: "Runtime permission revoked before bulk submission".into(),
                                 marks_unread: false,
                                 outcome_unknown: false,
@@ -1835,11 +1835,11 @@ impl SessionFeed {
                 .as_ref()
                 .is_some_and(|channel| channel.capacity() == 0)
             {
-                self.bulk_queue.push_front((id, mutation));
+                self.bulk_queue.push_front((id, request));
                 break;
             }
-            let operation = mutation_label(&mutation);
-            if let Err(error) = self.enqueue(id.clone(), mutation, None, None) {
+            let operation = request.operation_label();
+            if let Err(error) = self.enqueue(id.clone(), request, None, None) {
                 self.bulk_errors.push(SessionCommandError {
                     id,
                     operation,
