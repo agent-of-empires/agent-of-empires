@@ -213,6 +213,37 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
     }
 }
 
+/// Everything a confirmation stands for, with empty fields resolved as the Daemon does.
+#[derive(PartialEq)]
+struct EffectiveLaunch {
+    tool: String,
+    /// Yolo, sandbox, fork leaving it, worktree, workspace, structured view.
+    toggles: [bool; 6],
+    command: String,
+    args: String,
+    sandbox: Option<(String, Vec<String>)>,
+    /// What the agent's plugin declares for a Terminal launch.
+    declared: Option<(
+        Option<String>,
+        Option<aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+        Option<aoe_plugin_api::agent_integration::AgentHooksDeclaration>,
+        Option<aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    )>,
+    /// The structured view adapter that would be spawned.
+    adapter: Option<Adapter>,
+}
+
+type Adapter = (
+    String,
+    Result<
+        Option<(
+            crate::acp::AgentSpec,
+            Option<crate::acp::acp_client::ProxySpec>,
+        )>,
+        String,
+    >,
+);
+
 /// The config values last prefilled. A field still holding its one follows a refresh.
 #[derive(Default)]
 struct Prefill {
@@ -365,6 +396,8 @@ pub struct NewSessionDialog {
     fork_source_sandboxed: bool,
     /// Inline confirm for that, with the Yes/No selection.
     pub(super) confirm_host_fork: Option<bool>,
+    /// What would have launched when the user was last asked, or submitted.
+    confirmed_launch: Option<EffectiveLaunch>,
     /// The picked agent a refresh no longer found: still listed, refused on submit.
     pub(super) unavailable_agent: Option<String>,
     /// The path at the last refresh, which may not reseed the agent.
@@ -879,6 +912,7 @@ impl NewSessionDialog {
             fork_leaves_sandbox: false,
             fork_source_sandboxed: false,
             confirm_host_fork: None,
+            confirmed_launch: None,
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -1021,9 +1055,8 @@ impl NewSessionDialog {
     }
 
     /// Takes a fresh detection while open, keeping the picked agent and what was typed for it.
-    /// True when what would be created changed, so anything confirmed for it is stale.
+    /// True when what was last confirmed would now launch differently, so it is stale.
     pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) -> bool {
-        let shown = self.submit_shape();
         // The registry already changed, so only the drawn layout knows the focused row.
         let before = self.drawn_fields.take();
         let before = before.unwrap_or_else(|| self.field_indices());
@@ -1082,33 +1115,79 @@ impl NewSessionDialog {
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.reset_yolo();
         self.follow_focus(&before);
-        let changed = self.unavailable_agent.is_some() || self.submit_shape() != shown;
-        if changed
-            && (self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some())
-        {
-            self.interrupt_submit();
+        let changed = self.confirmed_launch.as_ref().is_some_and(|confirmed| {
+            self.unavailable_agent.is_some() || *confirmed != self.effective_launch()
+        });
+        if changed {
+            self.confirmed_launch = None;
+            if self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some() {
+                self.interrupt_submit();
+            }
         }
         changed
     }
 
-    /// What a refresh can change in the launch.
-    fn submit_shape(&self) -> ([bool; 6], [String; 3]) {
-        (
-            [
-                self.yolo_mode,
+    fn effective_launch(&self) -> EffectiveLaunch {
+        let config = self.resolve_config_for_path(self.selected_profile());
+        let session = &config.session;
+        let tool = self.selected_tool().to_string();
+        let structured = self.structured_enabled && self.structured_capable;
+        let or = |typed: &Input, default: String| match typed.value().trim() {
+            "" => default,
+            typed => typed.to_string(),
+        };
+        let sandbox = self.sandbox_enabled.then(|| {
+            let env = if self.extra_env_overridden {
+                &self.extra_env
+            } else {
+                &config.sandbox.environment
+            };
+            (
+                or(&self.sandbox_image, config.sandbox.effective_image()),
+                env.clone(),
+            )
+        });
+        let declared = self.selected_declared_agent().filter(|_| !structured);
+        let adapter = structured.then(|| {
+            let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+            let picked =
+                crate::acp::pick_acp_agent_name(&registry, session, &config.acp, &tool, None);
+            let spec = registry
+                .resolve_spec(&picked, session)
+                .map(|spec| spec.map(|spec| (spec.spec, spec.proxy)));
+            (picked, spec)
+        });
+        EffectiveLaunch {
+            toggles: [
+                self.effective_yolo(),
                 self.sandbox_enabled,
                 self.fork_leaves_sandbox,
                 self.worktree_enabled,
                 self.worktree_enabled && self.workspace_effective(),
-                self.structured_enabled && self.structured_capable,
+                structured,
             ],
-            [
-                &self.command_override,
+            command: or(&self.command_override, session.launch_command_for(&tool)),
+            args: or(
                 &self.extra_args,
-                &self.sandbox_image,
-            ]
-            .map(|input| input.value().trim().to_string()),
-        )
+                session
+                    .agent_extra_args
+                    .get(&tool)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            sandbox,
+            declared: declared.map(|agent| {
+                let entry = agent.contribution();
+                (
+                    entry.command.clone(),
+                    entry.launch.clone(),
+                    entry.hooks.clone(),
+                    entry.trust.clone(),
+                )
+            }),
+            adapter,
+            tool,
+        }
     }
 
     /// An agent refresh drops whatever waited on an answer, so it is asked again.
@@ -1907,6 +1986,7 @@ impl NewSessionDialog {
             fork_source_sandboxed: false,
             prefill: Prefill::default(),
             confirm_host_fork: None,
+            confirmed_launch: None,
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2017,6 +2097,7 @@ impl NewSessionDialog {
             fork_source_sandboxed: false,
             prefill: Prefill::default(),
             confirm_host_fork: None,
+            confirmed_launch: None,
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2436,6 +2517,7 @@ impl NewSessionDialog {
                     }
                     if self.fork_leaves_sandbox {
                         self.confirm_host_fork = Some(false);
+                        self.confirmed_launch = Some(self.effective_launch());
                         return DialogResult::Continue;
                     }
                 }
@@ -3343,6 +3425,8 @@ impl NewSessionDialog {
     }
 
     fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
+        // Covers `Create?` and whatever HomeView asks about the submitted data.
+        self.confirmed_launch = Some(self.effective_launch());
         // The server provisions the scratch dir, so no path check.
         if !self.scratch {
             let path_str = self.path.value().trim().to_string();
@@ -3379,7 +3463,10 @@ impl NewSessionDialog {
         let path_str = self.path.value().trim().to_string();
         let resolved = path_input::expand_tilde(&path_str);
         match std::fs::create_dir_all(&resolved) {
-            Ok(()) => self.build_submit_result(),
+            Ok(()) => {
+                self.confirmed_launch = Some(self.effective_launch());
+                self.build_submit_result()
+            }
             Err(e) => {
                 self.error_message = Some(format!("Failed to create directory: {}", e));
                 self.focused_field = self.path_field();

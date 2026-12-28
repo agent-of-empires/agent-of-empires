@@ -1884,19 +1884,48 @@ fn a_refresh_moves_an_untouched_command_and_keeps_an_edited_one() {
         })
         .unwrap();
     };
-    for (typed, expected, confirming) in [(None, "codex-2", false), (Some("mine"), "mine", true)] {
+    // Typed field, new default, field after the refresh, whether `Create?` stays open.
+    for (typed, default, expected, open) in [
+        (None, "codex-2", "codex-2", false),
+        (Some("mine"), "codex-3", "mine", true),
+        // A cleared field submits empty, which launches the new default.
+        (Some(""), "codex-4", "", false),
+    ] {
         if let Some(typed) = typed {
             dialog.command_override = Input::new(typed.into());
         }
+        dialog.confirm_create_dir = None;
         dialog.handle_key(key(KeyCode::Enter));
         assert!(dialog.confirm_create_dir.is_some());
-        default_command(if confirming { "codex-3" } else { "codex-2" });
+        default_command(default);
         dialog.refresh_available_tools(AvailableTools::with_tools(&["codex"]));
         assert_eq!(dialog.command_override.value(), expected);
-        assert_eq!(
-            dialog.confirm_create_dir.is_some(),
-            confirming,
-            "{expected}"
-        );
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{default}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let adapter = |command: &str| {
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session.custom_agents.insert("mine".into(), "mine".into());
+            session.agent_acp_cmd.insert("mine".into(), command.into());
+        })
+        .unwrap();
+    };
+    adapter("mine-acp");
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["mine"], missing);
+    dialog.set_structured_capable(true);
+    dialog.set_structured(true);
+    dialog.handle_key(key(KeyCode::Enter));
+    for (command, open) in [("mine-acp", true), ("mine-acp --new", false)] {
+        adapter(command);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{command}");
     }
 }
