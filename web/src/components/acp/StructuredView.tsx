@@ -10,6 +10,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
@@ -734,6 +735,7 @@ function ComposerDock({
     <>
       <UsageLimitSection
         sessionId={sessionId}
+        sessionTitle={view.sessionTitle?.(sessionId)}
         currentTool={view.tool ?? ""}
         authStatus={state.authStatus}
         agent={state.agent ?? acpAgent}
@@ -743,7 +745,7 @@ function ComposerDock({
         poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
       />
 
       <QueuedPromptsStrip

@@ -630,6 +630,7 @@ async fn submit_prompt_locked(
                     session: origin_session,
                     origin,
                 },
+                false,
             )
             .await?;
             return Err(PromptSubmitError::LoginRequired { blocked, queued_id });
@@ -650,6 +651,7 @@ async fn submit_prompt_locked(
                     session: origin_session,
                     origin,
                 },
+                false,
             )
             .await?;
             return Err(PromptSubmitError::HookFailed { message, queued_id });
@@ -667,9 +669,9 @@ async fn submit_prompt_locked(
                     session: origin_session,
                     origin,
                 },
+                true,
             )
             .await?;
-            state.session_service.clear_pending_initial_turn(id).await;
             return Ok(PromptSubmitted::Accepted {
                 dispatch: PromptDispatch::Queued {
                     reason: QueueReason::WorkerDown,
@@ -731,7 +733,8 @@ fn stop_moved_past(
 
 /// Keep a prompt the send held back (login or container missing, hook failed) in the queue and return
 /// the row's id. A named "Send now" row already is the queued copy. An enqueue the queue
-/// refuses is the answer instead. The pending initial turn is left to the caller.
+/// refuses is the answer instead. A fresh superseding prompt and removal of the pending
+/// continuation are committed together.
 async fn keep_held_prompt(
     state: &Arc<AppState>,
     id: &str,
@@ -739,8 +742,13 @@ async fn keep_held_prompt(
     queued_row: Option<crate::daemon::QueuedPromptEntry>,
     attachments: &[crate::acp::event_store::AttachmentBlob],
     sender: QueueSender,
+    supersede_pending_turn: bool,
 ) -> Result<String, PromptSubmitError> {
     if let Some(row) = queued_row {
+        // This named row is already queued; there is no new enqueue to commit.
+        if supersede_pending_turn {
+            state.session_service.clear_pending_initial_turn(id).await;
+        }
         return Ok(row.id);
     }
     let prompt_id = req
@@ -758,7 +766,7 @@ async fn keep_held_prompt(
             origin_plugin: sender.plugin,
             origin_session: sender.session,
             origin: sender.origin,
-            supersede_pending_turn: false,
+            supersede_pending_turn,
         },
     )
     .await

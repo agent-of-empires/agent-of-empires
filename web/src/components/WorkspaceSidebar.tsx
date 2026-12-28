@@ -484,7 +484,7 @@ export function WorkspaceSidebar(props: Props) {
               filterOpen={filterOpen}
               onToggleFilter={toggleFilter}
               onHome={props.onHome}
-              phoneMenu={props.menuItems && <OverflowMenu items={props.menuItems} phoneFloating appMenu />}
+              phoneMenu={props.menuItems && <OverflowMenu items={props.menuItems} phoneFloating />}
             />
 
             {filterOpen && !compact && (

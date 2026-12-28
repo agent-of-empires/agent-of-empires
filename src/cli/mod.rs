@@ -65,6 +65,7 @@ pub(crate) fn lifecycle_notice_line(indent: &str, notice: &str) -> String {
 }
 
 use crate::daemon::{lookup_session, SessionRef};
+#[cfg(test)]
 use crate::session::Instance;
 pub(crate) use crate::util::truncate_id;
 use anyhow::Result;
@@ -102,6 +103,74 @@ pub(crate) async fn runtime_write(
         .await?)
 }
 
+async fn maintenance_daemon(
+    operation: &str,
+    supported: impl FnOnce(&crate::daemon::RuntimeInfo) -> bool,
+) -> Result<(crate::daemon::DaemonClient, crate::daemon::RuntimeInfo)> {
+    let (client, info) = maintenance_client(operation, supported).await?;
+    anyhow::ensure!(
+        info.health == crate::daemon::RuntimeHealth::Healthy,
+        "Daemon runtime is not ready"
+    );
+    Ok((client, info))
+}
+
+async fn maintenance_client(
+    operation: &str,
+    supported: impl FnOnce(&crate::daemon::RuntimeInfo) -> bool,
+) -> Result<(crate::daemon::DaemonClient, crate::daemon::RuntimeInfo)> {
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = daemon_start::require_config_daemon().await?;
+    let (client, info, _) = crate::acp::client::HttpClient::new(endpoint)?
+        .runtime_mutation_client()
+        .await?;
+    anyhow::ensure!(
+        info.protocol_version == crate::daemon::RUNTIME_PROTOCOL_VERSION,
+        "Daemon runtime protocol is incompatible; match CLI and Daemon versions"
+    );
+    anyhow::ensure!(
+        supported(&info),
+        "Daemon does not support {operation}; upgrade the Daemon"
+    );
+    Ok((client, info))
+}
+
+fn maintenance_preview_error(error: crate::daemon::DaemonClientError) -> anyhow::Error {
+    if matches!(error, crate::daemon::DaemonClientError::Timeout) {
+        anyhow::anyhow!("Preview timed out. No Sessions or worktrees were changed.")
+    } else {
+        anyhow::anyhow!("{}", terminal_text(&error.to_string()))
+    }
+}
+
+fn maintenance_outcome_uncertain(error: &crate::daemon::DaemonClientError) -> bool {
+    use crate::daemon::{ApiErrorCode, DaemonClientError};
+    match error {
+        DaemonClientError::Status {
+            code: Some(code), ..
+        } => *code == ApiErrorCode::OutcomeUnconfirmed,
+        DaemonClientError::Status { status, .. } => {
+            !status.is_client_error() || *status == reqwest::StatusCode::REQUEST_TIMEOUT
+        }
+        _ => true,
+    }
+}
+
+fn maintenance_apply_error(error: crate::daemon::DaemonClientError) -> anyhow::Error {
+    let message = anyhow::anyhow!("{}", terminal_text(&error.to_string()));
+    if maintenance_outcome_uncertain(&error) {
+        message.context("Outcome unconfirmed; inspect the same Daemon before trying again")
+    } else {
+        message
+    }
+}
+
 pub fn resolve_session<'a, S: SessionRef>(identifier: &str, instances: &'a [S]) -> Result<&'a S> {
     lookup_session(identifier, instances.iter().enumerate())
         .map(|(_, row)| row)
@@ -130,7 +199,8 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-pub(crate) fn patch_instance<F, R>(instances: &mut [Instance], identifier: &str, f: F) -> Result<R>
+#[cfg(test)]
+fn patch_instance<F, R>(instances: &mut [Instance], identifier: &str, f: F) -> Result<R>
 where
     F: FnOnce(&mut Instance) -> Result<R>,
 {

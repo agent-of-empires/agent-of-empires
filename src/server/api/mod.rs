@@ -95,19 +95,23 @@ pub use sandbox_login::{
     cancel_sandbox_login, get_sandbox_login, get_sandbox_login_outcome, leave_sandbox_login,
     start_sandbox_login, submit_sandbox_login_code,
 };
+#[cfg(test)]
+pub(crate) use sessions::set_session_id_for_test;
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry,
-    create_session_progress, creation_outcome, delete_session, delete_session_entry,
-    delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
-    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
-    list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs, read_output,
-    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
-    resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    abandon_purge, apply_session_import, apply_worktree_cleanup, attach_session_project,
+    cancel_creation, create_session, create_session_entry, create_session_progress,
+    creation_outcome, delete_session, delete_session_entry, delete_workspace, empty_trash,
+    ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
+    get_recent_projects, kill_terminal, launch_session_import, list_session_dir, list_sessions,
+    move_session_entry, paste_image, plan_session_import, plan_worktree_cleanup,
+    preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
+    remove_session_link, rename_session, resolve_access_request, resolve_plugin_prompt,
+    restart_all_sessions, restart_session, restore_session, review_creation_trust,
+    save_session_file, search_sessions, select_session_diff_base, send_message,
+    serve_session_artifact, session_account_targets, session_diff_file, session_diff_file_raw,
+    session_diff_files, session_file, session_file_raw, session_surfaces, set_resume_target,
+    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
     update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
     update_session_ignored, update_session_mcp_access, update_session_notifications,
     update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
@@ -117,6 +121,7 @@ pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
+pub(in crate::server) use sessions::{CleanupPlan, ImportPlan};
 pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
@@ -136,6 +141,7 @@ pub use speech::{
     delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
     put_speech_word, transcribe_speech,
 };
+pub(crate) use system::update_serve_settings;
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -594,6 +600,21 @@ mod tests {
             &["restart_all_sessions"],
         ),
         (
+            "sessions/import.rs",
+            include_str!("sessions/import.rs"),
+            &["apply_session_import", "launch_session_import"],
+        ),
+        (
+            "sessions/resume_target.rs",
+            include_str!("sessions/resume_target.rs"),
+            &["set_resume_target"],
+        ),
+        (
+            "sessions/worktree_cleanup.rs",
+            include_str!("sessions/worktree_cleanup.rs"),
+            &["apply_worktree_cleanup"],
+        ),
+        (
             "sessions/rename.rs",
             include_str!("sessions/rename.rs"),
             &[
@@ -753,6 +774,7 @@ mod tests {
                 "set_agent_default_model",
                 "set_show_tips",
                 "update_profile_settings",
+                "update_serve_settings",
                 "update_settings",
                 "update_theme",
             ],
@@ -945,6 +967,18 @@ mod tests {
             "/api/sessions/orphan-cleanup/plan",
             "super::orphan_session_cleanup::plan_orphan_sessions",
             "Preview reads Session rows; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/sessions/import/plan",
+            "api::plan_session_import",
+            "Read-only Daemons allow local peer previews, but cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/sessions/worktree-cleanup/plan",
+            "api::plan_worktree_cleanup",
+            "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
         ),
         (
             "POST",
@@ -1978,6 +2012,7 @@ mod tests {
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),
+            ("PATCH", "/api/settings/serve"),
             ("POST", "/api/tips/show"),
             ("POST", "/api/app-state/tip-seen"),
             ("POST", "/api/suggestions/refresh"),

@@ -775,6 +775,36 @@ fn write_sessions(path: &Path, file: &PersistedFile) -> bool {
     true
 }
 
+pub(crate) fn check_preserved_sessions(
+    app_dir: &Path,
+    passphrase: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(passphrase) = passphrase else {
+        return Ok(());
+    };
+    let path = app_dir.join(SESSIONS_FILE);
+    check_path_security(&path)?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let store: PersistedFile = toml::from_str(&raw)?;
+    let now = now_ms();
+    anyhow::ensure!(
+        store
+            .sessions
+            .iter()
+            .all(|session| session.expires_at_ms <= now)
+            || store
+                .passphrase_hash
+                .as_deref()
+                .is_some_and(|hash| argon2_verify(passphrase, hash)),
+        "Stop and start the Daemon explicitly to change the passphrase protecting saved logins"
+    );
+    Ok(())
+}
+
 /// Load and rehydrate persisted sessions.
 fn load_sessions(path: &Path, passphrase: &str) -> anyhow::Result<HashMap<String, LoginSession>> {
     use anyhow::Context;
