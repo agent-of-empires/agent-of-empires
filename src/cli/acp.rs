@@ -365,6 +365,8 @@ struct AgentDoctorEntry {
     lifecycle: crate::agents::AgentLifecycle,
     #[serde(skip_serializing_if = "Option::is_none")]
     version_issue: Option<AgentVersionIssue>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    maybe_too_old: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     problems: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -444,17 +446,16 @@ fn probe_lacks_session_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool
             .any(|(key, _)| !forwards_env_key(key.as_ref()))
 }
 
-/// What `row` runs for each agent name `config` still sends to it, and whether that launch has
-/// a usable `agent_config_dir`. Empty when the config replaces every name.
+/// What `row` runs for each agent name `config` still sends to it, and whether that launch
+/// exports an `agent_config_dir`. Empty when the config replaces every name.
 fn launches(
     registry: &AgentRegistry,
     config: &crate::session::Config,
     row: &ResolvedAcpAgent,
 ) -> Vec<(crate::acp::agent_registry::AgentSpec, bool)> {
     use crate::acp::supervisor::{
-        apply_agent_command_override, command_override_for_spawn, declared_config_key,
+        apply_agent_command_override, apply_declared_config_dir, command_override_for_spawn,
     };
-    use crate::session::config::is_resolvable_agent_config_dir;
     let session = &config.session;
     let command_override = row
         .paired_tool
@@ -473,16 +474,24 @@ fn launches(
                 .is_some_and(|launched| launched.id == row.id)
         })
         .map(|(tool, name)| {
-            let has_config_dir = session
-                .agent_config_dir
-                .get(declared_config_key(session, tool, name, name))
-                .is_some_and(|dir| is_resolvable_agent_config_dir(dir));
+            let base = match registry.get(name) {
+                Some(_) => None,
+                None => registry.inherited_base(name, &session.agent_detect_as),
+            };
+            let mut exported = Vec::new();
+            apply_declared_config_dir(
+                &mut exported,
+                config,
+                tool,
+                name,
+                base.as_deref().unwrap_or(name),
+            );
             let mut spec = row.spec.clone();
             if let Some(command_override) = &command_override {
                 // A malformed command leaves the spec as it is; the session reports it.
                 let _ = apply_agent_command_override(name, true, command_override, &mut spec);
             }
-            (spec, has_config_dir)
+            (spec, !exported.is_empty())
         })
         .collect()
 }
@@ -494,14 +503,17 @@ async fn check_version(
     row: &ResolvedAcpAgent,
     command_present: bool,
     prebuilt: bool,
-) -> (Option<AgentVersionIssue>, Vec<String>) {
+) -> VersionCheck {
     let required = required_version(row);
     let launched = launches(registry, config, row);
     if launched.is_empty() {
         let note = required.map(|(min, _)| {
             format!("your config's `agent_acp_cmd` or `agent_detect_as` replaces this agent, so doctor doesn't check >={min}")
         });
-        return (None, note.into_iter().collect());
+        return VersionCheck {
+            notes: note.into_iter().collect(),
+            ..Default::default()
+        };
     }
     let pinned = row.spec.adapter_ref().is_some();
     let probed = command_present && !pinned && required.is_some() && !args_may_pick_adapter(row);
@@ -519,6 +531,14 @@ async fn check_version(
     version_verdict(row, command_present, prebuilt, provisional, probe.as_ref())
 }
 
+#[derive(Debug, Default)]
+struct VersionCheck {
+    issue: Option<AgentVersionIssue>,
+    notes: Vec<String>,
+    /// The version found is too old, but a session may run another copy.
+    maybe_too_old: bool,
+}
+
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
 /// installs; a pinned copy is judged by its pin. `provisional` means a session may run
 /// another copy.
@@ -528,7 +548,7 @@ fn version_verdict(
     prebuilt: bool,
     provisional: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
-) -> (Option<AgentVersionIssue>, Vec<String>) {
+) -> VersionCheck {
     use crate::acp::acp_client::ProxyFailurePolicy;
     use crate::acp::adapters::AdapterRef;
     use crate::acp::version_probe::ProbeStatus;
@@ -541,7 +561,10 @@ fn version_verdict(
         .into_iter()
         .collect();
     let Some((min, plugin)) = required_version(row) else {
-        return (None, notes);
+        return VersionCheck {
+            notes,
+            ..Default::default()
+        };
     };
     let fallback = row
         .proxy
@@ -565,7 +588,10 @@ fn version_verdict(
                 row.paired_tool.as_deref().unwrap_or(&row.id),
                 row.spec.command
             ));
-            return (None, notes);
+            return VersionCheck {
+                notes,
+                ..Default::default()
+            };
         }
         let (owner, remedy) = match adapter {
             AdapterRef::Plugin(_) => ("the plugin's", "the plugin needs an update"),
@@ -584,7 +610,11 @@ fn version_verdict(
             reason: format!("{owner} pinned version {version}; {requires}; {remedy}"),
             install_command: None,
         });
-        return (issue, notes);
+        return VersionCheck {
+            issue,
+            notes,
+            maybe_too_old: false,
+        };
     }
 
     if args_may_pick_adapter(row) {
@@ -594,9 +624,14 @@ fn version_verdict(
                 row.spec.command
             ));
         }
-        return (None, notes);
+        return VersionCheck {
+            notes,
+            ..Default::default()
+        };
     }
 
+    let maybe_too_old =
+        provisional && matches!(probe, Some(ProbeStatus::Version { parsed }) if too_old(parsed));
     let reason = match probe {
         None | Some(ProbeStatus::Missing) => None,
         Some(ProbeStatus::Version { parsed }) if !provisional => {
@@ -628,7 +663,11 @@ fn version_verdict(
         reason,
         install_command: path_install_hint(&row.spec.command).map(str::to_string),
     });
-    (issue, notes)
+    VersionCheck {
+        issue,
+        notes,
+        maybe_too_old,
+    }
 }
 
 /// What a row whose command is missing says about getting it.
@@ -823,17 +862,17 @@ async fn doctor(
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(spec);
-        let (version_issue, notes) =
-            check_version(&registry, &config, row, command_present, prebuilt).await;
+        let version = check_version(&registry, &config, row, command_present, prebuilt).await;
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
             source: source_label(row),
             command_present,
             description: spec.description.clone(),
-            version_issue,
+            version_issue: version.issue,
+            maybe_too_old: version.maybe_too_old,
             problems: row_problems(row),
-            notes,
+            notes: version.notes,
             install_hint: (!command_present).then(|| install_hint(row)).flatten(),
         });
     }
@@ -961,10 +1000,12 @@ fn exit_unless_ok(overall: &str) {
 }
 
 fn agent_mark(entry: &AgentDoctorEntry) -> &'static str {
-    if entry.command_present && entry.version_issue.is_none() && entry.problems.is_empty() {
-        "[OK]"
-    } else {
+    if !entry.command_present || entry.version_issue.is_some() || !entry.problems.is_empty() {
         "[!! ]"
+    } else if entry.maybe_too_old {
+        "[-- ]"
+    } else {
+        "[OK]"
     }
 }
 
@@ -1706,7 +1747,8 @@ mod tests {
             (opencode.clone(), weird.clone(), true),
         ];
         for (row, probe, has_issue) in cases {
-            let (issue, notes) = version_verdict(&row, true, false, false, probe.as_ref());
+            let VersionCheck { issue, notes, .. } =
+                version_verdict(&row, true, false, false, probe.as_ref());
             let label = format!("{} {:?} {probe:?}", row.spec.command, row.proxy);
             assert_eq!(issue.is_some(), has_issue, "{label}: {issue:?}");
             assert!(notes.is_empty(), "{label}: {notes:?}");
@@ -1715,19 +1757,19 @@ mod tests {
         let proxy = pinned.proxy.as_mut().unwrap();
         proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
         proxy.bundled = Some(base.spec.clone());
-        let issue = version_verdict(&pinned, true, false, false, ver("9.0.0").as_ref()).0;
+        let issue = version_verdict(&pinned, true, false, false, ver("9.0.0").as_ref()).issue;
         let issue = issue.unwrap();
         for part in ["1.2.3", ">=2.0.0", "fall back to aoe's `claude-agent-acp`"] {
             assert!(issue.reason.contains(part), "{issue:?}");
         }
         assert!(issue.install_command.is_none());
         let refused = version_verdict(&pinned, false, false, false, None)
-            .0
+            .issue
             .unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
         pinned.proxy.as_mut().unwrap().failure_policy = ProxyFailurePolicy::Refuse;
         let refused = version_verdict(&pinned, true, false, false, None)
-            .0
+            .issue
             .unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
         let unknown = version_verdict(
@@ -1737,29 +1779,37 @@ mod tests {
             false,
             weird.as_ref(),
         );
-        assert!(unknown.0.is_none() && unknown.1.len() == 1, "{unknown:?}");
+        assert!(
+            unknown.issue.is_none() && unknown.notes.len() == 1,
+            "{unknown:?}"
+        );
         let deferred = version_verdict(opencode, true, false, true, weird.as_ref());
         assert!(
-            deferred.0.is_none() && deferred.1.len() == 1,
+            deferred.issue.is_none() && deferred.notes.len() == 1,
             "{deferred:?}"
         );
         let mut launcher = tool("npx", min("2.0.0"));
         launcher.spec.args = vec!["@acme/acme-acp".into()];
         let deferred = version_verdict(&launcher, true, false, false, ver("1.0.0").as_ref());
         assert!(
-            deferred.0.is_none() && deferred.1.len() == 1,
+            deferred.issue.is_none() && deferred.notes.len() == 1,
             "{deferred:?}"
         );
         let mut takeover = tool("opencode", min("2.0.0"));
         takeover.spec.args = opencode.spec.args.clone();
         takeover.proxy.as_mut().unwrap().bundled = Some(opencode.spec.clone());
         let judged = version_verdict(&takeover, true, false, false, ver("1.0.0").as_ref());
-        assert!(judged.0.is_some() && judged.1.is_empty(), "{judged:?}");
+        assert!(
+            judged.issue.is_some() && judged.notes.is_empty(),
+            "{judged:?}"
+        );
         for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
-            let (issue, notes) = version_verdict(row, true, true, false, None);
+            let VersionCheck { issue, notes, .. } = version_verdict(row, true, true, false, None);
             assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
         }
-        assert!(version_verdict(base, false, true, false, None).1.is_empty());
+        assert!(version_verdict(base, false, true, false, None)
+            .notes
+            .is_empty());
     }
 
     #[test]
@@ -1826,10 +1876,14 @@ mod tests {
                 row.spec.command = same.into();
                 let mut config = crate::session::Config::default();
                 config.session.agent_command_override = [(tool.into(), command.into())].into();
-                let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
+                let VersionCheck {
+                    issue,
+                    notes,
+                    maybe_too_old,
+                } = check_version(&reg, &config, &row, true, false).await;
                 assert_eq!(
-                    issue.is_some(),
-                    too_old && !deferred,
+                    (issue.is_some(), maybe_too_old),
+                    (too_old && !deferred, too_old && deferred),
                     "{exported} {tool} {command}: {issue:?}"
                 );
                 let noted = notes.iter().any(|note| note.contains(host));
@@ -1844,7 +1898,7 @@ mod tests {
             row.spec.command = external.to_str().unwrap().into();
             row.spec.env_allowlist = None;
             let config = crate::session::Config::default();
-            let (issue, _) = check_version(&reg, &config, &row, true, false).await;
+            let VersionCheck { issue, .. } = check_version(&reg, &config, &row, true, false).await;
             assert_eq!(issue.is_some(), too_old, "wraptool {host}: {issue:?}");
         }
     }
@@ -1870,14 +1924,15 @@ mod tests {
         reg.agents
             .retain(|_, agent| agent.paired_tool.as_deref() != Some("claude"));
         for (id, replaced, wrapped, (name, config_dir), deferred) in [
-            ("acme", false, false, ("acme", "/opt/acme"), true),
-            ("acme", false, false, ("acme", "rel/dir"), false),
-            ("acme", false, false, ("claude", "/opt/acme"), false),
+            ("claude", false, false, ("claude", "/opt/acme"), true),
+            ("claude", false, false, ("claude", "rel/dir"), false),
+            ("claude", false, false, ("other", "/opt/acme"), false),
             ("claude-code", false, false, ("claude", "/opt/acme"), true),
-            ("acme", true, true, ("wrapper", "/opt/acme"), true),
-            ("acme", true, true, ("acme", "/opt/acme"), false),
-            ("acme", false, true, ("wrapper", "/opt/acme"), false),
-            ("acme", false, true, ("acme", "/opt/acme"), false),
+            ("claude", true, true, ("wrapper", "/opt/acme"), true),
+            ("claude", true, true, ("claude", "/opt/acme"), false),
+            ("claude", false, true, ("wrapper", "/opt/acme"), false),
+            ("claude", false, true, ("claude", "/opt/acme"), false),
+            ("acme", false, false, ("acme", "/opt/acme"), false),
         ] {
             row.id = id.into();
             row.paired_tool = Some(if id == "acme" { id } else { "claude" }.into());
@@ -1885,17 +1940,21 @@ mod tests {
             let mut config = crate::session::Config::default();
             let session = &mut config.session;
             if replaced {
-                session.agent_acp_cmd = [("acme".into(), "my-acme --acp".into())].into();
+                session.agent_acp_cmd = ["claude", "claude-code"]
+                    .map(|name| (name.into(), "my-acme --acp".into()))
+                    .into();
             }
             if wrapped {
-                session.agent_detect_as = [("wrapper".into(), "acme".into())].into();
+                session.agent_detect_as = [("wrapper".into(), "claude".into())].into();
             }
             session.agent_config_dir = [(name.into(), config_dir.into())].into();
-            let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &row, true, false).await;
             let label =
                 format!("{id} {replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
             assert_eq!(notes.len(), usize::from(deferred), "{label}");
+            reg.agents.remove(&row.id);
         }
     }
 
@@ -1938,7 +1997,8 @@ mod tests {
                 .iter()
                 .map(|(name, base)| (name.to_string(), base.to_string()))
                 .collect();
-            let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &row, true, false).await;
             let label = format!("{tool} {commands:?} {detect_as:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), replaced, "{label}");
             assert_eq!(notes.len(), usize::from(replaced), "{label}");
@@ -1971,7 +2031,8 @@ mod tests {
             };
             config.session.agent_command_override = [("omp".into(), command.into())].into();
             config.session.agent_config_dir = [("omp".into(), "/opt/omp".into())].into();
-            let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &row, true, false).await;
             let label = format!("{aliases:?} {command:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
             assert_eq!(notes.len(), usize::from(deferred), "{label}");
