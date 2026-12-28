@@ -2905,7 +2905,7 @@ impl Instance {
     }
 
     /// Release the original selection before any Native establishment RPC, even after Stop rebases it.
-    pub(crate) fn release_unissued_acp_selection(
+    pub fn release_unissued_acp_selection(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,

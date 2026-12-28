@@ -656,7 +656,7 @@ impl StopRequestGuard {
         self.cancelled_producer.is_some()
     }
 
-    pub(crate) fn cancelled_producer(&self) -> Option<uuid::Uuid> {
+    pub fn cancelled_producer(&self) -> Option<uuid::Uuid> {
         self.cancelled_producer
     }
 
@@ -1394,7 +1394,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
     }
 
-    pub(crate) fn try_begin_switch_recovery(&self, session_id: &str) -> Option<SwitchRequestGuard> {
+    pub fn try_begin_switch_recovery(&self, session_id: &str) -> Option<SwitchRequestGuard> {
         let mut requests = lock_recover(&self.spawn_requests);
         if requests.switches.contains_key(session_id)
             || lock_recover(&self.restart_requests).contains_key(session_id)
