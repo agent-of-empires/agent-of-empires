@@ -30,7 +30,7 @@ pub struct ClaudeSessionSummary {
 
 /// Base directory Claude Code stores config/sessions under: `$CLAUDE_CONFIG_DIR`
 /// when set, else `~/.claude`. Returns `None` when neither resolves.
-fn claude_config_dir() -> Option<PathBuf> {
+pub fn claude_config_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));
@@ -50,9 +50,15 @@ pub fn scan_sessions() -> Vec<ClaudeSessionSummary> {
 
 /// Scan the `projects/` tree under `config_dir` (the resolved Claude config directory).
 pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
+    scan_sessions_in_checked(config_dir).unwrap_or_default()
+}
+
+pub fn scan_sessions_in_checked(config_dir: &Path) -> std::io::Result<Vec<ClaudeSessionSummary>> {
     let projects = config_dir.join("projects");
-    let Ok(project_dirs) = fs::read_dir(&projects) else {
-        return Vec::new();
+    let project_dirs = match fs::read_dir(&projects) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
 
     let mut out = Vec::new();
@@ -76,7 +82,7 @@ pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
     }
 
     out.sort_by_key(|s| std::cmp::Reverse(s.last_modified_ms));
-    out
+    Ok(out)
 }
 
 /// Retain sessions whose recorded `cwd` is at or under one of `roots`.

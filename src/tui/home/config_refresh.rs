@@ -81,7 +81,7 @@ impl HomeView {
             DefaultTerminalMode::Container => TerminalMode::Container,
         };
         self.strict_hotkeys = config.session.strict_hotkeys;
-        self.sandbox_by_default = config.sandbox.enabled_by_default;
+        self.sandbox_by_default = config.sandbox.on_by_default();
         self.confirm_before_quit = config.session.confirm_before_quit;
         self.host_tab_title = config.session.host_tab_title;
         self.row_tag_mode = config.session.row_tag;
@@ -98,6 +98,8 @@ impl HomeView {
         self.split_terminal_min_height = config.session.split_terminal_min_height;
         self.show_diagnostics = config.session.show_diagnostics_pane;
         self.show_shortcut_bar = config.session.show_shortcut_bar;
+        let terminal_row_changed = self.show_terminal_row != config.session.show_terminal_row;
+        self.show_terminal_row = config.session.show_terminal_row;
         self.set_link_prefixes(&config.session.preview_link_prefixes);
         self.agent_clipboard_forward =
             config.tmux.clipboard != crate::session::config::TmuxSettingMode::Disabled;
@@ -108,6 +110,7 @@ impl HomeView {
         }
         self.idle_decay_window =
             crate::tui::styles::idle_decay_window(config.theme.idle_decay_minutes);
+        let unread_changed = crate::session::unread_enabled() != config.session.unread_indicator;
         crate::session::set_unread_enabled(config.session.unread_indicator);
         self.tips_unseen = self.tips_unseen_count(&config);
         self.queue_shortcut_bar_tip(&config);
@@ -122,7 +125,13 @@ impl HomeView {
         if matches!(origin, ConfigRefreshOrigin::Watcher) {
             self.pending_watcher_theme = Some(crate::session::config::resolve_theme_name());
         }
-        if hide_snoozed_changed && self.hide_stopped_in_groups {
+        if unread_changed {
+            self.unread_indicator_changed();
+        }
+        if unread_changed
+            || terminal_row_changed
+            || (hide_snoozed_changed && self.hide_stopped_in_groups)
+        {
             self.rebuild_flat_items_keeping_cursor();
             self.update_selected();
         }

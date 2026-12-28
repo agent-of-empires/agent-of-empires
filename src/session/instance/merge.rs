@@ -322,6 +322,18 @@ impl Instance {
         Ok(())
     }
 
+    /// [`Self::swap_tool`] for a row whose `agent_name` may still launch another account
+    /// (`launched`). Parking the row's own tool then files the conversation under the account
+    /// that holds it, and drops that name.
+    pub fn swap_tool_from(&mut self, new_tool: &str, launched: bool) {
+        if launched && new_tool == self.tool {
+            if let Some(account) = self.agent_name.take() {
+                self.tool = account;
+            }
+        }
+        self.swap_tool(new_tool);
+    }
+
     /// Switch tools, parking completed conversations per tool.
     /// Pending forks retain their target for launch-time namespace validation.
     pub fn swap_tool(&mut self, new_tool: &str) {
@@ -363,8 +375,9 @@ impl Instance {
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
         self.active_execution = None;
-        // The pin names a launch of the outgoing tool, which no later launch can match.
+        // Both name a launch of the outgoing tool, which says nothing about a restored conversation.
         self.unwritten_pin = None;
+        self.launch_declaration = None;
         self.sandbox_launch = None;
         self.acp_effort = None;
         self.acp_model_config.clear();
@@ -564,6 +577,9 @@ impl Instance {
         }
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
+        }
+        if pre.unused_reset_at != post.unused_reset_at {
+            self.unused_reset_at = post.unused_reset_at;
         }
         if pre.pinned_at != post.pinned_at {
             self.pinned_at = post.pinned_at;
@@ -1243,10 +1259,15 @@ mod tests {
             session_id: "claude-session-123".into(),
             launch_id: "launch-1".into(),
         });
+        inst.launch_declaration = Some(LaunchDeclaration {
+            plugin: "aoe.capture".into(),
+            command: "claude".into(),
+        });
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
         assert!(inst.unwritten_pin.is_none());
+        assert!(inst.launch_declaration.is_none());
         assert_eq!(
             (inst.agent_session_id.clone(), inst.acp_session_id.clone()),
             (None, None)
@@ -1412,6 +1433,7 @@ mod tests {
     fn swap_tool_stops_the_poller_of_the_execution_it_drops() {
         let mut inst = tool_instance("claude", "/home/user/project");
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),
@@ -1459,6 +1481,7 @@ mod tests {
     #[test]
     fn a_relaunch_snapshot_for_another_agent_is_refused() {
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),

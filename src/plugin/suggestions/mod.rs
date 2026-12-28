@@ -37,9 +37,13 @@ const STALE_TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_CHECK_TEXT_BYTES: usize = 2048;
 /// The payload `api_version` a suggestion's `author` field needs.
 const AUTHOR_API_VERSION: u32 = 33;
+/// The payload `api_version` a suggestion's `previous_ids` field needs.
+const PREVIOUS_IDS_API_VERSION: u32 = 75;
+const MAX_PREVIOUS_IDS: usize = 32;
 pub const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
+#[derive(Clone)]
 pub struct Provider {
     pub id: String,
     pub name: String,
@@ -114,7 +118,7 @@ struct Occurrence<'a> {
 
 /// Identifies the published occurrence of an item. A trigger-scoped dismissal
 /// holds while this stays the same.
-pub(crate) fn trigger_hash(item: &Suggestion) -> String {
+pub fn trigger_hash(item: &Suggestion) -> String {
     use sha2::{Digest, Sha256};
     let occurrence = Occurrence {
         title: &item.title,
@@ -213,6 +217,10 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              pending     INTEGER NOT NULL,
              started_via TEXT NOT NULL DEFAULT 'wizard',
              started_prompt TEXT,
+             displaced_holder TEXT,
+             displaced_pending INTEGER,
+             displaced_started_via TEXT,
+             displaced_started_prompt TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
@@ -337,6 +345,7 @@ mod fixtures {
     pub(super) fn item(id: &str, criterion: &str) -> Suggestion {
         Suggestion {
             id: id.into(),
+            previous_ids: Vec::new(),
             title: "Work".into(),
             reason: "Assigned".into(),
             source_url: "https://example.com/1".into(),
@@ -424,7 +433,9 @@ mod tests {
             "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', 'acme.github', 'a');
              INSERT INTO suggestion_presets VALUES ('p', 'acme.github', 'assigned', '{}');
              INSERT INTO suggestion_mappings VALUES ('p', 'acme.github', 'k', '[]');
-             INSERT INTO suggestion_links VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard', NULL);",
+             INSERT INTO suggestion_links
+                 (profile, provider_id, item_id, holder, pending, started_via)
+             VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard');",
         )
         .unwrap();
         init(&conn).unwrap();

@@ -137,6 +137,13 @@ where
     run(cwd, args, false, true)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The priority each `git worktree remove` so far was started with.
+    pub(crate) static REMOVED_IN_BACKGROUND: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn run<I, S>(cwd: &Path, args: I, quiet: bool, throttled: bool) -> std::io::Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -157,6 +164,10 @@ where
     command.args(&argv).current_dir(cwd);
     if throttled {
         crate::process::throttle_child(&mut command);
+    }
+    #[cfg(test)]
+    if argv.len() > 1 && argv[0] == "worktree" && argv[1] == "remove" {
+        REMOVED_IN_BACKGROUND.with_borrow_mut(|seen| seen.push(throttled));
     }
     let output = command.output()?;
     let dur = start.elapsed().as_millis() as u64;
@@ -200,8 +211,8 @@ where
 /// Used for bounded git mutations that normally finish quickly but could
 /// otherwise hang indefinitely on a stalled filesystem. stdin is nulled so a
 /// child can never block on a prompt, and `run_with_timeout_process_group`
-/// captures stdout/stderr in temporary regular files rather than pipes, so a
-/// grandchild that inherits the handles cannot stall the wait past `timeout`.
+/// does not wait for end of file, so a grandchild that inherits the handles
+/// cannot stall the wait past `timeout`.
 pub fn run_git_with_timeout<I, S>(
     cwd: &Path,
     args: I,

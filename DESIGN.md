@@ -135,7 +135,7 @@ content. It is denser and quieter than the marketing site.
   it and nothing scrolls beneath it. Menus are frosted (`glass-menu`); a Session's views switch from
   the header's ⋯ so the agent keeps the screen; sheets replace persistent side
   panels. Bars at the top and bottom edges are fixed or sticky and opaque (over
-  a Session, a strip exactly under the clock), so iOS 26 tints its bars from
+  a Session, a strip under the clock), so iOS 26 tints its bars from
   them instead of blurring. Elevation comes from the theme's `shadow-*` tokens:
   layered shadows with a hairline edge, on cards, menus and dialogs alike.
 - Sessions stay on the left. The right dock is the Session's review panel

@@ -33,6 +33,7 @@ pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::last_replay_gap_end;
+pub(super) use replay::ControlReplay;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
@@ -125,6 +126,9 @@ const PROVIDER_TURN_TABLE: &str = "acp_provider_turns";
 /// Idle read connections kept open; concurrent reads beyond this open more.
 const MAX_IDLE_READERS: usize = 4;
 
+// Keep a few automatic checkpoints' worth of WAL space for reuse after a reset.
+const WAL_REUSE_BYTES: i64 = 16 * 1024 * 1024;
+
 /// SQLite-backed structured view event log.
 pub struct EventStore {
     conn: Mutex<Connection>,
@@ -146,7 +150,7 @@ pub struct EventStore {
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
     floor_fails: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     handoffs_fail: std::sync::atomic::AtomicBool,
@@ -241,6 +245,8 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.pragma_update(None, "journal_size_limit", WAL_REUSE_BYTES)
+            .context("limit the recycled ACP WAL size")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
              ON acp_events(session_id, discriminant, created_at)",
@@ -289,7 +295,7 @@ impl EventStore {
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             through_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             handoffs_fail: std::sync::atomic::AtomicBool::new(false),
@@ -435,8 +441,8 @@ impl EventStore {
     }
 
     /// Make bounded replays (`replay_through`) fail while other reads keep working.
-    #[cfg(test)]
-    pub(crate) fn test_fail_through_reads(&self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_through_reads(&self) {
         self.through_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1169,6 +1175,7 @@ pub(super) mod test_support {
     pub(in crate::acp::event_store) enum RetainedReadStage {
         Snapshot,
         BeforeDecode,
+        Through(u64),
     }
 
     pub(in crate::acp::event_store) struct RetainedReadGate {
@@ -1315,6 +1322,23 @@ pub(super) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn wal_releases_space_after_recycling() {
+        use crate::acp::state::test_support::chunk;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(&dir.path().join("acp.db"), 0).unwrap();
+        let wal = dir.path().join("acp.db-wal");
+        let wal_size = || wal.metadata().unwrap().len();
+        let limit = 16 * 1024 * 1024;
+        store.record("s-1", 1, &chunk(&"x".repeat(limit))).unwrap();
+        assert!(wal_size() > limit as u64);
+
+        store.record("s-1", 2, &chunk("next")).unwrap();
+        assert!(wal_size() <= limit as u64);
+        assert_eq!(store.try_replay_through("s-1", 0, 2).unwrap().len(), 2);
+    }
 
     #[test]
     fn retention_keeps_every_pinned_event_in_both_serde_shapes() {

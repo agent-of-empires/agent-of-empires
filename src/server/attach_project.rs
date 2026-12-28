@@ -30,6 +30,8 @@ pub(crate) enum AttachError {
     Unconfirmed,
     /// A turn is in flight.
     TurnInFlight,
+    /// `sandbox.required` refuses the restart, or the global config could not be read.
+    SandboxPolicy(anyhow::Error),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -45,7 +47,7 @@ impl std::fmt::Display for AttachError {
                 "the agent is mid-turn; wait for it to finish or cancel the turn, \
                  then attach the project again"
             ),
-            AttachError::Rejected(m) => write!(f, "{m}"),
+            AttachError::Rejected(m) | AttachError::SandboxPolicy(m) => write!(f, "{m}"),
         }
     }
 }
@@ -112,6 +114,9 @@ pub(crate) async fn attach_project(
                 &repo,
                 on_existing,
             )?;
+            if let Some(worktree) = plan.moved_worktree() {
+                ensure_worktree_unshared(storage.storage(), &instance.id, worktree)?;
+            }
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
@@ -133,6 +138,11 @@ pub(crate) async fn attach_project(
                 AttachError::Rejected(error)
             }
         })?;
+    // `sandbox.required` would refuse the restart after the move.
+    if restarts {
+        crate::session::config::enforce_sandbox(instance.is_sandboxed())
+            .map_err(AttachError::SandboxPolicy)?;
+    }
     if restarts && was_running {
         state
             .acp_supervisor
@@ -313,6 +323,36 @@ async fn turn_in_flight(state: &Arc<AppState>, id: &str) -> Result<bool, AttachE
         .map_err(|error| AttachError::Rejected(error.into()))
 }
 
+/// Refuses to move a worktree away from another Session that works in it.
+fn ensure_worktree_unshared(
+    storage: &crate::session::Storage,
+    id: &str,
+    worktree: &Path,
+) -> anyhow::Result<()> {
+    let registry = storage.sessions_path().to_path_buf();
+    let (id, worktree) = (id.to_owned(), worktree.to_path_buf());
+    // Another Session's path may be on a stalled mount.
+    let sample = super::alias_io::sample(storage.profile(), "attach-worktree-claims", move || {
+        let worktree = worktree.canonicalize()?;
+        crate::session::Storage::checkout_claimed_elsewhere(&registry, &id, &worktree, true)
+    });
+    match (sample.fresh, sample.value.as_deref()) {
+        (true, Some(Ok(None))) => Ok(()),
+        (true, Some(Ok(Some(other)))) => anyhow::bail!(
+            "'{other}' works in the same worktree, and adding a project would move it away from \
+             there. Nothing was changed. Create a new session with both projects instead."
+        ),
+        (_, value) => {
+            let error = value.and_then(|value| value.as_ref().err());
+            tracing::warn!(target: "session.attach", ?error, "could not check which sessions use the worktree");
+            anyhow::bail!(
+                "AoE could not check whether another session uses this worktree. Nothing was \
+                 changed. Try again."
+            )
+        }
+    }
+}
+
 async fn run_blocking<T, F>(
     state: &Arc<AppState>,
     profile: &str,
@@ -444,6 +484,7 @@ async fn spawn_worker(
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
             account: crate::server::acp_reconciler::launch_account(inst),
+            minted_host_env: None,
         }
     };
 
@@ -495,6 +536,79 @@ mod tests {
                 .is_none()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_refuses_an_attachment_that_restarts_a_host_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::SandboxPolicy(error)) = result else {
+            panic!("attachment was not refused");
+        };
+        assert!(error.is::<crate::session::config::SandboxRequired>());
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worktree_that_another_session_uses_stays_where_it_is() {
+        use crate::session::{Instance, Storage, View, WorktreeInfo};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let shared = root.path().join("shared");
+        crate::git::GitWorktree::new(main.path().into())
+            .unwrap()
+            .create_worktree("feature", &shared, true, None)
+            .unwrap();
+        let mut row = Instance::new("First", shared.to_str().unwrap());
+        row.view = View::Structured;
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: main.path().to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let rows = vec![
+            row.clone(),
+            Instance::new("Second", shared.to_str().unwrap()),
+        ];
+        support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = support::build_test_app_state(rows);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let worker = state.acp_supervisor.test_insert_worker(&row.id).await;
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::Rejected(error)) = result else {
+            panic!("attachment was not refused");
+        };
+        assert!(error.to_string().contains("'Second'"), "{error:#}");
+        assert!(
+            state
+                .acp_supervisor
+                .is_current_worker_generation(&row.id, worker)
+                .await
+        );
+        assert!(shared.join(".git").exists());
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        assert!(stored.iter().all(|row| row.workspace_info.is_none()));
     }
 
     #[tokio::test]

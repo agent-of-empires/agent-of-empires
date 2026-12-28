@@ -25,6 +25,7 @@ use futures_util::StreamExt;
 #[cfg(test)]
 use tokio_tungstenite::tungstenite;
 
+use super::login::SocketStop;
 use super::principal::{authorize, Capability, Principal};
 use super::AppState;
 use crate::session::projection::SessionProjection;
@@ -51,6 +52,7 @@ pub async fn runtime_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     principal: Option<axum::Extension<Principal>>,
+    stop: SocketStop,
 ) -> Response {
     // CityHall lockdown must not be bypassable by opening this route directly,
     // except by the local owner.
@@ -63,10 +65,8 @@ pub async fn runtime_ws(
     ws.max_message_size(MESSAGE_LIMIT)
         .max_frame_size(MESSAGE_LIMIT)
         .on_upgrade(move |socket| async move {
-            if tokio::time::timeout(CONNECTION_BUDGET, serve_runtime_read(socket, state))
-                .await
-                .is_err()
-            {
+            let read = tokio::time::timeout(CONNECTION_BUDGET, serve_runtime_read(socket, state));
+            if let Some(Err(_)) = stop.run(read).await {
                 tracing::warn!(target: "runtime.ws", "runtime read exceeded its budget");
             }
         })

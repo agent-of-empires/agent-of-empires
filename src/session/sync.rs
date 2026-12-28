@@ -1309,6 +1309,7 @@ mod tests {
         claimant.tool = "pi".into();
         let sidecar_source = SessionSidecarSource::host_hooks(&claimant.id);
         claimant.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.into(),
             binding: source,
             capture: Some(CaptureContext::Pi {
@@ -1536,6 +1537,7 @@ mod tests {
         let sid = "0192f7a1-4b3c-7d2e-9f10-aa1b2c3d4e5f";
         let path = format!("/tmp/2026-01-02T00-00-00-000Z_{sid}.jsonl");
         let execution = crate::session::instance::ActiveExecution {
+            capture_plugin: None,
             launch_id: uuid::Uuid::new_v4().to_string(),
             binding: crate::session::ExecutionBinding {
                 agent: "pi".into(),
@@ -1768,6 +1770,7 @@ mod tests {
                 filesystem: "host".into(),
             };
             inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: launch.into(),
                 binding: binding.clone(),
                 capture: Some(CaptureContext::Pi {

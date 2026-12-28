@@ -29,6 +29,15 @@ pub enum OperationLog {
 }
 
 impl OperationLog {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        match self {
+            OperationLog::Inherit => Ok(OperationLog::Inherit),
+            OperationLog::File(file) => Ok(OperationLog::File(
+                file.try_clone().context("cloning plugin job log handle")?,
+            )),
+        }
+    }
+
     pub fn file(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -931,6 +940,12 @@ pub struct PluginAlreadyInstalled {
     id: String,
 }
 
+impl PluginAlreadyInstalled {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// Why a candidate cannot claim a reserved (`aoe.*` / `agent-of-empires.*`) id.
 /// Each reason is its own error so a Client can name the refusal instead of
 /// reporting a generic preview failure.
@@ -997,6 +1012,21 @@ async fn prepare_install(
         let fetched = staged.as_ref().unwrap();
 
         let id = fetched.manifest.id.as_str().to_string();
+        if let PluginSource::Github {
+            reference: Some(reference),
+            ..
+        } = &resolved.source
+        {
+            if crate::plugin::fetch::is_full_commit_sha(reference) {
+                let expected = reference.to_ascii_lowercase();
+                if fetched.resolved_commit.as_deref() != Some(expected.as_str()) {
+                    bail!(
+                        "pinned plugin source resolved to commit {:?}, expected {expected}",
+                        fetched.resolved_commit
+                    );
+                }
+            }
+        }
         let gate = candidate_gate(fetched, dev)?;
         let featured_verified = !dev && gate == FeaturedGate::Verified;
         reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
@@ -1184,7 +1214,12 @@ fn settle_install(
     #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "metadata-commit");
     publication_working(&mut journal, final_dir)?;
+    // Held through a rollback, so no adapter publishes for a grant that does not stand.
+    let mut _grant_lock = None;
     let persisted = (|| -> Result<()> {
+        _grant_lock = Some(crate::acp::adapters::lock_grant(
+            &crate::session::get_app_dir()?,
+        )?);
         persist_install(
             &p.persisted_source,
             &p.id,
@@ -1219,6 +1254,93 @@ fn settle_install(
         return Err(e);
     }
     publication_committed(journal, final_dir)
+}
+
+/// How a bundle apply may approve a plugin candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleInstallApproval {
+    /// The configured publisher path: approve without a prompt, but only a candidate the featured
+    /// index verifies or that is pinned to a full commit sha.
+    Publisher,
+    /// Interactive import without a preview: approve only a candidate that needs no approval.
+    Interactive,
+}
+
+fn approve_bundle_candidate(
+    prepared: &PreparedInstall,
+    approval: &BundleInstallApproval,
+) -> Result<()> {
+    match approval {
+        BundleInstallApproval::Publisher => {
+            if prepared.featured_verified || pinned_to_commit(&prepared.fetched) {
+                Ok(())
+            } else {
+                bail!(
+                    "plugin {} is not featured-verified and not pinned to a full commit sha in @ref; the bundle cannot approve it unattended",
+                    prepared.id
+                );
+            }
+        }
+        BundleInstallApproval::Interactive => {
+            let build = build_steps(&prepared.fetched.manifest);
+            if prepared.unverified
+                || install_needs_consent(
+                    &prepared.capabilities,
+                    build,
+                    &prepared.fetched.manifest.ui,
+                    &prepared.fetched.manifest.agent_integrations,
+                )
+            {
+                bail!(
+                    "plugin {} needs approval; run `aoe plugin install {}` to review and approve it, then apply the bundle again to report it as preserved",
+                    prepared.id, prepared.persisted_source
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn pinned_to_commit(fetched: &FetchedPlugin) -> bool {
+    let Some(reference) = fetched.source.reference() else {
+        return false;
+    };
+    crate::plugin::fetch::is_full_commit_sha(reference)
+        && fetched
+            .resolved_commit
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(reference))
+}
+
+/// Install one bundle plugin with its approval decision made against the prepared candidate.
+pub async fn install_bundle_plugin(
+    input: &str,
+    approval: BundleInstallApproval,
+    dev: bool,
+    log: OperationLog,
+) -> Result<InstallReport> {
+    let operation = begin_operation()?;
+    let prepared = prepare_install(input, dev, Some(operation.clone())).await?;
+    if let Err(error) = approve_bundle_candidate(&prepared, &approval) {
+        prepared.fetched.cleanup().await?;
+        return Err(error);
+    }
+    let node_env = apply_node_env(&prepared.fetched.manifest).await;
+    tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        let result =
+            super::execution::catch_panic(|| apply_prepared_install(&prepared, &node_env, &log));
+        if super::execution::needs_recovery(&result) {
+            log_recovery(&result);
+            std::mem::forget(prepared);
+            std::mem::forget(_operation);
+        } else {
+            prepared.fetched.close()?;
+        }
+        result
+    })
+    .await
+    .context("plugin install task failed")?
 }
 
 pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<InstallReport> {
@@ -1750,6 +1872,8 @@ fn apply_prepared(
         suggestions_spec_changed(super::registry().get(id), &prepared.fetched.manifest),
     )?;
     let granted = grant.is_some();
+    // Held through a rollback, so no adapter publishes for a grant that does not stand.
+    let mut _grant_lock = None;
     let replaced = replace_and_build(
         id,
         &prepared.fetched,
@@ -1771,6 +1895,9 @@ fn apply_prepared(
                 }),
                 None => None,
             };
+            _grant_lock = Some(crate::acp::adapters::lock_grant(
+                &crate::session::get_app_dir()?,
+            )?);
             persist_update(id, &prepared.source_str, grant)?;
             write_lock(
                 id,
@@ -1781,6 +1908,7 @@ fn apply_prepared(
         },
         &prior,
     );
+    drop(_grant_lock);
     if let Err(error) = replaced {
         // Rolled back: the old build and what it published still stand.
         if cleanup == Cleanup::Persisted {
@@ -3412,6 +3540,41 @@ mod tests {
     use aoe_plugin_api::UiSlot;
     use serial_test::serial;
 
+    #[tokio::test]
+    #[serial]
+    async fn bundle_plugin_approval_enforces_candidate_policy() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let manifest = source.path().join("aoe-plugin.toml");
+        let input = source.path().to_str().unwrap().to_owned();
+        let base = "id = \"acme.bundle\"\nname = \"Bundle\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\ncommand = [\"sh\"]\nsystem = true\n";
+        std::fs::write(&manifest, base).unwrap();
+
+        let error = install_bundle_plugin(
+            &input,
+            BundleInstallApproval::Publisher,
+            false,
+            OperationLog::Inherit,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not featured-verified"),
+            "{error:#}"
+        );
+
+        let error = install_bundle_plugin(
+            &input,
+            BundleInstallApproval::Interactive,
+            false,
+            OperationLog::Inherit,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("needs approval"), "{error:#}");
+    }
+
     #[test]
     fn unpinned_hint_names_the_newest_pinned_release() {
         let pins = tempfile::tempdir().unwrap();
@@ -4596,6 +4759,12 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
+                    assert!(crate::session::try_acquire_storage_flock(
+                        &crate::session::get_app_dir().unwrap(),
+                        crate::acp::adapters::GRANT_LOCK,
+                    )
+                    .unwrap()
+                    .is_none());
                     if boundary != "restoration" {
                         std::fs::remove_dir(&path).unwrap();
                         if existed {
@@ -5028,6 +5197,7 @@ mod tests {
                 }),
                 profile: AcpProfile::default(),
                 failure_policy: AcpFailurePolicy::Refuse,
+                transcript_shared_with_cli: None,
             }),
             ..Default::default()
         }

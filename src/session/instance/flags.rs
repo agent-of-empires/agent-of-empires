@@ -131,14 +131,13 @@ pub struct SandboxLoginUnsupported;
 impl SandboxLoginUnsupported {
     /// Stable machine-readable code for API error bodies.
     pub const CODE: &'static str = "sandbox_login_unsupported";
+}
 
-    /// The cause a launch error carries to clients that act on it: this one's when `error`
-    /// is the refusal.
-    pub fn cause_of(error: &anyhow::Error) -> Option<crate::acp::state::StartupCause> {
-        error
-            .downcast_ref::<Self>()
-            .map(|_| crate::acp::state::StartupCause::SandboxLoginUnsupported)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the Daemon's user can't open {}", .path.display())]
+pub struct SandboxConfigUnreadable {
+    pub path: std::path::PathBuf,
+    pub repair: Option<String>,
 }
 
 impl Instance {
@@ -343,7 +342,9 @@ impl Instance {
     }
 
     pub fn unarchive(&mut self) {
-        self.archived_at = None;
+        if self.archived_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.idle_dormant_since = None;
     }
 
@@ -413,7 +414,9 @@ impl Instance {
     /// Restore a trashed session back to its prior bucket (active or
     /// archived, depending on the preserved sibling flags). Idempotent.
     pub fn untrash(&mut self) {
-        self.trashed_at = None;
+        if self.trashed_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.failed_purge = None;
         self.trash_lifecycle_id = None;
     }
@@ -503,7 +506,9 @@ impl Instance {
     }
 
     pub fn unsnooze(&mut self) {
-        self.snoozed_until = None;
+        if self.snoozed_until.take().is_some() {
+            self.restart_unused_count();
+        }
     }
 
     /// Mark a managed session ignored: it stays live and present, but drops
@@ -585,6 +590,18 @@ impl Instance {
                 || (crate::session::unread_enabled() && self.is_unread()))
     }
 
+    /// Whether the row shows the unread dot: a live status outranks it, and a row that was put
+    /// away hides it until it is restored.
+    pub fn shows_unread(&self) -> bool {
+        crate::session::unread_enabled()
+            && self.is_unread()
+            && !self.is_dismissed()
+            && matches!(
+                self.status,
+                crate::session::Status::Idle | crate::session::Status::Unknown
+            )
+    }
+
     /// Combined "don't bother me" sink-state check: trashed, snoozed,
     /// archived, or ignored. Use this instead of the per-flag calls so a row
     /// in any sink state is uniformly excluded.
@@ -616,6 +633,7 @@ impl Instance {
         self.ignored_at = None;
         self.snoozed_until = None;
         self.hidden_at = None;
+        self.restart_unused_count();
     }
 
     pub fn unpin(&mut self) {

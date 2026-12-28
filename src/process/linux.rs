@@ -2652,7 +2652,30 @@ fn stat_fields(stat: &[u8]) -> anyhow::Result<std::str::SplitAsciiWhitespace<'_>
     Ok(std::str::from_utf8(&stat[offset + 2..])?.split_ascii_whitespace())
 }
 
-pub(super) struct ProcessHandle(std::os::fd::OwnedFd);
+pub(super) enum ProcessHandle {
+    Pidfd(std::os::fd::OwnedFd),
+    /// Fallback for Linux < 5.3 where `pidfd_open(2)` returns `ENOSYS`.
+    Identity(super::PrimeProcessIdentity),
+}
+
+fn stat_identity_executing(stat: &[u8], expected_start_id: &str) -> anyhow::Result<bool> {
+    let mut fields = stat_fields(stat)?;
+    let state = fields.next().context("missing process state")?;
+    let start = fields.nth(18).context("missing process birth identity")?;
+    let Some(expected_start) = expected_start_id.strip_prefix("proc:") else {
+        return Ok(false);
+    };
+    Ok(start == expected_start && !matches!(state, "Z" | "X"))
+}
+
+fn identity_executing(identity: &super::PrimeProcessIdentity) -> anyhow::Result<bool> {
+    let stat = match fs::read(format!("/proc/{}/stat", identity.pid)) {
+        Ok(stat) => stat,
+        Err(error) if process_disappeared(&error) => return Ok(false),
+        Err(error) => return Err(error).context("checking owned process exit"),
+    };
+    stat_identity_executing(&stat, &identity.start_id)
+}
 pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
@@ -2702,16 +2725,20 @@ impl ProcessHandle {
         let pid = i32::try_from(identity.pid)?;
         anyhow::ensure!(pid > 0, "invalid owned process PID");
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if raw < 0 {
+        let handle = if raw < 0 {
             let error = std::io::Error::last_os_error();
-            // Before Linux 6.16, EINVAL here (valid PID, no flags) means the process was reaped
-            // while its PID still names a group or session with live members.
-            if process_disappeared(&error) || error.raw_os_error() == Some(libc::EINVAL) {
+            if error.raw_os_error() == Some(libc::ENOSYS) {
+                Self::Identity(identity.clone())
+            } else if process_disappeared(&error) || error.raw_os_error() == Some(libc::EINVAL) {
+                // Before Linux 6.16, EINVAL here (valid PID, no flags) means the process was reaped
+                // while its PID still names a group or session with live members.
                 return Ok(None);
+            } else {
+                return Err(error).context("opening owned process handle");
             }
-            return Err(error).context("opening owned process handle");
-        }
-        let handle = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) });
+        } else {
+            Self::Pidfd(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) })
+        };
         if process_start_id(identity.pid)?.as_deref() != Some(&identity.start_id)
             || (!allow_exited && handle.exited()?)
         {
@@ -2720,29 +2747,35 @@ impl ProcessHandle {
         Ok(Some(handle))
     }
     pub(super) fn group_executing(&self) -> anyhow::Result<Option<bool>> {
-        match self.send_group(0) {
-            Ok(()) => Ok(Some(true)),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Some(false)),
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
-            Err(error) => Err(error.into()),
+        match self {
+            Self::Pidfd(fd) => match Self::send_group_fd(fd, 0) {
+                Ok(()) => Ok(Some(true)),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Some(false)),
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+            Self::Identity(_) => Ok(None),
         }
     }
 
     pub(super) fn signal_group(&self, signal: i32) -> anyhow::Result<()> {
-        match self.send_group(signal) {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            Err(error) => Err(error.into()),
+        match self {
+            Self::Pidfd(fd) => match Self::send_group_fd(fd, signal) {
+                Ok(()) => Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+            Self::Identity(_) => anyhow::bail!("kernel lacks bound group signalling support"),
         }
     }
 
-    fn send_group(&self, signal: i32) -> std::io::Result<()> {
+    fn send_group_fd(fd: &std::os::fd::OwnedFd, signal: i32) -> std::io::Result<()> {
         use std::os::fd::AsRawFd as _;
         // PIDFD_SIGNAL_PROCESS_GROUP binds the original group, including after leader reap.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
+                fd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 4,
@@ -2755,17 +2788,23 @@ impl ProcessHandle {
         }
     }
     pub(super) fn exited(&self) -> anyhow::Result<bool> {
-        use std::os::fd::AsRawFd as _;
-        let mut descriptor = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-        if result < 0 {
-            return Err(std::io::Error::last_os_error()).context("checking owned process exit");
+        match self {
+            Self::Pidfd(fd) => {
+                use std::os::fd::AsRawFd as _;
+                let mut descriptor = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("checking owned process exit");
+                }
+                Ok(result > 0)
+            }
+            Self::Identity(identity) => Ok(!identity_executing(identity)?),
         }
-        Ok(result > 0)
     }
 
     pub(super) fn physically_exited(&self) -> anyhow::Result<bool> {
@@ -2786,24 +2825,46 @@ impl ProcessHandle {
 
     /// Whether the signal reached the live incarnation; false once it is gone.
     pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
-        use std::os::fd::AsRawFd as _;
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if !process_disappeared(&error) {
-                return Err(error).context("signalling owned process handle");
+        match self {
+            Self::Pidfd(fd) => {
+                use std::os::fd::AsRawFd as _;
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        signal,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if !process_disappeared(&error) {
+                        return Err(error).context("signalling owned process handle");
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
             }
-            return Ok(false);
+            Self::Identity(identity) => {
+                if self.exited()? {
+                    return Ok(false);
+                }
+                let pid = i32::try_from(identity.pid)?;
+                anyhow::ensure!(pid > 0, "invalid owned process PID");
+                let result = unsafe { libc::kill(pid, signal) };
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if process_disappeared(&error)
+                        || (error.raw_os_error() == Some(libc::EPERM) && self.exited()?)
+                    {
+                        return Ok(false);
+                    }
+                    return Err(error).context("signalling owned process handle");
+                }
+                Ok(true)
+            }
         }
-        Ok(true)
     }
 }
 
@@ -3411,6 +3472,64 @@ mod tests {
             );
         }
         assert!(stat_executing(b"7 aoe").is_err());
+    }
+
+    #[test]
+    fn stat_identity_executing_checks_birth_and_excludes_exited() {
+        let make = |comm: &str, state: &str, start: &str| {
+            format!("7 ({comm}) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 {start}")
+        };
+        assert!(
+            stat_identity_executing(make("aoe", "S", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+        assert!(
+            stat_identity_executing(make("a) b", "R", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+        assert!(
+            !stat_identity_executing(make("aoe", "S", "12345").as_bytes(), "proc:99999").unwrap()
+        );
+        assert!(!stat_identity_executing(make("aoe", "S", "12345").as_bytes(), "12345").unwrap());
+        assert!(
+            !stat_identity_executing(make("aoe", "Z", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+        assert!(
+            !stat_identity_executing(make("aoe", "X", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+    }
+
+    #[test]
+    fn identity_process_handle_tracks_exit_and_signals_matching_incarnation_only() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start_id = process_start_id(pid).unwrap().unwrap();
+        let identity = super::super::PrimeProcessIdentity { pid, start_id };
+
+        let captured = ProcessHandle::capture(&identity).unwrap().unwrap();
+        assert!(!captured.exited().unwrap());
+
+        let fallback = ProcessHandle::Identity(identity);
+        assert_eq!(fallback.group_executing().unwrap(), None);
+        assert!(!fallback.exited().unwrap());
+        assert!(!fallback.physically_exited().unwrap());
+        assert!(fallback.signal_delivered(0).unwrap());
+
+        let wrong_incarnation = ProcessHandle::Identity(super::super::PrimeProcessIdentity {
+            pid,
+            start_id: "proc:0".to_string(),
+        });
+        assert!(wrong_incarnation.exited().unwrap());
+        assert!(!wrong_incarnation.signal_delivered(libc::SIGTERM).unwrap());
+        assert!(!fallback.exited().unwrap());
+
+        assert!(fallback.signal_delivered(libc::SIGTERM).unwrap());
+        child.wait().unwrap();
+        assert!(fallback.exited().unwrap());
+        assert!(captured.exited().unwrap());
+        assert!(!fallback.signal_delivered(0).unwrap());
     }
 
     #[test]

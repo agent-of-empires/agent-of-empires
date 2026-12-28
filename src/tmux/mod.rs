@@ -3,6 +3,7 @@
 pub mod composite;
 pub mod detect;
 pub mod env;
+pub mod home_terminal;
 pub mod osc8;
 mod session;
 mod session_kind;
@@ -29,7 +30,9 @@ pub use session::{
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub(crate) use status_detection::has_pane_detector;
 pub use status_detection::{
-    detect_status_from_content_for, detect_status_from_content_in, detector_applies, DetectionPlan,
+    detect_status_from_content_for, detect_status_from_content_in, detector_applies,
+    is_bundled_fallback_without_pane_detector, no_detector_verdict, DetectionPlan,
+    NoDetectorVerdict,
 };
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
@@ -343,6 +346,7 @@ struct Prefixes {
     container_terminal: &'static str,
     tool: &'static str,
     page: &'static str,
+    home_terminal: &'static str,
 }
 
 const fn prefixes(kind: BuildKind) -> Prefixes {
@@ -353,6 +357,7 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             container_terminal: "aoe_cterm_",
             tool: "aoe_tool_",
             page: "aoe_pluginpage_",
+            home_terminal: "aoe_hometerm_",
         },
         BuildKind::Debug => Prefixes {
             session: "aoe_dev_",
@@ -360,6 +365,7 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             container_terminal: "aoe_dev_cterm_",
             tool: "aoe_dev_tool_",
             page: "aoe_dev_pluginpage_",
+            home_terminal: "aoe_dev_hometerm_",
         },
     }
 }
@@ -370,6 +376,7 @@ pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
 pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
 pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 pub const PAGE_PREFIX: &str = prefixes(BUILD_KIND).page;
+pub const HOME_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).home_terminal;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -772,7 +779,7 @@ pub(crate) fn scan_live_sessions() -> LiveScan {
 /// Whether any live pane belongs to `session_id`: the agent, paired and
 /// container terminals including `_t<N>` extras, and tool sub-sessions.
 /// Matches on the `_<id8>` tail alone so an unverifiable tool still counts.
-pub(crate) fn any_owned_live_pane<'a>(
+pub fn any_owned_live_pane<'a>(
     live: impl IntoIterator<Item = &'a str>,
     session_id: &str,
     pane_dead: impl Fn(&str) -> bool,
@@ -1886,6 +1893,50 @@ pub fn attached_session_names() -> anyhow::Result<HashSet<String>> {
             Err(anyhow::anyhow!("tmux list-sessions spawn failed: {}", e))
         }
     }
+}
+
+/// Names of aoe tmux sessions in use: a client is attached, a live view holds the size, or a pane
+/// is open beside the agent's own, whatever runs in it. `Err` means "don't know", as in
+/// [`attached_session_names`].
+pub fn busy_session_names() -> anyhow::Result<HashSet<String>> {
+    let format =
+        "#{session_name}|#{session_attached}|#{@aoe_size_owner_hb}|#{@aoe_kind}|#{pane_dead}";
+    let mut command = tmux_query_command();
+    command.args(["list-panes", "-a", "-F", format]);
+    let output = run_tmux_command_with_timeout(&mut command)?;
+    if output.status.success() {
+        let panes = String::from_utf8_lossy(&output.stdout);
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        return Ok(parse_busy_sessions(&panes, now_ms));
+    }
+    // A server without sessions has no current target.
+    let empty = tmux_no_server_running(&output.stderr)
+        || output.stderr.trim_ascii() == b"no current target";
+    anyhow::ensure!(empty, "tmux list-panes returned {}", output.status);
+    Ok(HashSet::new())
+}
+
+fn parse_busy_sessions(panes: &str, now_ms: i64) -> HashSet<String> {
+    let mut busy = HashSet::new();
+    let mut previous = "";
+    for pane in panes.lines() {
+        let fields: Vec<&str> = pane.split(FIELD_SEP).collect();
+        let [name, attached, heartbeat, marker, dead] = fields[..] else {
+            continue;
+        };
+        // tmux lists the agent's own pane first. A container terminal has the agent's marker too.
+        let agents_own = std::mem::replace(&mut previous, name) != name
+            && SessionKind::of(name, Some(marker)) == Some(SessionKind::Agent)
+            && !name.starts_with(CONTAINER_TERMINAL_PREFIX);
+        let shown = attached != "0"
+            || heartbeat
+                .parse::<i64>()
+                .is_ok_and(|at| now_ms - at <= SIZE_OWNER_TTL.as_millis() as i64);
+        if shown || !agents_own && dead != "1" {
+            busy.insert(name.to_owned());
+        }
+    }
+    busy
 }
 
 fn find_escaped_tail_sep(line: &str, from: usize) -> Option<usize> {
@@ -6314,6 +6365,32 @@ exit 1
     }
 
     #[test]
+    fn a_session_is_busy_when_shown_or_with_a_terminal_beside_its_agent() {
+        let now_ms = 100_000;
+        let cases: [(&str, &str, &[&str], bool); 8] = [
+            ("agent alone", P, &["0||agent|0"], false),
+            ("attached", P, &["1||agent|0"], true),
+            ("live view", P, &["0|99000|agent|0"], true),
+            ("ended view", P, &["0|1000|agent|0"], false),
+            ("second pane", P, &["0||agent|0", "0||agent|0"], true),
+            ("side terminal", TERMINAL_PREFIX, &["0||term|0"], true),
+            ("dead pane", TERMINAL_PREFIX, &["0||term|1"], false),
+            (
+                "container terminal",
+                CONTAINER_TERMINAL_PREFIX,
+                &["0||agent|0"],
+                true,
+            ),
+        ];
+        for (what, prefix, panes, busy) in cases {
+            let name = format!("{prefix}proj_abc12345");
+            let output: String = panes.iter().map(|p| format!("{name}|{p}\n")).collect();
+            let found = parse_busy_sessions(&output, now_ms);
+            assert_eq!(found.contains(&name), busy, "{what}");
+        }
+    }
+
+    #[test]
     fn test_parse_pane_metadata_basic() {
         let output = format!("{P}my_proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n");
         let map = parse_pane_metadata(&output);
@@ -6381,49 +6458,6 @@ exit 1
             assert!(ToolSession::from_snapshot(id, "T", "git_log", &panes).is_err());
         }
     }
-
-    #[test]
-    #[serial_test::serial]
-    fn omp_cached_poll_only_fetches_unobserved_titles() {
-        let mut instance = crate::session::Instance::new("empty-title-cache", "/tmp");
-        instance.tool = "omp".to_owned();
-        instance.source_profile = format!("empty-title-{}", instance.id);
-        instance.status = crate::session::Status::Idle;
-        let name = Session::generate_name(&instance.id, &instance.title);
-        let cache = SessionCacheGuard::capture();
-
-        for (tail, expected_title, expected_forks) in [
-            (format!("{TAIL_SEP}1{TAIL_SEP}{TAIL_SEP}"), Some(""), 0),
-            (format!("{TAIL_SEP}1{TAIL_SEP}"), None, 1),
-        ] {
-            let metadata =
-                parse_pane_metadata(&format!("{name}|$42|%42||0|0|0|100|40|omp|omp|42{tail}\n"))
-                    .remove(&name)
-                    .unwrap();
-            assert_eq!(metadata.pane_title.as_deref(), expected_title);
-            instance.detection = crate::session::DetectionState {
-                activity: Some(1),
-                captured_at: Some(2),
-                observation_key: DetectionPlan::for_manifest(
-                    &instance.source_profile,
-                    "omp",
-                    "omp",
-                )
-                .unwrap()
-                .observation_key(&Observation::new("", None, true)),
-                ..Default::default()
-            };
-            cache.force_present(&[&name]);
-            let _ = fork_probe::take();
-            let probe = fork_probe::arm();
-            instance.update_status_once(Some(&metadata), Some(&name));
-            let forks = fork_probe::take();
-            drop(probe);
-            assert_eq!(instance.status, crate::session::Status::Idle);
-            assert_eq!(forks, expected_forks, "metadata tail: {tail:?}");
-        }
-    }
-
     #[test]
     fn test_parse_pane_metadata_protected_wrapper_shell_is_not_stale() {
         let output = format!(

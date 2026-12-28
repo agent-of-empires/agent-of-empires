@@ -33,6 +33,7 @@ const snapshot = (...ids: string[]): SessionsEnvelope => ({
   workspace_ordering: [],
   cursor: { epoch: "boot", revision: 1n },
 });
+// "home", the home terminal's owner, is always kept: it is no Session.
 const swept = () => [...vi.mocked(sweepOrphanDrafts).mock.calls[0]![0]].sort();
 
 beforeEach(() => vi.clearAllMocks());
@@ -40,7 +41,7 @@ beforeEach(() => vi.clearAllMocks());
 describe("useOrphanSweep", () => {
   it("sweeps with the live ids alone when the trash is empty", () => {
     renderHook(() => useOrphanSweep(rows("a", "b"), true, false, false, 0));
-    expect(swept()).toEqual(["a", "b"]);
+    expect(swept()).toEqual(["a", "b", "home"]);
     for (const sweep of [
       sweepOrphanComments,
       sweepOrphanPaneLayouts,
@@ -48,7 +49,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanComposeDrafts,
       sweepOrphanAcpState,
     ]) {
-      expect(sweep).toHaveBeenCalledWith(new Set(["a", "b"]));
+      expect(sweep).toHaveBeenCalledWith(new Set(["a", "b", "home"]));
     }
     expect(fetchAllSessions).not.toHaveBeenCalled();
   });
@@ -80,7 +81,7 @@ describe("useOrphanSweep", () => {
 
     rerender({ ...first, error: false, incomplete: false, sessions: rows("a", "b") });
     expect(sweepOrphanDrafts).toHaveBeenCalledTimes(1);
-    expect(swept()).toEqual(["a", "b"]);
+    expect(swept()).toEqual(["a", "b", "home"]);
     for (const sweep of [
       sweepOrphanComments,
       sweepOrphanPaneLayouts,
@@ -104,14 +105,14 @@ describe("useOrphanSweep", () => {
     // `restored` left the trash after the list was read; only the all-scope snapshot still has it.
     await act(async () => resolve(snapshot("a", "restored", "t")));
 
-    expect(swept()).toEqual(["a", "created-meanwhile", "restored", "t"]);
+    expect(swept()).toEqual(["a", "created-meanwhile", "home", "restored", "t"]);
     expect(vi.mocked(sweepOrphanComments).mock.calls[0]![0]).toEqual(
-      new Set(["a", "created-meanwhile", "restored", "t"]),
+      new Set(["a", "created-meanwhile", "home", "restored", "t"]),
     );
-    expect(sweepOrphanPaneLayouts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
-    expect(sweepOrphanDiffScopes).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
-    expect(sweepOrphanComposeDrafts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
-    expect(sweepOrphanAcpState).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
+    expect(sweepOrphanPaneLayouts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "home", "restored", "t"]));
+    expect(sweepOrphanDiffScopes).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "home", "restored", "t"]));
+    expect(sweepOrphanComposeDrafts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "home", "restored", "t"]));
+    expect(sweepOrphanAcpState).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "home", "restored", "t"]));
     expect(fetchAllSessions).toHaveBeenCalledTimes(1);
   });
 
@@ -168,14 +169,14 @@ describe("useOrphanSweep", () => {
   it("removes only Sessions stored before the record, and nothing stored if there was none", () => {
     vi.mocked(storedDraftSessionIds).mockReturnValue(["gone", "new"]);
     renderHook(() => useOrphanSweep(rows("a"), true, false, false, 0));
-    expect(swept()).toEqual(["a", "gone", "new"]);
+    expect(swept()).toEqual(["a", "gone", "home", "new"]);
 
     vi.mocked(sweepOrphanDrafts).mockClear();
     vi.mocked(storedDraftSessionIds).mockReturnValueOnce(["gone"]);
     recordStoredSessions();
     // "new" was first stored by another tab after the record, so it may be newer than the list.
     renderHook(() => useOrphanSweep(rows("a"), true, false, false, 0));
-    expect(swept()).toEqual(["a", "new"]);
+    expect(swept()).toEqual(["a", "home", "new"]);
     vi.mocked(storedDraftSessionIds).mockReturnValue([]);
   });
 });

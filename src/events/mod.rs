@@ -134,6 +134,7 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
     let attachments = schema.attachments_table();
     let pending_attachments = schema.pending_attachments_table();
     let rate_limit_budgets = schema.rate_limit_budgets_table();
+    // The primary key already supplies the ordered (session_id, seq) index.
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS {events} (
             session_id   TEXT    NOT NULL,
@@ -143,8 +144,6 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
             discriminant TEXT,
             PRIMARY KEY (session_id, seq)
         );
-        CREATE INDEX IF NOT EXISTS idx_{events}_session_seq
-            ON {events}(session_id, seq);
         CREATE INDEX IF NOT EXISTS idx_{events}_session_created_at
             ON {events}(session_id, created_at);
         CREATE TABLE IF NOT EXISTS {attachments} (
@@ -373,6 +372,19 @@ pub fn pruned_past(
     seq: u64,
     pinned_prefixes: &[&str],
 ) -> bool {
+    try_pruned_past(conn, schema, topic, seq, pinned_prefixes).unwrap_or_else(|e| {
+        warn!(target: "events", "check pruning of {topic}: {e}");
+        true
+    })
+}
+
+pub(crate) fn try_pruned_past(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    seq: u64,
+    pinned_prefixes: &[&str],
+) -> rusqlite::Result<bool> {
     let (clauses, patterns) = not_like_clauses(pinned_prefixes);
     let sql = format!(
         "SELECT 1 FROM {} WHERE session_id = ? AND seq <= ? {clauses}
@@ -384,16 +396,9 @@ pub fn pruned_past(
         Value::Integer(i64::try_from(seq).unwrap_or(i64::MAX)),
     ];
     values.extend(patterns.into_iter().map(Value::Text));
-    match conn
-        .query_row(&sql, params_from_iter(values), |_| Ok(()))
+    conn.query_row(&sql, params_from_iter(values), |_| Ok(()))
         .optional()
-    {
-        Ok(found) => found.is_none(),
-        Err(e) => {
-            warn!(target: "events", "check pruning of {topic}: {e}");
-            true
-        }
-    }
+        .map(|found| found.is_none())
 }
 
 /// `try_scan` that logs a failure and returns no rows.

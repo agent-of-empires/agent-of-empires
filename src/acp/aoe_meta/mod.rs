@@ -727,6 +727,10 @@ pub fn is_anchored(update: &serde_json::Value) -> bool {
         .is_some_and(|v| !v.is_null())
 }
 
+/// `session/update` params `_meta` key: when the runner received the update, in
+/// epoch milliseconds.
+pub const RECEIVED_AT_META: &str = "_aoe/received_at";
+
 /// The update of `session/update` params, which the daemon decodes from
 /// object form or positional `[sessionId, update, ...]`.
 pub fn session_update_of(params: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -749,6 +753,11 @@ pub fn option_previews<'a>(
         .into_iter()
         .filter_map(|meta| envelope_of(meta)?.option_preview)
         .collect()
+}
+
+/// The `plan_proposal` of a request's envelope; a malformed one reads as absent.
+pub fn plan_proposal_of(meta: &Option<Meta>) -> Option<PlanProposal> {
+    envelope_of(meta)?.plan_proposal
 }
 
 /// The markdown `previews` holds for `option_id`.

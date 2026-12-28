@@ -1,5 +1,5 @@
 {
-  "current_version": 87,
+  "current_version": 90,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -220,6 +220,7 @@
           "string"
         ],
         "privileged": "boolean",
+        "required": "boolean",
         "security_opt": [
           "string"
         ],
@@ -231,11 +232,28 @@
         "volume_ignores_strategy": "string"
       },
       "serve": {
+        "bootstrap": {
+          "allowed_host": [
+            "string"
+          ],
+          "allowed_origin": [
+            "string"
+          ],
+          "auth": "string",
+          "behind_proxy": "boolean",
+          "cityhall": "boolean",
+          "host": "string",
+          "read_only": "boolean",
+          "require_passphrase": "boolean",
+          "tailnet": "boolean"
+        },
+        "enabled": "boolean",
         "funnel_port": "string",
         "no_tailscale": "boolean",
         "port": "number",
         "remote": "boolean",
         "tunnel_name": "string",
+        "tunnel_opt_in": "boolean",
         "tunnel_url": "string"
       },
       "session": {
@@ -297,6 +315,7 @@
         "show_diagnostics_pane": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
+        "show_terminal_row": "boolean",
         "show_tips": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",
@@ -312,6 +331,7 @@
         "tie_workdir_to_name": "boolean",
         "trash_retention_minutes": "number",
         "unread_indicator": "boolean",
+        "unused_sessions": "string",
         "yolo_mode_default": "boolean"
       },
       "skills": {
@@ -333,6 +353,9 @@
         "server_start_enabled": "boolean",
         "server_volume": "number",
         "server_waiting_enabled": "boolean"
+      },
+      "speech": {
+        "suggest_words": "boolean"
       },
       "status_hooks": {
         "enabled": "boolean",
@@ -383,6 +406,7 @@
         "auto_open_terminal_pane": "boolean",
         "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
+        "notify_inline_actions": "boolean",
         "notify_muted_plugins": [
           "string"
         ],
@@ -390,7 +414,12 @@
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
         "notify_on_wake_fire": "boolean",
+        "notify_show_request_details": "boolean",
         "notify_wait_for_response_secs": "number",
+        "server_name": "string",
+        "servers": [
+          "string"
+        ],
         "show_sidebar_counts": "boolean"
       },
       "worktree": {
@@ -445,6 +474,7 @@
             "routing_fingerprint": "string"
           }
         },
+        "capture_plugin": "string",
         "container": {
           "id": "string",
           "mounts": [
@@ -525,6 +555,7 @@
       },
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
+      "fork_source_store": "string",
       "group_path": "string",
       "hidden_at": "string",
       "host_terminal_takeover_owner": "string",
@@ -611,6 +642,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -744,6 +776,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1272,6 +1305,7 @@
                   "routing_fingerprint": "string"
                 }
               },
+              "capture_plugin": "string",
               "container": {
                 "id": "string",
                 "mounts": [
@@ -1405,6 +1439,7 @@
                   "routing_fingerprint": "string"
                 }
               },
+              "capture_plugin": "string",
               "container": {
                 "id": "string",
                 "mounts": [
@@ -1600,6 +1635,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1723,6 +1759,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1836,6 +1873,7 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unused_reset_at": "string",
       "unwritten_pin": {
         "launch_id": "string",
         "session_id": "string"

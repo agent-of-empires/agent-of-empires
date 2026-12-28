@@ -688,6 +688,11 @@ async fn spawn_fake_connection_for(
                 Some("initialize") => vec![format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}{init_extra}}}}}"#
                 )],
+                Some("session/new") if new_sessions > 0 && session_id == "s-reset-fails" => {
+                    vec![format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                    )]
+                }
                 Some("session/new") => {
                     let native = if new_sessions == 0 {
                         session_id.to_string()
@@ -819,24 +824,61 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         )
     };
     let limit_text = r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You've hit your 5-hour limit · resets 10pm (America/New_York)"}}"#;
-    // (name, updates, expected RateLimit resets_at and kind)
+    let window = format!(
+        r#""_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}"#
+    );
+    let leased = |ttl_ms: u64, extra: &str| {
+        usage(&format!(
+            r#","_meta":{{{window},"aoe":{{"v":4,"key":"k1","lease":{{"id":"l","kind":"task","op":"acquire","ttl_ms":{ttl_ms}}}{extra}}}}}"#
+        ))
+    };
+    // (name, updates, expected RateLimit resets_at and kind, seconds the park waits at least)
     let cases = [
         (
             "rejected window",
-            vec![usage(&format!(
-                r#","_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}}}}}"#
-            ))],
+            vec![usage(&format!(r#","_meta":{{{window}}}"#))],
             Some(resets_at),
             "five_hour",
+            0,
+        ),
+        (
+            "past a wakeup lease",
+            vec![leased(
+                600_000,
+                r#","wakeup":{"at":"2099-01-01T00:00:00Z"}"#,
+            )],
+            Some(resets_at),
+            "five_hour",
+            0,
+        ),
+        (
+            "after a task lease",
+            vec![leased(6_000, "")],
+            Some(resets_at),
+            "five_hour",
+            5,
         ),
         (
             "limit text only",
             vec![limit_text.to_string(), usage("")],
             None,
             "rate_limit",
+            0,
+        ),
+        (
+            "limit text over a window with no reset",
+            vec![
+                limit_text.to_string(),
+                usage(
+                    r#","_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected","window":"five_hour"}}}"#,
+                ),
+            ],
+            None,
+            "rate_limit",
+            0,
         ),
     ];
-    for (name, updates, want_reset, want_kind) in cases {
+    for (name, updates, want_reset, want_kind, min_wait) in cases {
         let mut fake = spawn_fake_connection("s-limit", None, false, |_| Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !matches!(
@@ -847,6 +889,7 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         .await
         .expect("session commits");
 
+        let sent = std::time::Instant::now();
         for update in updates {
             write_line(
                 &fake.agent_write,
@@ -866,6 +909,10 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         })
         .await
         .expect("the connection must end after parking, closing the event channel");
+        assert!(
+            sent.elapsed() >= Duration::from_secs(min_wait),
+            "{name}: parked while the lease was live"
+        );
         tokio::time::timeout(Duration::from_secs(10), fake.connection)
             .await
             .expect("connection task ends")
@@ -886,6 +933,69 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         assert!(
             matches!(&seen[limit.unwrap()], Event::RateLimit { info } if info.kind == want_kind),
             "{name}: the event names its window: {seen:?}"
+        );
+        fake.agent.abort();
+        let _ = fake.agent.await;
+    }
+}
+
+/// A rejected window with no reset never expires, so a reset must drop it,
+/// whether or not the new session starts.
+#[tokio::test]
+async fn a_reset_drops_the_rejected_window_of_the_old_conversation() {
+    // (session, the id after the reset, its terminal)
+    for (session, after, terminal) in [
+        ("s-clear", "s-clear-reset-1", "session_reset"),
+        ("s-reset-fails", "s-reset-fails", "session_reset_failed"),
+    ] {
+        let mut fake = spawn_fake_connection(session, None, false, |_| Vec::new()).await;
+        let update = |session_id: &str, fields: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session_id}","update":{{"sessionUpdate":"usage_update","used":10,"size":100,{fields}}}}}}}"#
+            )
+        };
+        // Without a cost it is captured and arms no turn, so the idle tick cannot race the reset.
+        let window = r#""_meta":{"aoe":{"v":4,"key":"k1","rate_limit":{"status":"rejected"}}}"#;
+        // Updates sent before the session commits are replayed, which captures nothing.
+        let mut seen = Vec::new();
+        collect_connection_events_until(&mut fake, &mut seen, |e| {
+            matches!(e, Event::AcpSessionAssigned { .. })
+        })
+        .await;
+        write_line(&fake.agent_write, &update(session, window)).await;
+        collect_connection_events_until(&mut fake, &mut seen, |e| {
+            matches!(e, Event::UsageUpdated { .. })
+        })
+        .await;
+
+        let (respond_to, reset) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        fake.cmd_tx
+            .send(ClientCmd::ResetSession {
+                text: "/clear".into(),
+                deadline,
+                respond_to,
+            })
+            .await
+            .unwrap();
+        let reset = reset.await.unwrap();
+        assert_eq!(
+            matches!(reset, ResetSessionOutcome::Reset { .. }),
+            session == "s-clear"
+        );
+        collect_connection_events_until(
+            &mut fake,
+            &mut seen,
+            |e| matches!(e, Event::Stopped { reason, .. } if reason == terminal),
+        )
+        .await;
+
+        let cost = r#""cost":{"amount":0.1,"currency":"USD"}"#;
+        write_line(&fake.agent_write, &update(after, cost)).await;
+        let events = collect_terminal(&mut fake).await;
+        assert!(
+            matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason != "rate_limited"),
+            "{events:?}"
         );
         fake.agent.abort();
         let _ = fake.agent.await;
@@ -1015,8 +1125,8 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
 }
 
 /// A prompted turn the adapter ends normally after a rejected window parks like
-/// the error path; a cancelled turn, an already-past reset, or a window extra
-/// usage covers does not.
+/// the error path, also when the silent-orphan watchdog ends it; a cancelled
+/// turn, an already-past reset, or a window extra usage covers does not.
 #[tokio::test]
 async fn prompted_turn_ending_on_a_rejected_window_parks() {
     let now = crate::time::Timestamp::now().as_unix_secs();
@@ -1036,17 +1146,22 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             r#","overageStatus":"allowed","isUsingOverage":true"#,
             false,
         ),
+        // No response: the watchdog ends it. Last, since it pauses the clock.
+        ("", now + 3600, "", true),
     ] {
         let update = format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{{"amount":0.1,"currency":"USD"}},"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
         );
+        // The watchdog arms on progress, which must precede the cost marker.
+        let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-prompted","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}"#;
         let mut fake = spawn_fake_connection("s-prompted", None, false, move |id| {
-            vec![
-                update.clone(),
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
-                ),
-            ]
+            let response = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
+            );
+            [chunk.to_string(), update.clone()]
+                .into_iter()
+                .chain((!stop_reason.is_empty()).then_some(response))
+                .collect()
         })
         .await;
         fake.cmd_tx
@@ -1055,9 +1170,12 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             ])))
             .await
             .unwrap();
+        if stop_reason.is_empty() {
+            tokio::time::pause();
+        }
 
         let mut seen = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while let Some(event) = fake.event_rx.recv().await {
                 let stopped = matches!(event, Event::Stopped { .. });
                 seen.push(event);

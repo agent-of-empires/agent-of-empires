@@ -3340,6 +3340,11 @@ impl VtChannel {
         self.armed_at.elapsed()
     }
 
+    /// Moves with every chunk of pane output, inside a synchronized-output bracket too.
+    pub fn output_generation(&self) -> u64 {
+        self.grid_gen.load(Ordering::Relaxed)
+    }
+
     /// Whether the pane is inside a synchronized-output bracket, i.e. the grid
     /// currently holds a frame the app has not finished drawing.
     pub fn sync_hold_active(&self) -> bool {
@@ -4353,7 +4358,12 @@ mod tests {
                 .args(args)
                 .output()
                 .expect("tmux");
-            assert!(output.status.success(), "tmux {args:?}");
+            assert!(
+                output.status.success(),
+                "tmux {args:?}: {}, {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
         let create = |name: &str| {
@@ -4954,7 +4964,12 @@ mod tests {
         let window = format!("={}:7", guard.name());
         let tmux = |args: &[&str]| -> anyhow::Result<String> {
             let out = crate::tmux::tmux_command().args(args).output()?;
-            anyhow::ensure!(out.status.success(), "{args:?}: {:?}", out.stderr);
+            anyhow::ensure!(
+                out.status.success(),
+                "tmux {args:?}: {}, {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
         };
         tmux(&["break-pane", "-d", "-s", &original, "-t", &window])?;

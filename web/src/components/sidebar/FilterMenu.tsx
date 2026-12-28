@@ -1,16 +1,21 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ListFilter } from "lucide-react";
-import type { SessionStatus } from "../../lib/types";
 import { MENU } from "../../lib/surfaces";
 import { STATUS_TEXT_CLASS } from "../../lib/session";
 import { StatusGlyph } from "../StatusGlyph";
+import type { MenuStatus } from "./filterGroups";
+import { useFitInList } from "./useFitInList";
 import type { MenuSection } from "./useMenuFilters";
 
-/** A Status's static glyph in its colour, as the list draws it. */
-export function StatusMark({ status }: { status: SessionStatus }) {
+/** The unread dot, or a Status's static glyph in its colour, as the list draws them. */
+export function StatusMark({ status }: { status: MenuStatus }) {
+  const unread = status === "Unread";
   return (
-    <span aria-hidden className={`inline-flex w-3 justify-center font-mono ${STATUS_TEXT_CLASS[status]}`}>
-      <StatusGlyph status={status} createdAt={null} animate={false} />
+    <span
+      aria-hidden
+      className={`inline-flex w-3 justify-center font-mono ${unread ? "text-status-unread" : STATUS_TEXT_CLASS[status]}`}
+    >
+      {unread ? "●" : <StatusGlyph status={status} createdAt={null} animate={false} />}
     </span>
   );
 }
@@ -23,6 +28,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
   const wrapRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  useFitInList(panelRef, open);
   // Unchecking a pick kept only because it was on unmounts its checkbox, so focus moves to a neighbour.
   const handoff = useRef<{ from: HTMLInputElement; to: HTMLElement } | null>(null);
   const toggleFrom = (input: HTMLInputElement, toggle: () => void) => {
@@ -97,7 +103,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
           aria-label="Filter Sessions"
           tabIndex={-1}
           data-testid="sidebar-filter-menu-panel"
-          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 max-w-full focus:outline-none max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
+          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 max-w-full focus:outline-none overflow-y-auto overscroll-contain px-1.5`}
         >
           {sections.length === 0 && (
             <p className="px-2 py-2 text-[12px] md:text-meta text-text-muted">No Sessions to filter.</p>

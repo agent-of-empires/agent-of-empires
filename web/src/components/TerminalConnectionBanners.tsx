@@ -8,11 +8,12 @@ import { Spinner } from "./Dialog";
 
 interface Props {
   banner: TerminalBanner;
+  exitedText: string;
   onRetry: () => void;
   onRestart?: () => Promise<unknown> | void;
 }
 
-export function TerminalConnectionBanners({ banner, onRetry, onRestart }: Props) {
+export function TerminalConnectionBanners({ banner, exitedText, onRetry, onRestart }: Props) {
   const [restarting, setRestarting] = useState(false);
   const restart = () => {
     const pending = onRestart?.();
@@ -24,7 +25,7 @@ export function TerminalConnectionBanners({ banner, onRetry, onRestart }: Props)
   if (banner === "exited") {
     return (
       <div className="bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
-        <span className="text-xs md:text-meta text-status-error">Agent exited</span>
+        <span className="text-xs md:text-meta text-status-error">{exitedText}</span>
         {onRestart && (
           <button
             type="button"

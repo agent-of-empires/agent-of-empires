@@ -1027,6 +1027,9 @@ pub async fn delete_session(
                 .into_response();
             }
         };
+        if matches!(outcome, PurgeOutcome::Deleted { .. }) {
+            crate::server::push::clear_session_pushes(&state, &id);
+        }
         let snapshot = match state.runtime.publish(&state).await {
             Ok(snapshot) => snapshot,
             Err(error) => {

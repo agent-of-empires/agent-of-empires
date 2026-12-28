@@ -100,7 +100,7 @@ impl EnvGuard {
         self
     }
 
-    pub(crate) fn and_unset(mut self, keys: &[&'static str]) -> Self {
+    pub fn and_unset(mut self, keys: &[&'static str]) -> Self {
         for key in keys {
             self.snapshot(key);
             // SAFETY (staged for Rust 2024 edition migration): same
@@ -241,6 +241,12 @@ pub fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// A container runtime that fails every call, `--version` included, as an uninstalled one does.
+#[cfg(unix)]
+pub fn unavailable_container_runtime(root: &Path) -> EnvGuard {
+    fake_container_runtime(root, "").0
+}
+
 /// As [`probing_container_runtime`], except inspecting a container or reading its logs is
 /// logged and answered as no such container; any other call is logged and fails.
 #[cfg(unix)]
@@ -293,17 +299,22 @@ pub fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "'container inspect '*")
 }
 
-/// As [`missing_container_runtime`], except the first inspection finds the container.
+/// The first inspection finds the container; the next waits at a gate and then reports it missing.
 #[cfg(unix)]
-pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
-    let seen = root.join("inspected-once");
-    fake_container_runtime(
+pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf, PathBuf) {
+    let (seen, waiting, release) = (
+        root.join("inspected-once"),
+        root.join("vanished"),
+        root.join("release-inspect"),
+    );
+    let (runtime, _) = fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
-            seen.display()
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen = seen.display(), waiting = waiting.display(), release = release.display(),
         ),
-    )
+    );
+    (runtime, waiting, release)
 }
 
 /// As [`missing_container_runtime`], except an inspection waits about 250ms for a second one, and
@@ -850,6 +861,36 @@ pub fn admit_sandbox_store(inst: &crate::session::Instance) {
     drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(inst).unwrap());
 }
 
+#[cfg(unix)]
+pub struct BlockedFolder(pub PathBuf);
+
+#[cfg(unix)]
+impl Drop for BlockedFolder {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Gives the host a config file to seed and closes `folder`, relative to `home`, to everyone.
+#[cfg(unix)]
+pub fn block_config_folder(
+    home: &Path,
+    inst: &crate::session::Instance,
+    folder: &str,
+) -> BlockedFolder {
+    use std::os::unix::fs::PermissionsExt;
+    admit_sandbox_store(inst);
+    std::fs::create_dir_all(home.join(".claude")).expect("create host config");
+    std::fs::write(home.join(".claude/CLAUDE.md"), "host").expect("write host file");
+    let folder = home.join(folder);
+    std::fs::create_dir_all(&folder).expect("create folder");
+    let folder = folder.canonicalize().expect("canonical folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000))
+        .expect("block folder");
+    BlockedFolder(folder)
+}
+
 /// Writes a fake Claude credential valid for an hour, as a login would.
 pub fn write_fake_shared_credential(shared: &Path) {
     let expires_at = crate::time::Timestamp::now().as_millis() + 3_600_000;
@@ -997,6 +1038,13 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
                 .unwrap_or_else(|| "<missing or unparsable>".into()),
         );
     }
+}
+
+pub fn sandbox_fixture() -> crate::session::SandboxInfo {
+    serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": "fixture",
+    }))
+    .unwrap()
 }
 
 #[cfg(test)]

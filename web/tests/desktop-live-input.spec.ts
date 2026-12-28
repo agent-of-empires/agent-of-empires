@@ -1,20 +1,29 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { openReviewPane } from "./helpers/panes";
-import { clickSidebarSession } from "./helpers/sidebar";
+import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { launch, mockWizardApis, openWizard, selectProject, sessionStub } from "./helpers/wizard";
 
-async function openSessionWhileStarting(page: Page) {
+async function openSessionWhileStarting(page: Page, { narrow = false, fail = false, keyboard = false } = {}) {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  let failed = false;
   await page.route("**/api/sessions/pinch-test/ensure", async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     started.resolve();
     await release.promise;
-    await route.fulfill({ json: { ok: true } });
+    if (fail && !failed) {
+      failed = true;
+      await route.fulfill({ status: 500, json: { message: "Terminal start failed" } });
+    } else await route.fulfill({ json: { ok: true } });
   });
   await page.goto("/");
-  await clickSidebarSession(page, "pinch-test");
+  if (narrow) await openMobileSidebar(page);
+  if (keyboard) {
+    await page.getByRole("link").filter({ hasText: "pinch-test" }).first().focus();
+    await page.keyboard.press("Enter");
+  } else await clickSidebarSession(page, "pinch-test");
   await started.promise;
   await expect(page.getByText("Starting session...")).toBeVisible();
   return release.resolve;
@@ -73,6 +82,25 @@ test.describe("Desktop live terminal input", () => {
     await expect(input).toBeFocused();
     await page.keyboard.type("ready");
     await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+  });
+
+  test("a paired terminal that is still starting leaves the focus where the user moved it", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const release = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/pinch-test/terminal?*", async (route) => {
+      await release.promise;
+      await route.fulfill({ body: "" });
+    });
+    await page.goto("/session/pinch-test");
+    await handle.waitForLiveReady();
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(page.getByText("Starting session...")).toBeVisible();
+    const elsewhere = page.getByTestId("pane-menu-toggle");
+    await elsewhere.focus();
+    release.resolve();
+    // The first output comes after the terminal had its chance to take the focus.
+    await expect(page.locator('[data-term="paired"]')).toContainText("ready");
+    await expect(elsewhere).toBeFocused();
   });
 
   test("a click focuses the input and marks the pane; keys reach the PTY at the desktop font size", async ({
@@ -172,6 +200,98 @@ test.describe("Desktop live terminal input", () => {
     expect(handle.liveMessages.slice(beforePaste).some((m) => m.toString("utf8") === "\x16")).toBe(false);
   });
 
+  test("a retained terminal cannot write the clipboard behind unlisted create progress", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: true }));
+      let text = "";
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          readText: async () => text,
+          writeText: async (value: string) => {
+            text = value;
+          },
+        },
+        configurable: true,
+      });
+    });
+    const handle = await mockTerminalApis(page);
+    const held = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/create-progress/**", (r) =>
+      r.fulfill({ json: { stage: "running_hooks", hook: "npm install", session_id: "slow-session" } }),
+    );
+    await mockWizardApis(page, {
+      sessions: [sessionStub({ id: "pinch-test", title: "seed", status: "Running", view: "terminal" })],
+      onCreate: async (_body, route) => {
+        await held.promise;
+        await route.fulfill({ json: sessionStub({ id: "slow-session", title: "slow-one" }) });
+        return true;
+      },
+    });
+    await page.goto("/");
+    await clickSidebarSession(page, "seed");
+    await handle.waitForLiveReady();
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    handle.pushLiveClipboard("active");
+    await expect.poll(clipboard).toBe("active");
+    await openWizard(page);
+    await selectProject(page, "/tmp/example");
+    await launch(page);
+    await expect(page.getByTestId("creating-session")).toBeVisible();
+    handle.pushLiveClipboard("hidden");
+    // A later frame on the same socket bounds the assertion; the retained view consumed both.
+    await handle.pushLiveFrame({ content: "output behind progress", rows: 24, history: 0 });
+    expect(await clipboard()).toBe("active");
+    await clickSidebarSession(page, "seed");
+    await expect(page.locator("[data-live-terminal]").first()).toBeVisible();
+    handle.pushLiveClipboard("active again");
+    await expect.poll(clipboard).toBe("active again");
+    held.resolve();
+  });
+
+  test("hiding a retained terminal cancels its pending clipboard gesture", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: true }));
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          write: async ([item]: ClipboardItem[]) => {
+            document.documentElement.dataset.clipboardArm = "armed";
+            try {
+              await item!.getType("text/plain");
+              document.documentElement.dataset.clipboardArm = "resolved";
+            } catch {
+              document.documentElement.dataset.clipboardArm = "cancelled";
+            }
+          },
+        },
+        configurable: true,
+      });
+    });
+    const handle = await mockTerminalApis(page, { extraSessions: [{ id: "another", title: "another" }] });
+    await page.clock.install();
+    await page.goto("/");
+    await clickSidebarSession(page, "pinch-test");
+    await handle.waitForLiveReady();
+    await handle.pushLiveFrame({
+      content: "OpenCode selection\n",
+      rows: 24,
+      history: 0,
+      cursor: null,
+      altScreen: true,
+      mouse: true,
+      mouseSgr: true,
+    });
+    const scroller = page.locator("[data-live-terminal] > div").first();
+    await expect.poll(() => scroller.getAttribute("class")).toContain("overflow-hidden");
+    // Prevent the arm's one-second timeout from being mistaken for deactivation cleanup.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+    const box = (await scroller.boundingBox())!;
+    await page.mouse.click(box.x + 20, box.y + 20);
+    const html = page.locator("html");
+    await expect(html).toHaveAttribute("data-clipboard-arm", "armed");
+    await clickSidebarSession(page, "another");
+    await expect(html).toHaveAttribute("data-clipboard-arm", "cancelled");
+  });
+
   test("an agent OSC 52 copy reaches the browser clipboard after mouse release", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -200,4 +320,52 @@ test.describe("Desktop live terminal input", () => {
 
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("copied through live-ws");
   });
+});
+
+for (const interaction of ["none", "move", "activate", "click"] as const) {
+  test(`narrow sidebar selection while the terminal starts (interaction: ${interaction})`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+    const handle = await mockTerminalApis(page);
+    const release = await openSessionWhileStarting(page, { narrow: true, keyboard: interaction === "none" });
+    const drawer = page.getByRole("navigation", { name: "Sessions sidebar" });
+    await expect(drawer).toBeHidden();
+    const toggle = page.getByRole("button", { name: "Show sessions" });
+    await expect(toggle).toBeFocused();
+    const elsewhere = page.getByRole("button", { name: "pinch-test actions" });
+    if (interaction === "move") await elsewhere.focus();
+    if (interaction === "activate" || interaction === "click") {
+      // Activating the already-focused fallback has no focusin, but is a new user intent.
+      if (interaction === "activate") await page.keyboard.press("Enter");
+      else await toggle.click();
+      await expect(drawer).toBeVisible();
+    }
+    release();
+    await handle.waitForLiveReady();
+    if (interaction === "move") {
+      await expect(elsewhere).toBeFocused();
+    } else if (interaction === "activate" || interaction === "click") {
+      await expect(toggle).toBeFocused();
+    } else {
+      await expect(page.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+      await page.keyboard.type("ready");
+      await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+    }
+  });
+}
+
+test("failed terminal startup after narrow sidebar selection retains visible focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+  const handle = await mockTerminalApis(page);
+  const release = await openSessionWhileStarting(page, { narrow: true, fail: true });
+  await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeHidden();
+  release();
+  await expect(page.getByText("Terminal start failed")).toBeVisible();
+  const toggle = page.getByRole("button", { name: "Show sessions" });
+  await expect(toggle).toBeFocused();
+  // Retry without moving focus, so a stale selection request would reclaim it.
+  await page.getByRole("button", { name: "Retry" }).evaluate((button: HTMLButtonElement) => button.click());
+  await handle.waitForLiveReady();
+  await expect(toggle).toBeFocused();
 });
