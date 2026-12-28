@@ -3267,7 +3267,7 @@ fn park_refusal(tool: &str) -> String {
     format!(
         "Cannot switch to '{tool}' without losing the conversation. Both tools must run the \
          same agent with a declared transcript layout, the session needs a conversation \
-         recorded with its store, the new tool must be able to resume it, and a sandboxed session must not have a store move pending. Nothing changed."
+         that was not recorded without its store, the new tool must be able to resume it, and a sandboxed session must not have a store move pending. Nothing changed."
     )
 }
 
