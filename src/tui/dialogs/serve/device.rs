@@ -161,9 +161,8 @@ struct LocalDaemon {
 
 impl LocalDaemon {
     async fn call(&self, method: Method, path: &str) -> Result<serde_json::Value, Failure> {
-        // Without a socket, no Daemon here makes codes.
-        let socket = self.socket.clone().filter(|socket| socket.exists());
-        let socket = socket.ok_or(Failure::Refused)?;
+        // A missing socket file is no refusal: a Daemon that restarts has none for a moment.
+        let socket = self.socket.clone().ok_or(Failure::Refused)?;
         let client = HttpClient::new(crate::daemon::local_unix_endpoint(socket, None))
             .map_err(|_| Failure::Other)?;
         Ok(client
@@ -238,6 +237,8 @@ async fn run(
         });
         let mut device = String::new();
         let (mut allowed, mut refused) = (false, false);
+        // Whether the last answer was "allowed".
+        let mut seen_allowed = false;
         let pause = loop {
             tokio::select! {
                 () = tokio::time::sleep(POLL_EVERY) => {}
@@ -247,8 +248,7 @@ async fn run(
                     Some(answer) if answer.id != id => {}
                     // Either may get lost, or come too late to change anything: the status tells.
                     Some(Answer { allow: true, .. }) => {
-                        allowed = true;
-                        let _ = daemon.allow(&id).await;
+                        allowed = matches!(daemon.allow(&id).await, Ok(()) | Err(Failure::Other));
                     }
                     Some(Answer { allow: false, .. }) => {
                         refused = true;
@@ -267,6 +267,7 @@ async fn run(
                     expires_in_secs,
                 }) => {
                     expires_at = in_secs(expires_in_secs);
+                    allowed = false;
                     device = device_label(&user_agent);
                     let mut shown = lock(shown);
                     // An answer given during the request is still to be sent, so don't ask again.
@@ -280,6 +281,8 @@ async fn run(
                     }
                 }
                 Ok(DeviceCodeStatus::Allowed) => {
+                    allowed = true;
+                    seen_allowed = true;
                     expires_at = Instant::now() + ALLOWED_FOR;
                     show(DeviceStep::SigningIn {
                         device: device.clone(),
@@ -296,11 +299,16 @@ async fn run(
                     break ANNOUNCED_FOR;
                 }
                 // Without an answer, what is shown stays while the code can still live.
-                Err(Failure::Refused | Failure::Other) if Instant::now() < expires_at => {}
+                Err(Failure::Refused | Failure::Other) if Instant::now() < expires_at => {
+                    seen_allowed = false;
+                }
                 Err(_) if device.is_empty() || (refused && !allowed) => break Duration::ZERO,
                 Err(failure) => {
-                    show(DeviceStep::Ended(if allowed && failure != Failure::Ended {
-                        "The Daemon did not answer, so that device may be signed in. See the dashboard: Settings, Devices & passkeys."
+                    // The Daemon shows a sign-in for minutes, so a code that ends right after
+                    // "allowed" was not used. A missed answer may hide a restart, which forgets both.
+                    let unused = seen_allowed && failure == Failure::Ended;
+                    show(DeviceStep::Ended(if allowed && !unused {
+                        "That device may be signed in. See the dashboard: Settings, Devices & passkeys."
                     } else {
                         "That device did not sign in. A new code follows."
                     }));
@@ -351,6 +359,9 @@ mod tests {
         makes: Arc<Mutex<Result<(), Failure>>>,
         status: Arc<Mutex<Result<DeviceCodeStatus, Failure>>>,
         calls: Arc<Mutex<Vec<String>>>,
+        /// How long a status takes, and how many were given.
+        slow: Arc<Mutex<Duration>>,
+        answered: Arc<Mutex<usize>>,
     }
 
     impl FakeDaemon {
@@ -359,6 +370,8 @@ mod tests {
                 makes: Arc::new(Mutex::new(Ok(()))),
                 status: Arc::new(Mutex::new(Err(Failure::Other))),
                 calls: Arc::default(),
+                slow: Arc::default(),
+                answered: Arc::default(),
             }
         }
 
@@ -403,12 +416,18 @@ mod tests {
         }
 
         async fn status(&self, _id: &str) -> Result<DeviceCodeStatus, Failure> {
-            self.status.lock().unwrap().clone()
+            let status = self.status.lock().unwrap().clone();
+            let slow = *self.slow.lock().unwrap();
+            tokio::time::sleep(slow).await;
+            *self.answered.lock().unwrap() += 1;
+            status
         }
 
         async fn allow(&self, id: &str) -> Result<(), Failure> {
             self.log(format!("allow {id}"));
-            self.set(Ok(DeviceCodeStatus::Allowed));
+            let mut status = self.status.lock().unwrap();
+            status.clone()?;
+            *status = Ok(DeviceCodeStatus::Allowed);
             Err(Failure::Other)
         }
 
@@ -545,6 +564,54 @@ mod tests {
         view.shows_code("4").await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_allowed_code_that_ends_tells_a_failed_sign_in_from_an_unseen_one() {
+        let view = View::open();
+        // A slow answer is not a missed one.
+        *view.daemon.slow.lock().unwrap() = POLL_EVERY * 2;
+        for (id, missed, told) in [
+            ("1", false, "did not sign in"),
+            ("2", true, "may be signed in"),
+        ] {
+            view.asks(id).await;
+            view.codes.answer(id, true);
+            view.until(|step| matches!(step, DeviceStep::SigningIn { .. }))
+                .await;
+            if missed {
+                view.daemon.set(Err(Failure::Other));
+                let answered = *view.daemon.answered.lock().unwrap();
+                view.until(|_| *view.daemon.answered.lock().unwrap() > answered)
+                    .await;
+            }
+            view.daemon.set(Err(Failure::Ended));
+            view.until(|step| matches!(step, DeviceStep::Ended(why) if why.contains(told)))
+                .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_allow_the_daemon_did_not_take_signs_nothing_in() {
+        let view = View::open();
+        for (id, failure) in [("1", Failure::Other), ("2", Failure::Ended)] {
+            view.asks(id).await;
+            view.daemon.set(Err(failure));
+            view.codes.answer(id, true);
+            let sent = format!("allow {id}");
+            view.until(|_| view.daemon.calls().contains(&sent)).await;
+            if failure == Failure::Other {
+                // It got lost, so the Daemon still waits for Allow and the view asks again.
+                view.daemon.claimed();
+                view.until(|step| matches!(step, DeviceStep::Asking { .. }))
+                    .await;
+                view.daemon.set(Err(Failure::Ended));
+            }
+            view.until(
+                |step| matches!(step, DeviceStep::Ended(why) if why.contains("did not sign in")),
+            )
+            .await;
+        }
+    }
+
     /// Unavailable shows the access token.
     #[tokio::test(start_paused = true)]
     async fn only_a_refusal_makes_codes_unavailable() {
@@ -559,6 +626,14 @@ mod tests {
             .await;
         *view.daemon.makes.lock().unwrap() = Ok(());
         view.shows_code("2").await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_socket_file_is_no_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = Some(dir.path().join("api.sock"));
+        let made = LocalDaemon { socket }.make().await;
+        assert_eq!(made.err(), Some(Failure::Other));
     }
 
     #[cfg(feature = "web")]

@@ -100,6 +100,7 @@ mod v085_runtime_filter_core_target;
 mod v086_retire_bundled_acp_agent;
 mod v087_plugin_grant_run_files;
 mod v088_suggestion_link_displaced;
+mod v089_push_login_ids;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -134,7 +135,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 88;
+const CURRENT_VERSION: u32 = 89;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -417,6 +418,7 @@ const MIGRATIONS: &[Migration] = &[
         "suggestion_link_displaced",
         v088_suggestion_link_displaced::run,
     ),
+    (89, "push_login_ids", v089_push_login_ids::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -620,7 +622,7 @@ fn run_migrations_inner(
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
-        retry_v002_import(announce, transaction, serve)?;
+        retry_unfinished(announce, transaction, serve)?;
     }
     if announce {
         run_explicit_recovery(transaction, serve)?;
@@ -645,7 +647,7 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
 /// serve.lock, which also serializes its marker, and no live daemon. Ordinary
 /// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
 /// retry.
-fn retry_v002_import(
+fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
     serve: Option<&crate::daemon::serve_lock::ServeLock>,
@@ -658,6 +660,7 @@ fn retry_v002_import(
     {
         return Ok(());
     }
+    v089_push_login_ids::run()?;
     v002_seed_sandbox_from_volumes::retry(explicit)
 }
 

@@ -150,10 +150,11 @@ impl SessionService {
                 return Err(ScheduledPromptError::NotFound);
             }
             let previous = refused.map(|refused| (refused, inst.scheduled_prompts.clone()));
+            let sends = matches!(action, ScheduledPromptAction::SendNow { .. });
             apply_action(inst, action)?;
             // A repeated save changes nothing, so it still reports the row it made.
             if let Some((refused, previous)) = previous {
-                if inst.scheduled_prompts != previous {
+                if sends || inst.scheduled_prompts != previous {
                     inst.scheduled_prompts = previous;
                     return Err(ScheduledPromptError::Sandbox(refused));
                 }

@@ -15,7 +15,7 @@ fn command(fqid: &str, title: &str, keybind: Option<&str>) -> PluginCommandView 
     }
 }
 
-fn open_palette_and_pick(env: &mut TestEnv, query: &str) {
+pub(super) fn open_palette_and_pick(env: &mut TestEnv, query: &str) {
     env.view.handle_key(
         KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
         None,

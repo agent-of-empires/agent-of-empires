@@ -18,6 +18,8 @@ import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRec
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
+// Composer loads it on demand, which can take longer than `waitFor` waits.
+import "../SpeechSetup";
 
 const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
   skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },
@@ -1109,6 +1111,66 @@ describe("dictation", () => {
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("fix the worktree fix the work tree", undefined);
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("counts a fix once the message is accepted, also after it came back unsent", async () => {
+    const status = { connection: { provider: "own" }, suggestions: { on: true, waiting: 0, phrases: [] } };
+    const fetched = vi.mocked(fetch);
+    fetched.mockImplementation(async () => Response.json(status));
+    vi.mocked(startRecorder).mockImplementation(async ({ policy }) => {
+      await policy();
+      return { levels: [], stop: () => async () => ({ ok: true, text: "fix the crown job" }), cancel: () => {} };
+    });
+    const posted = () => fetched.mock.calls.flatMap(([, init]) => (init?.method === "POST" ? [init.body] : []));
+    const composerFieldRef: { current: ComposerField | null } = { current: null };
+    const { textarea } = mount({ isRunning: true, composerFieldRef });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    await waitFor(() => expect(textarea().value).toBe("fix the crown job"));
+    fireEvent.change(textarea(), { target: { value: "fix the cron job" } });
+    const send = () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      return composerFieldRef.current!.sending!("fix the cron job")!;
+    };
+    let settle = send();
+    expect(textarea().value).toBe("");
+    await act(async () => {
+      composerFieldRef.current!.load("fix the cron job");
+      settle(null);
+    });
+    settle = send();
+    await flush();
+    expect(posted()).toEqual([]);
+    await act(async () => settle("fix the cron job"));
+    expect(posted()).toEqual([JSON.stringify({ fixes: [{ heard: "crown", wanted: "cron" }] })]);
+  });
+
+  it("counts fixes per message, in the text that went out", async () => {
+    const status = { connection: { provider: "own" }, suggestions: { on: true, waiting: 0, phrases: [] } };
+    const fetched = vi.mocked(fetch);
+    fetched.mockImplementation(async () => Response.json(status));
+    vi.mocked(startRecorder).mockImplementation(async ({ policy }) => {
+      await policy();
+      return { levels: [], stop: () => async () => ({ ok: true, text: "fix the crown job" }), cancel: () => {} };
+    });
+    const posted = () => fetched.mock.calls.filter(([, init]) => init?.method === "POST").length;
+    const composerFieldRef: { current: ComposerField | null } = { current: null };
+    const { textarea } = mount({ isRunning: true, composerFieldRef });
+    const send = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+      await waitFor(() => expect(textarea().value).toBe("fix the crown job"));
+      fireEvent.change(textarea(), { target: { value: "fix the cron job" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      return composerFieldRef.current!.sending!("fix the cron job")!;
+    };
+    const [first, second, edited] = [await send(), await send(), await send()];
+    await act(async () => second("fix the cron job"));
+    expect(posted()).toBe(1);
+    await act(async () => first("fix the cron job"));
+    expect(posted()).toBe(2);
+    await act(async () => edited("fix the job"));
+    expect(posted()).toBe(2);
   });
 
   it("the arrow stops and sends the final text, once it is in", async () => {

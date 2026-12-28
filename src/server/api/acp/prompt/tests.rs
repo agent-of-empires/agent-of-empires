@@ -639,18 +639,27 @@ async fn failing_start_state(
     (state, launches)
 }
 
-/// The setting turned on after the prompt was admitted: the resume's own refusal is named.
+/// The setting turned on after the prompt was admitted: the resume's own refusal is named,
+/// unless a live runner still waits to be reattached, which a retry can reach.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_launch_refused_after_the_prompt_check_answers_sandbox_required() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-refused-launch";
     let (state, launches) = failing_start_state(id, false).await;
-    for (config, refusal) in [
-        ("[sandbox]\nrequired = true\n", Some("sandbox_required")),
-        ("", None),
+    for (config, live_runner, refusal, launched) in [
+        ("[sandbox]\nrequired = true\n", true, None, 0),
+        (
+            "[sandbox]\nrequired = true\n",
+            false,
+            Some("sandbox_required"),
+            0,
+        ),
+        ("", false, None, 1),
     ] {
         std::fs::write(crate::session::config::config_path().unwrap(), config).unwrap();
+        let _runner = live_runner
+            .then(|| crate::acp::supervisor::test_support::save_agent_record(id, "claude", true));
         let sent = state
             .session_service
             .send_turn(
@@ -675,9 +684,9 @@ async fn a_launch_refused_after_the_prompt_check_answers_sandbox_required() {
             Err(other) => panic!("{other}"),
             Ok(_) => panic!("sent without a worker"),
         };
-        assert_eq!(code, refusal);
-        let expected = usize::from(refusal.is_none());
-        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), expected);
+        assert_eq!(code, refusal, "live_runner={live_runner}");
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), launched);
+        crate::process::worker_registry::delete(id).unwrap();
     }
 }
 
@@ -689,6 +698,8 @@ async fn sandbox_required_refuses_messages_no_worker_can_deliver() {
     use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
     use crate::server::api::scheduled_prompts::scheduled_prompts_update;
     let _app_dir = crate::session::test_support::isolate_app_dir();
+    // Already due, so Send now has nothing to change on it.
+    const DUE: &str = "2020-01-01T00:00:00Z";
     let id = "sess-undeliverable";
     let state = structured_state(id, true).await;
     let enqueue = |prompt: &str| {
@@ -700,7 +711,8 @@ async fn sandbox_required_refuses_messages_no_worker_can_deliver() {
     };
     let schedule = |action: &str, prompt: &str| {
         let action = serde_json::json!({
-            "action": action, "id": prompt, "text": "later", "due_at": null,
+            "action": action, "id": prompt, "text": "later", "due_at": DUE,
+            "expected_text": "later", "expected_due_at": DUE,
         });
         let (state, id) = (State(state.clone()), Path(id.to_string()));
         async {
@@ -719,6 +731,7 @@ async fn sandbox_required_refuses_messages_no_worker_can_deliver() {
     std::fs::write(config, "[sandbox]\nrequired = true\n").unwrap();
     refused(enqueue("q1").await.into_response());
     refused(schedule("create", "new").await.into_response());
+    refused(schedule("send_now", "saved").await.into_response());
     // A retry of the save above, then its removal.
     ok(schedule("create", "saved").await.into_response());
     ok(schedule("cancel", "saved").await.into_response());
