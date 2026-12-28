@@ -2947,6 +2947,13 @@ mod tests {
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_len(3 << 30).unwrap();
         }
+        // Exactly the scan cap, so another segment could lie beyond it.
+        if state.starts_with("capped") {
+            let projects = recorded.as_ref().unwrap().join("projects");
+            for folder in 1..4096 {
+                std::fs::create_dir(projects.join(folder.to_string())).unwrap();
+            }
+        }
         match state {
             "link loop" => {
                 let recorded = recorded.as_ref().unwrap();
@@ -3154,6 +3161,8 @@ mod tests {
             // Copying nothing is a failed copy too.
             (away, other, "required unreadable", None, true, "elsewhere refused"),
             (away, other, "link loop", Some(false), false, "other-account"),
+            (away, other, "capped", Some(true), true, "other-account"),
+            (away, other, "capped required", None, true, "elsewhere refused"),
             (away, None, "late", Some(true), true, ".claude"),
             (away, None, "unwritten", Some(false), false, ".claude"),
             (away, None, "observed", Some(true), false, ".claude"),
