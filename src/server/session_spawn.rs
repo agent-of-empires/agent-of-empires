@@ -2150,13 +2150,37 @@ mod tests {
         }
     }
 
+    async fn create_structured(
+        state: Arc<crate::server::AppState>,
+        title: &str,
+    ) -> axum::response::Response {
+        use crate::server::api::sessions::{create_session, CreateSessionQuery};
+        use axum::response::IntoResponse;
+        let body = serde_json::from_value(serde_json::json!({
+            "title": title, "path": "", "tool": "claude",
+            "scratch": true, "view": "structured", "profile": "test",
+        }))
+        .unwrap();
+        let query = axum::extract::Query(CreateSessionQuery { wait: None });
+        let headers = axum::http::HeaderMap::new();
+        let state = axum::extract::State(state);
+        create_session(
+            state,
+            query,
+            None,
+            None,
+            None,
+            headers,
+            Ok(axum::Json(body)),
+        )
+        .await
+        .into_response()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn create_spawn_refuses_a_row_archived_while_the_hook_runs() {
         use crate::server::test_support as support;
-        use axum::extract::{Query, State};
-        use axum::response::IntoResponse;
-        use axum::Json;
 
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
@@ -2169,27 +2193,7 @@ mod tests {
         let (launcher, launches) = support::counting_failing_launcher();
         let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
-        let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
-            "title": "created-4116", "path": "", "tool": "claude",
-            "scratch": true, "view": "structured", "profile": "test",
-        }))
-        .unwrap();
-        let create = tokio::spawn({
-            let state = state.clone();
-            async move {
-                crate::server::api::sessions::create_session(
-                    State(state),
-                    Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
-                    None,
-                    None,
-                    None,
-                    axum::http::HeaderMap::new(),
-                    Ok(Json(body)),
-                )
-                .await
-                .into_response()
-            }
-        });
+        let create = tokio::spawn(create_structured(state.clone(), "created-4116"));
         let archived =
             support::archive_while_hook_waits(&hook, "test", |row| row.title == "created-4116")
                 .await;
@@ -2219,10 +2223,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn create_and_restart_each_run_before_session_once() {
-        use crate::server::{api::sessions, test_support as support};
-        use axum::extract::{Path, Query, State};
+        use crate::server::{api::sessions::restart_session, test_support as support};
+        use axum::extract::{Path, State};
         use axum::response::IntoResponse;
-        use axum::{http::HeaderMap, Json};
 
         let _home = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
@@ -2256,42 +2259,18 @@ mod tests {
         });
         let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
-        let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
-            "title": "hook-once", "path": "", "tool": "claude",
-            "scratch": true, "view": "structured", "profile": "test",
-        }))
-        .unwrap();
         let mut agent_got = Vec::new();
 
-        let created = sessions::create_session(
-            State(state.clone()),
-            Query(sessions::CreateSessionQuery { wait: None }),
-            None,
-            None,
-            None,
-            HeaderMap::new(),
-            Ok(Json(body)),
-        )
-        .await
-        .into_response();
+        let created = create_structured(state.clone(), "hook-once").await;
         assert_eq!(created.status(), axum::http::StatusCode::CREATED);
         let wait = std::time::Duration::from_secs(10);
         agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
         let id = state.instances.read().await[0].id.clone();
-        tokio::time::timeout(wait, async {
-            while state.acp_supervisor.worker_state(&id).await
-                != crate::daemon::AcpWorkerState::Running
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the created worker comes up");
+        state.acp_supervisor.wait_until_ready(&id).await.unwrap();
 
-        let restarted =
-            sessions::restart_session(State(state), Path(id), HeaderMap::new(), Ok(None))
-                .await
-                .into_response();
+        let restarted = restart_session(State(state), Path(id), Default::default(), Ok(None))
+            .await
+            .into_response();
         assert_eq!(restarted.status(), axum::http::StatusCode::OK);
         agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
 
@@ -2307,9 +2286,6 @@ mod tests {
     #[serial_test::serial]
     async fn post_launch_finalization_failure_rolls_back_without_deadlock() {
         use crate::server::test_support as support;
-        use axum::extract::{Query, State};
-        use axum::response::IntoResponse;
-        use axum::Json;
 
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
@@ -2322,27 +2298,7 @@ mod tests {
         support::seed_instances_on_disk_for_test("test", Vec::new());
         let state = support::build_test_app_state(Vec::new());
         support::refresh_canonical_metadata_for_test(&state).await;
-        let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
-            "title": "created-5212", "path": "", "tool": "claude",
-            "scratch": true, "view": "structured", "profile": "test",
-        }))
-        .unwrap();
-        let create = tokio::spawn({
-            let state = state.clone();
-            async move {
-                crate::server::api::sessions::create_session(
-                    State(state),
-                    Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
-                    None,
-                    None,
-                    None,
-                    axum::http::HeaderMap::new(),
-                    Ok(Json(body)),
-                )
-                .await
-                .into_response()
-            }
-        });
+        let create = tokio::spawn(create_structured(state.clone(), "created-5212"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             assert!(
