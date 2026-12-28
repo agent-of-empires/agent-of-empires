@@ -6711,9 +6711,10 @@ mod tests {
         let interval = Duration::from_millis(200);
         for (case, markers, captures, intervals) in [
             ("marker", &["ask anything"][..], 1, 0),
+            ("late marker", &["ask anything"][..], 3, 2),
             ("no marker", &[][..], 2, 1),
         ] {
-            let quickest = (0..5)
+            let quickest = (0..3)
                 .map(|_| {
                     let seen = std::cell::Cell::new(0);
                     let started = Instant::now();
@@ -6723,7 +6724,9 @@ mod tests {
                         |_| None::<()>,
                         |_| {
                             seen.set(seen.get() + 1);
-                            Ok(Some("a drawn screen: ask anything".to_string()))
+                            let drawn = markers.is_empty() || seen.get() == captures;
+                            let line = if drawn { "ask anything" } else { "" };
+                            Ok(Some(format!("a stub agent's screen: {line}")))
                         },
                     );
                     assert_eq!((ready, seen.get()), (Ok(true), captures), "{case}");
