@@ -26,7 +26,7 @@ use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// The plugins' answer waits for this one, so a slow tmux must not hold it up.
 const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
+/// An ACP restart or switch waits for sandbox preparation, hooks and the start of the agent.
 const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
     crate::plugin::EXECUTION_BUDGET.saturating_add(std::time::Duration::from_secs(10 * 60));
@@ -1241,7 +1241,8 @@ impl HttpClient {
             model: model.map(str::to_string),
             reason: reason.map(str::to_string),
         };
-        let res = self.execute(self.http.post(&url).json(&body)).await?;
+        let request = self.http.post(&url).json(&body);
+        let res = self.execute(request.timeout(ACP_RESTART_TIMEOUT)).await?;
         let res = check_switch_status(res, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchAgentResponse>(res).await?)
     }
@@ -1259,7 +1260,8 @@ impl HttpClient {
         let body = SwitchProviderRequest {
             provider: provider.to_owned(),
         };
-        let response = self.execute(self.http.post(&url).json(&body)).await?;
+        let request = self.http.post(&url).json(&body);
+        let response = self.execute(request.timeout(ACP_RESTART_TIMEOUT)).await?;
         let response = check_switch_status(response, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
     }

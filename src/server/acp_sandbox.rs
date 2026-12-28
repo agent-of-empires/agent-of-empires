@@ -156,15 +156,15 @@ pub(crate) fn launch_error_text(error: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-/// The sandbox login admission of a launch, without bringing anything up: a refusal leaves
-/// the session's worker and container as they are. It resolves a `before_start` hook the
+/// The sandbox login admission of a launch, or of a switch to an agent or provider, without
+/// bringing anything up: a refusal leaves the session's worker and container as they are. It resolves a `before_start` hook the
 /// cheap decision cannot see, once per session, so the launch that follows finds the
 /// resolution. The hook runs with the launch locks released, as the come-up's does.
 pub(crate) async fn admit_sandbox_launch(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
     mut exclusion: LaunchExclusion,
-    launch_agent: Option<String>,
+    (launch_agent, provider): (Option<String>, Option<String>),
     request_env: Vec<(String, String)>,
 ) -> Result<LaunchExclusion> {
     tokio::task::spawn_blocking(move || {
@@ -172,7 +172,7 @@ pub(crate) async fn admit_sandbox_launch(
             &store,
             &mut instance,
             &mut exclusion,
-            launch_agent.as_deref(),
+            (launch_agent.as_deref(), provider.as_deref()),
             &request_env,
         )?;
         Ok(exclusion)
@@ -185,14 +185,14 @@ fn admit_sandbox_launch_blocking(
     store: &Arc<NativeSessionStore>,
     instance: &mut Instance,
     exclusion: &mut LaunchExclusion,
-    launch_agent: Option<&str>,
+    launches: (Option<&str>, Option<&str>),
     request_env: &[(String, String)],
 ) -> Result<()> {
     validate_launch(&**store, instance)?;
     if instance.is_sandboxed() {
         instance.ensure_sandbox_launchable_for(
             &**store,
-            (launch_agent, None),
+            launches,
             request_env,
             &mut exclusion.before_start_hook(store),
         )?;
@@ -363,6 +363,15 @@ impl UnsavedContainer {
     }
 }
 
+/// Refuses a switch to the Terminal view while the session's container is one that an agent or
+/// provider switch has not saved yet.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The session stays in the structured view, because a switch of its agent or provider is not \
+     finished. Wait for the switch to end or stop the session, then try again."
+)]
+pub(crate) struct SwitchUnfinished;
+
 fn ensure_container_blocking(
     store: &Arc<NativeSessionStore>,
     instance: &mut Instance,
@@ -403,10 +412,7 @@ fn ensure_container_blocking(
         && !undoes
         && current.replaced_is(recorded.as_deref())?
     {
-        anyhow::bail!(
-            "A switch of this session's agent or provider is not finished, so the session stays in the \
-             structured view. Wait for the switch to end or stop the session, then try again"
-        );
+        return Err(SwitchUnfinished.into());
     }
     let provider_swap = instance
         .sandbox_info
@@ -2094,6 +2100,9 @@ mod tests {
             "no start",
             "no start, stopped",
             "no start, terminal",
+            "signed out",
+            "signed out, stopped",
+            "limited",
             "unsaved",
             "disconnected",
             "cut off",
@@ -2102,6 +2111,7 @@ mod tests {
             "cut off, container stopped, terminal",
             "cut off, provider",
             "cut off, restart",
+            "cut off, stop",
         ];
         let runs = ["agent", "provider"].map(|what| ends.map(|end| (what, end)));
         for (what, end) in runs.into_iter().flatten() {
@@ -2119,6 +2129,7 @@ mod tests {
             let mut instance = construction_instance(&project);
             (instance.tool, instance.agent_name) = ("claude".into(), Some("claude".into()));
             instance.agent_provider = Some("vertex".into());
+            instance.acp_session_id = Some("acp-old".into());
             instance.sandbox_info.as_mut().unwrap().provider = Some("vertex".into());
             let stopped = end.ends_with("stopped");
             if stopped {
@@ -2146,7 +2157,7 @@ mod tests {
             let save_waits = Arc::new(std::sync::Mutex::new(None));
             let saving = save_waits.clone();
             let go_on = opened.clone();
-            let start = support::succeeding_launcher();
+            let start = support::assigning_launcher();
             let old = resource("built-original");
             let launches = std::sync::atomic::AtomicUsize::new(0);
             let seat = Arc::new(std::sync::OnceLock::<std::sync::Weak<_>>::new());
@@ -2185,6 +2196,31 @@ mod tests {
                         *held.lock().unwrap() = Some(fails);
                         start(config, session)
                     }
+                    // The agent answers, then ends before it has a session.
+                    "signed out" | "signed out, stopped" | "limited" => Box::pin(async move {
+                        use crate::acp::state::{Event, RateLimitInfo, StartupCause};
+                        let (client, events, _) =
+                            crate::acp::acp_client::AcpClient::fake_for_test_cmd_recording(session);
+                        let ended = if end == "limited" {
+                            let info = RateLimitInfo::undated();
+                            let reason = "rate_limited".into();
+                            let initiator = None;
+                            vec![
+                                Event::RateLimit { info },
+                                Event::Stopped { reason, initiator },
+                            ]
+                        } else {
+                            vec![Event::AgentStartupError {
+                                message: "Authentication required".into(),
+                                cause: Some(StartupCause::AuthRequired),
+                                scheduled_wake: false,
+                            }]
+                        };
+                        for event in ended {
+                            events.try_send(event).unwrap();
+                        }
+                        Ok(client)
+                    }),
                     "no start, terminal" => {
                         let go_on = go_on.clone();
                         started.notify_one();
@@ -2280,7 +2316,7 @@ mod tests {
                 let (store, exclusion) = store.await.unwrap();
                 let handoff = ensure_container_for_session(store, row, exclusion).await;
                 let refusal = handoff.err().expect("a handoff waits for the switch");
-                assert!(refusal.to_string().contains("not finished"), "{refusal:#}");
+                assert!(refusal.is::<SwitchUnfinished>(), "{refusal:#}");
                 opened.notify_one();
                 answer = switch.await;
             } else {
@@ -2310,6 +2346,15 @@ mod tests {
             drop(failure.lock().unwrap().take());
             let succeeded = answer.contains("switch_seq") || answer.contains("model_cleared");
             assert_eq!(succeeded, end == "saved", "{what}, {end}: {answer}");
+            let cause = match (end, what) {
+                ("limited", _) => "usage limit",
+                (end, "agent") if end.starts_with("signed out") => "is not signed in",
+                (end, _) if end.starts_with("signed out") => "has no login",
+                _ => "",
+            };
+            assert!(answer.contains(cause), "{what}, {end}: {answer}");
+            let parked = state.acp_event_store.rate_limit_park(&id).is_some();
+            assert!(!parked, "{what}, {end}");
             if end == "cut off, started" {
                 // The runner keeps what the row had, and the next Daemon stops it for that.
                 let lease = state.acp_supervisor.running_lease(&id).unwrap();
@@ -2327,6 +2372,16 @@ mod tests {
                 }
                 if end.ends_with("terminal") {
                     open_terminal().await;
+                }
+                if end.ends_with("stop") {
+                    let query = axum::extract::Query(Default::default());
+                    let (at, path) = (State(state.clone()), Path(id.clone()));
+                    let answer = crate::server::api::shutdown_acp(at, path, query).await;
+                    assert!(answer.into_response().status().is_success(), "{what}");
+                    for of in ["built-original", "built-target"] {
+                        let running = std::fs::read_to_string(resource(of).join("running"));
+                        assert_eq!(running.unwrap(), "false", "{what}, {of}");
+                    }
                 }
                 if end.ends_with("provider") {
                     std::fs::write(runtime.path().join("next-id"), "built-next").unwrap();
@@ -2380,6 +2435,14 @@ mod tests {
                 _ => ("claude", moved("api", "vertex")),
             };
             assert_eq!(row.agent_name.as_deref(), Some(agent), "{what}, {end}");
+            let conversation = moved("acp-new", "acp-old");
+            assert_eq!(
+                row.acp_session_id.as_deref(),
+                Some(conversation),
+                "{what}, {end}"
+            );
+            let stopped = stopped || end == "cut off, stop";
+            assert_eq!(row.is_idle_dormant(), stopped, "{what}, {end}");
             if saved {
                 // A restart after a crash loads the row through the store of the switch.
                 let lease = state.acp_supervisor.running_lease(&id).unwrap();
@@ -2458,6 +2521,21 @@ mod tests {
             assert!(old.exists(), "{from} to {to}");
             let built = runtime.path().join("resources/built-target").exists();
             assert_eq!(built, !held, "{from} to {to}");
+            if held {
+                drop(ensured);
+                // The endpoint refuses it before it stops the agent.
+                state
+                    .acp_supervisor
+                    .test_insert_worker_cmd_recording(&id)
+                    .await;
+                let answer =
+                    crate::server::api::switch_for_test(state.clone(), id.clone(), "provider", to);
+                let body = axum::body::to_bytes(answer.await.into_body(), usize::MAX).await;
+                let body = String::from_utf8_lossy(&body.unwrap()).into_owned();
+                assert!(body.contains("sandbox login"), "{body}");
+                assert!(state.acp_supervisor.is_running(&id).await, "{body}");
+                assert!(state.acp_supervisor.take_respawn_requests().is_empty());
+            }
         }
     }
 
@@ -3309,8 +3387,14 @@ mod tests {
                 let _deadline =
                     crate::session::HookTimeoutScope::new(std::time::Duration::from_secs(10));
                 let mut exclusion = exclusion;
-                admit_sandbox_launch_blocking(&store, &mut instance, &mut exclusion, None, &[])
-                    .map(|()| exclusion)
+                admit_sandbox_launch_blocking(
+                    &store,
+                    &mut instance,
+                    &mut exclusion,
+                    (None, None),
+                    &[],
+                )
+                .map(|()| exclusion)
             })
         };
 

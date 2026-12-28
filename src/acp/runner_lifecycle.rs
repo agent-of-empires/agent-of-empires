@@ -168,6 +168,9 @@ pub enum StopTerminal {
     Published,
 }
 
+/// How the agent of a switch started: the conversation it reported, or why it ended before that.
+pub type SwitchStart = Result<String, Option<crate::acp::acp_client::AcpError>>;
+
 struct Construction {
     id: uuid::Uuid,
     cancellation: CancellationToken,
@@ -198,6 +201,8 @@ struct Construction {
     /// A rate limit rejecting this launch belongs to its caller, which reads it from the error.
     defers_rate_limit_rejection: std::sync::atomic::AtomicBool,
     switched_from: Mutex<Option<crate::process::worker_registry::SwitchedFrom>>,
+    /// Shared with the respawns of this launch, which can still report the conversation.
+    switch_start: Arc<Mutex<Option<tokio::sync::oneshot::Sender<SwitchStart>>>>,
 }
 
 impl Default for Construction {
@@ -227,6 +232,7 @@ impl Default for Construction {
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
             switched_from: Mutex::default(),
+            switch_start: Arc::default(),
         }
     }
 }
@@ -738,14 +744,52 @@ impl Lease {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Marks this launch as a switch of `row`, which is saved only once the agent runs.
-    pub fn note_switch(&self, row: &crate::session::Instance) {
+    /// Marks this launch as a switch of `row`, which is saved only once the agent runs: when the
+    /// receiver gets its conversation.
+    pub fn note_switch(
+        &self,
+        row: &crate::session::Instance,
+    ) -> tokio::sync::oneshot::Receiver<SwitchStart> {
         *self
             .construction
             .switched_from
             .lock()
             .unwrap_or_else(|error| error.into_inner()) =
             Some(crate::process::worker_registry::SwitchedFrom::of(row));
+        let (sender, started) = tokio::sync::oneshot::channel();
+        *self
+            .construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(sender);
+        started
+    }
+
+    /// Whether a switch still waits for this launch to start its agent.
+    pub(crate) fn switch_awaits_start(&self) -> bool {
+        self.construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
+
+    /// Answers the switch that waits for this launch, if one does. Only the first answer counts.
+    pub(crate) fn answer_switch(&self, start: SwitchStart) {
+        let waiting = self
+            .construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(start);
+        }
+    }
+
+    /// Whether this launch is a switch that `row` does not name yet.
+    pub fn switch_is_unsaved(&self, row: &crate::session::Instance) -> bool {
+        self.switched_from() == Some(crate::process::worker_registry::SwitchedFrom::of(row))
     }
 
     pub fn switched_from(&self) -> Option<crate::process::worker_registry::SwitchedFrom> {
@@ -1630,6 +1674,7 @@ impl LifecycleTable {
         let scopes = lease.scopes();
         let prime = lease.prime();
         let switched_from = lease.switched_from();
+        let switch_start = Arc::clone(&lease.construction.switch_start);
         let epoch = self.mint(&session_id, true);
         let entry = self
             .entries
@@ -1641,7 +1686,10 @@ impl LifecycleTable {
             cancel: None,
         };
         entry.journal_ack_required = false;
-        entry.construction = Arc::new(Construction::default());
+        entry.construction = Arc::new(Construction {
+            switch_start,
+            ..Construction::default()
+        });
         *entry
             .construction
             .previous_runner
@@ -2778,11 +2826,13 @@ mod tests {
         let first = table.admit(ID, ResumeKind::Spawn).unwrap();
         table.install(&first, Some(identity(1, 10))).unwrap();
 
-        first.note_switch(&crate::session::Instance::new("switched", "/tmp"));
+        let mut started = first.note_switch(&crate::session::Instance::new("switched", "/tmp"));
         let (respawn, previous) = table.begin_respawn(&first).unwrap();
         // Its switch may still be unsaved.
         assert!(respawn.switched_from().is_some());
         assert_eq!(respawn.switched_from(), first.switched_from());
+        respawn.answer_switch(Ok("acp-1".into()));
+        assert!(matches!(started.try_recv(), Ok(Ok(id)) if id == "acp-1"));
         assert_eq!(respawn.epoch(), 11);
         assert_eq!(previous, Some(identity(1, 10)));
         assert_eq!(table.phase(ID), WorkerPhase::Resuming);

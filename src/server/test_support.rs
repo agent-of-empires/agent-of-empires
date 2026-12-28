@@ -702,6 +702,25 @@ pub(crate) fn succeeding_launcher_with_senders() -> (crate::acp::supervisor::Lau
     (launcher, launched)
 }
 
+/// [`succeeding_launcher`], whose workers report the conversation `acp-new`, as an agent does
+/// once its session is ready.
+#[cfg(test)]
+pub(crate) fn assigning_launcher() -> crate::acp::supervisor::Launcher {
+    let (start, senders) = succeeding_launcher_with_senders();
+    Arc::new(move |config, id| {
+        let (start, senders) = (start(config, id), Arc::clone(&senders));
+        Box::pin(async move {
+            let client = start.await?;
+            let assigned = crate::acp::state::Event::AcpSessionAssigned {
+                acp_session_id: "acp-new".into(),
+            };
+            let sender = senders.lock().unwrap().last().cloned().unwrap();
+            sender.try_send(assigned).unwrap();
+            Ok(client)
+        })
+    })
+}
+
 /// Fail writes to this profile's sessions file while retaining readable rows.
 #[cfg(test)]
 pub(crate) fn fail_session_writes_for_test(profile: &str) -> impl Drop {
