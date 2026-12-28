@@ -30,7 +30,7 @@ pub enum ForkSeed {
 }
 
 // Each sandbox has its own agent store, so a conversation is only copied from one into another.
-pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork runs in a sandbox only when the session it forks does, because otherwise the new sandbox wouldn't have the conversation. Fork without a sandbox instead.";
+pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork runs in a sandbox only when the session it forks does, because otherwise the new sandbox wouldn't have the conversation. Fork without a sandbox, or start a new session instead.";
 
 pub const STRUCTURED_FORK_NEEDS_FORKING_AGENT: &str =
     "A structured fork requires an ACP agent that supports forking";

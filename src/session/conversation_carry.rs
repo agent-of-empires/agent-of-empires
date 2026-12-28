@@ -72,7 +72,7 @@ trap - TERM
 [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$best" ] || exit 11
 size=$(stat -L -c %s /proc/self/fd/3) || exit 1
 [ "$size" -le "$max" ] || exit 12
-printf '\0%s\0' "${best#"$root"/}" >&2
+printf '\0%s\0%s\0' "${best#"$root"/}" "$size" >&2
 exec head -c "$size" <&3
 "#;
 
@@ -921,7 +921,7 @@ fn try_copy_fork_conversation(
     }
     let published = target.publish_file(
         &relative,
-        &mut lines,
+        &mut std::io::BufReader::with_capacity(1 << 20, &mut lines),
         std::fs::Permissions::from_mode(0o600),
         false,
         None,
@@ -1059,9 +1059,9 @@ fn read_through_helper(
         }
     }
     // The source's sandbox names the folder, so only a path the pattern names is used.
-    let relative = stderr
-        .split(|byte| *byte == 0)
-        .nth(1)
+    let mut reported = stderr.split(|byte| *byte == 0).skip(1);
+    let relative = reported
+        .next()
         .map(|reported| Path::new(OsStr::from_bytes(reported)))
         .filter(|path| {
             path.components()
@@ -1071,7 +1071,8 @@ fn read_through_helper(
         })
         .context("the fork helper reported no path the pattern names")?
         .to_path_buf();
-    let len = content.metadata()?.len();
+    // The size before the read, so a file cut during it is refused like a direct read's.
+    let len = std::str::from_utf8(reported.next().unwrap_or_default())?.parse()?;
     content.rewind()?;
     Ok((relative, content, len))
 }
@@ -1779,10 +1780,7 @@ esac
         std::os::unix::fs::symlink("elsewhere", &link).unwrap();
 
         let error = copy_fork_conversation(&source, &child, FORK_SID).unwrap_err();
-        assert!(
-            error.to_string().contains("couldn't be copied"),
-            "{error:#}"
-        );
+        assert!(format!("{error:#}").contains("already has"), "{error:#}");
     }
 
     #[cfg(unix)]
