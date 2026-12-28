@@ -421,30 +421,31 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
     })
 }
 
+/// Stop, but retain, the sandbox container of a trashed session. `Err` is for the user.
+pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
+    crate::session::worktree_edit::stop_sandbox_container(
+        &inst.id,
+        is_sandboxed(inst),
+        inst.sandbox_pin.as_ref(),
+    )
+    .map_err(|error| {
+        tracing::warn!(target: "session.trash", session = %inst.id,
+            "stopping the sandbox container of a trashed session failed: {error}");
+        "AoE could not stop the session's sandbox container, so it may still run. AoE did not \
+         move the session's files. Check its container runtime."
+            .to_string()
+    })
+}
+
 /// Stop the sandbox before moving its managed worktree into the holding area.
 /// Caller holds identity then lifecycle, owns the durable Trash reservation,
 /// and supplies the source profile. Ownership is rechecked after container stop.
 /// Blocking: container stop and git movement must run off the UI/async thread.
 pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
-    let stopped = crate::session::worktree_edit::stop_sandbox_container(
-        &inst.id,
-        is_sandboxed(inst),
-        inst.sandbox_pin.as_ref(),
-    );
-    if let Err(error) = &stopped {
-        tracing::warn!(
-            target: "session.trash",
-            session = %inst.id,
-            "stopping sandbox container before trash relocation failed: {error}"
-        );
-    }
-    match relocate_worktree_to_trash(inst) {
-        RelocateOutcome::KeptForContainer if stopped.is_err() => RelocateOutcome::Failed {
-            reason: not_moved(
-                "AoE could not stop the session's sandbox container, so it may still run.",
-            ),
-        },
-        outcome => outcome,
+    // A failed stop ends here: asking a silent endpoint again would outlast the client.
+    match stop_trashed_sandbox(inst) {
+        Ok(()) => relocate_worktree_to_trash(inst),
+        Err(reason) => RelocateOutcome::Failed { reason },
     }
 }
 

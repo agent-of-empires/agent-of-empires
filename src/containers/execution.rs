@@ -93,9 +93,27 @@ impl RuntimeExecutionSnapshot {
     }
 
     /// Whether the configured runtime does not reach this endpoint.
-    pub(crate) fn is_elsewhere(&self) -> bool {
-        !Self::capture(&super::get_container_runtime())
-            .is_ok_and(|ambient| ambient.kind == self.kind && ambient.endpoint == self.endpoint)
+    pub fn is_elsewhere(&self) -> bool {
+        let Ok(ambient) = Self::capture(&super::get_container_runtime()) else {
+            return true;
+        };
+        if ambient.kind != self.kind || ambient.endpoint != self.endpoint {
+            return true;
+        }
+        // `local://podman` names no store: the environment picks it.
+        self.endpoint == "local://podman"
+            && ambient != *self
+            && self
+                .store()
+                .is_none_or(|store| ambient.store() != Some(store))
+    }
+
+    /// The local Podman store this route reaches, when it answers.
+    fn store(&self) -> Option<Vec<u8>> {
+        let args = ["info", "--format", "{{json .Store.GraphRoot}}"].map(str::to_owned);
+        let runtime = self.asking();
+        let output = runtime.base.probe_output(&mut self.command(&args)).ok()?;
+        output.status.success().then_some(output.stdout)
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
@@ -187,15 +205,26 @@ impl RuntimeExecutionSnapshot {
         command
     }
 
-    /// Stops container `id` on this endpoint; an absent container is already stopped.
+    /// Stops container `id` on this endpoint; an absent container is already stopped. An
+    /// endpoint that does not answer the first question is not asked to stop.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
         let runtime = self.runtime();
+        let mut answered = None;
         let args = super::runtime_base::stop_args_for(id, |args, timeout| {
-            runtime
+            let timeout = match answered {
+                None => RECORDED_PROBE_LIMIT,
+                Some(_) => timeout,
+            };
+            let output = runtime
                 .base
-                .probe_output_with_timeout(&mut self.command(args), timeout)
-                .ok()
+                .probe_output_with_timeout(&mut self.command(args), timeout);
+            answered.get_or_insert(output.is_ok());
+            output.ok()
         });
+        anyhow::ensure!(
+            answered != Some(false),
+            "stop not sent: the runtime did not answer"
+        );
         let output = runtime.base.probe_output(&mut self.command(&args))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::ensure!(

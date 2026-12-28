@@ -917,7 +917,7 @@ pub async fn trash_session(
                     return Err(LifecycleTargetError::Busy.into());
                 }
                 if !row.lifecycle_reservation_is_owned(LifecycleOperation::Trash, row.lifecycle_generation) {
-                    return Ok(None);
+                    return Ok(Err(row.clone()));
                 }
             }
             row.try_acquire_lifecycle_reservation(
@@ -925,10 +925,18 @@ pub async fn trash_session(
             )?;
             retirement.generation = Some(row.lifecycle_generation);
             row.trash();
-            Ok(Some((row.clone(), retrying)))
+            Ok(Ok((row.clone(), retrying)))
         })?;
-        let Some((mut instance, retrying)) = instance else {
-            return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
+        let (mut instance, retrying) = match instance {
+            Ok(reserved) => reserved,
+            // The first answer may not have reached its client, so ask the container again.
+            Err(trashed) => {
+                let outcome = match crate::session::trash::stop_trashed_sandbox(&trashed) {
+                    Ok(()) => crate::session::trash::RelocateOutcome::Skipped,
+                    Err(reason) => crate::session::trash::RelocateOutcome::Failed { reason },
+                };
+                return Ok((outcome, None));
+            }
         };
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());

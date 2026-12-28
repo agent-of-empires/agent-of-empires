@@ -373,13 +373,7 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
     match (&row.sandbox_pin, recorded) {
         (Some(pin), Some(id)) if pin.container_id == id => {
             if ambient_present {
-                let same_endpoint =
-                    crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())
-                        .is_ok_and(|ambient| {
-                            ambient.kind == pin.runtime.kind
-                                && ambient.endpoint == pin.runtime.endpoint
-                        });
-                anyhow::ensure!(same_endpoint, RecoveredSandboxUnverified);
+                anyhow::ensure!(!pin.runtime.is_elsewhere(), RecoveredSandboxUnverified);
             }
             pin.runtime
                 .release_stopped_slot(&container.name, id, release, remove)

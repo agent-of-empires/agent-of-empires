@@ -881,6 +881,58 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pin_on_another_local_podman_store_is_elsewhere() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // The store is a folder `CONTAINERS_STORAGE_CONF` picks, as with real Podman.
+        let podman = root.path().join("podman");
+        let script = format!(
+            "#!/bin/sh\nstore=${{CONTAINERS_STORAGE_CONF:-default}}\ncd '{}'/$store\n\
+             for target do :; done\ncase \"$*\" in *ServiceIsRemote*) echo false;; \
+             *GraphRoot*) echo $store;; ps*) ls;; stop*) printf false > $target;; \
+             *) [ -e $target ] || {{ echo 'no such container' >&2; exit 1; }}; cat $target;; esac\n",
+            root.path().display()
+        );
+        std::fs::write(&podman, script).unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(root.path());
+        let id = "0123456789abcdef";
+        let name = DockerContainer::generate_name(id);
+
+        // (what the pin's launch overrode, the store that reaches, whether that is elsewhere)
+        for (key, store, elsewhere) in [
+            ("CONTAINERS_CONF", "default", false),
+            ("CONTAINERS_STORAGE_CONF", "other", true),
+        ] {
+            std::fs::create_dir_all(root.path().join(store)).unwrap();
+            std::fs::write(root.path().join(store).join(&name), "true").unwrap();
+            let pin = SandboxPin {
+                runtime: crate::containers::RuntimeExecutionSnapshot::capture_with(
+                    &crate::containers::get_container_runtime(),
+                    &[(key.into(), store.into())],
+                )
+                .unwrap(),
+                container_id: name.clone(),
+            };
+            assert_eq!(pinned_elsewhere(Some(&pin)).is_some(), elsewhere, "{key}");
+            assert!(
+                has_sandbox_container(id, true, Some(&pin)).unwrap(),
+                "{key}"
+            );
+            stop_sandbox_container(id, true, Some(&pin)).unwrap();
+            let state = std::fs::read_to_string(root.path().join(store).join(&name)).unwrap();
+            assert_eq!(state.trim(), "false", "{key}");
+        }
+    }
+
     #[test]
     fn pinned_stop_targets_only_the_recorded_container() {
         // (sandboxed, pin id, recorded id, runtime exit, runtime stderr, expect call, expect ok)
