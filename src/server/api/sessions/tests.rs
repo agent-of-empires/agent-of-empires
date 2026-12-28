@@ -5274,20 +5274,12 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let parent = save_wrapper_profiles(serde_json::json!({ "claude-acct": "/store" }));
     let temp = tempfile::tempdir().unwrap();
-    let [repo, admin, linked, unmapped] =
-        ["repo", "admin", "linked", "unmapped"].map(|name| temp.path().join(name));
+    let [repo, admin, unmapped] = ["repo", "admin", "unmapped"].map(|name| temp.path().join(name));
     let git = |args: &[&str]| crate::git::test_support::run_git(temp.path(), args);
     git(&["init", "-q", "--separate-git-dir", "admin", "repo"]);
     let author = ["-C", "repo", "-c", "user.name=t", "-c", "user.email=t@t"];
     git(&[&author[..], &["commit", "-q", "--allow-empty", "-m", "c"]].concat());
-    git(&[
-        "-C",
-        "repo",
-        "worktree",
-        "add",
-        "-q",
-        linked.to_str().unwrap(),
-    ]);
+    git(&["-C", "repo", "worktree", "add", "-q", "../linked"]);
     let mut in_workspace = parent.clone();
     in_workspace.workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
         &repo,
@@ -5306,17 +5298,14 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
     for (mapped, other) in [(&admin, &repo), (&repo, &admin)] {
         let _ = std::fs::remove_dir_all(other.join(".agent-of-empires"));
         map_wrapper_in_repo(mapped);
-        for (checkout, allowed) in [
-            (serde_json::json!({}), mapped == &repo),
-            (
-                serde_json::json!({ "worktree_enabled": true, "create_new_branch": true }),
-                mapped == &admin,
-            ),
-            (
-                serde_json::json!({ "worktree_branch": "linked" }),
-                mapped == &admin,
-            ),
+        let new = serde_json::json!({ "worktree_enabled": true, "create_new_branch": true });
+        let reused = serde_json::json!({ "worktree_branch": "linked" });
+        for (checkout, source) in [
+            (serde_json::json!({}), &repo),
+            (new, &admin),
+            (reused, &admin),
         ] {
+            let allowed = mapped == source;
             assert_both_fork_routes(&state, &repo, wrapper(checkout), allowed).await;
         }
     }

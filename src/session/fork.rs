@@ -867,12 +867,15 @@ mod tests {
         bool,
     );
 
+    fn save_profile(name: &str, config: &str) {
+        let config = toml::from_str(config).unwrap();
+        crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
+    }
+
     fn assert_forks_from_profile_a(cases: &[ForkCase<'_>]) {
         for (case, a, b, child, allowed) in cases {
-            for (name, config) in [("a", a), ("b", b)] {
-                let config = toml::from_str(config).unwrap();
-                crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
-            }
+            save_profile("a", a);
+            save_profile("b", b);
             let verdict = structured_fork_profile_compatible(&parent_in_a(), child);
             assert_eq!(verdict, *allowed, "{case}");
         }
@@ -917,9 +920,8 @@ mod tests {
         std::os::unix::fs::symlink(home.path(), home.path().join("link")).unwrap();
         let home = home.path().display();
         let dir = |dir: &str| format!("session.agent_config_dir.claude = \"{dir}\"");
-        let env = |entry: &str| format!("environment = [\"{entry}\"]");
         let (x, y, tilde) = (dir("/x"), dir("/y"), dir("~/.claude"));
-        let linked = env(&format!("CLAUDE_CONFIG_DIR={home}/link/.claude"));
+        let linked = claude_dir_env(&format!("{home}/link/.claude"));
         let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
                        session.agent_config_dir.claude-acct = \"/acct\"";
         let codex = "session.agent_detect_as.claude-acct = \"codex\"";
@@ -932,39 +934,21 @@ mod tests {
         assert_forks_from_profile_a(&[
             ("same folder", &x, &x, b, true),
             ("other folder", &x, &y, b, false),
-            (
-                "environment folder",
-                &env("CLAUDE_CONFIG_DIR=/x"),
-                "",
-                b,
-                false,
-            ),
-            ("environment home", &env("HOME=/other"), "", b, false),
+            ("env folder", &claude_dir_env("/x"), "", b, false),
+            ("env home", "environment = [\"HOME=/other\"]", "", b, false),
             ("declared default", &tilde, "", b, true),
             ("symlinked default", &linked, "", b, true),
             ("wrapper folder", "", wrapper, acct, false),
-            ("wrapper folder, sandboxed", "", wrapper, boxed_acct, true),
-            (
-                "wrapper running codex, sandboxed",
-                "",
-                wrapper,
-                &runs_codex,
-                false,
-            ),
-            ("wrapper of codex, sandboxed", "", codex, boxed_acct, false),
-            ("unmapped wrapper, sandboxed", "", "", boxed_acct, false),
+            ("boxed wrapper", "", wrapper, boxed_acct, true),
+            ("boxed codex command", "", wrapper, &runs_codex, false),
+            ("boxed wrapper of codex", "", codex, boxed_acct, false),
+            ("boxed unmapped wrapper", "", "", boxed_acct, false),
             ("hook may set a folder", "", hook, b, false),
             ("hook in both", hook, hook, b, false),
-            (
-                "hook beside a declared folder",
-                &x,
-                &format!("{hook}\n{x}"),
-                b,
-                false,
-            ),
+            ("hook and folder", &x, &format!("{hook}\n{x}"), b, false),
         ]);
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
-        let default = env(&format!("CLAUDE_CONFIG_DIR={home}/.claude"));
+        let default = claude_dir_env(&format!("{home}/.claude"));
         assert_forks_from_profile_a(&[
             ("daemon folder", &default, "", b, false),
             ("daemon folder declared", &x, "", b, true),
@@ -984,19 +968,11 @@ mod tests {
         let acct_side = side("b", "claude-acct", Some("claude"));
         let mapped = &at(&acct_side, repo.path().to_str().unwrap());
         assert_forks_from_profile_a(&[
-            (
-                "mapped onto the parent's folder",
-                claude,
-                &acct("/x"),
-                mapped,
-                true,
-            ),
-            ("mapped onto another folder", "", &acct("/x"), mapped, false),
+            ("same folder", claude, &acct("/x"), mapped, true),
+            ("other folder", "", &acct("/x"), mapped, false),
         ]);
-        let config = toml::from_str(&acct("/x")).unwrap();
-        crate::session::config::profile_config::save_profile_config("a", &config).unwrap();
-        let config = toml::from_str(claude).unwrap();
-        crate::session::config::profile_config::save_profile_config("b", &config).unwrap();
+        save_profile("a", &acct("/x"));
+        save_profile("b", claude);
         let mut parent = parent_in_a();
         parent.tool = "claude-acct".into();
         parent.agent_name = Some("claude".into());
@@ -1011,11 +987,7 @@ mod tests {
             &[("repo", repo.path())],
         );
         workspace.repos[0].worktree_path = repo.path().to_str().unwrap().into();
-        crate::session::config::profile_config::save_profile_config(
-            "b",
-            &toml::from_str(&acct("/x")).unwrap(),
-        )
-        .unwrap();
+        save_profile("b", &acct("/x"));
         parent.workspace_info = Some(workspace.clone());
         let mut child = at(&acct_side, "/workspace");
         assert!(!structured_fork_profile_compatible(&parent, &child));
@@ -1028,9 +1000,10 @@ mod tests {
     fn a_structured_fork_follows_the_folder_recorded_with_the_conversation() {
         let _home = crate::session::test_support::isolate_app_dir();
         for (name, dir) in [("a", "/new"), ("b", "/old"), ("c", "/new")] {
-            let config = format!("session.agent_config_dir.claude = \"{dir}\"");
-            let config = toml::from_str(&config).unwrap();
-            crate::session::config::profile_config::save_profile_config(name, &config).unwrap();
+            save_profile(
+                name,
+                &format!("session.agent_config_dir.claude = \"{dir}\""),
+            );
         }
         let mut parent = parent_in_a();
         let mut binding = bound(ConversationProvenance::Observed);
