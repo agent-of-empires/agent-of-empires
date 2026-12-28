@@ -5129,6 +5129,64 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     );
 }
 
+/// The create path through to the launch: a broken hop leaves the fork without children.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_fork_create_hands_the_parents_subagents_to_the_launch() {
+    use crate::acp::state::Event;
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let project = tempfile::tempdir().unwrap();
+    let acp_id = "11111111-1111-4111-8111-111111111111";
+    let mut parent = make_test_instance();
+    parent.source_profile = "test".into();
+    parent.tool = "claude".into();
+    parent.view = crate::session::View::Structured;
+    parent.acp_session_id = Some(acp_id.into());
+    let parent_id = parent.id.clone();
+    support::seed_instances_on_disk_for_test("test", vec![parent.clone()]);
+    let (launcher, launched) = support::capturing_launcher(|config| {
+        let ids = config.fork_children.iter().map(|c| c.session_id.clone());
+        ids.collect::<Vec<_>>()
+    });
+    let state = support::build_test_app_state_with_launcher(vec![parent], launcher);
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let subagent = serde_json::from_value(serde_json::json!({
+        "session_id": "child", "parent_session_id": acp_id,
+    }))
+    .unwrap();
+    let assigned = Event::AcpSessionAssigned {
+        acp_session_id: acp_id.into(),
+    };
+    let updated = Event::SubagentUpdated {
+        subagent,
+        at: crate::time::Timestamp::now(),
+    };
+    let store = &state.acp_event_store;
+    store.record(&parent_id, 1, &assigned).unwrap();
+    store.record(&parent_id, 2, &updated).unwrap();
+
+    let request = serde_json::json!({
+        "path": project.path(), "tool": "claude", "view": "structured", "fork_from": acp_id,
+    });
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // The detached create must finish before the fixtures restore HOME.
+    wait_for("the create", || {
+        !state.session_service.has_profile_creation("test")
+    })
+    .await;
+    assert_eq!(*launched.lock().unwrap(), [["child"]]);
+    // A restart that re-attaches the pending fork reads the roster from its row.
+    let rows = support::load_instances_from_disk_for_test("test");
+    let fork = rows.iter().find(|row| body["id"] == row.id.as_str());
+    let saved = fork.and_then(|row| row.fork_children.as_ref()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].session_id, "child");
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn create_refuses_a_structured_fork_across_a_sandbox() {
