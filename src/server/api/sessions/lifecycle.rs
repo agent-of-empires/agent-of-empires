@@ -3265,12 +3265,18 @@ fn tool_is_host_only(tool: &str, profile: &str) -> bool {
 /// A plain tool swap would park the ids and start a fresh conversation instead.
 fn park_refusal(session: &str, tool: &str, reason: &str) -> String {
     tracing::info!(target: "session.restart", %session, %tool, %reason, "account switch can't keep the conversation");
+    // Only a pending store move is fixed by migrating, and migrating needs the Daemon stopped.
+    let next = if reason == "the sandbox store move is pending" {
+        " This session's sandbox store hasn't moved yet: stop this agent's sandboxed sessions, \
+         run `aoe serve --stop`, then `aoe migrate`, and try again."
+    } else {
+        ""
+    };
     format!(
         "Can't switch to '{tool}' and keep this conversation. Nothing changed. AoE can move a \
          conversation only between two accounts of the same agent, and only for agents that \
          support it (Claude does). The session also needs a saved conversation that '{tool}' can \
-         reopen. If the session is sandboxed, stop this agent's sandboxed sessions, run \
-         `aoe migrate`, then try again."
+         reopen.{next}"
     )
 }
 
