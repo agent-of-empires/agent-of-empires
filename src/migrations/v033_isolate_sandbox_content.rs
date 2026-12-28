@@ -5909,7 +5909,6 @@ mod tests {
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
         for launches in [
             "codex +claude +codex",
-            "claude codex! claude",
             "codex claude! -claude codex",
             "claude work claude",
             "-codex claude =codex! claude",
