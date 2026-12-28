@@ -35,6 +35,7 @@ test("Terminal view starts under the header", async ({ page }) => {
 
 for (const [phone, safeArea, top, height] of [
   ["an iPhone with a Dynamic Island", 62, 54, 50],
+  ["an older iPhone with a Dynamic Island", 59, 54, 50],
   ["an iPhone with a notch", 47, 47, 50],
   ["a browser tab", 0, 0, 56],
 ] as const) {
@@ -48,5 +49,10 @@ for (const [phone, safeArea, top, height] of [
     const strip = page.getByTestId("clock-strip");
     await expect(strip).toHaveCSS("height", `${top}px`);
     await expect(strip).toHaveCSS("mask-image", "none");
+    // The ⋯ takes a tap just outside its drawn 40px too. A click, since Chromium moves a touch to the nearest button.
+    const more = page.locator("header").getByRole("button", { name: "More options" });
+    const box = (await more.boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y - 1);
+    await expect(more).toHaveAttribute("aria-expanded", "true");
   });
 }

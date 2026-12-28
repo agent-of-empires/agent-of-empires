@@ -272,9 +272,9 @@ html {
      making the document taller than the viewport (which lets iOS scroll
      the page when the keyboard opens, breaking keyboard-height math). */
   --safe-area-bottom: env(safe-area-inset-bottom, 0px);
-  /* Where a page starts: under the safe area, or 8px higher on an iPhone with a Dynamic Island (59px and more), whose
-     safe area ends below the status bar. With a notch it ends at the status bar, so nothing moves. */
-  --page-top: calc(env(safe-area-inset-top, 0px) - clamp(0px, (env(safe-area-inset-top, 0px) - 51px) * 10, 8px));
+  /* Where a page starts: under the safe area, or up to 8px higher where that ends below the 54px status bar of an
+     iPhone with a Dynamic Island. Never higher than 54px, so a safe area up to there, as with a notch, stays. */
+  --page-top: min(env(safe-area-inset-top, 0px), max(54px, env(safe-area-inset-top, 0px) - 8px));
   /* A phone's header. */
   --phone-bar: 3.5rem;
   --typing-bar-edge-gap: calc(env(safe-area-inset-bottom, 0px) + 0.375rem);
