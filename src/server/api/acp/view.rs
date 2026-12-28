@@ -7029,17 +7029,36 @@ mod tests {
         }
 
         // Restart with the session flag removed (AoE's own id, which has no transcript here yet,
-        // replaces it), or clear AoE's id with the CLI the text names and the command runs as
-        // written.
-        use clap::Parser;
-        #[derive(Parser)]
-        struct SessionCli {
-            #[command(subcommand)]
-            command: crate::cli::session::SessionCommands,
-        }
-        let parsed =
-            SessionCli::try_parse_from(["aoe-session", "set-session-id", &id_cleared.id, ""])?;
-        Box::pin(crate::cli::session::run("default", parsed.command)).await?;
+        // replaces it), or clear AoE's id and run the command as written. Call the handler behind
+        // `set-session-id` on this fixture's daemon state, not the CLI's autostart path.
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+        let target = stored(&id_cleared.id)?;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            crate::daemon::RUNTIME_EPOCH_HEADER,
+            axum::http::HeaderValue::from_static("test"),
+        );
+        let cleared = Box::pin(crate::server::api::set_resume_target(
+            State(state.clone()),
+            Path(target.id),
+            headers,
+            Some(axum::Extension(
+                crate::server::principal::Principal::LocalPeer { uid: 0 },
+            )),
+            None,
+            None,
+            Json(crate::daemon::SetSessionIdBody {
+                expected_profile: "default".into(),
+                expected_title: target.title,
+                expected_created_at: target.created_at.to_rfc3339(),
+                expected_generation: target.lifecycle_generation,
+                expected_view: target.view,
+                session_id: String::new(),
+                store: None,
+            }),
+        ))
+        .await;
+        assert!(cleared.status().is_success(), "{cleared:?}");
         crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
         for (row, command_override, command, launched) in [
             (

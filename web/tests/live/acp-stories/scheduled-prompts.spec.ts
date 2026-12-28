@@ -60,6 +60,16 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
   const id = randomUUID();
   const ordinary = await postAcp(serve.baseUrl, sessionId, "/prompt", { prompt_id: id, text: "Ordinary follow-up" });
   expect(ordinary.ok).toBe(true);
+  // Stop is setup for the scheduler test. Let the ordinary turn settle first.
+  await expect
+    .poll(async () => {
+      const frames = (await replayFrames(serve.baseUrl, sessionId)) as {
+        event?: { UserPromptSent?: { prompt_id?: string }; Stopped?: { reason?: string } };
+      }[];
+      const sent = frames.findIndex(({ event }) => event?.UserPromptSent?.prompt_id === id);
+      return sent >= 0 && frames.slice(sent + 1).some(({ event }) => event?.Stopped?.reason === "prompt_complete");
+    })
+    .toBe(true);
   expect((await fetch(acp, { method: "DELETE" })).status).toBe(204);
   const text = "Overdue follow-up";
   const create = {

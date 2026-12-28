@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
-use crate::harness::{require_node, require_tmux, wait_until, TuiTestHarness};
+use crate::harness::{app_dir_in, require_node, require_tmux, wait_until, TuiTestHarness};
 
 /// The runner pids `aoe ps --acp` lists as alive for the session.
 fn alive_worker_pids(h: &TuiTestHarness, session_id: &str) -> Vec<u64> {
@@ -32,6 +32,15 @@ fn restart_replaces_a_live_structured_worker() {
     );
     let (port, session_id) = h.start_structured_session("RestartStructured");
     h.prompt_until_accepted(&session_id, "hello", Duration::from_secs(30));
+    // Admission may only queue the prompt while the first conversation is still
+    // pending. A completed native turn witnesses an attested, usable conversation.
+    wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let out = h.run_cli(&["acp", "history", &session_id, "--json"]);
+        let history = String::from_utf8_lossy(&out.stdout);
+        (out.status.success() && history.contains("\"Stopped\""))
+            .then_some(())
+            .ok_or_else(|| format!("warm-up has not finished: {history}"))
+    });
     let before = wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
         alive_worker_pids(&h, &session_id)
             .first()
@@ -82,4 +91,12 @@ fn restart_replaces_a_live_structured_worker() {
         );
     assert_ne!(after, before);
     h.prompt_until_accepted(&session_id, "hello again", Duration::from_secs(30));
+    let log_path = app_dir_in(h.home_path()).join("fake-acp.log");
+    wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        log.lines()
+            .any(|line| line.contains("session/prompt prompt=") && line.contains("\"hello again\""))
+            .then_some(())
+            .ok_or_else(|| format!("replacement did not receive the prompt: {log}"))
+    });
 }
