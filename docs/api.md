@@ -1974,7 +1974,8 @@ Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitt
 
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
-between attempts. If the Session stays busy, it returns `409` with
+between attempts. If the Session is only saving a prompt's receipt, the edit
+waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
@@ -2177,10 +2178,10 @@ with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 
-Once the worker accepts the prompt, the Daemon returns `202` even if saving
-the receipt fails. It retries the write in the background. A retry with the
+Once the worker accepts the prompt, the Daemon returns `202` and saves the
+receipt in the background, retrying if the write fails. A retry with the
 same ID can still report `delivered` while the write is pending. If the Daemon
-restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+stops unexpectedly before the write succeeds, the ID stays reserved as `delivery_unknown`.
 If a handoff write returns `500`, retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:

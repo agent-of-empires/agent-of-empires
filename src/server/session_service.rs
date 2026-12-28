@@ -255,17 +255,18 @@ enum PendingPromptOutcome {
     },
 }
 
-struct PromptHandoffGuard<'a> {
-    service: &'a SessionService,
-    session_id: &'a str,
+struct PromptHandoffGuard {
+    service: Arc<SessionService>,
+    session_id: String,
 }
 
-impl Drop for PromptHandoffGuard<'_> {
+impl Drop for PromptHandoffGuard {
     fn drop(&mut self) {
         self.service
             .active_prompt_handoffs
             .lock()
-            .remove(self.session_id);
+            .remove(&self.session_id);
+        self.service.prompt_handoff_ended.notify_waiters();
     }
 }
 
@@ -570,6 +571,7 @@ pub struct SessionService {
     withdrawn_removals: std::sync::Mutex<WithdrawnRemovals>,
     /// A live handoff and an interrupted one share the same durable receipt.
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
+    prompt_handoff_ended: tokio::sync::Notify,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
     /// Failed handoffs, as (Session id, row id, failure), whose event the store refused.
@@ -892,6 +894,7 @@ impl SessionService {
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_prompt_handoffs: parking_lot::Mutex::default(),
+            prompt_handoff_ended: tokio::sync::Notify::new(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
             unstored_handoffs: Default::default(),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1633,7 +1636,7 @@ impl SessionService {
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
     /// `submission` is the caller's submission guard, held through the default
-    /// instructions claim even if the caller is dropped.
+    /// instructions claim and the receipt save even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1987,15 +1990,15 @@ impl SessionService {
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
-        let _handoff;
+        let mut handoff = None;
         if !prompt_ids.is_empty() {
             self.active_prompt_handoffs
                 .lock()
                 .insert(id.to_owned(), Arc::clone(&receipt_ids));
-            _handoff = PromptHandoffGuard {
-                service: self,
-                session_id: id,
-            };
+            handoff = Some(PromptHandoffGuard {
+                service: Arc::clone(self),
+                session_id: id.to_owned(),
+            });
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
@@ -2111,7 +2114,7 @@ impl SessionService {
             }
         };
         if !journaled && outcome.is_ok() {
-            self.consume_default_instructions_after_acceptance(id, submission)
+            self.consume_default_instructions_after_acceptance(id, submission.clone())
                 .await;
         }
         if receiver.is_some() && outcome.is_err() {
@@ -2162,8 +2165,20 @@ impl SessionService {
                 .expect("pending prompt outcomes mutex poisoned")
                 .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
-            if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
-                return Err(SendTurnError::PromptReceipt { published: true });
+            match submission {
+                Some(submission) if outcome.is_ok() => {
+                    let (service, id) = (Arc::clone(self), id.to_string());
+                    self.work.spawn("acp.receipt_save", async move {
+                        let _ = service.flush_prompt_outcome(&id).await;
+                        drop(handoff);
+                        drop(submission);
+                    });
+                }
+                _ => {
+                    if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
+                        return Err(SendTurnError::PromptReceipt { published: true });
+                    }
+                }
             }
         }
         match outcome {
@@ -3423,6 +3438,20 @@ impl SessionService {
             .expect("pending prompt outcomes mutex poisoned")
             .get(id)
             .cloned()
+    }
+
+    /// Waits while a finished handoff's receipt is being saved, not while one is still sending.
+    pub(crate) async fn wait_for_receipt_save(&self, id: &str) {
+        loop {
+            let ended = self.prompt_handoff_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let handing_off = self.active_prompt_handoffs.lock().contains_key(id);
+            if !handing_off || self.pending_prompt_outcome(id).is_none() {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// Retry a known outcome under the caller's submission guard.

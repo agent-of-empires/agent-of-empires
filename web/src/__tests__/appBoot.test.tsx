@@ -4,8 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import App from "../App";
+import { sessionResponse } from "../../tests/helpers/sessions";
 import { ToastProvider } from "../components/Toasts";
-import { getSettingsSchema, resetSettingsSchemaCache } from "../lib/api";
+import { getSettingsSchema, resetSettingsSchemaCache, type SessionSurfaces } from "../lib/api";
 import { noteDaemonChanged } from "../lib/connectionState";
 import { addError } from "../lib/errorLog";
 import { TOKEN_EXPIRED_EVENT, installFetchErrorToasts } from "../lib/fetchInterceptor";
@@ -201,4 +202,87 @@ it("a late Allow in a tab that went back leaves the login that another tab start
   await tick(5000);
   first.getByRole("textbox");
   expect(sent).toEqual([["/api/login/device/collect", false]]);
+});
+
+// Session alpha has its Terminal dialog open and ready; beta's switch read is held when asked.
+async function pendingSwitches() {
+  let finishSwitch: ((res: Response) => void) | undefined;
+  let finishRead: ((res: Response) => void) | undefined;
+  let holdRead = false;
+  const paneOnly = {
+    runtime: "pane",
+    terminal: { keys: true, live_send: "single", attachment: "many" },
+    structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+  } satisfies SessionSurfaces;
+  const session = (id: string, view: "structured" | "terminal") =>
+    sessionResponse({ id, title: id, view, acp_agent: "claude", acp_capable: true, project_path: `/tmp/${id}` });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0]!;
+      if (path === "/api/sessions") {
+        const body = {
+          sessions: [session("alpha", "structured"), session("beta", "terminal")],
+          workspace_ordering: [],
+        };
+        return Promise.resolve(ok(body, { "aoe-runtime-epoch": "boot-test", "aoe-runtime-revision": "1" }));
+      }
+      if (path.endsWith("/alpha/acp/terminal-check"))
+        return Promise.resolve(ok({ context: "continues", reason: null, agent: "claude", container: null }));
+      if (path.endsWith("/alpha/acp/disable")) return new Promise<Response>((resolve) => (finishSwitch = resolve));
+      if (path.endsWith("/beta/surfaces")) {
+        if (holdRead) return new Promise<Response>((resolve) => (finishRead = resolve));
+        return Promise.resolve(ok(paneOnly));
+      }
+      return Promise.resolve(bootResponse(path));
+    }),
+  );
+  renderApp();
+  const openMenu = async (title: string) => {
+    const row = (await screen.findAllByTestId("sidebar-session-row")).find((r) => r.textContent?.includes(title))!;
+    fireEvent.contextMenu(row);
+    return screen.findByTestId("sidebar-context-menu-switch-view");
+  };
+
+  fireEvent.click(await openMenu("alpha"));
+  const confirm = screen.getByTestId<HTMLButtonElement>("switch-view-confirm");
+  await vi.waitFor(() => expect(confirm.disabled).toBe(false));
+
+  return {
+    async confirmAlpha() {
+      fireEvent.click(confirm);
+      await vi.waitFor(() => expect(finishSwitch).toBeDefined());
+    },
+    async clickBeta() {
+      const item = await openMenu("beta");
+      holdRead = true;
+      fireEvent.click(item);
+      await vi.waitFor(() => expect(finishRead).toBeDefined());
+    },
+    async finishAlpha() {
+      await act(async () => finishSwitch!(ok({})));
+      await vi.waitFor(() => expect(screen.queryByTestId("switch-view-dialog")).toBeNull());
+    },
+    finishBetaRead: () => act(async () => finishRead!(ok(paneOnly))),
+  };
+}
+
+it("a Terminal switch that finishes late leaves a pending switch click on another Session", async () => {
+  const app = await pendingSwitches();
+  await app.confirmAlpha();
+  await app.clickBeta();
+  await app.finishAlpha();
+  await app.finishBetaRead();
+
+  expect(screen.getByTestId("switch-view-dialog").textContent).toContain("beta");
+});
+
+it("confirming a Terminal switch drops an earlier switch click on another Session", async () => {
+  const app = await pendingSwitches();
+  await app.clickBeta();
+  await app.confirmAlpha();
+  await app.finishAlpha();
+  await app.finishBetaRead();
+
+  expect(screen.queryByTestId("switch-view-dialog")).toBeNull();
 });
