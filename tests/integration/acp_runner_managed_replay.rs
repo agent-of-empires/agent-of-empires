@@ -8,7 +8,6 @@ use crate::acp::establishment::NativeRequestScope;
 use crate::acp::state::Event;
 use crate::process::runner::test_support::managed_runner::{child_if_requested, RunnerInspection};
 use crate::server::managed::{with_managed, ManagedClient, ManagedScope, NativePeer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 async fn bounded<F: Future>(future: F) -> F::Output {

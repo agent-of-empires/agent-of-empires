@@ -4393,10 +4393,7 @@ command = "pane-cli"
         let (deps, state, _dir) = test_deps_native(rows).await;
         let ctx = ctx_with(&["session.transcript.provide"]);
         for (id, _) in stages {
-            state
-                .acp_event_store
-                .record(id, 1, &Event::ThinkingStarted)
-                .unwrap();
+            record_events(&deps, id, 1, [Event::ThinkingStarted]);
             state.acp_supervisor.observe_stored_seq(id, 1);
             let mut frames = state.acp_events_tx.subscribe();
             let params = append_params(
@@ -4410,7 +4407,7 @@ command = "pane-cli"
             assert_eq!(refused.code, codes::FAILED_PRECONDITION);
             assert_eq!(kind(&refused), "handoff_pending");
             assert_eq!(
-                state.acp_event_store.highest_seq(id),
+                state.acp_event_store.highest_seq(id).unwrap(),
                 1,
                 "the former topic must not gain a turn"
             );
@@ -4419,13 +4416,13 @@ command = "pane-cli"
                 "a refused turn must not publish"
             );
             settle_transcript_handoff(&state, id).await;
-            assert_eq!(state.acp_event_store.highest_seq(id), 0);
+            assert_eq!(state.acp_event_store.highest_seq(id).unwrap(), 0);
             let retried = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
                 .await
                 .unwrap();
             assert_eq!(retried["appended"], true);
             assert_eq!(
-                state.acp_event_store.highest_seq(id),
+                state.acp_event_store.highest_seq(id).unwrap(),
                 retried["last_seq"].as_u64().unwrap()
             );
             let published: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())

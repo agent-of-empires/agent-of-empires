@@ -2783,7 +2783,8 @@ mod tests {
 
         async fn ingest(&mut self, message: serde_json::Value) {
             self.wire.send(message.to_string()).unwrap();
-            let message = tokio::time::timeout(Duration::from_secs(5), recv_ws(&mut self.view))
+            let socket = self.view.ws.as_mut().expect("fixture websocket connected");
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.recv())
                 .await
                 .unwrap()
                 .unwrap()

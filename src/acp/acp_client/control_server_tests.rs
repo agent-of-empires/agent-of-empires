@@ -1532,6 +1532,7 @@ async fn reattach_admits_wire_sized_replay_only_after_bootstrap_commit() {
                 assert_eq!(denied["error"]["code"], -32602, "{denied}");
                 let (failed, updates, wire_bytes, typed_bytes) = ingress
                     .test_pending_footprint(true).expect("bootstrap remains fenced");
+                assert!(!failed, "native ingress failed before bootstrap release");
                 assert_eq!(updates, 3);
                 assert!(wire_bytes <= control_protocol::MAX_CONTROL_QUEUE_BYTES);
                 assert!(typed_bytes > control_protocol::MAX_CONTROL_QUEUE_BYTES);

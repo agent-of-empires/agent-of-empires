@@ -5750,9 +5750,9 @@ mod tests {
             session_id: terminal_id.into(),
             execution: Some(crate::session::ExecutionBinding {
                 agent: "codex".into(),
-                stores: vec![project.path().join("codex-home").display().to_string()],
+                stores: vec![project.path().join("codex-home")],
                 configuration: Vec::new(),
-                cwd: fresh.project_path.clone(),
+                cwd: project.path().to_path_buf(),
                 cwd_filesystem: "host".into(),
                 filesystem: "host".into(),
                 exported_default_store: None,
