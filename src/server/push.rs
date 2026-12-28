@@ -838,6 +838,8 @@ struct Shown {
     devices: HashMap<String, i64>,
     /// The highest `seq` a clear withdrew.
     cleared: Option<i64>,
+    /// When the last clear came. Only some kinds count their `seq` in milliseconds.
+    cleared_at: i64,
 }
 
 impl Shown {
@@ -1062,7 +1064,7 @@ impl PushState {
 
     /// Notes that `subs` are about to get a notification. False when a clear that covers its
     /// `seq` came first, so it must not be sent.
-    fn note_shown(&self, tag: &str, seq: i64, subs: &[Subscription]) -> bool {
+    pub(super) fn note_shown(&self, tag: &str, seq: i64, subs: &[Subscription]) -> bool {
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         let tag = shown.entry(tag.to_string()).or_default();
         if tag.cleared.is_some_and(|cleared| seq <= cleared) {
@@ -1076,13 +1078,14 @@ impl PushState {
     }
 
     /// The devices whose notification of `tag` a clear with this `seq` withdraws, now forgotten.
-    fn take_shown(&self, tag: &str, seq: i64) -> HashMap<String, i64> {
+    pub(super) fn take_shown(&self, tag: &str, seq: i64) -> HashMap<String, i64> {
+        let now = Timestamp::now().as_millis();
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.retain(|_, tag| {
-            !tag.devices.is_empty() || tag.cleared > Some(seq - CLEAR_REMEMBERED_MS)
-        });
+        shown
+            .retain(|_, tag| !tag.devices.is_empty() || tag.cleared_at > now - CLEAR_REMEMBERED_MS);
         let tag = shown.entry(tag.to_string()).or_default();
         tag.cleared = tag.cleared.max(Some(seq));
+        tag.cleared_at = now;
         let withdrawn = tag.devices.extract_if(|_, sent| *sent <= seq);
         withdrawn.collect()
     }
@@ -4312,9 +4315,14 @@ mod tests {
         let (state, mut sent, down) = state_with_two_devices(vec![]).await;
         let push = state.push.clone().unwrap();
         let subs = push.store.snapshot().await;
-        let answer = || super::super::acp_ws::trigger_approval_clear_push(&state, "s", "n", 1);
-        answer().await;
-        assert_eq!(devices_sent(&state, &mut sent).await.len(), 2);
+        use super::super::acp_ws::{
+            trigger_access_request_clear_push as answer, trigger_access_request_push as ask,
+        };
+        for id in [1, 2] {
+            ask(&state, &id.to_string(), "Asks", id).await;
+        }
+        answer(&state, "1", 1).await;
+        assert_eq!(devices_sent(&state, &mut sent).await.len(), 6);
 
         // The answered approval counts, a refused withdrawal does not.
         let cases = [
@@ -4336,9 +4344,45 @@ mod tests {
             let want = if goes_out { vec![device] } else { vec![] };
             assert_eq!(devices_sent(&state, &mut sent).await, want, "{n}");
         }
-        answer().await;
+        answer(&state, "2", 2).await;
         let both = devices_sent(&state, &mut sent).await;
         assert_eq!(both.len(), 2, "an approval is never held back");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_request_is_withdrawn_only_where_its_notification_went() {
+        use super::super::acp_ws::{
+            trigger_access_request_clear_push as answer, trigger_access_request_push as ask,
+            trigger_approval_clear_push,
+        };
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, mut sent, _) = state_with_two_devices(vec![]).await;
+        let push = state.push.clone().unwrap();
+        let subs = push.store.snapshot().await;
+
+        // Answered in the dashboard before any notification: nothing to withdraw or to count.
+        for n in 0..MAX_WITHDRAWALS {
+            trigger_approval_clear_push(&state, "s", &n.to_string(), 9).await;
+        }
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+        for (session, id) in [("s", 1), ("other", 2)] {
+            assert!(push.note_shown(&session_tag(session), 1, &subs[..1]));
+            clear_session_pushes(&state, session);
+            assert_eq!(devices_sent(&state, &mut sent).await.len(), 1, "{session}");
+
+            ask(&state, session, "Asks", id).await;
+            answer(&state, session, id).await;
+            assert_eq!(devices_sent(&state, &mut sent).await.len(), 4, "{session}");
+        }
+
+        // A request answered while its notification is on its way sends none, also after the
+        // clear of another kind.
+        answer(&state, "s", 3).await;
+        clear_session_pushes(&state, "other");
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
+        ask(&state, "s", "Asks", 3).await;
+        assert!(devices_sent(&state, &mut sent).await.is_empty());
     }
 
     #[tokio::test]
