@@ -421,6 +421,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         web_config: crate::session::config::WebConfig::default(),
         mcp_config: crate::session::config::McpConfig::default(),
         web_presence: std::sync::Mutex::new(HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),

@@ -4831,3 +4831,4 @@ mod tests {
         assert!(tick.respawn_history.is_empty(), "and both still wait");
     }
 }
+pub(crate) use idle::holds_worker;

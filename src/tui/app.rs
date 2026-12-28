@@ -612,7 +612,7 @@ impl App {
             || self.home.handle_sidebar_collapse_click(col, row)
             || self.home.handle_diagnostics_click(col, row)
             || self.home.handle_suggestions_pane_click(col, row)
-            || self.home.handle_telemetry_ask_click(col, row)
+            || self.home.handle_home_ask_click(col, row)
             || self.home.handle_setting_notice_click(col, row)
     }
 

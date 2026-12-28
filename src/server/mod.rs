@@ -74,6 +74,7 @@ mod test_helpers;
 #[doc(hidden)]
 pub mod test_support;
 pub mod tunnel;
+pub(crate) mod unused;
 
 #[cfg(test)]
 #[path = "../acp/background_agent_server_tests.rs"]

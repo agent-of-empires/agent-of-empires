@@ -231,6 +231,23 @@ fn process_start_ms(id: &str) -> i64 {
         .map_or(0, |secs| secs.saturating_mul(1000))
 }
 
+/// Whether a running worker holds work that stopping it would lose. A failed probe counts as
+/// busy so live work is never stopped.
+pub(crate) async fn holds_worker(state: &AppState, id: &str) -> bool {
+    super::query_flushed(
+        &state.acp_supervisor,
+        &state.acp_event_store,
+        id,
+        "live work",
+        |store, id| {
+            !matches!(store.holds_live_work(id), Ok(Known(false)))
+                || store.awaits_background_wake(id, process_start_ms(id)) != Some(false)
+        },
+    )
+    .await
+    .unwrap_or(true)
+}
+
 pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
     // Queued work is not idle: reaping would fight wake-on-drain.
     let candidates: Vec<(String, String)> = {

@@ -87,6 +87,7 @@ impl Instance {
             ignored_at: None,
             hidden_at: None,
             snoozed_until: None,
+            unused_reset_at: None,
             unread: false,
             idle_dormant_since: None,
             pinned_at: None,
