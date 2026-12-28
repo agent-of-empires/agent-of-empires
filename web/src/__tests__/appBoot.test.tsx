@@ -9,7 +9,7 @@ import { ToastProvider } from "../components/Toasts";
 import { getSettingsSchema, resetSettingsSchemaCache, type SessionSurfaces } from "../lib/api";
 import { noteDaemonChanged } from "../lib/connectionState";
 import { addError } from "../lib/errorLog";
-import { TOKEN_EXPIRED_EVENT, installFetchErrorToasts } from "../lib/fetchInterceptor";
+import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, installFetchErrorToasts } from "../lib/fetchInterceptor";
 
 afterEach(() => {
   cleanup();
@@ -169,6 +169,53 @@ it("a new token opens the dashboard without the errors from before it", async ()
   fireEvent.submit(screen.getByRole("textbox"));
   await screen.findAllByRole("button", { name: /^New session/i });
   expect(screen.queryByTestId(/^error-(line|count)$/)).toBeNull();
+});
+
+it("a sign-in, also a renewed one, brings the theme that was refused before it", async () => {
+  let signedIn = false;
+  let theme = "dracula";
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const path = String(input).split("?")[0]!;
+    if (path === "/api/login") signedIn = true;
+    if (path === "/api/login/status") return ok({ required: true, authenticated: signedIn });
+    if (path !== "/api/theme/current") return bootResponse(path);
+    if (!signedIn) return new Response(JSON.stringify({ error: "login_required" }), { status: 401 });
+    return ok({ ...(await bootResponse(path).json()), name: theme });
+  });
+  const signIn = async () => {
+    const passphrase = await screen.findByPlaceholderText(/passphrase/i);
+    fireEvent.change(passphrase, { target: { value: "secret" } });
+    fireEvent.submit(passphrase);
+    await vi.waitFor(() => expect(document.documentElement.dataset.theme).toBe(theme));
+  };
+  renderApp();
+  await signIn();
+
+  signedIn = false;
+  theme = "zinc";
+  act(() => void window.dispatchEvent(new Event(LOGIN_REQUIRED_EVENT)));
+  await signIn();
+});
+
+it("the sign-in page takes the theme that the phone app answers with, also after the login status", async () => {
+  let theme = "dracula";
+  let answer!: (res: Response) => void;
+  const themed = async () => ok({ ...(await bootResponse("/api/theme/current").json()), name: theme });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const path = String(input).split("?")[0]!;
+    if (path === "/api/login/status") return ok({ required: true, authenticated: false });
+    if (path === "/api/theme/current") return new Promise<Response>((resolve) => (answer = resolve));
+    return bootResponse(path);
+  });
+  renderApp();
+  await screen.findByPlaceholderText(/passphrase/i);
+  await act(async () => answer(await themed()));
+  expect(document.documentElement.dataset.theme).toBe(theme);
+
+  theme = "catppuccin-latte";
+  act(() => void document.dispatchEvent(new Event("visibilitychange")));
+  await act(async () => answer(await themed()));
+  expect(document.documentElement.dataset.theme).toBe(theme);
 });
 
 it("a late Allow in a tab that went back leaves the login that another tab started with", async () => {
