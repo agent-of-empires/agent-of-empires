@@ -890,6 +890,11 @@ fn carry_refuses_unproven_destination_before_writing() {
     );
 }
 
+/// A restart's copy to the new account failed, so its row goes back to the account it was on.
+#[derive(Debug, thiserror::Error)]
+#[error("Could not copy your conversation to the new account. Your conversation is safe. Switch to that account again to retry.")]
+pub struct CarryFailed;
+
 impl ConversationCarry {
     /// Point the carry at the conversation the disk row actually holds.
     ///
@@ -965,6 +970,11 @@ impl ConversationCarry {
     }
 
     pub fn run_for(&self, instance: &mut Instance) -> Result<bool> {
+        self.carry_into(instance)
+            .map_err(|error| error.context(CarryFailed))
+    }
+
+    fn carry_into(&self, instance: &mut Instance) -> Result<bool> {
         let destination = self.attested_destination(instance)?;
         let fork_parent = instance.unwritten_fork_parent();
         let unwritten_fork = fork_parent.is_some();

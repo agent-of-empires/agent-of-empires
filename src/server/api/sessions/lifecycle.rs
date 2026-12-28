@@ -3546,6 +3546,33 @@ fn restore_refused_restart(
     })
 }
 
+/// The gate every failed account copy passes, Terminal and structured. Run it once the launch
+/// released its reservation.
+fn restore_failed_carry(
+    native: &crate::server::session_store::NativeSessionStore,
+    started: &Instance,
+    before: &Instance,
+    admitted: &Instance,
+) -> Option<Instance> {
+    use crate::session::SessionStore;
+    let restored = (native as &dyn SessionStore).update(|rows, _| {
+        let row = rows.iter_mut().find(|row| row.id == admitted.id);
+        Ok(row.and_then(|row| {
+            row.restore_failed_carry_fields(before, admitted)
+                .then(|| row.clone())
+        }))
+    });
+    if !matches!(restored, Ok(Some(_))) {
+        tracing::warn!(target: "session.restart", session = %admitted.id, ?restored, "could not restore the account after a failed copy");
+    }
+    // `last_error` is not stored, and a Terminal row adopts none from the launched copy.
+    let message = crate::session::conversation_carry::CarryFailed.to_string();
+    if let Err(error) = native.adopt_last_error(started, message) {
+        tracing::warn!(target: "session.restart", session = %admitted.id, %error, "could not publish the failed copy");
+    }
+    restored.ok().flatten()
+}
+
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
@@ -3878,6 +3905,8 @@ struct StructuredRestartLaunch {
     /// The restart changed only the account, so the conversation continues where it stopped.
     account_swap: bool,
     carry: Option<crate::session::conversation_carry::ConversationCarry>,
+    /// The row before and after admission, for a carry that fails.
+    admission: Option<(Box<Instance>, Box<Instance>)>,
     reason: &'static str,
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
@@ -3947,6 +3976,7 @@ async fn finish_structured_restart(
             hooks,
             account_swap,
             carry,
+            admission,
             reason: _,
             defers_rate_limit,
         } = launch;
@@ -4015,6 +4045,12 @@ async fn finish_structured_restart(
                     let refusal =
                         started.reacquire_launch_locks_after_hooks(&native, generation, Err(error));
                     native.adopt_runtime_fields(&started)?;
+                    let carry_failed = refusal.as_ref().is_err_and(|error| {
+                        error.is::<crate::session::conversation_carry::CarryFailed>()
+                    });
+                    if let Some((before, admitted)) = admission.filter(|_| carry_failed) {
+                        restore_failed_carry(&native, &started, &before, &admitted);
+                    }
                     return Err(refusal.err().expect("a failed launch is refused"));
                 }
             };
@@ -4084,6 +4120,16 @@ async fn finish_structured_restart(
         Err(error) => {
             if let Some(response) = lifecycle_rejection(state, &error) {
                 return response;
+            }
+            if let Some(failure) =
+                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
+            {
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "structured restart failed");
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "start_failed",
+                    failure.to_string(),
+                );
             }
             if let Some(response) = sandbox_migration_response(state, id, &error).await {
                 return response;
@@ -4373,6 +4419,12 @@ async fn restore_account(
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return;
         };
+        let on_target =
+            row.tool == target && (before.tool != target || row.agent_name != before.agent_name);
+        // A write drops the runtime `last_error`: leave a row with nothing to undo alone.
+        if !on_target && row.idle_dormant_since.is_none() {
+            return;
+        }
         row.source_profile.clone()
     };
     if state.acp_supervisor.is_running(id).await {
@@ -5149,8 +5201,7 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
-                    restart_before =
-                        (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
+                    restart_before = Some(Box::new(candidate.clone()));
                     admit_restart(candidate, body, account_swap, launched, false)?;
                     moved = Some(candidate.clone());
                     Ok(())
@@ -5295,7 +5346,7 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
-                    restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
+                    restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(
                         row,
@@ -5428,7 +5479,10 @@ async fn prepare_agent_session_inner(
             Ok(reservation) => reservation,
             Err(error) => {
                 if error.is::<crate::session::LaunchIndeterminateCause>() {
-                    if let Some((before, admitted)) = &restart_admission {
+                    let terminal = restart_admission
+                        .as_ref()
+                        .filter(|(before, _)| !before.is_structured());
+                    if let Some((before, admitted)) = terminal {
                         let _title = crate::session::acquire_session_title_lock(&started.id)?;
                         let _lifecycle = native
                             .storage()
@@ -5498,6 +5552,7 @@ async fn prepare_agent_session_inner(
                     hooks,
                     account_swap: carry.0,
                     carry: carry.1,
+                    admission: carry.3,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
                 },
@@ -5605,6 +5660,17 @@ async fn prepare_agent_session_inner(
                 if refused_before_removal && pending.is_none() {
                     if let Some((before, admitted)) = restart_admission.take() {
                         if let Some(mut restored) = restore_refused_restart(&native, &before, &admitted, Status::Starting)? {
+                            crate::server::reload::merge_runtime_fields(started, &mut restored);
+                            started = restored;
+                        }
+                    }
+                }
+                let carry_failed = outcome.as_ref().is_err_and(|error| {
+                    error.is::<crate::session::conversation_carry::CarryFailed>()
+                });
+                if carry_failed {
+                    if let Some((before, admitted)) = restart_admission.take() {
+                        if let Some(mut restored) = restore_failed_carry(&native, &started, &before, &admitted) {
                             crate::server::reload::merge_runtime_fields(started, &mut restored);
                             started = restored;
                         }
@@ -5753,6 +5819,13 @@ async fn prepare_agent_session_inner(
                 launch_rejection(&state, &error, report_start || report_restart)
             {
                 response
+            } else if let Some(failure) =
+                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
+            {
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::StartFailed,
+                    failure.to_string(),
+                )
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
             {
