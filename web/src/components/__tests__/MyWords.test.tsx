@@ -641,6 +641,8 @@ const slowly = (sent: unknown[] = []) => {
 };
 const press = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
 const heardField = () => screen.getByLabelText<HTMLInputElement>("Always write it for");
+/** For tests that watch or fake requests: this one can go out after the list is drawn. */
+const suggestionsLoaded = () => screen.findByRole("button", { name: "Suggested 0" });
 
 it("goes on as an edit when a word is added while its form is open again", async () => {
   const sent: unknown[] = [];
@@ -701,7 +703,8 @@ it("shows a change that is answered after the list was closed and opened again, 
   let undo: () => unknown = () => {};
   toastBus.handler = { error: vi.fn(), info: vi.fn(), infoAction: (_, __, act) => ((undo = act), () => {}) };
   const first = render(<MyWords />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  await suggestionsLoaded();
+  press("Edit merge");
   const fetched = vi.spyOn(window, "fetch");
   press("Delete");
   first.unmount();
@@ -721,7 +724,8 @@ it("gives up on a change without an answer, and lets the next one through", asyn
   server.use(listed(...words));
   const answer = slowly();
   render(<MyWords />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit merge" }));
+  await suggestionsLoaded();
+  press("Edit merge");
   const deadline = new AbortController();
   vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
   fireEvent.change(heardField(), { target: { value: "murge" } });
@@ -786,6 +790,7 @@ it("keeps the form when a word is refused and the reason is cut off, though the 
   let words: { word: string; heard: string[] }[] = [];
   server.use(http.get("*/api/speech/words", () => HttpResponse.json({ words, hinted: words.length })));
   render(<MyWords />);
+  await suggestionsLoaded();
   fireEvent.change(await search(), { target: { value: "merge" } });
   press("Add “merge”");
   // Another Client adds it first.
