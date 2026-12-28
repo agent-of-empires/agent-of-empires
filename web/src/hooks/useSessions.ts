@@ -670,11 +670,12 @@ export function useSessions() {
       const floor = floorGet.current;
       if (abandonedEpochs.current.has(cursor.epoch) || (floor && floor.epoch !== cursor.epoch)) return;
       if (!floor || cursor.revision > floor.revision) floorGet.current = cursor;
+      const previouslySeen = seenRef.current.get(session.id);
       noteSeen(session.id, cursor);
       const absentSince = absentRef.current.get(session.id);
       if (absentSince && cursor.revision >= absentSince.revision) absentRef.current.delete(session.id);
       setState((prev) => {
-        const observed = prev.observedById[session.id];
+        const observed = prev.observedById[session.id] ?? previouslySeen;
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
         // A mutation response cannot resurrect an id absent from the canonical list.
         if (!prev.sessions.some((s) => s.id === session.id)) return prev;

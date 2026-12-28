@@ -171,7 +171,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     ]);
   });
 
-  it("keeps the draft when a pre-restart pin reply arrives after pane replacement", async () => {
+  it("keeps the draft when a delayed pin and an older receipt arrive after pane replacement", async () => {
     const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
     const pinReply = { ...session, pinned_at: "2026-01-01T00:00:10Z" };
     const { result } = renderHook(() => useSessions());
@@ -201,6 +201,9 @@ describe("LiveTerminalView Restart with the real hook", () => {
     );
     view.rerender(terminal());
     act(() => result.current.applySession(pinReply));
+    view.rerender(terminal());
+    expect(mutationControls(old)).toEqual(sent);
+    act(() => result.current.applySessionMutation({ session, cursor: { epoch: "boot", revision: 1n } }));
     view.rerender(terminal());
     old.deliver({ type: "size_owner", is_owner: true });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
