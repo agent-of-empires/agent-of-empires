@@ -124,21 +124,31 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   if (errored !== wasErrored && (errored || session.status !== "Deleting")) setWasErrored(errored);
   const errorHeld = errored || (wasErrored && session.status === "Deleting");
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
-  const receiveAgentClipboard = useCallback((text: string) => {
-    const armed = clipboardArmRef.current;
-    clipboardArmRef.current = null;
-    if (!armed?.resolve(text)) void writeClipboard(text);
-  }, []);
+  const receiveAgentClipboard = useCallback(
+    (text: string) => {
+      const armed = clipboardArmRef.current;
+      clipboardArmRef.current = null;
+      // A retained terminal still receives socket frames while another Session is shown.
+      if (!active) {
+        armed?.cancel();
+        return;
+      }
+      if (!armed?.resolve(text)) void writeClipboard(text);
+    },
+    [active],
+  );
   const armAgentClipboard = useCallback(() => {
+    if (!active) return;
     clipboardArmRef.current?.cancel();
     clipboardArmRef.current = armClipboardWrite();
-  }, []);
+  }, [active]);
+  // Hiding a terminal, like unmounting one, revokes an outstanding copy gesture.
   useEffect(
     () => () => {
       clipboardArmRef.current?.cancel();
       clipboardArmRef.current = null;
     },
-    [],
+    [active],
   );
   // Each surface is its own pane, so a grid on one must not clear another's dismissal. Callers key this view by
   // session, surface and index, so the key is fixed for its lifetime.

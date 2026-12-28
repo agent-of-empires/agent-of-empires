@@ -3058,6 +3058,7 @@ mod tests {
         let incompatible = || Event::IncompatibleAgent {
             detail: crate::acp::state::StartupErrorDetail::MissingAgentInfo {
                 expected_package: "pkg".into(),
+                required: Some("1.0.0".into()),
                 install_command: "install".into(),
                 auto_install: false,
             },

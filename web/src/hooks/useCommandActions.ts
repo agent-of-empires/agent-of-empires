@@ -247,7 +247,7 @@ export function useCommandActions({
       id: "action:help",
       title: "Show help",
       group: "Actions",
-      keywords: ["help", "keys", "shortcuts", "gestures", "?"],
+      keywords: ["help", "keys", "shortcuts", "gestures", "symbols", "legend", "glyphs", "?"],
       shortcut: "?",
       perform: onOpenHelp,
     });

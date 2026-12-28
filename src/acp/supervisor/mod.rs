@@ -1028,6 +1028,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         handle.client.native_store.clone()
     }
 
+    /// Whether the running worker's proxy claims `rate_limit` and has not lost it.
+    pub async fn proxy_handles_rate_limit(&self, session_id: &str) -> bool {
+        let workers = self.workers.lock().await;
+        workers.get(session_id).is_some_and(|handle| {
+            lock_recover(&self.lifecycle).is_running(session_id)
+                && handle.client.handles_rate_limit()
+        })
+    }
+
     /// Whether this daemon holds the session's lease in any phase, including stopping.
     pub async fn is_owned(&self, session_id: &str) -> bool {
         lock_recover(&self.lifecycle).is_owned(session_id)

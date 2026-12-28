@@ -295,6 +295,43 @@ impl Instance {
         self.execution_agent().ok()
     }
 
+    /// The declaration whose reply keys fit this pane: the one that owns it, or
+    /// the one whose program this row launches directly, with flags or through a
+    /// command override.
+    pub fn reply_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.declared_agent().or_else(|| {
+            let native = self.directly_launched_native_agent()?;
+            let registry = crate::plugin::registry();
+            if !self.may_be_declared_in(&registry) {
+                return None;
+            }
+            let config = self.declaration_config().ok()?;
+            Self::claiming_declaration(&self.tool, &registry, &config.session)
+                .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
+        })
+    }
+
+    /// The native agent whose quick permission keys fit this pane, when no
+    /// declaration supplies them. A takeover keeps them for a direct launch of
+    /// the native program, flags included; a wrapper gets none.
+    pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        if self.reply_config_unreadable() || self.reply_declaration().is_some() {
+            return None;
+        }
+        crate::agents::execution_definition(&self.tool, &self.command)
+            .or_else(|| self.directly_launched_native_agent())
+    }
+
+    /// A plugin claims this tool, but the config saying who answers it cannot be read.
+    pub fn reply_config_unreadable(&self) -> bool {
+        self.may_be_declared() && self.declaration_config().is_err()
+    }
+
+    fn directly_launched_native_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        crate::agents::native_definition(&self.tool)
+            .filter(|agent| self.launch_invokes_resolved_agent_directly(agent))
+    }
+
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
     /// Resolves config only for a non-claude tool paired with a claude agent.
     pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
@@ -413,15 +450,20 @@ impl Instance {
         if !self.may_be_declared_in(registry) {
             return Ok(None);
         }
-        let config = crate::session::config::repo_config::resolve_config_with_repo(
-            &self.effective_profile(),
-            self.repo_config_path(),
-        )?;
+        let config = self.declaration_config()?;
         Ok(Self::unoverridden_declaration(
             &self.tool,
             registry,
             &config.session,
         ))
+    }
+
+    /// The config a declaration lookup reads.
+    fn declaration_config(&self) -> Result<crate::session::config::Config> {
+        crate::session::config::repo_config::resolve_config_with_repo(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        )
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
@@ -480,6 +522,15 @@ impl Instance {
         {
             return None;
         }
+        Self::claiming_declaration(tool, registry, config)
+    }
+
+    /// The registry's claim on `tool`, whether or not an override hides it.
+    fn claiming_declaration(
+        tool: &str,
+        registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         crate::plugin::agent_integration::declared_agent(
             registry.clone(),
             tool,

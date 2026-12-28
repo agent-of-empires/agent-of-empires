@@ -2,13 +2,17 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
+import { mockStructuredSessionApis } from "./helpers/structuredSessionMocks";
+import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import {
   MOCK_AGENT,
   closePanel,
   launch,
+  mockWizardApis,
   openPanel,
   openWizard,
   selectAgent,
+  selectProject,
   setTitle,
   showMoreOptions,
   sessionStub,
@@ -192,6 +196,100 @@ test.describe("companion extension offer", () => {
 });
 
 test.describe("create progress", () => {
+  for (const width of [1000, 390]) {
+    test(`a create missing from the list keeps the retained view mounted at ${width}px`, async ({ page }) => {
+      await page.addInitScript(() => {
+        localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentStructuredViews: true }));
+      });
+      await mockStructuredSessionApis(page, { id: "seed-session", title: "seed" });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const sessions = [sessionStub({ view: "structured", acp_worker_state: "running", acp_session_id: "acp-mock" })];
+      await page.route("**/api/sessions/create-progress/**", (r) =>
+        r.fulfill({ json: { stage: "running_hooks", hook: "npm install", session_id: "slow-session" } }),
+      );
+      await mockWizardApis(page, {
+        sessions,
+        settings: { web: { auto_open_plugin_panes: true } },
+        onCreate: async (_body, route) => {
+          await held;
+          const session = sessionStub({ id: "slow-session", view: "structured", title: "slow-one" });
+          sessions.push(session);
+          await route.fulfill({ json: session });
+          return true;
+        },
+      });
+      // The Daemon has a pane entry for the new Session before the list returns its row.
+      await page.route("**/api/plugins/ui-state", (r) =>
+        r.fulfill({
+          json: {
+            entries: [
+              {
+                plugin_id: "acme.progress",
+                slot: "pane",
+                id: "details",
+                session_id: "slow-session",
+                payload: { title: "Details", default_location: "right", body: "Creation details" },
+              },
+            ],
+            notifications: [],
+          },
+        }),
+      );
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/");
+      if (width < 768) await openMobileSidebar(page);
+      await clickSidebarSession(page, "seed");
+      const composer = page.getByPlaceholder(/Send a message/);
+      await expect(composer).toBeVisible({ timeout: 15_000 });
+      await composer.evaluate((el) => el.setAttribute("data-test-owner", "seed"));
+      if (width < 768) await openMobileSidebar(page);
+      await openWizard(page);
+      await selectProject(page, "/tmp/example");
+      await launch(page);
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      await expect(page.getByTestId("right-dock-sheet")).toHaveCount(0);
+      expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
+      // The global terminal shortcut must not replace the only available pane while its session row is missing.
+      await page.keyboard.press("ControlOrMeta+`");
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      expect(await page.getByTestId("creating-session").evaluate((el) => !!el.closest("[inert]"))).toBe(false);
+      await expect(page.getByTestId("mobile-paired-bar")).toHaveCount(0);
+      const layout = () => page.evaluate(() => localStorage.getItem("aoe-pane-layout-v4"));
+      const before = await layout();
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.keyboard.press("Shift+D");
+      expect(await layout()).toBe(before);
+      await page.keyboard.press("ControlOrMeta+Alt+b");
+      expect(await layout()).toBe(before);
+      await expect(page.getByTestId("creating-session")).toBeVisible();
+      if (width < 768) {
+        await page.getByRole("banner").getByRole("button", { name: "More options" }).click();
+        await expect(page.getByRole("menuitem", { name: "This computer" })).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("creating-session")).toBeVisible();
+      }
+      await expect(page.locator('[data-test-owner="seed"]')).toBeAttached();
+      await expect(page.locator('[data-test-owner="seed"]')).toBeHidden();
+      release();
+      await expect(page.getByTestId("creating-session")).toHaveCount(0);
+      if (width >= 768) {
+        await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
+        await expect(page.locator('[data-testid^="pane-tab-terminal:"]')).toHaveCount(0);
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await page.keyboard.press("Shift+D");
+        await expect(page.getByTestId("pane-tab-diff")).toBeVisible();
+      } else {
+        await page.getByRole("banner").getByRole("button", { name: "More options" }).click();
+        await expect(page.getByRole("menuitem", { name: "This computer" })).toBeVisible();
+        await page.keyboard.press("Escape");
+        await openMobileSidebar(page);
+      }
+      await clickSidebarSession(page, "seed");
+      await expect(page.locator('[data-test-owner="seed"]')).toBeVisible();
+    });
+  }
+
   test("a slow create opens its Session once the Daemon names it, with the running hook there", async ({ page }) => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));

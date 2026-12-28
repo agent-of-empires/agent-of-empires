@@ -3187,7 +3187,13 @@ export async function decideAgentExtension(
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.
-const CREATE_STAGES: readonly CreateStage[] = ["preparing", "starting_container", "running_hooks", "starting"];
+const CREATE_STAGES: readonly CreateStage[] = [
+  "preparing",
+  "pulling_image",
+  "starting_container",
+  "running_hooks",
+  "starting",
+];
 
 export async function createSession(body: CreateSessionRequest): Promise<{
   ok: boolean;
