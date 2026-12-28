@@ -2371,6 +2371,9 @@ function AppContent({
       };
       setSelectedFile(follow);
       setAgentTabFor(follow);
+      // Back still reopens the sheet the file was opened from.
+      const origin = sheetClosedFor.current;
+      if (origin !== null && isWithin(from, origin)) sheetClosedFor.current = to + origin.slice(from.length);
     },
     [treeSessionActive, treeFolderOf],
   );

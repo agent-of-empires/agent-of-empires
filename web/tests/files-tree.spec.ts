@@ -53,6 +53,10 @@ test("Back from a file opened in the desktop Files sheet reopens the sheet on it
   await mockTerminalApis(page);
   // Between the phone and inline widths the right dock is a sheet over the main area.
   await page.setViewportSize({ width: 1000, height: 720 });
+  await page.addInitScript(() =>
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+  );
+  await page.route("**/api/sessions/*/files/move", (r) => r.fulfill({ status: 204 }));
   const listings: Record<string, { name: string; kind: string }[]> = {
     "": [{ name: "src", kind: "dir" }],
     src: [{ name: "a.rs", kind: "file" }],
@@ -74,6 +78,19 @@ test("Back from a file opened in the desktop Files sheet reopens the sheet on it
   await page.getByRole("button", { name: /Back/ }).click();
 
   await expect(page.getByRole("button", { name: "a.rs", exact: true })).toBeFocused();
+
+  // Renamed from the reopened sheet while open, the file still leads Back to its row.
+  await page.getByRole("button", { name: "a.rs", exact: true }).click();
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  listings.src = [{ name: "b.rs", kind: "file" }];
+  await page.getByRole("button", { name: "a.rs", exact: true }).press("F2");
+  await page.getByRole("textbox", { name: "New name" }).fill("b.rs");
+  await page.getByRole("textbox", { name: "New name" }).press("Enter");
+  await expect(page.getByRole("button", { name: "b.rs", exact: true })).toBeVisible();
+  await page.getByTestId("right-dock-sheet-backdrop").click({ position: { x: 10, y: 300 } });
+  await page.getByRole("button", { name: /Back/ }).click();
+  await expect(page.getByRole("button", { name: "b.rs", exact: true })).toBeFocused();
 });
 
 test.describe("phone", () => {
