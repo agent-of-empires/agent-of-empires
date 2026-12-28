@@ -3504,6 +3504,32 @@ rl.on('line', (line) => {
         host.shutdown().await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_that_keeps_exiting_waits_the_grace_after_each_exit() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "acme.flapping";
+        install_worker(id, r#"["true"]"#);
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &home.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        let started = Instant::now();
+        host.start(&registry).await;
+        wait_until("the host to give up", || async {
+            host.crashed_workers().await.contains(id)
+        })
+        .await;
+        assert!(started.elapsed() >= reap_grace() * MAX_RESPAWNS as u32);
+        host.shutdown().await;
+    }
+
     /// The registry was loaded while the script was still the approved one.
     #[cfg(unix)]
     #[tokio::test]
