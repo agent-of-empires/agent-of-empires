@@ -211,8 +211,8 @@ where
 /// Used for bounded git mutations that normally finish quickly but could
 /// otherwise hang indefinitely on a stalled filesystem. stdin is nulled so a
 /// child can never block on a prompt, and `run_with_timeout_process_group`
-/// captures stdout/stderr in temporary regular files rather than pipes, so a
-/// grandchild that inherits the handles cannot stall the wait past `timeout`.
+/// does not wait for end of file, so a grandchild that inherits the handles
+/// cannot stall the wait past `timeout`.
 pub fn run_git_with_timeout<I, S>(
     cwd: &Path,
     args: I,

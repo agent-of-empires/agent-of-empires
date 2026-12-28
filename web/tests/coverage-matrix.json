@@ -1002,6 +1002,23 @@
       "components": ["web/src/components/PasskeySettings.tsx"]
     },
     {
+      "id": "auth.device-code",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "description": "The … menu shows a one-time code, asks to compare a number and signs the new device in only after Allow; the scanned code leaves the address bar. The Daemon's rules are tested in src/server/device_code.rs.",
+      "specs": [
+        "tests/add-device.spec.ts",
+        "src/components/__tests__/AddDeviceDialog.test.tsx",
+        "src/components/__tests__/DeviceSignIn.test.tsx",
+        "src/lib/deviceCode.test.ts"
+      ],
+      "components": [
+        "web/src/components/AddDeviceDialog.tsx",
+        "web/src/components/DeviceSignIn.tsx",
+        "web/src/lib/deviceCode.ts"
+      ]
+    },
+    {
       "id": "auth.token-entry",
       "kind": "live-playwright",
       "risk": "medium",
@@ -1594,8 +1611,21 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/MyWords.test.tsx", "tests/my-words.spec.ts"],
-      "components": ["web/src/components/MyWords.tsx"],
+      "components": ["web/src/components/MyWords.tsx", "web/src/components/MyWordForm.tsx"],
       "notes": "One field searches the words and what they replace, and adds what is not there. A row opens in place to edit or delete, with Undo, and a refusal keeps the form and its focus."
+    },
+    {
+      "id": "settings.speech.suggested-words",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/__tests__/speechFixes.test.ts",
+        "src/components/__tests__/MyWords.test.tsx",
+        "src/components/__tests__/TerminalComposeSheet.test.tsx",
+        "src/components/acp/Composer.test.tsx"
+      ],
+      "components": ["web/src/components/SuggestedWords.tsx", "web/src/lib/speechFixes.ts"],
+      "notes": "A word fixed after dictating is sent to the Daemon as two texts once the message goes, from the composer and from Compose, and never with a cloud provider. Suggested adds it to My words or dismisses it, both with Undo."
     },
     {
       "id": "settings.suggestions",
@@ -1776,7 +1806,8 @@
       "specs": [
         "src/components/__tests__/InstallBanner.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
-        "src/components/__tests__/NotificationSettings.test.tsx"
+        "src/components/__tests__/NotificationSettings.test.tsx",
+        "src/components/__tests__/nativeAppNotifications.test.tsx"
       ],
       "components": [
         "web/src/components/InstallBanner.tsx",
@@ -2524,7 +2555,8 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/pullLatestImage.test.ts",
         "src/components/session-wizard/createRequest.test.ts",
-        "src/components/session-wizard/wizardReducer.test.ts"
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "tests/wizard.spec.ts"
       ],
       "components": [
         "web/src/components/session-wizard/SessionWizard.tsx",
@@ -3014,12 +3046,11 @@
       "id": "sidebar.compact-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-chrome.spec.ts", "tests/sidebar-legend.spec.ts"],
+      "specs": ["tests/sidebar-chrome.spec.ts"],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/useSidebarWidth.ts",
         "web/src/components/sidebar/SidebarToolbar.tsx",
-        "web/src/components/sidebar/SidebarLegend.tsx",
         "web/src/lib/sidebarCompact.ts",
         "web/src/App.tsx"
       ],
@@ -3390,32 +3421,26 @@
       ]
     },
     {
-      "id": "sidebar.status-legend",
+      "id": "help.symbols",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-legend.spec.ts"],
+      "specs": ["tests/help-symbols.spec.ts"],
       "components": [
-        "web/src/components/sidebar/SidebarLegend.tsx",
-        "web/src/components/sidebar/SidebarToolbar.tsx",
-        "web/src/components/sidebar/SessionRow.tsx",
-        "web/src/components/sidebar/SidebarGroupHeader.tsx",
-        "web/src/components/Tooltip.tsx"
+        "web/src/components/HelpOverlay.tsx",
+        "web/src/components/HelpSymbols.tsx",
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/lib/statusLegend.ts",
+        "web/src/lib/sidebarMarks.ts"
       ],
-      "reason": "The Symbol legend opens from ⋯ as a popover on desktop, also from the compact rail, and Escape or an outside click closes it."
+      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back, to ⋯ when opened from there. Escape closes only the top one of Help, About, Tips and the wizard."
     },
     {
-      "id": "sidebar.status-legend-unit",
+      "id": "help.symbols-unit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": [
-        "web/src/lib/statusLegend.ts",
-        "web/src/lib/sidebarMarks.ts",
-        "web/src/components/StatusGlyph.tsx",
-        "web/src/components/Tooltip.tsx",
-        "web/src/components/sidebar/SidebarLegend.tsx"
-      ],
-      "reason": "Every SessionStatus has a legend row; animated glyphs hold still under reduced motion; Tooltip describes its trigger; row marks carry no title."
+      "specs": ["src/components/__tests__/StatusGlyph.test.tsx"],
+      "components": ["web/src/components/StatusGlyph.tsx"],
+      "reason": "Animated glyphs hold still under reduced motion."
     },
     {
       "id": "sidebar.row-tag",
@@ -3533,7 +3558,7 @@
         "web/src/components/sidebar/FilterChips.tsx",
         "web/src/components/sidebar/useMenuFilters.ts"
       ],
-      "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it."
+      "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it. An open bar comes back with its filters after a reload."
     },
     {
       "id": "plugins.link-navigation",
@@ -4942,6 +4967,7 @@
         "src/components/acp/UsageLimitBanner.test.tsx",
         "src/components/acp/SwitchAgentModal.test.tsx",
         "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
         "tests/acp-usage-limit.spec.ts"
       ],
       "components": [
@@ -5050,7 +5076,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and marks the socket open only after a hello with a matching version; a mismatch closes the socket and applies nothing. Reconnect tests separately cover ordinary socket drops, backoff, the retry limit and manual reconnect. The dashboard update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
@@ -7666,7 +7692,7 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/lib/sessionRowChrome.ts"
       ],
-      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line says 'Waiting for you' instead. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
     },
     {
       "id": "sidebar.row-actions",
@@ -7773,6 +7799,23 @@
       "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
       "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
       "notes": "A push with `toast: false` shows a system notification even in a focused window. The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+    },
+    {
+      "id": "servers.switcher",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/settings/__tests__/ServersWidget.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx",
+        "src/components/__tests__/SettingsView.servers.test.tsx",
+        "tests/server-switcher.spec.ts"
+      ],
+      "components": [
+        "web/src/components/ServerSwitcher.tsx",
+        "web/src/components/AddServerDialog.tsx",
+        "web/src/components/settings/ServersWidget.tsx"
+      ],
+      "notes": "A pasted access link is saved without its token, and a second port of a known host name is refused. The switcher opens the chosen server's own dashboard."
     }
   ]
 }

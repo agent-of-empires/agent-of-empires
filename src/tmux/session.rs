@@ -856,6 +856,11 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
+        self.attach_if(|| Ok(()))
+    }
+
+    /// [`Self::attach`], unless `check` fails. It runs right before the client starts.
+    pub fn attach_if(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
@@ -881,6 +886,7 @@ impl Session {
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE");
         }
+        check()?;
         let status = command.status()?;
         if !status.success() {
             let diag = self.diagnose_attach_failure();
@@ -1142,8 +1148,9 @@ impl Session {
             .map(|marker| marker.as_ref().to_lowercase())
             .collect();
         let mut last: Option<String> = None;
+        let mut pause = std::time::Duration::ZERO;
         while std::time::Instant::now() < deadline {
-            std::thread::sleep(poll_interval);
+            std::thread::sleep(std::mem::replace(&mut pause, poll_interval));
             let Some(now) = capture(&crate::tmux::TmuxCommandDeadline::until(deadline))? else {
                 continue;
             };
@@ -6696,6 +6703,43 @@ mod tests {
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );
+    }
+
+    #[test]
+    fn a_ready_pane_is_seen_before_the_first_poll_interval() {
+        use std::time::{Duration, Instant};
+        let interval = Duration::from_millis(200);
+        for (case, markers, captures, intervals) in [
+            ("marker", &["ask anything"][..], 1, 0),
+            ("late marker", &["ask anything"][..], 3, 2),
+            ("no marker", &[][..], 2, 1),
+        ] {
+            let quickest = (0..3)
+                .map(|_| {
+                    let seen = std::cell::Cell::new(0);
+                    let started = Instant::now();
+                    let ready = Session::poll_until_ready(
+                        started + Duration::from_secs(5),
+                        markers,
+                        |_| None::<()>,
+                        |_| {
+                            seen.set(seen.get() + 1);
+                            let drawn = markers.is_empty() || seen.get() == captures;
+                            let line = if drawn { "ask anything" } else { "" };
+                            Ok(Some(format!("a stub agent's screen: {line}")))
+                        },
+                    );
+                    assert_eq!((ready, seen.get()), (Ok(true), captures), "{case}");
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            assert!(quickest >= interval * intervals, "{case}: {quickest:?}");
+            assert!(
+                quickest < interval * (intervals + 1),
+                "{case}: {quickest:?}"
+            );
+        }
     }
 
     /// A readiness wait on one pane reads only that pane, and ends without waiting out its

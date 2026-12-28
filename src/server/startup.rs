@@ -180,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -1276,6 +1281,7 @@ pub(crate) async fn start_server(
             listener.as_ref().map(|_| local_port),
             behind_proxy,
         ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
         push_login_gate: tokio::sync::Mutex::new(()),
@@ -1692,12 +1698,12 @@ pub(crate) async fn start_server(
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
+    let unix_app = app.clone();
     let serve_result = tokio::try_join!(
         async {
             axum::serve(
                 unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
             )
             .with_graceful_shutdown(unix_shutdown.cancelled_owned())
             .await
@@ -1706,7 +1712,7 @@ pub(crate) async fn start_server(
             if let Some(listener) = listener {
                 axum::serve(
                     listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
                 .await
@@ -2819,7 +2825,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
-                login_session: None,
+                login: None,
                 registration: String::new(),
                 client: None,
             })

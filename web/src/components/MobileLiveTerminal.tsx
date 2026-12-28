@@ -65,6 +65,8 @@ export interface MobileLiveTerminalProps {
   /** Arms the parent's gesture-bound clipboard write before an agent selection release crosses the socket. */
   armAgentClipboard?: () => void;
   connected: boolean;
+  /** This view sizes the pane; in any other the pane's width is unknown. */
+  isOwner: boolean;
   active: boolean;
   /** Off the live edge: the capture window is widened and the jump-to-latest button shows. */
   reading: boolean;
@@ -141,6 +143,7 @@ export function MobileLiveTerminal({
   transport,
   armAgentClipboard,
   connected,
+  isOwner,
   active,
   reading,
   sendResize,
@@ -181,6 +184,18 @@ export function MobileLiveTerminal({
   }
   const scrollerRef = useRef<HTMLDivElement>(null);
 
+  // The pane width last sent when each frame came: a resize shows only in a later frame.
+  const [paneCols, setPaneCols] = useState(0);
+  // Another view may have sized a frame that came before control changed hands, so its width is unknown from then on.
+  const [control, setControl] = useState({
+    isOwner,
+    frameBefore: null as LiveFrame | null,
+    frameCols: new WeakMap<LiveFrame, number>(),
+  });
+  if (control.isOwner !== isOwner) setControl({ isOwner, frameBefore: streamFrame, frameCols: new WeakMap() });
+  const { frameBefore, frameCols } = control;
+  if (isOwner && streamFrame && streamFrame !== frameBefore && paneCols > 0 && !frameCols.has(streamFrame))
+    frameCols.set(streamFrame, paneCols);
   // A selection holds the painted frame.
   const absorbExposedHistory = useCallback(
     (held: LiveFrame | null, next: LiveFrame | null) => {
@@ -191,9 +206,12 @@ export function MobileLiveTerminal({
       // A frame too short for the whole prefix (scrollback cleared mid-selection) would refold forever.
       if (older <= 0 || older > nextLines.length) return null;
       const wrapped = (next.wrapped ?? []).filter((i) => i < older).concat((held.wrapped ?? []).map((i) => i + older));
-      return { ...held, lines: nextLines.slice(0, older).concat(heldLines), wrapped };
+      const merged = { ...held, lines: nextLines.slice(0, older).concat(heldLines), wrapped };
+      const cols = frameCols.get(held);
+      if (cols) frameCols.set(merged, cols);
+      return merged;
     },
-    [reading],
+    [reading, frameCols],
   );
   const shiftSelect = useShiftSelection(scrollerRef);
   // Held from a Shift press, so no repaint moves the pressed text before the drag reaches it.
@@ -250,6 +268,7 @@ export function MobileLiveTerminal({
     () => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][]; key: string }>(),
   );
   const [runCache] = useState((): WrappedRunCache => new WeakMap());
+  const rowCols = frame ? frameCols.get(frame) : undefined;
   const visual = useMemo(() => {
     const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
     const rows: AnsiSegment[][] = [];
@@ -257,7 +276,7 @@ export function MobileLiveTerminal({
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
     // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, rowCols || cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
@@ -277,7 +296,7 @@ export function MobileLiveTerminal({
     }
     const screenStart = Math.max(0, lines.length - (frame?.rows ?? 0));
     return { keys, rows, lineStartRow, source, screenStart };
-  }, [lines, frame?.rows, frame?.wrapped, renderCols, wrapCache, runCache]);
+  }, [lines, frame?.rows, frame?.wrapped, rowCols, renderCols, wrapCache, runCache]);
   const screenRows = frame?.rows ?? 0;
   const spacerLines = Math.max(0, (frame?.history ?? 0) - Math.max(0, lines.length - screenRows));
   // A full-screen mouse app's scrollback is not capturable: no spacer, no native scroll, wheels go to the app.
@@ -652,6 +671,7 @@ export function MobileLiveTerminal({
       if (cols < 20 || rows < 5) return;
       rowsRef.current = rows;
       setRenderCols(cols);
+      setPaneCols(cols);
       sendResize(cols, rows);
       if (!readingRef.current) setWindow(rows * LIVE_WINDOW_SCREENS);
     };

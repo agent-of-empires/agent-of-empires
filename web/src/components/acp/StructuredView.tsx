@@ -10,6 +10,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
@@ -51,6 +52,7 @@ import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
+import { useSandboxRequired } from "../../hooks/useSandboxRequired";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -118,6 +120,8 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
+  /** A durable Session stop from the list row. */
+  sessionStopped?: boolean;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -310,6 +314,8 @@ function AcpChrome({
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
   const [offlineCardInView, setOfflineCardInView] = useState(true);
+  // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
+  const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -325,6 +331,7 @@ function AcpChrome({
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
+    hostRefused,
     stopped:
       pickWorkerStoppedVariant({
         workerStopped: state.workerStopped,
@@ -360,7 +367,7 @@ function AcpChrome({
     () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
     [sessionId, viewportRef, isCoarse],
   );
-  // Jump to latest goes away at the end, and its focus with it.
+  // Jump to latest goes away at the end, and Start once refused, each with its focus.
   const keepFocus = useCallback(
     (button: HTMLButtonElement) => () => {
       if (document.activeElement === button) focusAfterLeaving();
@@ -402,6 +409,7 @@ function AcpChrome({
           tool={view.tool}
           state={state}
           acpWorkerState={acpWorkerState}
+          sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}
@@ -612,6 +620,8 @@ function AcpChrome({
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
                   canSend={!view.serverReadOnly && !serverDown}
+                  hostRefused={hostRefused}
+                  startRef={keepFocus}
                 />
               )}
             </div>
@@ -731,6 +741,7 @@ function ComposerDock({
     <>
       <UsageLimitSection
         sessionId={sessionId}
+        sessionTitle={view.sessionTitle?.(sessionId)}
         currentTool={view.tool ?? ""}
         authStatus={state.authStatus}
         agent={state.agent ?? acpAgent}
@@ -740,7 +751,7 @@ function ComposerDock({
         poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
       />
 
       <QueuedPromptsStrip
@@ -905,6 +916,7 @@ function ComposerDock({
           pendingAttachments={ctx.pendingAttachments}
           composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
+          clearSentAttachments={ctx.clearSentAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}

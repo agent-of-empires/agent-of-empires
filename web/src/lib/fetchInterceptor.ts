@@ -16,6 +16,9 @@ export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 /** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
 
+/** The passphrase was just confirmed, so what asked for it can go on. */
+export const ELEVATION_CONFIRMED_EVENT = "aoe:elevation-confirmed";
+
 /** Classify a 401 body without consuming it. Null for another status, or a body that was cut off. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
   if (res.status !== 401) return null;
@@ -55,12 +58,13 @@ const SELF_REPORTED = new Set([
   "/api/plugins/discover",
   "/api/speech/models",
   "/api/speech/words",
+  "/api/speech/suggestions",
 ]);
 
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|acp\/approvals\/[^/]+|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|speech(\/(transcriptions|words))?)$/;
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|acp\/approvals\/[^/]+|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|speech(\/(transcriptions|words|suggestions))?)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {

@@ -197,17 +197,20 @@ pub(super) fn kill_process_group(child: &Child) {
 
 pub(super) fn try_wait_group_status(
     child: &mut Child,
-    cleanup: super::ProcessGroupCleanup,
+    cleanup: Option<super::ProcessGroupCleanup>,
+    on_exit: Option<&mut dyn FnMut() -> bool>,
+    kill_process_group_enabled: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     let Some(success) = child_exit_success_unreaped(child.id())? else {
         return Ok(None);
     };
-    let transferred = cleanup == super::ProcessGroupCleanup::OnFailure
+    let transferred = cleanup == Some(super::ProcessGroupCleanup::OnFailure)
         && success
         && cancel.is_none_or(|cancel| !cancel.is_cancelled());
+    let hook_kills = on_exit.is_some_and(|hook| hook() && kill_process_group_enabled);
     // Keep the original process group reserved until the cleanup signal.
-    if !transferred {
+    if (cleanup.is_some() && !transferred) || hook_kills {
         kill_process_group(child);
     }
     child.wait().map(Some)
