@@ -6,6 +6,7 @@ use ratatui::widgets::*;
 
 use super::DialogResult;
 use crate::tui::components::hint_buttons::HintButtons;
+use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 /// One declared link of an `open-ui-link` command. A relative link without a
@@ -30,6 +31,37 @@ impl PluginLinkOption {
             Err(reason) => format!("{} (unavailable: {reason})", self.label),
         }
     }
+}
+
+/// Rows `text` takes when word-wrapped to `width`.
+fn wrapped_height(text: &str, width: u16) -> u16 {
+    wrapped_line_count(&Line::from(text), width) as u16
+}
+
+/// `text` cut to the longest prefix that wraps into `rows` rows at `width`, with
+/// a trailing `…` marking the cut.
+fn fit_wrapped(text: &str, width: u16, rows: u16) -> String {
+    let rows = rows as usize;
+    let lines = |cut: &str| wrapped_line_count(&Line::from(cut), width);
+    if rows == 0 {
+        return String::new();
+    }
+    if lines(text) <= rows {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut fit, mut over) = (0usize, chars.len());
+    while fit < over {
+        let mid = (fit + over).div_ceil(2);
+        let cut: String = chars[..mid].iter().collect();
+        if lines(&format!("{cut}…")) <= rows {
+            fit = mid;
+        } else {
+            over = mid - 1;
+        }
+    }
+    let cut: String = chars[..fit].iter().collect();
+    format!("{}…", cut.trim_end())
 }
 
 pub struct PluginLinkPickerDialog {
@@ -111,16 +143,23 @@ impl PluginLinkPickerDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let width = 50u16.min(area.width.saturating_sub(4));
-        let inner_width = width.saturating_sub(2).max(1) as usize;
-        // Reserve a wrapped detail line when a label cannot fit in the list, so
-        // the full text stays readable without opening the link.
-        let detail_lines = u16::from(
-            self.links
-                .iter()
-                .any(|option| option.display_label().chars().count() + 3 > inner_width),
-        ) * 2;
-        let height =
-            (self.links.len() as u16 + 3 + detail_lines).min(area.height.saturating_sub(4));
+        let inner_width = width.saturating_sub(2).max(1);
+        // A label wider than its list row gets wrapped detail rows, so the suffix
+        // that tells two links apart is never lost.
+        let needed = self
+            .links
+            .iter()
+            .filter(|option| option.display_label().chars().count() + 3 > inner_width as usize)
+            .map(|option| wrapped_height(&option.detail(), inner_width))
+            .max()
+            .unwrap_or(0);
+        let list_height = self.links.len() as u16;
+        let room = area
+            .height
+            .saturating_sub(4)
+            .saturating_sub(list_height + 3);
+        let detail_lines = needed.min(room);
+        let height = (list_height + 3 + detail_lines).min(area.height.saturating_sub(4));
         let block = Block::default()
             .title(" Open link ")
             .title_style(Style::default().fg(theme.title))
@@ -180,6 +219,7 @@ impl PluginLinkPickerDialog {
                 .links
                 .get(self.cursor)
                 .map(PluginLinkOption::detail)
+                .map(|detail| fit_wrapped(&detail, inner_width, detail_lines))
                 .unwrap_or_default();
             let detail = Paragraph::new(detail)
                 .style(Style::default().fg(theme.dimmed))

@@ -345,27 +345,29 @@ impl HomeView {
     /// host terminal can't; over SSH nothing opens, so the URL is copied via
     /// OSC 52 instead.
     pub(in crate::tui) fn open_link(&mut self, url: &str) {
-        self.open_link_with_fallback(url, true);
+        self.open_link_with_fallback(url, true, None);
     }
 
     /// Open a Session's associated record without copying plugin-provided text
     /// to the clipboard when no browser opens it.
     pub(in crate::tui) fn open_record_link(&mut self, url: &str) {
-        self.open_link_with_fallback(url, false);
+        self.open_link_with_fallback(url, false, None);
     }
 
-    /// Open a plugin link. An absolute link carries no token, so its URL is
-    /// shown when no browser opens; a relative one may carry the dashboard
-    /// token and is copied to the clipboard instead, named only by `what`.
+    /// Open a plugin link. An absolute link carries no token and copies nothing;
+    /// a relative one may carry the dashboard token and is copied to the
+    /// clipboard. Neither flash shows the URL; both name `what`.
     pub(in crate::tui) fn open_plugin_link(&mut self, url: &str, is_absolute: bool, what: &str) {
         if is_absolute {
-            self.open_record_link(url);
+            self.open_link_with_fallback(url, false, Some(what));
         } else {
             self.open_dashboard_url(url, what);
         }
     }
 
-    fn open_link_with_fallback(&mut self, url: &str, copy_on_failure: bool) {
+    /// `what` names the link in the flash in place of the URL, for a plugin link
+    /// whose URL must stay hidden.
+    fn open_link_with_fallback(&mut self, url: &str, copy_on_failure: bool, what: Option<&str>) {
         let opened = if crate::util::is_http_url(url) {
             crate::util::open_url::open_url(url)
         } else if crate::util::is_openable_link(url, &self.preview_link_prefixes) {
@@ -381,14 +383,18 @@ impl HomeView {
             ))
         };
         let status = match opened {
-            Ok(()) => format!("opened {url}"),
+            Ok(()) => format!("opened {}", what.unwrap_or(url)),
             Err(e) if copy_on_failure => {
                 crate::tui::clipboard::copy_to_clipboard(url);
                 format!("{e}; copied {url}")
             }
             // Record links intentionally never copy to clipboard; show the URL
-            // so it is still reachable when opening fails (e.g. over SSH).
-            Err(e) => format!("{e}; {url}"),
+            // so it is still reachable when opening fails (e.g. over SSH), unless
+            // `what` names the link instead.
+            Err(e) => match what {
+                Some(what) => format!("{e}; could not open {what}"),
+                None => format!("{e}; {url}"),
+            },
         };
         self.flash_status(status);
     }

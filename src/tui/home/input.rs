@@ -5186,8 +5186,8 @@ impl HomeView {
     }
 
     /// Whether `key_str` can run the command at `index` on Home: it parses, and
-    /// no tool hotkey, core binding, navigation key or earlier plugin command
-    /// claims the same chord first.
+    /// no tool hotkey, core binding, app-level Quit, navigation key or earlier
+    /// plugin command claims the same chord first.
     fn plugin_keybind_reaches(&self, index: usize, key_str: &str) -> bool {
         let Some(chord) = bindings::parse_chord(key_str) else {
             return false;
@@ -5206,6 +5206,15 @@ impl HomeView {
             modifiers |= KeyModifiers::SHIFT;
         }
         let key = KeyEvent::new(chord.code, modifiers);
+        // `App` probes Quit with modifiers stripped and consumes the key before Home
+        // sees it, so Alt or Ctrl on Quit's key does not make it reachable.
+        if bindings::is_bound(
+            bindings::ActionId::Quit,
+            self.strict_hotkeys,
+            &KeyEvent::new(chord.code, KeyModifiers::NONE),
+        ) {
+            return false;
+        }
         if self.match_tool_hotkey(&key).is_some()
             || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
         {
