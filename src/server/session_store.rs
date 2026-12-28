@@ -71,6 +71,7 @@ pub(crate) struct NativeSessionStore {
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
+    local_resume_repair: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,7 +148,7 @@ impl NativeSessionStore {
     }
 
     fn check_physical_source(&self) -> Result<()> {
-        ensure_healthy(&self.state)?;
+        self.check_write_health()?;
         self.storage.verify_bound_profile().map_err(|error| {
             let publication = self.state.publication.blocking_write();
             mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
@@ -160,7 +161,24 @@ impl NativeSessionStore {
         profile: &str,
         status_id: Option<String>,
     ) -> Result<Self> {
-        ensure_healthy(&state)?;
+        Self::open_with_health_scope(state, profile, status_id, false)
+    }
+
+    pub(crate) fn open_for_resume_target(
+        state: Arc<AppState>,
+        profile: &str,
+        local_peer: bool,
+    ) -> Result<Self> {
+        Self::open_with_health_scope(state, profile, None, local_peer)
+    }
+
+    fn open_with_health_scope(
+        state: Arc<AppState>,
+        profile: &str,
+        status_id: Option<String>,
+        local_resume_repair: bool,
+    ) -> Result<Self> {
+        ensure_profile_health(&state, local_resume_repair.then_some(profile))?;
         let storage = match Storage::open(profile, state.file_watch.clone()) {
             Ok(storage) => storage,
             Err(error) => {
@@ -169,7 +187,15 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
-        Ok(Self::with_storage(state, storage, status_id))
+        let mut store = Self::with_storage(state, storage, status_id);
+        store.local_resume_repair = local_resume_repair;
+        store.check_write_health()?;
+        Ok(store)
+    }
+
+    fn check_write_health(&self) -> Result<()> {
+        let repair = self.local_resume_repair && !self.storage.has_data_file_aliases();
+        ensure_profile_health(&self.state, repair.then(|| self.storage.profile()))
     }
 
     pub(crate) fn from_bound_storage(
@@ -188,6 +214,7 @@ impl NativeSessionStore {
             runtime: tokio::runtime::Handle::current(),
             status_id,
             launch_identity: None,
+            local_resume_repair: false,
         }
     }
 
@@ -452,7 +479,7 @@ impl NativeSessionStore {
             .block_on(self.state.session_service.disk_reload_guard());
         let transition = self.storage.acquire_write_transition();
         let publication = self.state.publication.blocking_write();
-        ensure_healthy(&self.state)?;
+        self.check_write_health()?;
         let transition = match transition {
             Ok(transition) => transition,
             Err(error) => {
@@ -460,6 +487,15 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
+        if self.local_resume_repair
+            && *self.state.canonical_health.blocking_read() != crate::daemon::RuntimeHealth::Healthy
+        {
+            self.storage
+                .verify_exclusive_profile_data()
+                .context(NativeStoreUnavailable)?;
+            super::reload::load_profile_details(self.storage.profile())
+                .context(NativeStoreUnavailable)?;
+        }
         let mut rejected = false;
         let mut staged = false;
         let mut commit = || {
@@ -1042,11 +1078,33 @@ impl SessionStore for NativeSessionStore {
 }
 
 fn ensure_healthy(state: &AppState) -> Result<()> {
-    anyhow::ensure!(
-        *state.canonical_health.blocking_read() == crate::daemon::RuntimeHealth::Healthy,
-        NativeStoreUnavailable
-    );
-    Ok(())
+    ensure_profile_health(state, None)
+}
+
+fn ensure_profile_health(state: &AppState, repair: Option<&str>) -> Result<()> {
+    use crate::daemon::{ReloadFailureCode, RuntimeHealth};
+
+    match &*state.canonical_health.blocking_read() {
+        RuntimeHealth::Healthy => Ok(()),
+        RuntimeHealth::Degraded {
+            code: ReloadFailureCode::ProfileData,
+            profiles,
+        } if !profiles.is_empty()
+            && repair.is_some_and(|profile| !profiles.iter().any(|failed| failed == profile)) =>
+        {
+            anyhow::ensure!(
+                state
+                    .canonical_metadata
+                    .blocking_read()
+                    .profiles
+                    .iter()
+                    .any(|entry| Some(entry.name.as_str()) == repair),
+                NativeStoreUnavailable
+            );
+            Ok(())
+        }
+        _ => Err(NativeStoreUnavailable.into()),
+    }
 }
 
 fn mark_profile_failure(

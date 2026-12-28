@@ -230,6 +230,10 @@ impl BetweenPromptTracker {
         }
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.state().active
+    }
+
     pub(super) fn deactivate(&self) {
         self.state().active = false;
     }

@@ -2544,12 +2544,22 @@ pub async fn publish_adopted_completion(
             diagnostic = control_protocol::AdoptedPromptDiagnostic::new(event);
         }
     }
-    if signals.proxy_reset
-        && signals.error.is_none()
-        && matches!(outcome_kind, AdoptedPromptOutcomeKind::Completed)
-        && reason == "prompt_complete"
+    if let Some(reset) = signals
+        .reset
+        .as_ref()
+        .filter(|_| signals.proxy_reset && signals.error.is_none())
     {
-        if let Some(reset) = &signals.reset {
+        let may_park_on_window = match outcome_kind {
+            AdoptedPromptOutcomeKind::Completed => reason == "prompt_complete",
+            AdoptedPromptOutcomeKind::Error => {
+                let previous = diagnostic.take().map(|diagnostic| diagnostic.into_event());
+                let may_park = matches!(&previous, None | Some(Event::PromptRuntimeError { .. }));
+                diagnostic = previous.and_then(control_protocol::AdoptedPromptDiagnostic::new);
+                may_park
+            }
+            AdoptedPromptOutcomeKind::Aborted => false,
+        };
+        if may_park_on_window {
             reason = "rate_limited".into();
             diagnostic = control_protocol::AdoptedPromptDiagnostic::new(Event::RateLimit {
                 info: reset.to_limit(),
@@ -2619,8 +2629,11 @@ pub async fn publish_adopted_completion(
         None
     };
     if let Some(diagnostic) = &mut diagnostic {
-        diagnostic
-            .inherit_rate_limit_hint(|| signals.reset.map(|reset| (reset.window, reset.resets_at)));
+        diagnostic.inherit_rate_limit_hint(|| {
+            signals
+                .reset
+                .and_then(|reset| reset.resets_at.map(|at| (reset.window, at)))
+        });
     }
     if let Some(event) = diagnostic {
         if sender.send(event.into_event()).await.is_err() {

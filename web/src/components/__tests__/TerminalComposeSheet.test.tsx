@@ -243,6 +243,39 @@ describe("TerminalComposeSheet", () => {
     }
   });
 
+  it("tells the Daemon what was fixed once a message is sent, and only where fixes are noticed", async () => {
+    const sent: string[] = [];
+    let suggestions: object | null = { on: true, waiting: 0, phrases: ["pull request"] };
+    vi.spyOn(window, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST") sent.push(`${url as string} ${init.body as string}`);
+      return Response.json({ connection: { provider: "own", live_drafts: true }, suggestions });
+    });
+    vi.mocked(startRecorder).mockImplementation(async ({ policy }, { onDraft }) => {
+      await policy();
+      onDraft("open a pool");
+      return { levels: [], stop: () => async () => ({ ok: true, text: "open a pool request" }), cancel: () => {} };
+    });
+    const round = async (draftKey: string, taken: boolean, emptied = false) => {
+      const { text, type, unmount } = renderSheet(draftKey, taken);
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+      await vi.waitFor(() => expect(text.value).toBe("open a pool request"));
+      if (emptied) type("");
+      type("open a pull request for my secret plan");
+      fireEvent.click(await screen.findByRole("button", { name: "Send" }));
+      unmount();
+    };
+    await round("refused", false);
+    expect(sent).toEqual([]);
+    await round("taken", true);
+    const fixes = [{ heard: "pool request", wanted: "pull request" }];
+    expect(sent).toEqual([`/api/speech/suggestions ${JSON.stringify({ fixes })}`]);
+    await round("emptied", true, true);
+    suggestions = null;
+    await round("cloud", true);
+    expect(sent).toHaveLength(1);
+  });
+
   it("says so when another Session hides the sheet between the arrow and the final text", async () => {
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;

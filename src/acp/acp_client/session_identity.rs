@@ -36,7 +36,7 @@ const MAX_PENDING_UPDATES: usize = MAX_CONTROL_QUEUE_FRAMES
 const MAX_PENDING_BYTES: usize = MAX_CONTROL_QUEUE_BYTES;
 
 // Bounds the child routes one connection holds at once.
-pub(super) const MAX_CHILDREN: usize = 256;
+pub(in crate::acp) const MAX_CHILDREN: usize = 256;
 
 // Only the daemon control reader writes this synthetic transport field.
 pub(super) const CONTROL_FRAME_BYTES_FIELD: &str = "__aoe_control_frame_bytes";
@@ -347,7 +347,7 @@ fn is_adapter_frame(notification: &SessionNotification) -> bool {
 
 /// Evicted child ids with their `cancel_capable`, bounded at `MAX_CHILDREN`.
 #[derive(Default)]
-struct Tombstones {
+pub(in crate::acp) struct Tombstones {
     order: VecDeque<SessionId>,
     capable: HashMap<SessionId, (Option<crate::acp::state::NativeEventOrigin>, bool)>,
 }
@@ -406,7 +406,7 @@ pub enum RequestPolicy {
 }
 
 /// Only an admitted parent can announce a child; routes cannot re-parent or loop.
-fn register_child(
+pub(in crate::acp) fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
     evicted: &mut Tombstones,
     root: Option<&SessionId>,
@@ -543,6 +543,31 @@ fn freeze_child_route(
         .then(|| (child.clone(), route.clone()))
 }
 
+/// The delivery half of [`SessionIngress::mark_delivered`].
+pub(in crate::acp) fn stamp_delivered(
+    children: &mut HashMap<SessionId, ChildRoute>,
+    idle_clock: &mut u64,
+    parent: &SessionId,
+    update: &SubagentUpdate,
+) {
+    let Some(route) = children
+        .get_mut(&update.session_id)
+        .filter(|route| route.parent == *parent)
+    else {
+        return;
+    };
+    match &update.state {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Value(StateUpdate::Idle(_)) => {
+            if route.idle_since.is_none() {
+                *idle_clock += 1;
+                route.idle_since = Some(*idle_clock);
+            }
+        }
+        MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
+    }
+}
+
 fn cancel_capable(update: &SubagentUpdate, current: bool) -> bool {
     match &update.capabilities {
         MaybeUndefined::Undefined => current,
@@ -582,9 +607,40 @@ pub(super) struct OriginalQuotaCaptures {
 struct OriginalWindowQuota {
     history: Arc<OriginalIngressHistory>,
     window_id: crate::acp::protocol::AcpPromptWindowId,
-    rejections: HashMap<String, i64>,
+    windows: HashMap<String, WindowReport>,
     proxy_reset: bool,
     turn_error: Option<crate::acp::aoe_meta::TurnError>,
+}
+
+#[derive(Clone, Copy)]
+struct WindowReport {
+    received_ms: i64,
+    // Outer None marks recovery, inner None marks a rejection with no reset.
+    rejection: Option<Option<i64>>,
+}
+
+impl WindowReport {
+    fn apply(&mut self, received_ms: i64, rejection: Option<Option<i64>>) {
+        if received_ms < self.received_ms {
+            if self.rejection == Some(None)
+                && rejection
+                    .flatten()
+                    .is_some_and(|at| at > self.received_ms / 1000)
+            {
+                self.rejection = rejection;
+            }
+            return;
+        }
+        self.received_ms = received_ms;
+        if rejection != Some(None)
+            || !self
+                .rejection
+                .flatten()
+                .is_some_and(|at| at > received_ms / 1000)
+        {
+            self.rejection = rejection;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -599,9 +655,10 @@ impl OriginalQuotaCaptures {
         &mut self,
         history: &Arc<OriginalIngressHistory>,
         window_id: crate::acp::protocol::AcpPromptWindowId,
-        limit: Option<Result<super::rate_limit::RateLimitRejection, &str>>,
+        limit: Option<Result<(&str, Option<i64>), &str>>,
         turn_error: Option<&crate::acp::aoe_meta::TurnError>,
         proxy: bool,
+        received_ms: i64,
     ) -> Result<(), ()> {
         let mut index = self.windows.iter().position(|window| {
             window.window_id == window_id
@@ -627,39 +684,52 @@ impl OriginalQuotaCaptures {
             let slot = *index.get_or_insert_with(|| self.open(history, window_id));
             self.windows[slot].turn_error = Some(turn_error.clone());
         }
-        if let Some(Ok(rejection)) = limit {
-            let exists = index.is_some_and(|index| {
-                self.windows[index]
-                    .rejections
-                    .contains_key(&rejection.window)
-            });
-            if !exists
-                && (self.reports >= MAX_PENDING_UPDATES
-                    || rejection.window.len() > MAX_PENDING_BYTES - self.name_bytes)
-            {
-                return Err(());
+        let Some(limit) = limit else { return Ok(()) };
+        let (name, rejection) = match limit {
+            Ok((name, reset)) => (name, Some(reset)),
+            Err(name) => (name, None),
+        };
+        if !proxy && rejection.is_none() {
+            if let Some(index) = index {
+                let window = &mut self.windows[index];
+                if let Some((name, _)) = window.windows.remove_entry(name) {
+                    self.reports -= 1;
+                    self.name_bytes -= name.len();
+                }
+                if window.windows.is_empty() && window.turn_error.is_none() {
+                    self.windows.swap_remove(index);
+                }
             }
-            let index = index.unwrap_or_else(|| self.open(history, window_id));
-            if !exists {
-                self.reports += 1;
-                self.name_bytes += rejection.window.len();
-            }
-            self.windows[index].proxy_reset = proxy;
-            self.windows[index]
-                .rejections
-                .insert(rejection.window, rejection.resets_at_secs);
             return Ok(());
         }
-        if let (Some(index), Some(Err(quota_window))) = (index, limit) {
-            if let Some((name, _)) = self.windows[index].rejections.remove_entry(quota_window) {
-                self.reports -= 1;
-                self.name_bytes -= name.len();
-            }
-            if self.windows[index].rejections.is_empty() && self.windows[index].turn_error.is_none()
-            {
-                self.windows.swap_remove(index);
+        if let Some(index) = index {
+            let window = &mut self.windows[index];
+            if let Some(report) = window.windows.get_mut(name) {
+                report.apply(received_ms, rejection);
+                if rejection.is_some() {
+                    window.proxy_reset = proxy;
+                }
+                return Ok(());
             }
         }
+        if self.reports >= MAX_PENDING_UPDATES || name.len() > MAX_PENDING_BYTES - self.name_bytes {
+            // Recoveries never open a quota park. Keep a tombstone only when it fits.
+            return if rejection.is_some() { Err(()) } else { Ok(()) };
+        }
+        let index = index.unwrap_or_else(|| self.open(history, window_id));
+        self.reports += 1;
+        self.name_bytes += name.len();
+        let window = &mut self.windows[index];
+        if rejection.is_some() {
+            window.proxy_reset = proxy;
+        }
+        window.windows.insert(
+            name.to_owned(),
+            WindowReport {
+                received_ms,
+                rejection,
+            },
+        );
         Ok(())
     }
 
@@ -671,7 +741,7 @@ impl OriginalQuotaCaptures {
         self.windows.push(OriginalWindowQuota {
             history: Arc::clone(history),
             window_id,
-            rejections: HashMap::new(),
+            windows: HashMap::new(),
             proxy_reset: false,
             turn_error: None,
         });
@@ -690,14 +760,19 @@ impl OriginalQuotaCaptures {
             return OriginalTurnSignals::default();
         };
         let window = self.windows.swap_remove(index);
-        self.reports -= window.rejections.len();
-        self.name_bytes -= window.rejections.keys().map(String::len).sum::<usize>();
+        self.reports -= window.windows.len();
+        self.name_bytes -= window.windows.keys().map(String::len).sum::<usize>();
         if let Some(error) = &window.turn_error {
             self.reports -= 1;
             self.name_bytes -= error.message.as_ref().map_or(0, String::len);
         }
         OriginalTurnSignals {
-            reset: super::rate_limit::latest_future_reset(window.rejections.iter(), now),
+            reset: super::rate_limit::latest_future_reset(
+                window.windows.iter().filter_map(|(name, report)| {
+                    report.rejection.as_ref().map(|reset| (name, reset))
+                }),
+                now,
+            ),
             proxy_reset: window.proxy_reset,
             error: window.turn_error,
         }
@@ -912,16 +987,19 @@ impl SessionIngress {
         let SessionUpdate::UsageUpdate(usage) = &update.notification.update else {
             return true;
         };
-        let limit = rate_limit_rejection_from_meta(&usage.meta)
-            .map(Ok)
+        let rejection = rate_limit_rejection_from_meta(&usage.meta);
+        let limit = rejection
+            .as_ref()
+            .map(|report| Ok((report.window.as_str(), Some(report.resets_at_secs))))
             .or_else(|| recovered_rate_limit_window(&usage.meta).map(Err));
-        self.capture_original_signals(update, limit, None, false)
+        self.capture_original_signals(update, limit, None, false, 0)
     }
 
     pub(super) fn capture_original_proxy_signals(
         &self,
         update: &IngressUpdate,
         envelope: &crate::acp::aoe_meta::Envelope,
+        received_ms: i64,
     ) -> bool {
         if envelope.rate_limit.is_none() && envelope.turn_error.is_none() {
             return true;
@@ -935,15 +1013,22 @@ impl SessionIngress {
             .rate_limit
             .as_ref()
             .and_then(super::rate_limit::primitive_rate_limit_update);
-        self.capture_original_signals(update, limit, envelope.turn_error.as_ref(), true)
+        self.capture_original_signals(
+            update,
+            limit,
+            envelope.turn_error.as_ref(),
+            true,
+            received_ms,
+        )
     }
 
     fn capture_original_signals(
         &self,
         update: &IngressUpdate,
-        limit: Option<Result<super::rate_limit::RateLimitRejection, &str>>,
+        limit: Option<Result<(&str, Option<i64>), &str>>,
         turn_error: Option<&crate::acp::aoe_meta::TurnError>,
         proxy: bool,
+        received_ms: i64,
     ) -> bool {
         use crate::acp::protocol::AcpPromptObservation;
         if update.suppress_replay {
@@ -978,7 +1063,7 @@ impl SessionIngress {
             .original_quota
             .lock()
             .expect("original quota captures")
-            .record(history, window_id, limit, turn_error, proxy);
+            .record(history, window_id, limit, turn_error, proxy, received_ms);
         if recorded.is_ok() {
             return true;
         }
@@ -1981,22 +2066,7 @@ impl SessionIngress {
             idle_clock,
             ..
         } = &mut *state;
-        let Some(route) = children
-            .get_mut(&update.session_id)
-            .filter(|route| route.parent == *parent)
-        else {
-            return;
-        };
-        match &update.state {
-            MaybeUndefined::Undefined => {}
-            MaybeUndefined::Value(StateUpdate::Idle(_)) => {
-                if route.idle_since.is_none() {
-                    *idle_clock += 1;
-                    route.idle_since = Some(*idle_clock);
-                }
-            }
-            MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
-        }
+        stamp_delivered(children, idle_clock, parent, update);
     }
 
     /// Whether the route cap refused a new subagent since the last call.

@@ -19,6 +19,7 @@ const mockMarkSeen = vi.mocked(markTipSeen);
 
 afterEach(() => {
   vi.clearAllMocks();
+  vi.restoreAllMocks();
 });
 
 function resp(over: Partial<TipsResponse> = {}): TipsResponse {
@@ -48,5 +49,31 @@ describe("useTips", () => {
 
     act(() => result.current.close());
     expect(result.current.isOpen).toBe(false);
+  });
+
+  it.each([
+    { where: "the native app", ua: "AoEApp/1", shown: ["a", "b"], opensOn: "b" },
+    {
+      where: "a browser",
+      ua: "Version/26.1 Safari/604.1",
+      shown: ["a", "install-dashboard-pwa", "b"],
+      opensOn: "install-dashboard-pwa",
+    },
+  ])("in $where opens on $opensOn", async ({ ua, shown, opensOn }) => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(`Mozilla/5.0 (iPhone) ${ua}`);
+    const [a, b] = resp().tips;
+    mockFetch.mockResolvedValue(
+      resp({ tips: [a!, { id: "install-dashboard-pwa", title: "Install", body: "bi", seen: false }, b!] }),
+    );
+    const { result } = renderHook(() => useTips());
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.tips.map((t) => t.id)).toEqual(shown);
+
+    act(() => result.current.open());
+    expect(shown[result.current.startIndex]).toBe(opensOn);
+    expect(mockMarkSeen.mock.calls).toEqual([[opensOn]]);
+    // In the app the install tip is still unseen, but it must not make an empty or wrong tip open by itself.
+    act(() => result.current.markSeen("b"));
+    expect(result.current.hasUnseen).toBe(false);
   });
 });

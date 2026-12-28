@@ -81,6 +81,10 @@ pub struct AgentStoreDeclaration {
     /// A recorded conversation keeps its store when config later moves it.
     #[serde(default = "pin_per_conversation_default")]
     pub pin_per_conversation: bool,
+    /// Requires API 75: a conversation's file, relative to the store, where `*`
+    /// is the folder that holds it and `{session_id}` its conversation id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_files: Option<String>,
 }
 
 fn pin_per_conversation_default() -> bool {

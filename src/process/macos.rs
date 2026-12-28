@@ -968,7 +968,11 @@ fn staging_tool_before(
                 "cannot make staging diagnostics nonblocking"
             );
         }
-        fn drain(pipe: &mut impl std::io::Read, bytes: &mut Vec<u8>) -> anyhow::Result<bool> {
+        fn drain(
+            program: &std::ffi::OsStr,
+            pipe: &mut impl std::io::Read,
+            bytes: &mut Vec<u8>,
+        ) -> anyhow::Result<bool> {
             let mut buffer = [0u8; 8192];
             // Bound each pass too: continuously writing output must not defer
             // checking the tool deadline.
@@ -978,7 +982,8 @@ fn staging_tool_before(
                     Ok(count) => {
                         anyhow::ensure!(
                             bytes.len() + count <= STAGING_TOOL_OUTPUT,
-                            "macOS staging tool exceeded diagnostic limit"
+                            "{}, so AoE did not use its output",
+                            super::printed_too_much(program, STAGING_TOOL_OUTPUT)
                         );
                         bytes.extend_from_slice(&buffer[..count]);
                     }
@@ -997,8 +1002,8 @@ fn staging_tool_before(
                 Instant::now() < deadline,
                 "macOS staging tool deadline expired"
             );
-            let out_done = drain(&mut stdout, &mut out)?;
-            let err_done = drain(&mut stderr, &mut err)?;
+            let out_done = drain(command.get_program(), &mut stdout, &mut out)?;
+            let err_done = drain(command.get_program(), &mut stderr, &mut err)?;
             if status.is_none() {
                 status = child.try_wait()?;
             }

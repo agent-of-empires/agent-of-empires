@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { reportError } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
 
@@ -8,10 +9,28 @@ import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
  *  message with a recap from before the switch and any prompt the old agent never
  *  processed. The rate-limit trigger frames the recap as a handoff. */
 type SwitchTrigger = "rate_limit" | "manual";
+const PRIMER_REQUEST_TIMEOUT_MS = 15_000;
+
+// The successful switch can remount its own dialog before the recap arrives.
+// Keep its POST and primer one exclusive operation per Session across that remount.
+const inFlightHandoffs = new Map<string, "switching" | "recap">();
+const handoffListeners = new Set<() => void>();
+
+function subscribeHandoffs(listener: () => void): () => void {
+  handoffListeners.add(listener);
+  return () => {
+    handoffListeners.delete(listener);
+  };
+}
+
+function publishHandoffs(): void {
+  handoffListeners.forEach((listener) => listener());
+}
 
 interface Props {
   open: boolean;
   sessionId: string;
+  sessionTitle?: string;
   currentAgent: string | null;
   onClose: () => void;
   onPrefill: (text: string) => void;
@@ -23,6 +42,7 @@ interface Props {
 export function SwitchAgentModal({
   open,
   sessionId,
+  sessionTitle,
   currentAgent,
   onClose,
   onPrefill,
@@ -33,9 +53,14 @@ export function SwitchAgentModal({
   const [selected, setSelected] = useState<string | null>(null);
   const agentName = useAgentDisplayNames();
   const [loading, setLoading] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const handoff = useSyncExternalStore(
+    subscribeHandoffs,
+    () => inFlightHandoffs.get(sessionId),
+    () => undefined,
+  );
+  const submitting = handoff !== undefined;
+  const switching = handoff === "switching";
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -70,7 +95,7 @@ export function SwitchAgentModal({
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    // abortRef belongs to the handoff's primer fetch, so it must not be aborted here.
+    // The handoff owns its primer fetch across remounts, independent of this list request.
     return () => {
       cancelled = true;
     };
@@ -80,11 +105,11 @@ export function SwitchAgentModal({
   useLayoutEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) onClose();
+      if (e.key === "Escape" && !switching) onClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, submitting, onClose]);
+  }, [open, switching, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -99,8 +124,11 @@ export function SwitchAgentModal({
   if (!open) return null;
 
   const handleConfirm = async () => {
-    if (!selected) return;
-    setSubmitting(true);
+    if (!selected || inFlightHandoffs.has(sessionId)) return;
+    const sessionName = sessionTitle || sessionId;
+    const targetName = agentName(selected);
+    inFlightHandoffs.set(sessionId, "switching");
+    publishHandoffs();
     setError(null);
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
@@ -108,10 +136,16 @@ export function SwitchAgentModal({
         setError("Switch failed: server returned no response.");
         return;
       }
+      onClose();
+      inFlightHandoffs.set(sessionId, "recap");
+      publishHandoffs();
+      // Bound only the recap GET, not the mutating POST.
       const controller = new AbortController();
-      abortRef.current = controller;
-      const primer = await fetchContextPrimer(sessionId, result.before_seq, controller.signal);
-      if (controller.signal.aborted) return;
+      const timer = setTimeout(() => controller.abort(), PRIMER_REQUEST_TIMEOUT_MS);
+      const response = await fetchContextPrimer(sessionId, result.before_seq, controller.signal).finally(() =>
+        clearTimeout(timer),
+      );
+      const primer = controller.signal.aborted ? null : response;
       const recap = primer?.primer?.trim() ?? "";
       const unprocessed = primer?.unprocessed_prompt?.trim() ?? "";
       const prefill = buildHandoffPrefill({
@@ -122,11 +156,16 @@ export function SwitchAgentModal({
         rateLimited,
       });
       onPrefill(prefill);
-      onClose();
+      if (controller.signal.aborted) {
+        reportError(
+          `${sessionName} now runs ${targetName}, but its recap didn’t load. Its handoff note is missing the recap. Add what the Agent needs to the message box before you send.`,
+        );
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Switch failed.");
     } finally {
-      setSubmitting(false);
+      inFlightHandoffs.delete(sessionId);
+      publishHandoffs();
     }
   };
 
@@ -141,18 +180,20 @@ export function SwitchAgentModal({
       title={title}
       describedBy={false}
       panelClassName="md:w-[32rem] md:max-h-[90vh]"
-      onDismiss={submitting ? undefined : onClose}
+      onDismiss={switching ? undefined : onClose}
       footer={
         <>
-          <CancelButton onClick={() => !submitting && onClose()} disabled={submitting} />
+          <CancelButton onClick={() => !switching && onClose()} disabled={switching} />
           <ConfirmButton
             buttonRef={confirmRef}
             onClick={handleConfirm}
             disabled={!selected || submitting || !hasAlternatives}
           >
-            {submitting
-              ? "Switching..."
-              : `${rateLimited ? "Continue in" : "Switch to"} ${selected ? agentName(selected) : ""}`}
+            {handoff === "recap"
+              ? "Loading recap..."
+              : switching
+                ? "Switching..."
+                : `${rateLimited ? "Continue in" : "Switch to"} ${selected ? agentName(selected) : ""}`}
           </ConfirmButton>
         </>
       }

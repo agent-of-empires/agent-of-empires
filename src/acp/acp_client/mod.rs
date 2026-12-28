@@ -160,6 +160,7 @@ pub struct AcpClient {
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
     /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
@@ -208,7 +209,10 @@ pub struct SessionState {
     terminals: TerminalManager,
     pub terminal_claim: Arc<TerminalClaim>,
     pub cancel_deadline: Arc<std::sync::Mutex<Option<CancelGrace>>>,
-    rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
+    unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    claims: Arc<aoe_ingress::Claims>,
     original_quota: Arc<std::sync::Mutex<session_identity::OriginalQuotaCaptures>>,
     publication: Arc<tokio::sync::Mutex<()>>,
     turns: Arc<TurnTracker>,
@@ -276,6 +280,9 @@ impl Default for SessionState {
             terminal_claim: Arc::new(TerminalClaim::new()),
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
+            unowned_windows: Arc::default(),
+            window_set_at: Arc::default(),
+            claims: Arc::default(),
             original_quota: Arc::default(),
             publication: Arc::default(),
             turns: Arc::default(),
@@ -564,6 +571,7 @@ impl Launch {
             control_loss: None,
             reattach: None,
             turns: self.state.turns.clone(),
+            claims: self.state.claims.clone(),
             pre_assignment,
             carried_prompts: self.carried_prompts,
         };
@@ -807,6 +815,7 @@ impl AcpClient {
             control_loss: None,
             reattach: None,
             turns: Arc::default(),
+            claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
         };
@@ -877,6 +886,18 @@ impl AcpClient {
             .await
             .expect("recorder drain")
             .expect("recorder acknowledgement");
+    }
+
+    /// Whether the proxy owns the usage limit, so core must not read it from text.
+    pub(crate) fn handles_rate_limit(&self) -> bool {
+        self.claims
+            .handles(crate::acp::aoe_meta::Primitive::RateLimit)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn test_claim_rate_limit(&self) {
+        let claimed = [crate::acp::aoe_meta::Primitive::RateLimit];
+        self.claims.claim(claimed.into_iter().collect());
     }
 
     /// Attached and stdio clients have none.

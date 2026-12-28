@@ -7,7 +7,7 @@ use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
@@ -20,6 +20,8 @@ struct Frame {
     live_original: bool,
     /// The prompt epoch when the frame arrived, not when it is released.
     epoch: u64,
+    /// The last turn a report on this frame may count for, taken on arrival too.
+    turn: u64,
     envelope: Option<Envelope>,
 }
 
@@ -36,6 +38,7 @@ pub(super) struct Delivered {
     pub(super) notification: IngressUpdate,
     pub(super) local_prompt_signals: bool,
     pub(super) epoch: u64,
+    pub(super) turn: u64,
     /// Set when its lifecycle primitives may be applied: live, not replayed
     /// history, and the lease they derive was taken.
     pub(super) lifecycle: Option<Lifecycle>,
@@ -56,16 +59,39 @@ pub(super) enum Ingested {
     DeliverThenLost(Vec<Delivered>, IntegrationLostReason, Vec<Event>),
 }
 
+/// What the proxy owns. Held in `SessionState`, so the client can answer for it.
+#[derive(Default)]
+pub(super) struct Claims {
+    handled: AtomicU16,
+    lost: AtomicBool,
+}
+
+impl Claims {
+    fn handled(&self) -> Handled {
+        Handled::from_bits(self.handled.load(Ordering::Relaxed))
+    }
+
+    /// A lost integration claims nothing, so core's prompt-error and text reading returns.
+    pub(super) fn handles(&self, primitive: Primitive) -> bool {
+        !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn claim(&self, handled: Handled) {
+        self.handled.store(handled.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// Strictness depends on the hello: an agent that proved it is proxied is held
 /// to the contract, any other agent's malformed `_meta.aoe` is ignored.
 #[derive(Default)]
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
-    handled: AtomicU16,
-    lost: AtomicBool,
+    claims: Arc<Claims>,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
+    arrival_turn: AtomicU64,
     order: Mutex<ArrivalOrder<Frame>>,
     /// Orders lifecycle events with the lapse that closes them, so a stale
     /// `Finished` cannot land after the `Started` of a renewal.
@@ -73,12 +99,21 @@ pub(super) struct AoeIngress {
 }
 
 impl AoeIngress {
+    pub(super) fn new(claims: Arc<Claims>) -> Self {
+        Self {
+            claims,
+            ..Self::default()
+        }
+    }
+
     /// Adapter frames are numbered per connection, so each starts clean.
     /// Returns the events finishing the tasks and runs the last one left open.
     pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
-        self.handled.store(handled.to_bits(), Ordering::Relaxed);
-        self.lost.store(false, Ordering::Relaxed);
+        self.claims
+            .handled
+            .store(handled.to_bits(), Ordering::Relaxed);
+        self.claims.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
         finished
@@ -91,13 +126,12 @@ impl AoeIngress {
 
     /// The primitives this connection's proxy owns; empty when unproxied.
     pub(super) fn handled(&self) -> Handled {
-        Handled::from_bits(self.handled.load(Ordering::Relaxed))
+        self.claims.handled()
     }
 
     /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
-    /// A lost integration claims nothing, so core's prompt-error and text reading returns.
     pub(super) fn handles(&self, primitive: Primitive) -> bool {
-        !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
+        self.claims.handles(primitive)
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -116,13 +150,18 @@ impl AoeIngress {
     /// Returns the events finishing the tasks and runs the old session left
     /// open.
     pub(super) fn session_reset(&self) -> Vec<Event> {
-        self.lost.store(false, Ordering::Relaxed);
+        self.claims.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         self.order
             .lock()
             .expect("aoe ordering mutex poisoned")
             .session_reset();
         finished
+    }
+
+    /// The turn the frames ingested next arrived in, or else the one that opens next.
+    pub(super) fn note_arrival_turn(&self, turn: u64) {
+        self.arrival_turn.store(turn, Ordering::Relaxed);
     }
 
     pub(super) fn ingest(
@@ -134,12 +173,13 @@ impl AoeIngress {
     ) -> Ingested {
         let native = notification.evidence.physical_source.is_some();
         let local_prompt_signals = live && (!native || notification.current_scope.is_some());
-        let live_original = live && native;
+        let live_original = native && !notification.suppress_replay;
         let update = serde_json::to_value(&notification.notification.update);
         // A tailer frame carries an anchor even when its envelope is invalid,
         // and takes no adapter frame number.
+        let turn = self.arrival_turn.load(Ordering::Relaxed);
         let is_adapter_frame = !update.as_ref().is_ok_and(aoe_meta::is_anchored);
-        if self.lost.load(Ordering::Relaxed) {
+        if self.claims.lost.load(Ordering::Relaxed) {
             // Nothing is delivered, but the proxy keeps numbering adapter
             // frames, so the count must too or anchors lag after recovery.
             if is_adapter_frame {
@@ -166,6 +206,7 @@ impl AoeIngress {
                     notification,
                     local_prompt_signals,
                     epoch,
+                    turn,
                     lifecycle: None,
                     original_signals: None,
                     ephemeral: false,
@@ -200,6 +241,7 @@ impl AoeIngress {
             admit_leases: local_prompt_signals && !loading_history,
             live_original: live_original && !loading_history,
             epoch,
+            turn,
             envelope: envelope.clone(),
         };
         let mut order = self.order.lock().expect("aoe ordering mutex poisoned");
@@ -211,6 +253,7 @@ impl AoeIngress {
                 notification: frame.notification,
                 local_prompt_signals,
                 epoch,
+                turn,
                 lifecycle: None,
                 original_signals: None,
                 ephemeral: frame
@@ -265,6 +308,7 @@ impl AoeIngress {
                 notification: frame.notification,
                 local_prompt_signals: frame.local_prompt_signals,
                 epoch: frame.epoch,
+                turn: frame.turn,
                 lifecycle,
                 original_signals: envelope.filter(|envelope| {
                     frame.live_original
@@ -309,6 +353,12 @@ impl AoeIngress {
             return Ok((false, false));
         }
         let was_open = self.leases.apply_all(&ops, now_ms)?;
+        if let (Some(lease), Some(_)) = (&envelope.lease, &envelope.wakeup) {
+            // The explicit op is first; a lease already open keeps what it covers.
+            if lease.op != aoe_meta::LeaseVerb::Release && !was_open[0] {
+                self.leases.mark_wakeup_only(&lease.id);
+            }
+        }
         let open = |slot: Option<usize>| slot.is_some_and(|i| was_open[i]);
         Ok((open(slots.0), open(slots.1)))
     }
@@ -319,7 +369,7 @@ impl AoeIngress {
         let mut order = self.order.lock().expect("aoe ordering mutex poisoned");
         let released = order.skip_frames(n);
         drop(order);
-        if self.lost.load(Ordering::Relaxed) {
+        if self.claims.lost.load(Ordering::Relaxed) {
             return Ingested::Deliver(Vec::new());
         }
         self.deliver(released, now_ms)
@@ -333,7 +383,7 @@ impl AoeIngress {
     }
 
     fn lose(&self, reason: IntegrationLostReason) -> Ingested {
-        self.lost.store(true, Ordering::Relaxed);
+        self.claims.lost.store(true, Ordering::Relaxed);
         // Later frames are swallowed, so no release can arrive.
         Ingested::Lost(reason, finish_events(self.leases.clear()))
     }
@@ -616,9 +666,9 @@ mod tests {
         let i = ingress(true);
         let lease = json!({"v":4,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":60000}});
         assert_eq!(ids(i.ingest(frame("t1", lease), true, 0, 0)), ["t1"]);
-        assert!(i.leases.working(1) && i.leases.any_live(1));
+        assert!(i.leases.working(1) && i.leases.holds_reset(1));
         i.session_reset();
-        assert!(!i.leases.working(1) && !i.leases.any_live(1));
+        assert!(!i.leases.working(1) && !i.leases.holds_reset(1));
         // The new session can still take its own.
         let again = json!({"v":4,"key":"l2","lease":{"id":"bg2","kind":"task","ttl_ms":60000}});
         ids(i.ingest(frame("t2", again), true, 0, 2));
@@ -644,7 +694,7 @@ mod tests {
         for n in 0..2 {
             ids(i.ingest(frame("f", json!(null)), true, 0, n));
         }
-        assert!(!i.leases.any_live(1), "no historical lease is taken");
+        assert!(!i.leases.holds_reset(1), "no historical lease is taken");
         ids(i.ingest(frame("live", lease("new", None)), true, 0, 1));
         assert!(i.leases.working(2), "a live lease after the load applies");
     }

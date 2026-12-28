@@ -1,4 +1,4 @@
-use super::*;
+use super::{notifications::now_ms, *};
 use crate::acp::{
     acp_client::ProxyFailurePolicy,
     agent_compat::ProxyCompat,
@@ -151,8 +151,8 @@ async fn a_late_terminal_never_ends_a_newer_turn() {
         None,
         Default::default(),
     );
-    let old = shared.start_turn().await;
-    let newer = shared.start_turn().await;
+    let old = shared.start_turn(now_ms()).await;
+    let newer = shared.start_turn(now_ms()).await;
     assert!(shared.terminal_claim.claim());
 
     state.turns.end(Some(old));
@@ -192,13 +192,13 @@ async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
         turn: shared.terminal_claim.current_turn(),
         scope: None,
     });
-    let adopted = shared.start_turn().await;
+    let adopted = shared.start_turn(now_ms()).await;
     assert_eq!(
         state.turns.begin_cancel(Some(adopted)),
         crate::acp::acp_client::CancelClaim::InProgress
     );
     *shared.cancel_deadline.lock().unwrap() = None;
-    let fresh = shared.start_turn().await;
+    let fresh = shared.start_turn(now_ms()).await;
     assert_eq!(
         state.turns.begin_cancel(Some(fresh)),
         crate::acp::acp_client::CancelClaim::Proceed
@@ -209,6 +209,7 @@ struct DirectConnection {
     events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
     connection: tokio::task::JoinHandle<()>,
     agent: tokio::task::JoinHandle<()>,
+    agent_write: SharedWrite,
     _commands: mpsc::Sender<super::super::commands::QueuedClientCmd>,
     _cwd: tempfile::TempDir,
 }
@@ -331,6 +332,7 @@ async fn spawn_direct_connection(
             events,
             connection,
             agent,
+            agent_write,
             _commands: commands,
             _cwd: cwd,
         },
@@ -421,6 +423,52 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
         fake.agent.abort();
         fake.connection.abort();
     }
+}
+
+/// An unknown reset still parks the agent-initiated turn past a wakeup-only lease.
+#[tokio::test]
+async fn rejected_window_parks_without_waiting_for_a_wakeup() {
+    let (ready, mut fake) = spawn_direct_connection("s-limit", "", None, false).await;
+    ready.unwrap();
+
+    let update = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "s-limit", "update": {
+            "sessionUpdate": "usage_update", "used": 10, "size": 100,
+            "cost": {"amount": 0.1, "currency": "USD"},
+            "_meta": {"aoe": {
+                "v": 4, "key": "quota-on-wakeup",
+                "lease": {"id": "l", "kind": "task", "op": "acquire", "ttl_ms": 600_000},
+                "wakeup": {"at": "2099-01-01T00:00:00Z"},
+                "rate_limit": {"status": "rejected", "window": "five_hour"}
+            }}
+        }}
+    });
+    write_line(&fake.agent_write, &update.to_string()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_limit = false;
+        while let Some(event) = fake.next_event().await {
+            match event {
+                Event::RateLimit { info } => {
+                    assert_eq!(info.kind, "five_hour");
+                    assert_eq!(info.resets_at, None);
+                    saw_limit = true;
+                }
+                Event::Stopped { reason, .. } => {
+                    assert!(saw_limit);
+                    assert_eq!(reason, "rate_limited");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("connection closed without reporting rate-limited stop");
+    })
+    .await
+    .expect("park before the wakeup lease expires");
+    fake.agent.abort();
+    fake.connection.abort();
 }
 
 fn proxy_update() -> (

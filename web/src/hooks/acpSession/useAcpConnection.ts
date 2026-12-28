@@ -565,7 +565,7 @@ export function useAcpConnection(
             return;
           }
           if (!opened) {
-            // A peer that sends anything but a matching hello is a different protocol; the close probes it.
+            // A peer that sends anything but a matching hello is a different protocol.
             if (
               typeof data === "object" &&
               data !== null &&

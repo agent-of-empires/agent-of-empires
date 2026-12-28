@@ -213,6 +213,7 @@ import {
   deliverMobileKeyboardProxyInput,
 } from "./lib/mobileKeyboardProxy";
 import { hydrateWebUiStateFromServer, initWebUiSync } from "./lib/webUiSync";
+import { ServerSwitcher } from "./components/ServerSwitcher";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { SnoozeModal } from "./components/sidebar/SnoozeModal";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
@@ -362,6 +363,7 @@ import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/Overflow
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
 import { scannedDeviceCode } from "./lib/deviceCode";
+import { onServersSaved, parseServers, type ServerList } from "./lib/servers";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
 import { DiffScopeContext, loadDiffScope, saveDiffScope, type DiffScope, type DiffScopeState } from "./lib/diffScope";
@@ -438,6 +440,7 @@ export default function App() {
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
   const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
   const [sidebarCountsShown, setSidebarCountsShown] = useState(true);
+  const [servers, setServers] = useState<ServerList>({ ownName: "", others: [] });
   const [mobileKeyBar, setMobileKeyBar] = useState<MobileKeyBar>(() => parseMobileKeyBar(null));
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
@@ -447,6 +450,7 @@ export default function App() {
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
     setPanelDefaults(parsePanelDefaults(settings));
     setSidebarCountsShown(parseSidebarCountsShown(settings));
+    setServers(parseServers(settings));
     setMobileKeyBar(parseMobileKeyBar(settings));
   }, []);
 
@@ -460,6 +464,7 @@ export default function App() {
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
+  useEffect(() => onServersSaved((others) => setServers((now) => ({ ...now, others }))), []);
 
   useEffect(() => {
     const onTokenExpired = () => setTokenExpired(true);
@@ -573,7 +578,12 @@ export default function App() {
                   inside its own return. */}
                 <PluginUiProvider>
                   <SidebarCountsShownContext.Provider value={sidebarCountsShown}>
-                    <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
+                    <AppContent
+                      loginRequired={loginRequired}
+                      onLogout={handleLogout}
+                      resolvedTheme={resolvedTheme}
+                      servers={servers}
+                    />
                   </SidebarCountsShownContext.Provider>
                 </PluginUiProvider>
                 <ElevationPrompt />
@@ -625,10 +635,12 @@ function AppContent({
   loginRequired,
   onLogout,
   resolvedTheme,
+  servers,
 }: {
   loginRequired: boolean;
   onLogout: () => void;
   resolvedTheme: ResolvedTheme | null;
+  servers: ServerList;
 }) {
   // Wire the localStorage write chokepoint and pull the server-side UI-state
   // blob into localStorage. AppContent only mounts past auth, so this runs as
@@ -1160,7 +1172,13 @@ function AppContent({
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
   const [showAddDevice, setShowAddDevice] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [sidebarOpen, setSidebarOpen] = useState(isMdUp);
+  // Turned upright, a phone starts with its drawer closed; turned back, the sidebar is as it was left when wide.
+  const [sidebarLayout, setSidebarLayout] = useState<{ isMdUp: boolean; wideOpen?: boolean }>({ isMdUp });
+  if (sidebarLayout.isMdUp !== isMdUp) {
+    setSidebarLayout({ isMdUp, wideOpen: isMdUp ? sidebarLayout.wideOpen : sidebarOpen });
+    setSidebarOpen(isMdUp ? (sidebarLayout.wideOpen ?? sidebarOpen) : false);
+  }
   const lastSidebarFocus = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const remember = (event: FocusEvent) => {
@@ -1944,7 +1962,7 @@ function AppContent({
   const handleSwitchView = useCallback(
     async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
       const target: Surface = toStructured ? "structured" : "terminal";
-      const seq = beginSwitchView();
+      const seq = beginSwitchView(sessionId);
       let session = readSessions().find((s) => s.id === sessionId);
       if (!session) return;
       const preferenceAtStart = readSurfacePreference();
@@ -2044,7 +2062,7 @@ function AppContent({
   // A stale dialog's late success must not close a dialog retargeted to another session.
   const handleSwitchedToTerminal = useCallback(
     (sessionId: string, preferenceAtOpen: SurfacePreference) => {
-      supersedeSwitchView();
+      supersedeSwitchView(sessionId);
       if (readSurfacePreference() === preferenceAtOpen) {
         setSurfacePreference(preferenceFor("terminal", "terminal"));
       }
@@ -3833,6 +3851,14 @@ function AppContent({
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
                     onSettings={handleOpenSettings}
+                    serverSwitcher={
+                      !caps.cityhall && (
+                        <ServerSwitcher
+                          servers={servers}
+                          onManage={caps.readOnly ? undefined : () => openSettingsTab("security", "web.servers")}
+                        />
+                      )
+                    }
                     onDeleteSession={handleDeleteSession}
                     onRestoreSession={handleRestoreSession}
                     onEmptyTrash={handleEmptyTrash}
@@ -4074,6 +4100,8 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
+                        // Earlier switch clicks, on any Session, are now stale.
+                        onConfirm: () => supersedeSwitchView(),
                         onSwitched: () =>
                           handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}

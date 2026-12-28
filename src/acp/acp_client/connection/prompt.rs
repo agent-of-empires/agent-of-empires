@@ -402,12 +402,13 @@ impl Session {
                 );
                 let terminal_epoch = shared.terminal_claim.begin_turn();
                 *shared.cancel_deadline.lock().unwrap() = None;
+                shared.forget_windows();
+                shared.note_window_turn_start(now_ms());
                 shared.prompt_in_flight.store(true, Ordering::Release);
                 if !native || !shared.ingress.autonomous_negotiated() {
                     shared.between_prompt.reset_for_prompt(native);
                     *shared.native_idle.lock().unwrap() = Default::default();
                 }
-                clear_captured_rejections(&shared.rate_limit_rejections);
                 *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
                 let epoch = shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some((started, confirmation)) = started {
@@ -884,6 +885,7 @@ impl Session {
         };
         if let Some(info) = rate_limit {
             turn.flags.rate_limit = Some(info);
+            turn.flags.shutdown = !native;
             return Ok(Flow::Break);
         }
         let mut error = match result {
@@ -1355,8 +1357,16 @@ impl Session {
                 target: "acp.protocol",
                 session = %self.shared.session_label,
                 grace_secs,
-                "silent-orphan watchdog: turn wrapped up (cost-populated usage) without PromptResponse; ending cleanly as prompt_complete"
+                "silent-orphan watchdog: turn wrapped up (cost-populated usage) without PromptResponse"
             );
+            let ended = Ok(PromptResponse::new(StopReason::EndTurn));
+            if let Some(info) = self
+                .shared
+                .completion_rate_limit(&ended, turn.flags.cancelling)
+            {
+                turn.flags.rate_limit = Some(info);
+                turn.flags.shutdown = true;
+            }
             return Flow::Break;
         }
         if !fire {
@@ -1521,6 +1531,7 @@ impl Session {
             .claim_epoch(turn.terminal_epoch, failed);
 
         if claimed {
+            clear_captured_rejections(&shared.rate_limit_rejections);
             if let Some(info) = turn.flags.rate_limit.take() {
                 turn.preceding.push(Event::RateLimit { info });
             }
@@ -1563,7 +1574,7 @@ impl Session {
             && current_effect(&turn.scope, native, || ()).is_ok()
             && shared.subagent_working(now_ms())
         {
-            shared.arm_for_subagent_activity().await;
+            shared.arm_for_subagent_activity(now_ms()).await;
         }
         info!(
             target: "acp.protocol",

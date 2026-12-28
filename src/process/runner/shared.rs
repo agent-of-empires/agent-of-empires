@@ -349,6 +349,141 @@ impl NativeChannelState {
     }
 }
 
+/// Record runner receipt before authority checks or queue admission can block.
+fn stamp_received_at(params: &mut serde_json::Value) {
+    if aoe_meta::session_update_of(params).is_none() {
+        return;
+    }
+    let meta = match params {
+        serde_json::Value::Array(fields) => {
+            if fields.len() < 3 {
+                fields.resize(3, serde_json::Value::Null);
+            }
+            &mut fields[2]
+        }
+        fields => &mut fields["_meta"],
+    };
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_millis().into();
+}
+
+/// At most one entry per rate-limit window, plus one for the turn error.
+const MAX_KEPT_TURN_SIGNALS: usize = 8;
+
+struct TurnSignals {
+    window_id: crate::acp::protocol::AcpPromptWindowId,
+    turn_error: bool,
+    rate_limit: Option<(String, bool)>,
+    wire: Arc<[u8]>,
+}
+
+impl TurnSignals {
+    fn supersedes(&self, older: &Self) -> bool {
+        self.window_id == older.window_id
+            && (!older.turn_error || self.turn_error)
+            && older.rate_limit.as_ref().is_none_or(|(window, undated)| {
+                self.rate_limit
+                    .as_ref()
+                    .is_some_and(|(new_window, new_undated)| {
+                        new_window == window && (!new_undated || *undated)
+                    })
+            })
+    }
+
+    async fn from_notification(
+        params: &serde_json::Value,
+        evidence: control_protocol::NativeNotifyEvidence,
+        handshake: &Mutex<RunnerHandshake>,
+    ) -> Option<Self> {
+        use crate::acp::protocol::AcpPromptObservation;
+        let AcpPromptObservation::Written { window_id } = evidence.prompt_observation? else {
+            return None;
+        };
+        evidence.physical_source?;
+        let update = aoe_meta::session_update_of(params)?;
+        let aoe = update.pointer("/_meta/aoe")?;
+        let turn_error = !aoe["turn_error"].is_null();
+        let limit = &aoe["rate_limit"];
+        let rate_limit = (!limit.is_null()).then(|| {
+            let window = limit["window"].as_str().unwrap_or_default().to_owned();
+            let undated = limit["status"] == "rejected"
+                && limit["overage"] != "allowed"
+                && limit["resets_at"].is_null();
+            (window, undated)
+        });
+        if !turn_error && rate_limit.is_none() {
+            return None;
+        }
+        if aoe["ephemeral"] != true {
+            let handshake = handshake.lock().await;
+            let handles = handshake
+                .initialized
+                .as_ref()
+                .and_then(|result| result.pointer("/_meta/aoe/proxy/handles"))
+                .and_then(serde_json::Value::as_array);
+            if handles.is_some_and(|handles| !handles.iter().any(|p| p == "ephemeral")) {
+                return None;
+            }
+        }
+
+        // Do not replay conversation content or mint new evidence or ordinals.
+        let mut copy = serde_json::Map::new();
+        for field in [
+            "v",
+            "key",
+            "after_adapter_sequence",
+            "turn_error",
+            "rate_limit",
+        ] {
+            if let Some(value) = aoe.get(field).filter(|value| !value.is_null()) {
+                copy.insert(field.into(), value.clone());
+            }
+        }
+        copy.insert("ephemeral".into(), true.into());
+        let session = params
+            .get("sessionId")
+            .or_else(|| params.get(0))?
+            .as_str()?;
+        let mut replay_params = serde_json::json!({"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": ""},
+            "_meta": {"aoe": copy},
+        }});
+        if let Some(at) = params
+            .get("_meta")
+            .or_else(|| params.get(2))
+            .and_then(|meta| meta.get(aoe_meta::RECEIVED_AT_META))
+        {
+            replay_params["_meta"] = serde_json::json!({ aoe_meta::RECEIVED_AT_META: at });
+        }
+        let wire = control_protocol::encode_frame(&ControlBody::Notify {
+            method: "session/update".into(),
+            params: replay_params,
+            replay: None,
+            evidence: control_protocol::NativeNotifyEvidence {
+                physical_source: evidence.physical_source,
+                prompt_observation: evidence.prompt_observation,
+                ..Default::default()
+            },
+        })
+        .ok()?
+        .into();
+        Some(Self {
+            window_id,
+            turn_error,
+            rate_limit,
+            wire,
+        })
+    }
+}
+
+struct KeptTurnSignal {
+    signals: TurnSignals,
+    adapter_frames: u64,
+}
+
 struct NativeIngressFrame {
     notification: Option<(String, serde_json::Value)>,
     request: Option<(serde_json::Value, String, serde_json::Value)>,
@@ -447,7 +582,6 @@ impl NativeSessionCache {
                 local_failure: self.local_failure.clone(),
                 // Filled in under the queue lock at admission.
                 adapter_frames: 0,
-                // A new daemon never inherits an earlier attachment's turn signals.
                 turn_signals_kept: false,
             },
             outcome => ControlBody::EstablishmentFailed {
@@ -485,6 +619,8 @@ pub(super) enum QueuedKind {
     AdapterFramesShed,
     NativeLoss,
     AutonomousLifecycle,
+    TurnSignal,
+    TurnReplay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,6 +640,7 @@ pub(super) struct QueuedControl {
     /// Adapter frames the daemon numbers on receiving this entry: 1 for an
     /// unanchored `session/update`, the shed count for a marker.
     pub(super) adapter_frames: u64,
+    turn_signals: Option<TurnSignals>,
 }
 
 #[derive(Default)]
@@ -517,6 +654,8 @@ pub(super) struct ControlChannel {
     pub(super) next_entry_id: u64,
     pub(super) in_flight: Option<u64>,
     pub(super) last_prompt_completion: Option<Arc<[u8]>>,
+    kept_turn_signals: Vec<KeptTurnSignal>,
+    kept_turn_bytes: usize,
     /// Every adapter frame observed, including those represented by shed markers.
     pub(super) adapter_frames: u64,
     /// Updates and shed counts already written to the current attachment.
@@ -589,11 +728,14 @@ impl ControlChannel {
                 receipt,
                 delivery,
                 adapter_frames,
+                turn_signals_kept,
                 ..
             } => {
                 let baseline = self.unreplayed_adapter_frames();
-                let changed = *adapter_frames != baseline;
+                let kept = !self.kept_turn_signals.is_empty();
+                let changed = *adapter_frames != baseline || *turn_signals_kept != kept;
                 *adapter_frames = baseline;
+                *turn_signals_kept = kept;
                 (receipt, delivery, changed)
             }
             ControlBody::EstablishmentFailed {
@@ -610,9 +752,140 @@ impl ControlChannel {
         changed || baseline_changed
     }
 
+    fn unprotect_superseded_turn_signals(&mut self, signals: &TurnSignals) {
+        for frame in &mut self.queue {
+            if frame.kind == QueuedKind::TurnSignal
+                && self.in_flight != Some(frame.id)
+                && frame
+                    .turn_signals
+                    .as_ref()
+                    .is_some_and(|older| signals.supersedes(older))
+            {
+                self.queued_bytes -= frame.turn_signals.take().expect("checked above").wire.len();
+                frame.kind = QueuedKind::Notify;
+            }
+        }
+    }
+
+    fn keep_turn_signal(&mut self, signals: TurnSignals, adapter_frames: u64) {
+        if !self
+            .prompt_head
+            .as_ref()
+            .is_some_and(|head| head.window_id == signals.window_id)
+        {
+            return;
+        }
+        self.kept_turn_signals.retain(|older| {
+            if signals.supersedes(&older.signals) {
+                self.kept_turn_bytes -= older.signals.wire.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.kept_turn_bytes += signals.wire.len();
+        self.kept_turn_signals.push(KeptTurnSignal {
+            signals,
+            adapter_frames,
+        });
+
+        let mut windows = Vec::new();
+        let mut error = None;
+        for entry in &self.kept_turn_signals {
+            let window = entry.signals.rate_limit.as_ref().map(|(window, _)| window);
+            if let Some(window) = window {
+                windows.retain(|kept| *kept != window);
+                windows.push(window);
+            }
+            if entry.signals.turn_error {
+                error = Some(window);
+            }
+        }
+        if windows.len() + usize::from(error.is_some()) > MAX_KEPT_TURN_SIGNALS {
+            let stale = windows
+                .into_iter()
+                .find(|&window| Some(window) != error.flatten())
+                .expect("at least two rate-limit windows above the retention bound")
+                .clone();
+            self.kept_turn_signals.retain(|entry| {
+                if entry
+                    .signals
+                    .rate_limit
+                    .as_ref()
+                    .is_some_and(|(window, _)| *window == stale)
+                {
+                    self.kept_turn_bytes -= entry.signals.wire.len();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn drop_turn_replay(&mut self, renumber: bool) {
+        let mut index = 0;
+        while let Some(frame) = self.queue.get(index) {
+            if frame.kind != QueuedKind::TurnReplay || self.in_flight == Some(frame.id) {
+                index += 1;
+                continue;
+            }
+            let frame = self.remove_at(index);
+            if renumber && frame.adapter_frames != 0 {
+                self.record_shed(index, frame.scope, frame.adapter_frames);
+            }
+        }
+    }
+
+    fn reset_turn_replay(&mut self) {
+        self.drop_turn_replay(self.active_attachment.is_some());
+        for frame in &mut self.queue {
+            if let Some(signals) = frame.turn_signals.take() {
+                self.queued_bytes -= signals.wire.len();
+                frame.kind = QueuedKind::Notify;
+            }
+        }
+        self.kept_turn_signals.clear();
+        self.kept_turn_bytes = 0;
+        self.last_prompt_completion = None;
+    }
+
+    fn prepend_turn_replay(&mut self) {
+        self.drop_turn_replay(false);
+        if self.kept_turn_signals.is_empty() {
+            return;
+        }
+        let frames = self
+            .kept_turn_signals
+            .iter()
+            .map(|entry| (&entry.signals.wire, entry.adapter_frames))
+            .chain(self.last_prompt_completion.as_ref().map(|wire| (wire, 0)));
+        for (wire, adapter_frames) in frames.rev() {
+            let id = self.next_entry_id;
+            self.next_entry_id = id.wrapping_add(1);
+            // The retained wire is already budgeted in kept_turn_bytes or
+            // last_prompt_completion, and the queue only holds another Arc.
+            self.queue.push_front(QueuedControl {
+                id,
+                scope: DeliveryScope::Persistent,
+                kind: QueuedKind::TurnReplay,
+                wire: Arc::clone(wire),
+                replay: None,
+                adapter_frames,
+                turn_signals: None,
+            });
+        }
+    }
+
     pub(super) fn remove_at(&mut self, index: usize) -> QueuedControl {
         let frame = self.queue.remove(index).expect("queue index exists");
-        self.queued_bytes = self.queued_bytes.saturating_sub(frame.wire.len());
+        if frame.kind != QueuedKind::TurnReplay {
+            self.queued_bytes -= frame.wire.len()
+                + frame
+                    .turn_signals
+                    .as_ref()
+                    .map_or(0, |signals| signals.wire.len());
+        }
         frame
     }
 
@@ -636,6 +909,7 @@ impl ControlChannel {
                         .map_or(0, |wire| wire.len()),
                 )
                 .saturating_add(self.autonomous_bytes)
+                .saturating_add(self.kept_turn_bytes)
                 > control_protocol::MAX_CONTROL_QUEUE_BYTES
                     - control_protocol::MAX_NATIVE_LOSS_FRAME_BYTES
                     - MAX_SHED_MARKER_BYTES;
@@ -701,6 +975,7 @@ impl ControlChannel {
                     replay: None,
                     wire,
                     adapter_frames: count,
+                    turn_signals: None,
                 },
             );
             return;
@@ -759,6 +1034,7 @@ impl ControlChannel {
             wire,
             replay,
             adapter_frames,
+            turn_signals: None,
         });
     }
 
@@ -1022,7 +1298,10 @@ impl RunnerShared {
     }
     fn capture_native_frame(&self, line: &[u8]) -> NativeIngressFrame {
         let (notification, request, response_value) = match parse_native_message(line) {
-            Some(NativeMessage::Notification { method, params }) => {
+            Some(NativeMessage::Notification { method, mut params }) => {
+                if method == "session/update" {
+                    stamp_received_at(&mut params);
+                }
                 (Some((method, params)), None, None)
             }
             Some(NativeMessage::Request {
@@ -1931,6 +2210,17 @@ impl RunnerShared {
         ) {
             self.control.lock().await.refresh_handshake_accounting(body);
         }
+        let mut turn_signals = match &*body {
+            ControlBody::Notify {
+                method,
+                params,
+                evidence,
+                replay: None,
+            } if publication == NativePublication::Dispatch && method == "session/update" => {
+                TurnSignals::from_notification(params, *evidence, &self.handshake).await
+            }
+            _ => None,
+        };
         let mut wire: Arc<[u8]> = match control_protocol::encode_frame(body) {
             Ok(frame) => frame.into(),
             Err(error) => {
@@ -2022,7 +2312,23 @@ impl RunnerShared {
                     .map_or(0, |(_, bytes)| {
                         bytes.saturating_sub(channel.autonomous_bytes)
                     });
-                if channel.make_room(kind, wire.len().saturating_add(retained_delta)) {
+                let turn = turn_signals.as_ref().filter(|signals| {
+                    channel
+                        .prompt_head
+                        .as_ref()
+                        .is_some_and(|head| head.window_id == signals.window_id)
+                });
+                let (kind, turn_bytes) = if let Some(signals) = turn {
+                    channel.unprotect_superseded_turn_signals(signals);
+                    (QueuedKind::TurnSignal, signals.wire.len())
+                } else {
+                    (kind, 0)
+                };
+                let incoming_bytes = wire
+                    .len()
+                    .saturating_add(retained_delta)
+                    .saturating_add(turn_bytes);
+                if channel.make_room(kind, incoming_bytes) {
                     // Shedding preserves the proxy baseline through ordered
                     // markers, but can change the independently numbered native replay.
                     let mut reencode = channel.refresh_handshake_accounting(body);
@@ -2054,6 +2360,11 @@ impl RunnerShared {
                         replay,
                         u64::from(adapter_frame),
                     );
+                    if kind == QueuedKind::TurnSignal {
+                        channel.queued_bytes += turn_bytes;
+                        channel.queue.back_mut().expect("just queued").turn_signals =
+                            turn_signals.take();
+                    }
                     if let Some((snapshot, bytes)) = retained.as_ref().filter(|_| retain) {
                         channel.autonomous = Some(Arc::clone(snapshot));
                         channel.autonomous_bytes = *bytes;
@@ -2087,7 +2398,7 @@ impl RunnerShared {
                     // The caller closes this exact attachment on failure.
                     return false;
                 }
-                if kind == QueuedKind::Notify
+                if matches!(kind, QueuedKind::Notify | QueuedKind::TurnSignal)
                     && !(channel.active_attachment.is_some()
                         && channel.session_announced
                         && !channel.queue.is_empty())
@@ -2172,6 +2483,7 @@ impl RunnerShared {
             channel.attachment_adapter_frames = 0;
             channel.session_announced = false;
             channel.callbacks_announced = false;
+            channel.prepend_turn_replay();
         }
         self.control_space.notify_waiters();
         self.control_wake.notify_one();
@@ -2187,7 +2499,11 @@ impl RunnerShared {
         let channel = self.control.lock().await;
         (
             channel.prompt_head.clone(),
-            channel.last_prompt_completion.clone(),
+            channel
+                .last_prompt_completion
+                .as_ref()
+                .filter(|_| channel.kept_turn_signals.is_empty())
+                .cloned(),
             channel.autonomous.clone(),
         )
     }
@@ -2237,6 +2553,7 @@ impl RunnerShared {
                     wire,
                     replay: None,
                     adapter_frames: 0,
+                    turn_signals: None,
                 });
             }
             // Management replies retain their routing priority. Buffered native
@@ -2305,6 +2622,9 @@ impl RunnerShared {
                 }
                 let written = channel.remove_at(index);
                 channel.attachment_adapter_frames += written.adapter_frames;
+                if let Some(signals) = written.turn_signals {
+                    channel.keep_turn_signal(signals, written.adapter_frames);
+                }
             }
         }
         if channel.in_flight == Some(entry_id) {
@@ -2805,7 +3125,7 @@ impl RunnerShared {
             if native.loss.is_some() {
                 return None;
             }
-            channel.last_prompt_completion = None;
+            channel.reset_turn_replay();
             channel.prompt_head = Some(control_protocol::NativePromptHead {
                 prompt_req_id: id,
                 scope: scope.clone(),
@@ -3176,7 +3496,7 @@ impl RunnerShared {
                         notification_scope: std::sync::Mutex::new(None),
                     },
                 ));
-                channel.last_prompt_completion = None;
+                channel.reset_turn_replay();
                 channel.prompt_head = None;
                 channel.autonomous = None;
                 channel.autonomous_bytes = 0;
@@ -3755,6 +4075,37 @@ mod tests {
             .expect("spawn cat");
         let stdin = child.stdin.take().expect("stdin piped");
         (Arc::new(RunnerShared::new(None)), Mutex::new(stdin), child)
+    }
+
+    #[tokio::test]
+    async fn native_updates_replace_adapter_receipt_times() {
+        use serde_json::json;
+        let (shared, stdin, _child) = shared_with_stdin().await;
+        let update = json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "hello"}});
+        let meta = json!({aoe_meta::RECEIVED_AT_META: 1, "other": true});
+        for params in [
+            json!({"sessionId": "s", "update": update, "_meta": meta}),
+            json!(["s", update, meta, "tail"]),
+        ] {
+            let line = json!({"jsonrpc": "2.0", "method": "session/update", "params": params});
+            shared
+                .deliver_line(line.to_string().as_bytes(), &stdin)
+                .await;
+        }
+        let frames = queued(&shared).await;
+        for frame in &frames {
+            let ControlBody::Notify { params, .. } = frame else {
+                panic!("{frame:?}");
+            };
+            let meta = params.get("_meta").or_else(|| params.get(2)).unwrap();
+            assert!(meta[aoe_meta::RECEIVED_AT_META].as_i64() > Some(1_000_000_000_000));
+            assert_eq!(meta["other"], true);
+            if params.is_array() {
+                assert_eq!(params[3], "tail");
+            }
+        }
+        assert_eq!(frames.len(), 2);
     }
 
     #[tokio::test]
@@ -4826,6 +5177,91 @@ mod tests {
             adapter_frames: 0,
             turn_signals_kept: false,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_turn_replays_dated_and_latest_undated_with_receipt_evidence() {
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+        use serde_json::json;
+
+        let fixture = super::super::test_support::OwnedNativeFixture::load("s");
+        let shared = &fixture.shared;
+        let ControlBody::SessionReady { receipt, .. } = ready_frame(&fixture) else {
+            unreachable!()
+        };
+        let window_id = AcpPromptWindowId::new();
+        let evidence = control_protocol::NativeNotifyEvidence {
+            physical_source: crate::acp::state::NativePhysicalSource::from_receipt(&receipt),
+            prompt_observation: Some(AcpPromptObservation::Written { window_id }),
+            ..Default::default()
+        };
+        let attachment = shared.begin_attachment().await;
+        {
+            let mut channel = shared.control.lock().await;
+            channel.session_announced = true;
+            channel.prompt_head = Some(control_protocol::NativePromptHead {
+                prompt_req_id: 1,
+                scope: NativeRequestScope::Observation,
+                window_id,
+            });
+        }
+        for (at, limit) in [
+            (
+                1000_i64,
+                json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"}),
+            ),
+            (2000, json!({"status": "rejected"})),
+            (3000, json!({"status": "rejected", "window": ""})),
+        ] {
+            let params = json!(["s", {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "do not replay this"},
+                "_meta": {"aoe": {"v": 4, "rate_limit": limit}}
+            }, {aoe_meta::RECEIVED_AT_META: at}]);
+            assert!(
+                shared
+                    .enqueue_native(
+                        DeliveryScope::Persistent,
+                        QueuedKind::Notify,
+                        ControlBody::Notify {
+                            method: "session/update".into(),
+                            params,
+                            replay: None,
+                            evidence,
+                        },
+                        NativePublication::Dispatch,
+                    )
+                    .await
+            );
+            let (entry, _) = shared.next_outbound(attachment).await.unwrap();
+            shared.commit_outbound(attachment, entry).await;
+        }
+        shared
+            .disconnect_control(attachment, &fixture.stdin, "s")
+            .await;
+        shared.begin_attachment().await;
+        let frames = queued(shared).await;
+        let times: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let ControlBody::Notify {
+                    params,
+                    evidence: replay_evidence,
+                    replay: None,
+                    ..
+                } = frame
+                else {
+                    panic!("{frame:?}");
+                };
+                assert_eq!(*replay_evidence, evidence);
+                assert_eq!(params["update"]["content"]["text"], "");
+                params["_meta"][aoe_meta::RECEIVED_AT_META]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(times, [1000, 3000]);
     }
 
     #[tokio::test]

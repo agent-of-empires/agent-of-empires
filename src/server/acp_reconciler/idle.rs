@@ -28,7 +28,8 @@ static IDLE_PROBE_GATE: std::sync::Mutex<Option<IdleDecisionGate>> = std::sync::
 
 /// Publishes the `Stopped` an agent-initiated turn never got, inferred from the
 /// adapter's end-of-turn marker being latest, never from silence alone. A turn
-/// that ended on the usage limit is parked instead, which stops its worker.
+/// that ended on the usage limit is parked instead, which stops its worker,
+/// unless its proxy owns the limit.
 pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
     // `Waiting` is excluded: an approval is legitimately silent.
     let candidates: Vec<String> = {
@@ -109,29 +110,31 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         let Some(_submission) = state.session_service.try_prompt_submission(&id).await else {
             continue;
         };
-        // The journal sequence fences both the run-owned probe and the legacy fallback.
-        let limit = query_control(
-            &state.acp_event_store,
-            &id,
-            "terminal-repair quota",
-            move |s, id| s.terminal_repair_limit(id, latest.latest_seq),
-        )
-        .await;
-        match limit {
-            Ok(Some(limit)) => {
-                park_limited_agent_turn(
-                    state,
-                    &id,
-                    limit.info,
-                    limit.autonomous,
-                    latest.latest_seq,
-                    observed,
-                )
-                .await;
-                continue;
+        if !state.acp_supervisor.proxy_handles_rate_limit(&id).await {
+            // The journal sequence fences both the run-owned probe and the legacy fallback.
+            let limit = query_control(
+                &state.acp_event_store,
+                &id,
+                "terminal-repair quota",
+                move |s, id| s.terminal_repair_limit(id, latest.latest_seq),
+            )
+            .await;
+            match limit {
+                Ok(Some(limit)) => {
+                    park_limited_agent_turn(
+                        state,
+                        &id,
+                        limit.info,
+                        limit.autonomous,
+                        latest.latest_seq,
+                        observed,
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => continue,
             }
-            Ok(None) => {}
-            Err(_) => continue,
         }
         // Conditional on `latest_seq` (not the substantive seq, which ambient
         // events outrun) so anything published since the probe wins.
@@ -922,6 +925,7 @@ mod tests {
                     ("unsettled-admission", true, true, true),
                     ("negotiated-without-run", true, false, false),
                     ("legacy-quota", false, false, false),
+                    ("proxy-claimed-quota", false, false, false),
                     ("legacy-reattach", false, false, false),
                     ("legacy-unsettled-admission", false, false, true),
                     ("legacy-mixed-output", false, false, false),
@@ -999,6 +1003,10 @@ mod tests {
                     let state = &live.state;
                     let sup = &state.acp_supervisor;
                     let store = &state.acp_event_store;
+                    let claimed = label == "proxy-claimed-quota";
+                    if claimed {
+                        sup.test_claim_rate_limit(&id).await;
+                    }
                     if negotiated {
                         assert_eq!(store.has_open_agent_turn(&id).unwrap(), Known(autonomous));
                     }
@@ -1021,7 +1029,7 @@ mod tests {
                         assert!(!store.has_open_tool_call_in_epoch(&id));
                     }
                     let probed = store.terminal_repair_limit(&id, before).unwrap();
-                    if admitted_unstored || should_park {
+                    if admitted_unstored || should_park || claimed {
                         let limit = probed.expect(label);
                         assert_eq!(limit.info.status, LIMIT);
                         assert_eq!(limit.autonomous.is_some(), autonomous);
@@ -1040,6 +1048,12 @@ mod tests {
                         )));
                         if admitted_unstored {
                             assert!(tail.is_empty(), "{label}");
+                        }
+                        if claimed {
+                            assert!(tail.iter().any(|row| matches!(
+                                row.event.as_ref(), Event::Stopped { reason, .. }
+                                    if reason == "inferred_prompt_complete"
+                            )));
                         }
                         live.client.stop_session().await;
                         continue;

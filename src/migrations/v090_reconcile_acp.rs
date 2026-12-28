@@ -13,7 +13,7 @@ pub fn run() -> anyhow::Result<()> {
     let app = crate::session::get_app_dir()?;
     establishment::validate_session_authority(&app)?;
     migrate_database(&app.join("acp_events.db"))?;
-    tracing::info!(target: "migrations.v089", "Migrated native ACP history");
+    tracing::info!(target: "migrations.v090", "Migrated native ACP history");
     Ok(())
 }
 
@@ -49,7 +49,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn main_v88_retains_history_identity_without_granting_authority() -> anyhow::Result<()> {
+    fn main_v89_retains_history_identity_without_granting_authority() -> anyhow::Result<()> {
         use super::super::{get_current_version, run_migrations, set_version};
 
         let _home = crate::session::test_support::isolate_app_dir();
@@ -81,11 +81,11 @@ mod tests {
             )
         };
         let before = identity()?;
-        set_version(88)?;
+        set_version(89)?;
 
         for _ in 0..2 {
             run_migrations()?;
-            assert_eq!(get_current_version(), 89);
+            assert_eq!(get_current_version(), 90);
             assert_eq!(fs::read(&sessions)?, original.as_slice());
             assert_eq!(identity()?, before);
             let retained: (String, i64, Option<String>) = conn.query_row(
@@ -115,11 +115,11 @@ mod tests {
         fs::create_dir_all(sessions.parent().unwrap())?;
         let original = br#"[{"id":"session","acp_establishment":{"version":999}}]"#;
         fs::write(&sessions, original)?;
-        set_version(88)?;
+        set_version(89)?;
 
         let err = run_migrations().unwrap_err();
         assert!(format!("{err:#}").contains("existing ACP establishment authority is malformed"));
-        assert_eq!(get_current_version(), 88);
+        assert_eq!(get_current_version(), 89);
         assert_eq!(fs::read(&sessions)?, original.as_slice());
         Ok(())
     }

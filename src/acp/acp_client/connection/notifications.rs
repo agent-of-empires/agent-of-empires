@@ -14,7 +14,7 @@ use crate::acp::acp_client::lifecycle::{
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
     record_primitive_rate_limit, record_rate_limit_report, take_rate_limit_from_captured_rejection,
-    turn_error_limit, AgentTurnText,
+    turn_error_limit, AgentTurnText, CapturedWindows,
 };
 use crate::acp::acp_client::session_identity::{IngressUpdate, PendingIngress, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -32,7 +32,7 @@ use crate::acp::acp_client::update_events::{
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
 use crate::acp::agent_profiles::AgentProfile;
-use crate::acp::aoe_meta::{Primitive, TurnError, TurnErrorKind};
+use crate::acp::aoe_meta::{OverageStatus, Primitive, RateLimitStatus, TurnError, TurnErrorKind};
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
 use crate::acp::establishment::{
     NativeEstablishmentReceipt, NativeRequestContext, NativeResourceAuthority,
@@ -87,8 +87,27 @@ pub(super) struct NativeIdleSignals {
     origin: Option<NativeEventOrigin>,
     pub(super) scope: Option<Arc<NativeRequestContext>>,
     pub(super) text: AgentTurnText,
-    pub(super) rate_limit: std::sync::Mutex<HashMap<String, i64>>,
+    pub(super) rate_limit: CapturedWindows,
 }
+
+/// The runner's receipt stamp on a frame, in epoch ms.
+fn received_at(meta: &Option<agent_client_protocol::v1::schema::Meta>) -> Option<i64> {
+    meta.as_ref()?
+        .get(crate::acp::aoe_meta::RECEIVED_AT_META)?
+        .as_i64()
+}
+
+/// The stamp, or `now_ms` when there is none. Capped: with no runner to overwrite
+/// it, the stamp is the agent's text.
+fn received_ms(received_at: Option<i64>, now_ms: i64) -> i64 {
+    received_at.map_or(now_ms, |at| at.min(now_ms))
+}
+
+/// How long a rejected window with no reset, reported between turns, waits for one.
+const UNOWNED_WINDOW_MS: i64 = 60_000;
+
+/// Windows whose receipt time is remembered, as their names are agent text.
+const MAX_WINDOW_TIMES: usize = 64;
 
 pub(super) struct Shared {
     pub(super) event_tx: EventSender,
@@ -132,9 +151,13 @@ pub(super) struct Shared {
     pub(super) between_prompt: BetweenPromptTracker,
     pub(super) native_idle: std::sync::Mutex<NativeIdleSignals>,
     pub(super) turns: Arc<TurnTracker>,
-    /// SDK reset epochs, cleared at each prompt. Native captures belong to
+    /// SDK quota windows, cleared at each prompt. Native captures belong to
     /// their admitted original and Written window in ingress.
-    pub(super) rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    pub(super) rate_limit_rejections: Arc<CapturedWindows>,
+    unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    turn_started_ms: AtomicI64,
+    turns_opened: AtomicU64,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<crate::acp::acp_client::CancelGrace>>>,
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
     #[cfg(any(test, debug_assertions))]
@@ -224,6 +247,10 @@ impl Shared {
             between_prompt: BetweenPromptTracker::default(),
             native_idle: Default::default(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
+            unowned_windows: state.unowned_windows.clone(),
+            window_set_at: state.window_set_at.clone(),
+            turn_started_ms: AtomicI64::new(0),
+            turns_opened: AtomicU64::new(0),
             cancel_deadline: state.cancel_deadline.clone(),
             turn_error: Default::default(),
             #[cfg(any(test, debug_assertions))]
@@ -247,7 +274,7 @@ impl Shared {
             subagent_seen: Default::default(),
             bg_transcript_source,
             bg_tasks: Arc::default(),
-            aoe: AoeIngress::default(),
+            aoe: AoeIngress::new(state.claims.clone()),
             claude_home,
             turns: state.turns.clone(),
             state,
@@ -496,6 +523,9 @@ impl Shared {
         if changed {
             {
                 let _gate = self.aoe.lifecycle_gate.lock().await;
+                self.forget_windows();
+                self.between_prompt.reset_for_prompt(self.control.is_some());
+                *self.native_idle.lock().unwrap() = Default::default();
                 let events = self.aoe.session_reset();
                 self.emit_lifecycle(events, old_scope).await;
             }
@@ -533,6 +563,7 @@ impl Shared {
         child: &SessionId,
         local_prompt_signals: bool,
         epoch: u64,
+        received_ms: i64,
     ) {
         if self.control.is_some() {
             return;
@@ -549,11 +580,11 @@ impl Shared {
             )
             .await;
         } else {
-            self.arm_for_subagent_activity().await;
+            self.arm_for_subagent_activity(received_ms).await;
         }
     }
 
-    pub(super) async fn arm_for_subagent_activity(&self) {
+    pub(super) async fn arm_for_subagent_activity(&self, received_ms: i64) {
         if self.control.is_some() {
             return;
         }
@@ -567,7 +598,7 @@ impl Shared {
             &self.terminal_claim,
         ) && !adopted
         {
-            self.start_turn().await;
+            self.start_turn(received_ms).await;
         }
     }
 
@@ -758,6 +789,7 @@ impl Shared {
                     .expect("terminal publisher completes");
                     if let AdoptedCompletionPublication::Settled(turn) = published {
                         self.terminal_claim.with_current_epoch(turn, || {
+                            clear_captured_rejections(&self.rate_limit_rejections);
                             self.adopted_turn_active.store(false, Ordering::Release);
                             self.local_prompt_settled.notify_waiters();
                         });
@@ -1508,10 +1540,18 @@ impl Shared {
         self.settle_discarded().await;
         let _gate = self.aoe.lifecycle_gate.lock().await;
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
+        let next = u64::from(!self.turn_open());
+        self.aoe
+            .note_arrival_turn(self.turns_opened.load(Ordering::Relaxed) + next);
         let ingested = self
             .aoe
             .ingest(notification, local_prompt_signals, epoch, now_ms());
         self.handle_ingested(ingested).await;
+    }
+
+    fn turn_open(&self) -> bool {
+        self.between_prompt.is_active()
+            || (self.prompt_in_flight.load(Ordering::Acquire) && !self.terminal_claim.claimed())
     }
 
     /// Frames the session identity dropped still count in the proxy's
@@ -1551,10 +1591,11 @@ impl Shared {
                     (envelope.rate_limit.is_some() && self.aoe.handles(Primitive::RateLimit))
                         || (envelope.turn_error.is_some() && self.aoe.handles(Primitive::TurnError))
                 }) {
-                    if !self
-                        .ingress
-                        .capture_original_proxy_signals(&frame.notification, envelope)
-                    {
+                    if !self.ingress.capture_original_proxy_signals(
+                        &frame.notification,
+                        envelope,
+                        received_ms(received_at(&frame.notification.notification.meta), now_ms()),
+                    ) {
                         continue;
                     }
                 }
@@ -1565,7 +1606,11 @@ impl Shared {
                         .child_route(&frame.notification.notification.session_id)
                         .is_none()
                 {
-                    self.capture_limits(&lifecycle.envelope);
+                    self.capture_limits(
+                        &lifecycle.envelope,
+                        &frame.notification.notification.meta,
+                        Some(frame.turn),
+                    );
                 }
             }
             if frame.ephemeral {
@@ -1617,6 +1662,7 @@ impl Shared {
         local_prompt_signals: bool,
         epoch: u64,
     ) {
+        let received_ms = received_ms(received_at(&notification.meta), now_ms());
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
         let from_child = self
@@ -1662,7 +1708,7 @@ impl Shared {
                 if route.1.parent != notification.session_id {
                     return;
                 }
-                self.note_child_activity(&route.0, local_prompt_signals, epoch)
+                self.note_child_activity(&route.0, local_prompt_signals, epoch, received_ms)
                     .await;
                 return self
                     .handle_subagent_update(&self.event_tx, &route, notification.session_id, update)
@@ -1692,7 +1738,7 @@ impl Shared {
                 if route.1.parent != notification.session_id {
                     return;
                 }
-                self.note_child_activity(&route.0, local_prompt_signals, epoch)
+                self.note_child_activity(&route.0, local_prompt_signals, epoch, received_ms)
                     .await;
                 return self
                     .handle_session_message(
@@ -1705,8 +1751,13 @@ impl Shared {
             }
             SessionUpdate::SessionMessageChunk(_) if from_child.is_none() => return,
             update if from_child.is_some() => {
-                self.note_child_activity(&notification.session_id, local_prompt_signals, epoch)
-                    .await;
+                self.note_child_activity(
+                    &notification.session_id,
+                    local_prompt_signals,
+                    epoch,
+                    received_ms,
+                )
+                .await;
                 return self
                     .handle_child_notification(
                         &self.event_tx,
@@ -1796,7 +1847,7 @@ impl Shared {
             );
             // An adopted turn already started when it was adopted.
             if !adopted {
-                self.start_turn().await;
+                self.start_turn(received_ms).await;
             }
         }
         drop(publication);
@@ -1881,7 +1932,7 @@ impl Shared {
                             .between_prompt
                             .begin_remote_after_failure(now_ms(), &self.terminal_claim)
                     {
-                        self.start_turn().await;
+                        self.start_turn(received_ms).await;
                     }
                 }
                 self.observe_turn_text(&event);
@@ -1938,9 +1989,18 @@ impl Shared {
         }
     }
 
-    /// Records a new turn and publishes its start, so it precedes the turn's
-    /// first event.
-    pub(super) async fn start_turn(&self) -> TurnIdentity {
+    /// `started_ms` is the receipt time for a turn opened by an adapter frame.
+    pub(super) fn note_window_turn_start(&self, started_ms: i64) {
+        self.turns_opened.fetch_add(1, Ordering::Relaxed);
+        self.claim_unowned_windows(started_ms);
+        if !self.adopted_turn_active.load(Ordering::Relaxed) {
+            self.turn_started_ms.store(started_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a new turn and publishes its start before the turn's first event.
+    pub(super) async fn start_turn(&self, started_ms: i64) -> TurnIdentity {
+        self.note_window_turn_start(started_ms);
         let identity = self.begin_turn();
         self.emit(Event::TurnStarted {
             generation: identity.generation,
@@ -1959,9 +2019,14 @@ impl Shared {
         identity
     }
 
-    fn capture_limits(&self, envelope: &crate::acp::aoe_meta::Envelope) {
+    fn capture_limits(
+        &self,
+        envelope: &crate::acp::aoe_meta::Envelope,
+        meta: &Option<agent_client_protocol::v1::schema::Meta>,
+        turn: Option<u64>,
+    ) {
         if let Some(report) = &envelope.rate_limit {
-            let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
+            let retained = self.record_window(report, received_at(meta), now_ms(), turn);
             debug!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -1973,6 +2038,115 @@ impl Shared {
         if let Some(turn_error) = &envelope.turn_error {
             *self.turn_error.lock().expect("turn error mutex poisoned") = Some(turn_error.clone());
         }
+    }
+
+    fn record_window(
+        &self,
+        report: &crate::acp::aoe_meta::RateLimit,
+        received_at: Option<i64>,
+        now_ms: i64,
+        turn: Option<u64>,
+    ) -> bool {
+        let received_ms = received_ms(received_at, now_ms);
+        // The ordering gate can hold a report until its turn is over, or until a turn it
+        // was too old for has opened.
+        let opened = self.turns_opened.load(Ordering::Relaxed);
+        if report.status == RateLimitStatus::Rejected
+            && report.overage != Some(OverageStatus::Allowed)
+            && report.resets_at.is_none()
+            && (turn.is_some_and(|turn| opened > turn || (opened == turn && !self.turn_open()))
+                || received_ms.saturating_add(UNOWNED_WINDOW_MS)
+                    < self.turn_started_ms.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let window = report.window.clone().unwrap_or_default();
+        let rejected = report.status == RateLimitStatus::Rejected
+            && report.overage != Some(OverageStatus::Allowed);
+        let kept = || {
+            let captures = self.rate_limit_rejections.lock();
+            captures
+                .expect("rate-limit capture mutex poisoned")
+                .get(&window)
+                .copied()
+        };
+        let mut set_at = self
+            .window_set_at
+            .lock()
+            .expect("window times mutex poisoned");
+        // The gate can release reports out of receipt order. Keep what that order gives:
+        // an older one only dates a window left undated, with a reset then still ahead.
+        if let Some(&newer) = set_at.get(&window).filter(|&&newer| received_ms < newer) {
+            let dates = rejected
+                && report
+                    .resets_at
+                    .as_deref()
+                    .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
+                    .is_some_and(|at| at.as_unix_secs() > newer / 1000);
+            if !dates || kept() != Some(None) {
+                return false;
+            }
+        }
+        let mut unowned = self
+            .unowned_windows
+            .lock()
+            .expect("unowned windows mutex poisoned");
+        let retained =
+            record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
+        // Also an undated rejection that leaves a kept reset: an older report must not clear it.
+        if !rejected || retained {
+            let at = set_at.entry(window.clone()).or_insert(received_ms);
+            *at = received_ms.max(*at);
+            if set_at.len() > MAX_WINDOW_TIMES {
+                let oldest = set_at.iter().min_by_key(|(_, at)| **at);
+                if let Some(oldest) = oldest.map(|(window, _)| window.clone()) {
+                    set_at.remove(&oldest);
+                }
+            }
+        }
+        if retained && report.resets_at.is_none() && !self.turn_open() {
+            unowned.insert(window, received_ms.saturating_add(UNOWNED_WINDOW_MS));
+        } else {
+            unowned.remove(&window);
+        }
+        retained
+    }
+
+    /// The opening turn takes the windows still in time; the late ones are dropped.
+    fn claim_unowned_windows(&self, now_ms: i64) {
+        let mut set_at = self
+            .window_set_at
+            .lock()
+            .expect("window times mutex poisoned");
+        let mut unowned = self
+            .unowned_windows
+            .lock()
+            .expect("unowned windows mutex poisoned");
+        let mut captures = self
+            .rate_limit_rejections
+            .lock()
+            .expect("rate-limit capture mutex poisoned");
+        for (window, deadline) in unowned.drain() {
+            if now_ms > deadline && captures.get(&window) == Some(&None) {
+                captures.remove(&window);
+                set_at.remove(&window);
+            }
+        }
+    }
+
+    /// For a new prompt or conversation, which no earlier report concerns.
+    pub(super) fn forget_windows(&self) {
+        let mut set_at = self
+            .window_set_at
+            .lock()
+            .expect("window times mutex poisoned");
+        let mut unowned = self
+            .unowned_windows
+            .lock()
+            .expect("unowned windows mutex poisoned");
+        clear_captured_rejections(&self.rate_limit_rejections);
+        unowned.clear();
+        set_at.clear();
     }
 
     /// The limit a failed prompt hit: from the turn's `turn_error` when one came, else from
@@ -1995,7 +2169,7 @@ impl Shared {
         }
     }
 
-    /// The adapter can end a limited turn normally, so a still-future rejected
+    /// The adapter can end a limited turn normally, so a kept rejected
     /// window captured during it is the only evidence; park like the error path.
     /// A cancelled turn never parks. A turn ending in error parks on a kept window
     /// only when the proxy handles `rate_limit`.
@@ -2298,28 +2472,165 @@ mod tests {
                 .rate_limit_rejections
                 .lock()
                 .unwrap()
-                .insert("seven_day".into(), 4_070_905_200);
+                .insert("seven_day".into(), Some(4_070_905_200));
             let got = shared.completion_rate_limit(&Err(error.clone()), cancelled);
             assert_eq!(got.is_some(), parks, "{handles:?}");
         }
     }
 
-    /// A cancelled turn that ends normally does not consume a kept rejected window.
+    /// A replayed report is judged when the runner received it: an undated rejection
+    /// keeps a reset that was still ahead then.
     #[tokio::test]
-    async fn a_cancelled_turn_ending_normally_does_not_park_on_a_kept_window() {
-        for (cancelled, parks) in [(false, true), (true, false)] {
-            let (shared, _event_rx) = echo_shared(false);
+    async fn a_received_stamp_is_the_time_an_undated_rejection_is_judged_at() {
+        use serde_json::json;
+        for (stamp, want) in [(Some(946_684_800_000_i64), Some(946_771_200)), (None, None)] {
+            let (shared, _event_rx) = echo_shared(true);
             shared
+                .aoe
+                .begin_connection(true, Handled::from_iter([Primitive::RateLimit]));
+            for (key, resets_at) in [("a", Some("2000-01-02T00:00:00Z")), ("b", None)] {
+                let notification = serde_json::from_value(json!({
+                    "sessionId": "native",
+                    "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: stamp},
+                    "update": {"sessionUpdate": "usage_update", "used": 1, "size": 2,
+                        "_meta": {"aoe": {"v": 4, "key": key,
+                            "rate_limit": {"status": "rejected", "resets_at": resets_at}}}},
+                }))
+                .unwrap();
+                shared
+                    .handle_notification(decoded(notification), true)
+                    .await;
+            }
+            let kept = shared
                 .rate_limit_rejections
                 .lock()
                 .unwrap()
-                .insert("seven_day".into(), 4_070_905_200);
+                .get("")
+                .copied();
+            assert_eq!(kept, Some(want), "{stamp:?}");
+        }
+    }
+
+    /// A window with no reset reported between turns parks only a turn that opens soon.
+    #[tokio::test]
+    async fn an_undated_window_waits_only_briefly_for_a_turn() {
+        let report: crate::acp::aoe_meta::RateLimit =
+            serde_json::from_value(serde_json::json!({"status": "rejected"})).unwrap();
+        // `held` is the turn the report may count for and the turns opened by its release.
+        for (open, held, started, stamp, seen_at, turn_at, parks) in [
+            (false, None, 0, None, 0, UNOWNED_WINDOW_MS, true),
+            (false, None, 0, None, 0, UNOWNED_WINDOW_MS + 1, false),
+            (false, None, 0, Some(0), 120_000, 130_000, false),
+            (true, None, 0, None, 0, 86_400_000, true),
+            // Held until a later turn had opened.
+            (true, None, 120_000, Some(0), 121_000, 121_000, false),
+            // Released in its own turn, after it, and in the next one.
+            (true, Some((1, 1)), 0, None, 0, 0, true),
+            (false, Some((1, 1)), 0, None, 0, 0, false),
+            (true, Some((1, 2)), 0, None, 0, 0, false),
+        ] {
+            let (shared, _event_rx) = echo_shared(open);
+            shared.turn_started_ms.store(started, Ordering::Relaxed);
+            let turn = held.map(|(turn, opened)| {
+                shared.turns_opened.store(opened, Ordering::Relaxed);
+                turn
+            });
+            shared.record_window(&report, stamp, seen_at, turn);
+            shared.claim_unowned_windows(turn_at);
             let ok = Ok(PromptResponse::new(StopReason::EndTurn));
+            let got = shared.completion_rate_limit(&ok, false);
             assert_eq!(
-                shared.completion_rate_limit(&ok, cancelled).is_some(),
-                parks
+                got.is_some(),
+                parks,
+                "open {open}, {held:?}, turn at {turn_at}"
             );
-            if cancelled {
+        }
+    }
+
+    /// A turn opens when the runner received its first frame, however late it is processed.
+    #[tokio::test]
+    async fn a_late_processed_turn_takes_the_window_it_was_in_time_for() {
+        use serde_json::json;
+        let report: crate::acp::aoe_meta::RateLimit =
+            serde_json::from_value(json!({"status": "rejected"})).unwrap();
+        let (shared, _event_rx) = echo_shared(false);
+        shared.record_window(&report, Some(1_000_000), now_ms(), None);
+        let notification = serde_json::from_value(json!({
+            "sessionId": "native",
+            "_meta": {crate::acp::aoe_meta::RECEIVED_AT_META: 1_010_000},
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "T"},
+        }))
+        .unwrap();
+        shared
+            .handle_notification(decoded(notification), true)
+            .await;
+        assert!(shared.between_prompt.is_active());
+        assert!(shared
+            .rate_limit_rejections
+            .lock()
+            .unwrap()
+            .contains_key(""));
+    }
+
+    /// Reports of one window applied out of order end as receipt order would.
+    #[tokio::test]
+    async fn an_older_report_applied_late_does_not_undo_a_newer_one() {
+        use serde_json::json;
+        const FAR: &str = "2100-01-01T00:00:00Z";
+        let far = Some(Some(4_102_444_800));
+        let dated = json!({"status": "rejected", "resets_at": FAR});
+        let past = json!({"status": "rejected", "resets_at": "1970-01-01T00:02:30Z"});
+        let undated = json!({"status": "rejected"});
+        let allowed = json!({"status": "allowed"});
+        // In the order applied, each with its receipt time.
+        for (applied, want) in [
+            (vec![(&dated, 200_000), (&allowed, 100_000)], far),
+            (vec![(&allowed, 200_000), (&dated, 100_000)], None),
+            (vec![(&undated, 200_000), (&dated, 100_000)], far),
+            (vec![(&undated, 200_000), (&past, 100_000)], Some(None)),
+            (
+                vec![(&dated, 100_000), (&undated, 200_000), (&allowed, 150_000)],
+                far,
+            ),
+            // Within one second.
+            (vec![(&dated, 100_900), (&allowed, 100_100)], far),
+        ] {
+            let (shared, _event_rx) = echo_shared(true);
+            for &(report, stamp) in &applied {
+                let report = serde_json::from_value(report.clone()).unwrap();
+                shared.record_window(&report, Some(stamp), now_ms(), None);
+            }
+            let got = shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .get("")
+                .copied();
+            assert_eq!(got, want, "{applied:?}");
+        }
+    }
+
+    /// A clean prompt completion parks on a rejected window even without a reset.
+    /// A cancelled prompt clears the same evidence without parking.
+    #[tokio::test]
+    async fn a_cancelled_turn_ending_normally_does_not_park_on_a_kept_window() {
+        for reset in [None, Some(4_070_905_200)] {
+            for cancelled in [false, true] {
+                let (shared, _event_rx) = echo_shared(false);
+                shared
+                    .rate_limit_rejections
+                    .lock()
+                    .unwrap()
+                    .insert("seven_day".into(), reset);
+                let ok = Ok(PromptResponse::new(StopReason::EndTurn));
+                let info = shared.completion_rate_limit(&ok, cancelled);
+                assert_eq!(
+                    info.as_ref().map(|limit| (
+                        limit.kind.as_str(),
+                        limit.resets_at.map(|at| at.as_unix_secs()),
+                    )),
+                    (!cancelled).then_some(("seven_day", reset)),
+                );
                 assert!(shared.rate_limit_rejections.lock().unwrap().is_empty());
             }
         }
@@ -2514,6 +2825,52 @@ mod tests {
             got,
             [[Some(true), Some(true), Some(false)]; 2],
             "without and with raw arguments"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_task_behind_a_proxy_finishes_as_failed() {
+        use crate::acp::state::BackgroundTaskStatus;
+        let (shared, mut event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::BackgroundTask]));
+        for (key, task) in [
+            (
+                "k1",
+                serde_json::json!({"id": "b", "state": "started", "ttl_ms": 60_000}),
+            ),
+            (
+                "k2",
+                serde_json::json!({"id": "b", "state": "ended", "status": "failed", "exit_code": 2}),
+            ),
+        ] {
+            let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": ""},
+                "_meta": {"aoe": {"v": 4, "key": key, "background_task": task}},
+            }))
+            .unwrap();
+            shared
+                .handle_notification(decoded(SessionNotification::new("native", update)), true)
+                .await;
+        }
+        drop(shared);
+        let mut ends = Vec::new();
+        while let Some(event) = event_rx.recv().await {
+            if let Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                exit_code,
+                ..
+            } = event
+            {
+                ends.push((task_id, status, exit_code));
+            }
+        }
+        assert_eq!(
+            ends,
+            [("b".to_string(), Some(BackgroundTaskStatus::Failed), Some(2))]
         );
     }
 

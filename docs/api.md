@@ -217,20 +217,23 @@ scope is required) takes `overrides.mcp_toggles` as a map of key to a boolean or
 
 The Daemon turns a recording into text through one Speech server: the user's own, OpenAI, ElevenLabs
 or xAI.
-Address, model and sign-in are stored in `speech.json` in the app directory, and My words in
-`speech-words.json`, both readable by the owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
+Address, model and sign-in are stored in `speech.json` in the app directory, My words in
+`speech-words.json` and correction suggestions in `speech-fixes.json`, all readable by the owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
 response carries the sign-in. All of it answers `403` in CityHall mode.
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/speech` | `{"connection", "local_server", "cloud_providers"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in", "live_drafts"}`; with `live_drafts` a Client may send the words still being said about every second, and without it only at pauses, since a cloud provider bills each second it hears. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at", "note"?}`; `id` is the `provider` to connect with, and `note` says what it costs beyond the others. |
+| `GET /api/speech` | `{"connection", "local_server", "cloud_providers", "suggestions"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in", "live_drafts"}`; with `live_drafts` a Client may send the words still being said about every second, and without it only at pauses, since a cloud provider bills each second it hears. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at", "note"?}`; `id` is the `provider` to connect with, and `note` says what it costs beyond the others. `suggestions` is `{"on", "waiting", "phrases"}` with the user's own server and `null` otherwise, on a read-only Daemon or when `speech-fixes.json` cannot be read: whether a Client should notice fixes, how many suggestions wait, and the known words of more than one word. |
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
 | `GET /api/speech/words` | My words, newest first: `{"words": [{"word", "heard"}], "hinted"}`. `heard` lists what is always replaced by `word`. They apply only to the user's own server: the `hinted` words used last, up to 50 of them and 400 characters, go along as hints, and the replacements run on every answer, in any case and as whole words; Korean letters may follow, and in Chinese, Japanese, Thai and other scripts without spaces between words they run anywhere. A list that cannot be read is skipped, and the text comes back as heard. A cloud provider gets none of it; a plugin page the user dictates into gets the text with the replacements. Refused on a read-only Daemon. |
-| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?}` adds a word, or edits the one named by `replaces`. `heard` is the whole list of texts to replace: without it, as with `[]`, none are kept. Answers like `GET`. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, the word named by `replaces` is gone, or a limit is passed: 1,000 words, 20 texts per word, 50 characters each. Needs a read-write Daemon. |
-| `DELETE /api/speech/words` | Body `{"word"}`. Answers like `GET`. Same requirement as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon puts My words before them and common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged, apart from when one of My words was last used. Refused on a read-only Daemon. |
+| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?, "was"?}` adds a word, or edits the one named by `replaces`. `heard` is the whole list of texts to replace: without it, as with `[]`, none are kept. `was` is the `heard` an edit began with: then only the difference is saved, and what another Client changed since is kept. Answers like `GET`, with `"saved": {"id", "new"}` when it changed something: `id` undoes this save with `DELETE`, and `new` tells that it made the word. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, the word named by `replaces` is gone, or a limit is passed: 1,000 words, 20 texts per word, 50 characters each. Needs a read-write Daemon. |
+| `DELETE /api/speech/words` | Body `{"word"}` deletes a word. `{"undo": ["id"]}` takes back saves by the `id` they answered with, and keeps what every other save made. A save is taken back once: an `id` that is not known, or no longer, changes nothing, and a word that was deleted and made again is another word. The word goes along with its last text, unless a save that is left made it, renamed it or kept it without any. The last 20 saves of a word can be undone. Answers like `GET`. An undo can be refused like a `PUT`. Same requirement as `PUT`. |
+| `GET /api/speech/suggestions` | Words the user fixed after dictating, in at least two messages: `{"on", "waiting": [{"heard", "wanted", "times"}], "dismissed": [{"heard", "wanted"}]}`, most often first. What My words already replaces is left out. Nothing is added by itself; a Client adds one with `PUT /api/speech/words`. Refused on a read-only Daemon. |
+| `POST /api/speech/suggestions` | Body `{"fixes": [{"heard", "wanted"}]}`: the fixes in one sent message, up to 20 (`204`). Each counts once. Ignored with a cloud provider, or while switched off. For each fix the Daemon keeps the two texts, a count and a date, never the message. A fix made once is forgotten after 30 days, a suggestion 90 days after its last fix; at most 200 made once are kept, and the oldest goes first; at most 50 wait, and the one fixed least goes first. Needs a read-write Daemon. |
+| `PATCH /api/speech/suggestions` | Body `{"on": bool}`, `{"dismiss": {"heard", "wanted"}}` or `{"bring_back": {"heard", "wanted"}}`. Answers like `GET`. `on` is `speech.suggest_words` in `config.toml`. Switching it off also forgets the fixes made once. A dismissed one stays away until it is brought back; only the 100 dismissed last are kept. Same requirement as `POST`. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon puts My words before them and common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged, apart from when one of My words was last used. What a Client sends to `/api/speech/suggestions` is kept as described there. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
@@ -242,7 +245,7 @@ Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_addr
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
 while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
 are waiting). Three failures are named only in the body: `not_wav` (`415`),
-`speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words the message names the file).
+`speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words and suggestions the message names the file).
 
 ## MCP server login
 
@@ -491,7 +494,7 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 `GET /api/sessions/status/ws` sends `{"kind":"ready"}`, then a `{"kind":"status", id, status, last_idle_at, epoch, revision}` frame after a status move. The frame carries the row as published in the snapshot its cursor names, `last_idle_at` null when never Idle, so a `GET /api/sessions` after it is never older; moves that land before one publication show only the latest status, and a removed row sends none. It also sends `{"kind":"sound_due", id, event}` once a Waiting, Idle or Error status has held for its dwell, and `{"kind":"resync"}` when moves were dropped. Nothing from before `ready` is replayed: read the list after `ready` and after `resync`.
 
-Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard cannot open the socket while the protocols differ. After a close, it retries up to seven times and then stops retrying automatically. It does not reload itself; the dashboard update banner offers a reload.
 
 Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the worker failed) unless the client asks for it, because older clients of the same protocol version can't decode it. Add `handoffs=1` to `GET /api/sessions/{id}/acp/replay` for raw frames, or to `/sessions/{id}/acp/ws`, where it also works with `frames=0`. The event names the prompt's `row_id` and, in `failure`, the `outcome` (`refused` or `unknown`), the `reason` and the `attempt`: the `seq` of the `UserPromptSent` that failed. A later `UserPromptSent` with the same id is a new attempt, so ignore a failure whose `attempt` is not the prompt's latest `seq`. Transcript rows need no opt-in: they carry the same data as `prompt_seq` and `handoff_failure`.
 
@@ -1179,12 +1182,22 @@ ACP agent. This field is mutually exclusive with `fork_from` (a provider ID)
 and `import_acp_session_id`. A missing row returns `404`, an active lifecycle
 reservation returns `409`, and a missing conversation or incompatible provider
 returns `400`. CityHall mode refuses canonical forks with `403`. An idempotent
-replay still succeeds when the parent row has since been removed. A Structured
-view fork through `fork_from` or `fork_session_id` returns `400 fork_unsupported`
-when its source or the new session is sandboxed. For a Structured `fork_from`,
-the source counts as sandboxed when every session that records the conversation
-is. An ID no session records does not count as sandboxed, so forking it on the
-host is accepted, and fails when the agent starts if the host does not have that
+replay still succeeds when the parent row has since been removed.
+
+A Structured view fork (`"view": "structured"` with `fork_from` or
+`fork_session_id`) runs where its source does. A fork of a sandboxed session is
+sandboxed, with the source's image, extra env and hook env, and gets the
+source's conversation when its agent first starts. Leave `sandbox`,
+`sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
+while `"sandbox": false` or any of the other three returns `400
+fork_unsupported`. So do a `tool` other than the source's, a source whose
+sandbox store hasn't moved to its own folder yet or whose conversation is
+waiting to be reset, and an agent whose integration names no conversation file. A fork of a host session runs on the
+host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
+`fork_from`, the source is on the host when any session on the host records the
+conversation, and otherwise it is the recording session with the lowest ID whose
+store is ready. An ID no session records counts as on the host, so the fork is
+accepted and fails when the agent starts if the host does not have that
 conversation.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
@@ -1607,7 +1620,7 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
-While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`, except for a Structured view fork of a sandboxed session, which follows its source.
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
@@ -1972,7 +1985,8 @@ Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitt
 
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
-between attempts. If the Session stays busy, it returns `409` with
+between attempts. If the Session is only saving a prompt's receipt, the edit
+waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
@@ -2175,10 +2189,10 @@ with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 
-Once the worker accepts the prompt, the Daemon returns `202` even if saving
-the receipt fails. It retries the write in the background. A retry with the
+Once the worker accepts the prompt, the Daemon returns `202` and saves the
+receipt in the background, retrying if the write fails. A retry with the
 same ID can still report `delivered` while the write is pending. If the Daemon
-restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+stops unexpectedly before the write succeeds, the ID stays reserved as `delivery_unknown`.
 If a handoff write returns `500`, retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:

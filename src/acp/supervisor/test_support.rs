@@ -214,6 +214,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .epoch()
     }
 
+    /// Make an installed fake worker's proxy claim `rate_limit`.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn test_claim_rate_limit(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .test_claim_rate_limit();
+    }
+
     /// Admit a prompt without storing it, as `publish_user_prompt` does first.
     pub fn test_note_admission(
         &self,

@@ -119,6 +119,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
                 requestComposerPrefill(
                   sessionId,
                   `I edited ${filePath} in the file viewer. Please review the changes before continuing.`,
+                  "after",
                 );
                 setSaved(false);
               }}

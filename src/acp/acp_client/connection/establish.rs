@@ -35,6 +35,7 @@ use crate::acp::acp_client::control::{
 use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
 use crate::acp::acp_client::handshake::build_initialize_request;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
+use crate::acp::acp_client::rate_limit::clear_captured_rejections;
 use crate::acp::acp_client::session_identity::ordered_native_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
@@ -322,7 +323,7 @@ pub(super) async fn establish(
     );
     // The adopted turn's real start is gone, so it gets a fresh identity now.
     if adopted_turn {
-        shared.start_turn().await;
+        shared.start_turn(now_ms()).await;
     }
     info!(
         target: "acp.protocol",
@@ -443,6 +444,7 @@ fn spawn_resume_idle_watchdog(shared: Arc<Shared>, connection: &ConnectionTo<Age
                     || {
                         info!(target: "acp.protocol", session = %shared.session_label, idle_ms,
                             "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn");
+                        clear_captured_rejections(&shared.rate_limit_rejections);
                         permit.send(Event::Stopped {reason:"reattach_idle".into() ,initiator:None});
                     },
                 ));

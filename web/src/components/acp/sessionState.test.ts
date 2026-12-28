@@ -13,6 +13,7 @@ const ready: SessionStateInput = {
   waitingFor: null,
   workerStarting: false,
   workerDown: false,
+  hostRefused: false,
   stopped: false,
 };
 const ADAPTER = "Update the agent plugin or aoe to send.";

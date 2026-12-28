@@ -33,7 +33,9 @@ use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::errors::{acp_internal_error, public_error_message};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
-use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
+use crate::acp::acp_client::rate_limit::{
+    captured_rate_limit_reset, clear_captured_rejections, take_rate_limit_from_captured_rejection,
+};
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
@@ -966,6 +968,9 @@ impl Session {
                 .connection_state
                 .admit(|| {
                     let claimed = self.shared.terminal_claim.claim();
+                    if claimed {
+                        clear_captured_rejections(&self.shared.rate_limit_rejections);
+                    }
                     self.shared
                         .adopted_turn_active
                         .store(false, Ordering::Relaxed);
@@ -1013,9 +1018,22 @@ impl Session {
         };
         // Before the idle fire resets tracking, after which a new turn may arm.
         let owner = shared.turns.current();
+        // A kept window parks past a wakeup-only lease, or the limited turn
+        // would stay open until the wake.
+        let now = crate::time::Timestamp::now();
+        let limited = if native {
+            captured_rate_limit_reset(&shared.native_idle.lock().unwrap().rate_limit, now).is_some()
+        } else {
+            captured_rate_limit_reset(&shared.rate_limit_rejections, now).is_some()
+        };
+        let leased = if limited {
+            shared.aoe.leases.working_besides_wakeups(now_ms())
+        } else {
+            shared.aoe.leases.working(now_ms())
+        };
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
-            shared.aoe.leases.working(now_ms()),
+            leased,
             shared.subagent_working(now_ms()),
         ) else {
             return false;
@@ -1026,24 +1044,22 @@ impl Session {
         let (capture, text) = if native {
             let mut idle = shared.native_idle.lock().unwrap();
             let text = idle.text.take_rate_limit();
-            let capture = take_rate_limit_from_captured_rejection(
-                &idle.rate_limit,
-                crate::time::Timestamp::now(),
-            );
+            let capture = take_rate_limit_from_captured_rejection(&idle.rate_limit, now);
             (capture, text)
         } else {
             let text = shared.agent_turn_text.lock().unwrap().take_rate_limit();
-            let capture = take_rate_limit_from_captured_rejection(
-                &shared.rate_limit_rejections,
-                crate::time::Timestamp::now(),
-            );
+            let capture =
+                take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now);
             (capture, text)
         };
         let text = text.filter(|_| !shared.aoe.handles(Primitive::RateLimit));
         // Text can confirm a quota at the live idle boundary, not a prompt
         // outcome. Native publication still requires the current no-prompt
         // receipt; terminal repair is the durable fallback.
-        if let Some(info) = capture.or(text) {
+        if let Some(info) = capture
+            .filter(|info| info.resets_at.is_some() || text.is_none())
+            .or(text)
+        {
             if !shared.terminal_claim.claim_failed() {
                 return false;
             }
@@ -1161,7 +1177,7 @@ impl Session {
         let work = self.shared.between_prompt.work_state();
         if work.is_busy()
             || self.shared.bg_tasks.has_non_monitor()
-            || self.shared.aoe.leases.any_live(now_ms())
+            || self.shared.aoe.leases.holds_reset(now_ms())
         {
             warn!(
                 target: "acp.protocol",
@@ -1293,7 +1309,7 @@ impl Session {
             || shared.native_compacting()
             || shared.ingress.has_parked()
             || shared.has_active_subagent()
-            || shared.aoe.leases.any_live(now_ms())
+            || shared.aoe.leases.holds_reset(now_ms())
         {
             return Err(ResetFailure::Busy);
         }
@@ -1733,6 +1749,13 @@ impl Session {
                 message: "native reset settled after the caller deadline".into(),
             },
             Err(message) => {
+                if !shared.adopted_turn_active.load(Ordering::Relaxed) {
+                    shared.forget_windows();
+                    *shared.native_idle.lock().unwrap() = Default::default();
+                    if shared.turns.current().is_some() {
+                        shared.between_prompt.deactivate();
+                    }
+                }
                 // Do not turn a genuinely positive New receipt into a negative
                 // Native ACK merely because its current continuation was refused.
                 publish_scoped(
