@@ -203,6 +203,8 @@ test.describe("on a phone", () => {
   test.use(iPhone13);
 
   test("⋯ › Help starts with the symbols, and the menu has no entry of their own", async ({ page }) => {
+    // The panel must not still slide in while Close is measured.
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/");
     await page.getByRole("button", { name: "More options" }).click();
     await expect(page.getByRole("menuitem", { name: "Symbol legend" })).toHaveCount(0);
@@ -210,5 +212,9 @@ test.describe("on a phone", () => {
     const help = page.getByRole("dialog", { name: "Help" });
     await expect(help.getByRole("heading", { level: 3 }).first()).toHaveText("Symbols");
     await expect(help.getByText("Running · the Agent is working")).toBeInViewport();
+    // Close takes a tap just outside its drawn 40px. A click, since Chromium moves a touch to the nearest button.
+    const box = (await help.getByRole("button", { name: "Close" }).boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y - 1);
+    await expect(help).toBeHidden();
   });
 });
