@@ -3593,11 +3593,42 @@ fn restore_failed_carry(
 
 /// What [`restore_failed_carry`] published on the row, which says what to do next.
 async fn carry_failure_message(state: &AppState, id: &str) -> String {
+    let copy = crate::session::conversation_carry::CarryFailed.to_string();
     let rows = state.instances.read().await;
     rows.iter()
         .find(|row| row.id == id)
-        .and_then(|row| row.last_error.as_deref().map(str::to_owned))
-        .unwrap_or_else(|| crate::session::conversation_carry::CarryFailed.to_string())
+        .and_then(|row| row.last_error.as_deref())
+        .filter(|published| published.starts_with(&copy))
+        .map_or_else(|| copy.clone(), str::to_owned)
+}
+
+/// Another typed refusal can pick the answer to a failed account copy. It keeps its status and
+/// code, and its message still leads with the copy.
+async fn keep_carry_failure(
+    state: &AppState,
+    id: &str,
+    error: &anyhow::Error,
+    response: axum::response::Response,
+) -> axum::response::Response {
+    if !error.is::<crate::session::conversation_carry::CarryFailed>() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let mut body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+    let copy = crate::session::conversation_carry::CarryFailed.to_string();
+    let Some(refusal) = body["message"]
+        .as_str()
+        .filter(|message| !message.starts_with(&copy))
+    else {
+        return axum::response::Response::from_parts(parts, bytes.into());
+    };
+    let message = format!("{} Also: {refusal}", carry_failure_message(state, id).await);
+    body["message"] = message.into();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, body.to_string().into())
 }
 
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
@@ -4162,7 +4193,7 @@ async fn finish_structured_restart(
         }
         Err(error) => {
             if let Some(response) = lifecycle_rejection(state, &error) {
-                return response;
+                return keep_carry_failure(state, id, &error, response).await;
             }
             if error.is::<crate::session::conversation_carry::CarryFailed>() {
                 tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "structured restart failed");
@@ -5863,6 +5894,12 @@ async fn prepare_agent_session_inner(
                     {
                         Err(error)
                     }
+                    Err(error) if error.is::<crate::session::conversation_carry::CarryFailed>() => {
+                        Err(anyhow::Error::new(
+                            crate::session::LifecycleReservationError::Superseded,
+                        )
+                        .context(crate::session::conversation_carry::CarryFailed))
+                    }
                     _ => Err(crate::session::LifecycleReservationError::Superseded.into()),
                 }
             }
@@ -5941,6 +5978,7 @@ async fn prepare_agent_session_inner(
                     )
                 }
             };
+            let response = keep_carry_failure(&state, &id, &error, response).await;
             if restart_identity.is_some() || migration_failure {
                 drop(guard);
                 drop(submission);
@@ -6188,6 +6226,25 @@ mod restart_reason_tests {
         assert_eq!(
             crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
             Some(crate::daemon::ApiErrorCode::ManagedResumeRefused(cause))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_a_failed_copy_keeps_its_code_and_says_the_copy_failed() {
+        use crate::session::{conversation_carry::CarryFailed, StartBlocked};
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let error = anyhow::Error::new(StartBlocked::Archived).context(CarryFailed);
+        let response = lifecycle_rejection(&state, &error).unwrap();
+        let response = keep_carry_failure(&state, "gone", &error, response).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "session_archived");
+        assert_eq!(
+            body["message"],
+            format!("{CarryFailed} Also: {}", StartBlocked::Archived)
         );
     }
 
