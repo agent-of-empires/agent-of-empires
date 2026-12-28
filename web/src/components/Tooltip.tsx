@@ -84,7 +84,22 @@ export function Tooltip({
     const onMove = controlled ? place : hide;
     window.addEventListener("scroll", onMove, true);
     window.addEventListener("resize", onMove);
+    // Content appearing above the anchor moves it with no event, so a controlled one checks each frame.
+    const where = () => {
+      const anchor = triggerRef.current?.getBoundingClientRect();
+      return anchor ? `${anchor.left},${anchor.bottom}` : "";
+    };
+    let at = where();
+    let frame = 0;
+    const follow = () => {
+      const now = where();
+      if (now !== at) place();
+      at = now;
+      frame = requestAnimationFrame(follow);
+    };
+    if (controlled) frame = requestAnimationFrame(follow);
     return () => {
+      cancelAnimationFrame(frame);
       window.removeEventListener("scroll", onMove, true);
       window.removeEventListener("resize", onMove);
     };
