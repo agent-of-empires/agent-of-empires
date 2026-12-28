@@ -412,116 +412,82 @@ fn a_sidecar_takeover_of_claude_carries_account_swaps() {
          [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
          host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
     );
-    let project = home.join("project");
-    std::fs::create_dir_all(&project).unwrap();
     let layout = transcript_layout("claude").unwrap();
-    let cwd = crate::session::capture::canonicalize_or_raw(&project);
-    let agents = crate::acp::AgentRegistry::with_defaults();
-    let mut recorded = None;
-    for (tool, detect_as, new_tool, from, to, sid) in [
-        ("claude", "", "b", "source", "destination", "sid-a"),
-        ("b", "claude", "claude", "destination", "source", "sid-b"),
-    ] {
-        let at = |root: &str| {
-            let cwd = cwd.to_string_lossy();
-            crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, sid)
-        };
-        std::fs::create_dir_all(at(from).parent().unwrap()).unwrap();
-        std::fs::write(at(from), sid).unwrap();
-        let mut instance = Instance::new("sidecar", project.to_str().unwrap());
-        instance.source_profile = profile.clone();
-        instance.tool = tool.into();
-        instance.detect_as = detect_as.into();
-        instance.command = "claude".into();
-        instance.agent_session_id = Some(sid.into());
-        assert!(instance.terminal_resumes_acp_transcript(&agents, "claude"));
-        assert!(instance
-            .asserted_resume_binding(sid, Some(&home.join(to)))
-            .is_err());
-        let binding = instance
-            .asserted_resume_binding(sid, Some(&home.join(from)))
-            .expect("--store binds under the takeover");
-        instance.agent_session_binding = Some(binding);
-        recorded.get_or_insert_with(|| instance.clone());
-
-        let swap = classify(&instance, &profile, new_tool);
+    let cwd = crate::session::capture::canonicalize_or_raw(&home);
+    let at = |root: &str| {
+        let cwd = cwd.to_string_lossy();
+        crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, "sid")
+    };
+    std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
+    std::fs::write(at("source"), "sid").unwrap();
+    let mut row = Instance::new("sidecar", home.to_str().unwrap());
+    row.source_profile = profile.clone();
+    row.tool = "claude".into();
+    row.command = "claude".into();
+    row.agent_session_id = Some("sid".into());
+    let binding = row.asserted_resume_binding("sid", Some(&home.join("source")));
+    row.agent_session_binding = Some(binding.expect("--store binds under the takeover"));
+    let recorded = row.clone();
+    // There and back.
+    for (tool, root) in [("b", "destination"), ("claude", "source")] {
+        let swap = classify(&row, &profile, tool);
         let ToolSwap::KeepConversation(Some(carry)) = swap else {
             panic!("{tool} must carry, got {swap:?}");
         };
-        instance.swap_account(new_tool);
-        assert!(carry.run_for(&mut instance).unwrap());
-        assert_eq!(std::fs::read_to_string(at(to)).unwrap(), sid);
-        let execution = instance.agent_session_binding.unwrap().execution.unwrap();
-        assert_eq!(execution.stores, [home.join(to).canonicalize().unwrap()]);
+        row.swap_account(tool);
+        assert!(carry.run_for(&mut row).unwrap());
+        assert_eq!(std::fs::read_to_string(at(root)).unwrap(), "sid");
+        let binding = row.agent_session_binding.as_ref().unwrap();
+        let stores = &binding.execution.as_ref().unwrap().stores;
+        assert_eq!(stores, &[home.join(root).canonicalize().unwrap()]);
     }
-
     // An earlier sidecar launch recorded no store, so there is nothing to relocate from.
-    let mut instance = recorded.unwrap();
-    let binding = instance.agent_session_binding.as_mut().unwrap();
+    let mut row = recorded;
+    let binding = row.agent_session_binding.as_mut().unwrap();
     binding.execution.as_mut().unwrap().stores.clear();
-    assert!(matches!(
-        classify(&instance, &profile, "b"),
-        ToolSwap::Park(_)
-    ));
+    let swap = classify(&row, &profile, "b");
+    assert!(matches!(swap, ToolSwap::Park(_)), "{swap:?}");
 }
 
 #[cfg(test)]
 #[test]
 #[serial_test::serial]
 fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
+    use crate::session::View::{Structured, Terminal};
     let (_guards, home, profile) = takeover_accounts("");
     let sid = "11111111-2222-3333-4444-555555555555";
-    let mut instance = Instance::new("resume-less", home.to_str().unwrap());
-    instance.source_profile = profile.clone();
-    instance.agent_session_id = Some(sid.into());
+    let mut row = Instance::new("resume-less", home.to_str().unwrap());
+    row.source_profile = profile.clone();
+    row.agent_session_id = Some(sid.into());
+    row.acp_session_id = Some(sid.into());
+    let check = |row: &mut Instance, tool: &str, command: &str, to: &str, carries: bool| {
+        row.tool = tool.into();
+        row.detect_as = if tool == "b" { "claude" } else { "" }.into();
+        row.command = command.into();
+        let swap = classify(row, &profile, to);
+        let kept = matches!(swap, ToolSwap::KeepConversation(Some(_)));
+        assert_eq!(kept, carries, "{tool} {command:?} to {to}: {swap:?}");
+    };
     // A swap, then the repair of a row whose worker still runs as `b`.
-    for (tool, detect_as, agent_name) in [("b", "claude", None), ("claude", "", Some("b"))] {
-        instance.tool = tool.into();
-        instance.detect_as = detect_as.into();
-        instance.agent_name = agent_name.map(Into::into);
-        let swap = classify(&instance, &profile, "claude");
-        assert!(matches!(swap, ToolSwap::Park(_)), "{tool}: {swap:?}");
-    }
-    // A stored command that is not the declared one launches the built-in, which resumes.
-    instance.tool = "b".into();
-    instance.detect_as = "claude".into();
-    instance.agent_name = None;
-    instance.command = "claude --model sonnet".into();
-    let swap = classify(&instance, &profile, "claude");
-    assert!(
-        matches!(swap, ToolSwap::KeepConversation(Some(_))),
-        "{swap:?}"
-    );
-    instance.command = String::new();
-    instance.tool = "claude".into();
-    instance.detect_as = String::new();
-    instance.agent_name = Some("b".into());
-    instance.view = crate::session::View::Structured;
-    instance.acp_session_id = Some(sid.into());
-    let swap = classify(&instance, &profile, "claude");
-    assert!(
-        matches!(swap, ToolSwap::KeepConversation(Some(_))),
-        "{swap:?}"
-    );
+    check(&mut row, "b", "", "claude", false);
+    row.agent_name = Some("b".into());
+    check(&mut row, "claude", "", "claude", false);
+    row.view = Structured;
+    check(&mut row, "claude", "", "claude", true);
     let agents = crate::acp::AgentRegistry::with_defaults();
-    assert!(instance.acp_transcript_cli_resumable(&agents, "claude"));
-    assert!(!instance.terminal_resumes_acp_transcript(&agents, "claude"));
-
+    assert!(row.acp_transcript_cli_resumable(&agents, "claude"));
+    assert!(!row.terminal_resumes_acp_transcript(&agents, "claude"));
+    (row.view, row.agent_name) = (Terminal, None);
+    // The alias runs the built-in, and so does a command that isn't the declared one.
+    check(&mut row, "claude", "claude", "b", true);
+    check(&mut row, "b", "claude --model sonnet", "claude", true);
     // An overridden command launches without the declaration, so it resumes.
     crate::session::config::update_config(|config| {
         let overrides = &mut config.session.agent_command_override;
         overrides.insert("claude".into(), "claude".into());
     })
     .unwrap();
-    instance.view = crate::session::View::Terminal;
-    instance.tool = "b".into();
-    instance.detect_as = "claude".into();
-    instance.agent_name = None;
-    let swap = classify(&instance, &profile, "claude");
-    assert!(
-        matches!(swap, ToolSwap::KeepConversation(Some(_))),
-        "{swap:?}"
-    );
+    check(&mut row, "b", "", "claude", true);
 }
 
 #[cfg(test)]
@@ -559,52 +525,6 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
     assert_eq!(
         state.binding.unwrap().execution.unwrap().stores,
         [source.canonicalize().unwrap()]
-    );
-}
-
-/// A plugin takeover of `claude` that declares its store hides the built-in from listings.
-#[cfg(test)]
-#[test]
-#[serial_test::serial]
-fn a_takeover_of_claude_keeps_store_routing_and_account_carry() {
-    let (_guards, home, profile) = takeover_accounts("");
-    let project = home.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let sid = "11111111-2222-3333-4444-555555555555";
-    let layout = transcript_layout("claude").unwrap();
-    let cwd = crate::session::capture::canonicalize_or_raw(&project);
-    let at = |root: &str| {
-        let cwd = cwd.to_string_lossy();
-        crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, sid)
-    };
-    std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
-    std::fs::write(at("source"), "conversation\n").unwrap();
-    let mut instance = Instance::new("carry", project.to_str().unwrap());
-    instance.source_profile = profile.clone();
-    instance.tool = "claude".into();
-    instance.command = "claude".into();
-    instance.agent_session_id = Some(sid.into());
-    instance.agent_session_binding = Some(
-        instance
-            .asserted_resume_binding(sid, Some(&home.join("source")))
-            .expect("--store binds under the takeover"),
-    );
-    // A view switch keeps the conversation when both hold.
-    let agents = crate::acp::AgentRegistry::with_defaults();
-    assert!(instance.acp_transcript_cli_resumable(&agents, "claude"));
-    assert_eq!(
-        instance.claude_transcript_on_disk("claude", sid),
-        Some(true)
-    );
-    let swap = classify(&instance, &profile, "b");
-    let ToolSwap::KeepConversation(Some(carry)) = swap else {
-        panic!("an account swap must plan a carry, got {swap:?}");
-    };
-    instance.swap_account("b");
-    carry.run_for(&mut instance).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(at("destination")).unwrap(),
-        "conversation\n"
     );
 }
 

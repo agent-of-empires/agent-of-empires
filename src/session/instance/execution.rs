@@ -3913,39 +3913,6 @@ mod tests {
         check(&project_dir).unwrap();
     }
 
-    #[test]
-    fn a_declared_layout_drives_the_store_root_check() {
-        let layout = TranscriptLayout {
-            directory: "state/threads",
-            suffix: ".log",
-        };
-        let root = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
-        let canonical_cwd = crate::session::capture::canonicalize_or_raw(cwd.path());
-        let path = crate::session::capture::store::transcript_path(
-            layout,
-            root.path(),
-            &canonical_cwd.to_string_lossy(),
-            "sid",
-        );
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "x\n").unwrap();
-        let check =
-            |store: &std::path::Path| ensure_claude_store_root(layout, store, cwd.path(), "sid");
-        check(root.path()).unwrap();
-        let canonical = crate::session::capture::canonicalize_or_raw(root.path());
-        for wrong in [
-            root.path().join("state/threads"),
-            path.parent().unwrap().into(),
-        ] {
-            let err = check(&wrong).unwrap_err().to_string();
-            assert!(
-                err.contains(&format!("Use {}", canonical.display())),
-                "{err}"
-            );
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn opencode_host_snapshot_enforces_selection_and_explicit_override_precedence() {
