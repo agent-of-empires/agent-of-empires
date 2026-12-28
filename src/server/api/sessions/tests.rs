@@ -1114,9 +1114,10 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
         assert_eq!(stored.status, Status::Error);
         assert!(stored.lifecycle_reservation.is_none());
         if restore_first {
-            let response = restore_session(State(state.clone()), Path(id.clone()), None)
-                .await
-                .into_response();
+            let response =
+                restore_session(State(state.clone()), Path(id.clone()), Default::default())
+                    .await
+                    .into_response();
             assert_eq!(response.status(), StatusCode::OK);
         }
         let response = delete_session(State(state), Path(id.clone()), None)
@@ -1435,7 +1436,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         for (restore, force_delete) in [(true, false), (false, false), (false, true)] {
             let before = std::fs::read(storage.sessions_path())?;
             let response = if restore {
-                restore_session(State(state.clone()), Path(id.clone()), None)
+                restore_session(State(state.clone()), Path(id.clone()), Default::default())
                     .await
                     .into_response()
             } else {
@@ -1484,9 +1485,10 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             assert_eq!(body["outcome"]["relocation"]["status"], "failed");
             assert_eq!(std::fs::read(holding.join("unrelated"))?, b"keep holding");
             assert_eq!(std::fs::read(worktree.join("payload"))?, b"retained");
-            let response = restore_session(State(state.clone()), Path(id.clone()), None)
-                .await
-                .into_response();
+            let response =
+                restore_session(State(state.clone()), Path(id.clone()), Default::default())
+                    .await
+                    .into_response();
             assert_eq!(response.status(), StatusCode::OK);
             let response = delete_session(State(state.clone()), Path(id.clone()), None)
                 .await
@@ -1528,9 +1530,10 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 assert!(!pending.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()));
                 assert_eq!(pending.lifecycle_generation, generation + 1);
                 generation = pending.lifecycle_generation;
-                let response = restore_session(State(state.clone()), Path(id.clone()), None)
-                    .await
-                    .into_response();
+                let response =
+                    restore_session(State(state.clone()), Path(id.clone()), Default::default())
+                        .await
+                        .into_response();
                 assert_eq!(response.status(), StatusCode::CONFLICT);
                 let response = delete_session(State(state.clone()), Path(id.clone()), None)
                     .await
@@ -1592,9 +1595,10 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
         if recreated {
-            let response = restore_session(State(state.clone()), Path(id.clone()), None)
-                .await
-                .into_response();
+            let response =
+                restore_session(State(state.clone()), Path(id.clone()), Default::default())
+                    .await
+                    .into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
             assert_eq!(std::fs::read(worktree.join("unrelated"))?, b"keep me");
             assert_eq!(
@@ -1612,7 +1616,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             std::fs::remove_file(worktree.join("unrelated"))?;
             std::fs::remove_dir(&worktree)?;
         }
-        let response = restore_session(State(state), Path(id), None)
+        let response = restore_session(State(state), Path(id), Default::default())
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1693,9 +1697,11 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
             )
             .await
             .into_response(),
-            "restore" => restore_session(State(state.clone()), Path(id.clone()), None)
-                .await
-                .into_response(),
+            "restore" => {
+                restore_session(State(state.clone()), Path(id.clone()), Default::default())
+                    .await
+                    .into_response()
+            }
             _ => unreachable!(),
         };
         assert_eq!(response.status(), StatusCode::CONFLICT, "{action}");
@@ -3806,7 +3812,7 @@ async fn trash_restore_receipts_publish_complete_peer_bundles() -> anyhow::Resul
                 .await
                 .into_response()
             } else {
-                restore_session(State(worker_state), Path(worker_id), None)
+                restore_session(State(worker_state), Path(worker_id), Default::default())
                     .await
                     .into_response()
             }
@@ -4095,7 +4101,7 @@ async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() ->
     assert_eq!(body["busy"][0]["id"], id.as_str());
     assert_eq!(storage.load()?.len(), 1);
 
-    let restore = restore_session(State(state.clone()), Path(id.clone()), None)
+    let restore = restore_session(State(state.clone()), Path(id.clone()), Default::default())
         .await
         .into_response();
     assert_eq!(restore.status(), StatusCode::CONFLICT);
@@ -4641,53 +4647,76 @@ fn build_rename_test_state(
     (storage, state)
 }
 
-/// A pinned endpoint that does not answer: the route asks and changes nothing, then goes on
-/// with consent, forgets the pin and says the container was left.
+/// A pinned endpoint that does not answer: the route asks and changes nothing. Consent to leave
+/// its container never deletes it, and goes on only while the endpoint stays silent.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
-async fn an_unreachable_pin_is_left_behind_only_on_consent() -> anyhow::Result<()> {
+async fn consent_to_leave_a_pinned_container_never_deletes_it() -> anyhow::Result<()> {
     use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
     let _home = crate::session::test_support::isolate_app_dir();
     let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
     let root = tempfile::tempdir()?;
+    // Its PATH guard drops at once, so only the pin reaches it.
+    let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
     let (_path, _containers) = container_files_runtime(root.path(), ":");
     let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
     row.status = Status::Stopped;
     let name = crate::containers::DockerContainer::generate_name(&row.id);
+    std::fs::write(pinned.join(&name), "false")?;
     row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
         "enabled": true, "image": "fixture", "container_name": name,
     }))?);
     let down = "Cannot connect to the Docker daemon";
-    row.sandbox_pin = Some(fake_sandbox_pin(root.path(), &name, 1, down).0);
+    let (pin, _) = fake_sandbox_pin(root.path(), &name, 1, down);
+    let endpoint = pin.runtime.program.clone();
+    let silent = std::fs::read_to_string(&endpoint)?;
+    let answering = format!(
+        "#!/bin/sh\nexec '{}' \"$@\"\n",
+        root.path().join("pinned/runtime-bin/docker").display()
+    );
+    row.sandbox_pin = Some(pin);
     let id = row.id.clone();
     let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-    for remove_container in [false, true] {
+    let removal = Some("container_removal_required");
+    let leave = Some("container_leave_required");
+    // (the endpoint answers, `remove_container`, `leave_container`, the refusal; `None`: it goes on)
+    for (answers, remove_container, leave_container, refusal) in [
+        (false, false, false, leave),
+        (false, true, false, leave),
+        (true, false, true, removal),
+        (true, true, true, removal),
+        (false, false, true, None),
+    ] {
+        let case = format!("{answers} {remove_container} {leave_container}");
+        std::fs::write(&endpoint, if answers { &answering } else { &silent })?;
         let body = SetWorktreeNameBody {
             name: "next".into(),
             rename_branch: false,
             expected_profile: None,
             remove_container,
+            leave_container,
         };
         let response = set_worktree_name(State(state.clone()), Path(id.clone()), Ok(Json(body)));
         let response = response.await.into_response();
         let status = response.status();
         let body = start_response_json(response).await;
-        let saved = storage.load()?.remove(0);
-        assert_eq!(saved.sandbox_pin.is_none(), remove_container, "{body}");
+        let done = refusal.is_none();
+        assert!(pinned.join(&name).exists(), "{case}: {body}");
         assert_eq!(
-            root.path().join("next").exists(),
-            remove_container,
-            "{body}"
+            storage.load()?[0].sandbox_pin.is_none(),
+            done,
+            "{case}: {body}"
         );
-        if remove_container {
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert!(body.to_string().contains("AoE left"), "{body}");
-        } else {
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["error"], "container_removal_required", "{body}");
+        assert_eq!(root.path().join("next").exists(), done, "{case}: {body}");
+        match refusal {
+            Some(code) => assert_eq!(body["error"], code, "{case}: {body}"),
+            None => {
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert!(body.to_string().contains("AoE left"), "{case}: {body}");
+            }
         }
     }
     Ok(())
@@ -4715,6 +4744,7 @@ async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> 
             rename_branch: false,
             cli: None,
             remove_container: false,
+            leave_container: false,
         })),
     );
     tokio::pin!(rename);
@@ -4761,6 +4791,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 rename_branch: false,
                 cli: None,
                 remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -4822,6 +4853,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 rename_branch: false,
                 cli: None,
                 remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -4867,6 +4899,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 rename_branch: false,
                 cli: None,
                 remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -6527,6 +6560,7 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
                 rename_branch: false,
                 expected_profile: Some(expected_profile.into()),
                 remove_container: false,
+                leave_container: false,
             })),
         )
     };
@@ -6662,6 +6696,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                     rename_branch: false,
                     cli: None,
                     remove_container: false,
+                    leave_container: false,
                 })),
             )
             .await
@@ -6768,6 +6803,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                     rename_branch: false,
                     expected_profile: None,
                     remove_container: false,
+                    leave_container: false,
                 })),
             )
             .await
@@ -8592,6 +8628,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                 rename_branch: false,
                 cli: None,
                 remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -8678,6 +8715,7 @@ async fn rename_session_refuses_profile_move_that_cannot_restart_the_worker() ->
             rename_branch: false,
             cli: None,
             remove_container: false,
+            leave_container: false,
         };
         let id = Path("stopping".to_string());
         let response = rename_session(State(state.clone()), id, Default::default(), Ok(Json(body)));
@@ -8783,6 +8821,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
                 rename_branch,
                 expected_profile: Some("default".into()),
                 remove_container: true,
+                leave_container: false,
             })),
         )
     };
@@ -8959,6 +8998,7 @@ async fn set_worktree_name_refuses_recovered_checkout_claimed_in_another_profile
             rename_branch: true,
             expected_profile: Some("default".into()),
             remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9046,6 +9086,7 @@ async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
                 rename_branch: true,
                 expected_profile: Some("default".into()),
                 remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -9173,6 +9214,7 @@ async fn explicit_branch_edit(
                 branch: Some(branch.into()),
             }),
             remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9400,6 +9442,7 @@ async fn cli_tied_rename_refuses_occupied_path_without_retiring_the_worker() -> 
                 branch: None,
             }),
             remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9472,6 +9515,7 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
                 branch: Some("new".into()),
             }),
             remove_container: true,
+            leave_container: false,
         })),
     )
     .await
@@ -9570,6 +9614,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                         rename_branch: false,
                         cli: None,
                         remove_container,
+                        leave_container: false,
                     };
                     let response = rename_session(state, id, Default::default(), Ok(Json(body)));
                     response.await.into_response()
@@ -9580,6 +9625,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                         rename_branch: change == "branch",
                         expected_profile: None,
                         remove_container,
+                        leave_container: false,
                     };
                     let response = set_worktree_name(state, id, Ok(Json(body)));
                     response.await.into_response()
@@ -9590,6 +9636,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                         attach_existing_branch: false,
                         expected_profile: Some("default".into()),
                         remove_container,
+                        leave_container: false,
                     };
                     let response = attach_session_project(state, id, None, Ok(Json(body)));
                     response.await.into_response()
@@ -9607,7 +9654,9 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                     let reason = relocation["reason"].as_str().unwrap();
                     assert!(reason.contains("stays where it is"), "{case}: {body}");
                     assert!(storage.load()?[0].is_trashed(), "{case}");
-                    restore_session(state, id, None).await.into_response()
+                    restore_session(state, id, Default::default())
+                        .await
+                        .into_response()
                 }
             };
             let status = response.status();
@@ -9708,6 +9757,7 @@ async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback
             rename_branch: true,
             cli: None,
             remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9779,6 +9829,7 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
         rename_branch: true,
         cli: None,
         remove_container: false,
+        leave_container: false,
     };
     let rejected = rename_session(
         State(state.clone()),
@@ -9903,6 +9954,7 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
         attach_existing_branch: false,
         expected_profile: Some(profile.into()),
         remove_container: false,
+        leave_container: false,
     };
     for (profile, status, code) in [
         (
@@ -10049,6 +10101,7 @@ async fn rename_rejects_missing_authoritative_row_without_synthesizing_it() {
             rename_branch: false,
             cli: None,
             remove_container: false,
+            leave_container: false,
         })),
     )
     .await

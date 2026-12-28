@@ -423,7 +423,8 @@ impl HomeView {
                 }
                 Err(
                     CommandFailure::Rejected(message)
-                    | CommandFailure::ContainerRemovalRequired(message),
+                    | CommandFailure::ContainerRemovalRequired(message)
+                    | CommandFailure::ContainerLeaveRequired(message),
                 ) => {
                     if self.settle_refused_creation(&stub_id).is_some() {
                         self.info_dialog =
@@ -632,7 +633,8 @@ impl HomeView {
             Err(
                 crate::tui::session_feed::CommandFailure::Rejected(error)
                 | crate::tui::session_feed::CommandFailure::CreateHookFailed(error)
-                | crate::tui::session_feed::CommandFailure::ContainerRemovalRequired(error),
+                | crate::tui::session_feed::CommandFailure::ContainerRemovalRequired(error)
+                | crate::tui::session_feed::CommandFailure::ContainerLeaveRequired(error),
             ) => {
                 tracing::warn!(target: "tui.home", %error, "creation cancellation at quit was refused");
             }

@@ -551,13 +551,18 @@ impl HomeView {
         let title = self
             .get_instance(&removal.id)
             .map_or(removal.id.as_str(), |row| row.title.as_str());
+        let (heading, yes, no) = if removal.request.leaves_container() {
+            ("Leave Sandbox Container Behind", "Leave", "Cancel")
+        } else {
+            ("Remove Sandbox Container", "Remove", "Keep")
+        };
         self.confirm_dialog = Some(
             ConfirmDialog::new(
-                "Continue Without This Container?",
+                heading,
                 &format!("{title}: {}", removal.message),
                 "remove_container",
             )
-            .buttons("Continue", "Cancel"),
+            .buttons(yes, no),
         );
         self.pending_container_removal = Some(removal);
         true
@@ -1528,7 +1533,8 @@ impl HomeView {
                 Err(
                     CommandFailure::Rejected(message)
                     | CommandFailure::CreateHookFailed(message)
-                    | CommandFailure::ContainerRemovalRequired(message),
+                    | CommandFailure::ContainerRemovalRequired(message)
+                    | CommandFailure::ContainerLeaveRequired(message),
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;

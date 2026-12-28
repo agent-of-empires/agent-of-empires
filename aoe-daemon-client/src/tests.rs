@@ -548,6 +548,7 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                                 attach_existing_branch: false,
                                 expected_profile: Some("work".into()),
                                 remove_container: false,
+                                leave_container: false,
                             },
                             "epoch-1",
                         )

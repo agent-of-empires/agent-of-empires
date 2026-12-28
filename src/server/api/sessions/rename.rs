@@ -390,7 +390,7 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
                             RenameRefusal::ContainerRemovalRequired(reason).into()
                         }
                         Ok(DockerError::PinnedUnreachable(reason)) => {
-                            RenameRefusal::ContainerRemovalRequired(reason).into()
+                            RenameRefusal::ContainerLeaveRequired(reason).into()
                         }
                         Ok(DockerError::PinnedRefused(reason)) => {
                             RenameRefusal::SandboxUnreachable(reason).into()
@@ -535,6 +535,10 @@ async fn edit_session(
     let remove_container = match &edit {
         SessionEdit::Rename(body) => body.remove_container,
         SessionEdit::Worktree(body) => body.remove_container,
+    };
+    let leave_container = match &edit {
+        SessionEdit::Rename(body) => body.leave_container,
+        SessionEdit::Worktree(body) => body.leave_container,
     };
     let typed_worktree_errors = cli_rename
         || matches!(&edit, SessionEdit::Worktree(body) if body.expected_profile.is_some());
@@ -919,9 +923,11 @@ async fn edit_session(
                 check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
             }
         }
-        let left_behind = (remove_container && moves_workspace)
-            .then(|| worktree_edit::leave_unreachable_pin(&mut before))
-            .flatten();
+        let left_behind = if leave_container && moves_workspace {
+            worktree_edit::leave_unreachable_pin(&mut before)?
+        } else {
+            None
+        };
         // Before its worker is stopped.
         let removes_container = if recovered.is_some() {
             if moves_workspace && (before.is_structured() || cli_rename) {
@@ -1386,12 +1392,15 @@ fn session_edit_error(
             }
             RenameRefusal::ContainerRemovalRequired(_) => ApiErrorCode::ContainerRemovalRequired,
             RenameRefusal::SandboxUnreachable(_) => ApiErrorCode::SandboxUnreachable,
+            RenameRefusal::ContainerLeaveRequired(_) => ApiErrorCode::ContainerLeaveRequired,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
         // Clients read the message only under a code they know.
         let carries_message = matches!(
             code,
-            ApiErrorCode::ContainerRemovalRequired | ApiErrorCode::SandboxUnreachable
+            ApiErrorCode::ContainerRemovalRequired
+                | ApiErrorCode::ContainerLeaveRequired
+                | ApiErrorCode::SandboxUnreachable
         );
         return if typed_worktree_errors || carries_message {
             api_error_with_code_header(code, refusal.to_string())
@@ -1593,6 +1602,7 @@ pub async fn attach_session_project(
         on_existing,
         strict,
         body.remove_container,
+        body.leave_container,
     )
     .await;
     drop(namespace);
@@ -1639,6 +1649,9 @@ pub async fn attach_session_project(
                     ApiErrorCode::ContainerRemovalRequired,
                     reason.clone(),
                 ),
+                AttachError::ContainerLeaveRequired(reason) => {
+                    api_error_with_code_header(ApiErrorCode::ContainerLeaveRequired, reason.clone())
+                }
                 AttachError::SandboxUnreachable(reason) => {
                     api_error_with_code_header(ApiErrorCode::SandboxUnreachable, reason.clone())
                 }

@@ -137,6 +137,7 @@ async fn rename(state: &Arc<AppState>, id: &str) -> Response {
             rename_branch: false,
             cli: None,
             remove_container: false,
+            leave_container: false,
         })),
     )
     .await

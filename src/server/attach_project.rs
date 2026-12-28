@@ -35,6 +35,7 @@ pub(crate) enum AttachError {
     /// The attach costs the session its container, which it did not agree to; says why.
     ContainerRemovalRequired(String),
     SandboxUnreachable(String),
+    ContainerLeaveRequired(String),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -45,7 +46,8 @@ impl std::fmt::Display for AttachError {
             AttachError::NotFound => write!(f, "session not found"),
             AttachError::Refused(code) => f.write_str(code.as_str()),
             AttachError::ContainerRemovalRequired(reason)
-            | AttachError::SandboxUnreachable(reason) => f.write_str(reason),
+            | AttachError::SandboxUnreachable(reason)
+            | AttachError::ContainerLeaveRequired(reason) => f.write_str(reason),
             AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
@@ -67,6 +69,7 @@ pub(crate) async fn attach_project(
     on_existing: ExistingBranch,
     strict: bool,
     remove_container: bool,
+    leave_container: bool,
 ) -> Result<(AttachOutcome, WorkerOutcome), AttachError> {
     let Some(_submission) = state
         .session_service
@@ -127,9 +130,11 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-            let left_behind = (remove_container && restarts)
-                .then(|| crate::session::worktree_edit::leave_unreachable_pin(&mut instance))
-                .flatten();
+            let left_behind = if leave_container && restarts {
+                crate::session::worktree_edit::leave_unreachable_pin(&mut instance)?
+            } else {
+                None
+            };
             // Before anything is stopped.
             let remove_container = restarts
                 && instance.is_sandboxed()
@@ -161,11 +166,19 @@ pub(crate) async fn attach_project(
             if error.is::<crate::session::SessionGone>() {
                 return AttachError::NotFound;
             }
+            if let Some(
+                crate::session::rename_transaction::RenameRefusal::ContainerRemovalRequired(reason),
+            ) = error.downcast_ref()
+            {
+                return AttachError::ContainerRemovalRequired(reason.clone());
+            }
             match error.downcast_ref() {
-                Some(
-                    DockerError::ContainerRemovalRequired(reason)
-                    | DockerError::PinnedUnreachable(reason),
-                ) => AttachError::ContainerRemovalRequired(reason.clone()),
+                Some(DockerError::ContainerRemovalRequired(reason)) => {
+                    AttachError::ContainerRemovalRequired(reason.clone())
+                }
+                Some(DockerError::PinnedUnreachable(reason)) => {
+                    AttachError::ContainerLeaveRequired(reason.clone())
+                }
                 Some(DockerError::PinnedRefused(reason)) => {
                     AttachError::SandboxUnreachable(reason.clone())
                 }
@@ -645,6 +658,7 @@ mod tests {
             ExistingBranch::Refuse,
             false,
             false,
+            false,
         )
         .await;
         let Err(AttachError::SandboxPolicy(error)) = result else {
@@ -692,6 +706,7 @@ mod tests {
             &row.id,
             added.path(),
             ExistingBranch::Refuse,
+            false,
             false,
             false,
         )

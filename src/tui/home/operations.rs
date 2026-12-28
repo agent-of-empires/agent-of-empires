@@ -557,6 +557,7 @@ impl HomeView {
                     rename_branch,
                     expected_profile: None,
                     remove_container: false,
+                    leave_container: false,
                 },
             ),
         )
@@ -593,6 +594,7 @@ impl HomeView {
                     attach_existing_branch: false,
                     expected_profile: None,
                     remove_container: false,
+                    leave_container: false,
                 },
             ),
         )
@@ -618,6 +620,7 @@ impl HomeView {
                 rename_branch,
                 cli: None,
                 remove_container: false,
+                leave_container: false,
             }),
         )
     }
@@ -947,7 +950,7 @@ impl HomeView {
         if let Err(error) = self.session_feed.submit_request(
             id,
             crate::tui::session_feed::SessionRequest::Restore {
-                remove_container: false,
+                leave_container: false,
             },
         ) {
             self.info_dialog = Some(InfoDialog::new("Restore Failed", &error.to_string()));
@@ -978,7 +981,7 @@ impl HomeView {
         }
         if let Err(error) = self.session_feed.submit_batch(ids.into_iter().map(|id| {
             let request = crate::tui::session_feed::SessionRequest::Restore {
-                remove_container: false,
+                leave_container: false,
             };
             (id, request)
         })) {

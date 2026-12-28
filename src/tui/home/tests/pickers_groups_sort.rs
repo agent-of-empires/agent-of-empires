@@ -283,6 +283,7 @@ pub(super) async fn settle_rename(
             rename_branch: branch,
             cli: None,
             remove_container: false,
+            leave_container: false,
         });
     settle_row_command(state, view, &id, expected, |view| {
         view.rename_selected(title, group, profile, branch)
@@ -534,7 +535,7 @@ pub(super) async fn settle_restore(
         view,
         id,
         crate::tui::session_feed::SessionRequest::Restore {
-            remove_container: false,
+            leave_container: false,
         },
         HomeView::toggle_archive_at_cursor,
     )
@@ -1425,6 +1426,7 @@ async fn add_project_admission_refuses_second_attach_until_canonical_completion(
                 attach_existing_branch: false,
                 expected_profile: None,
                 remove_container: false,
+                leave_container: false,
             },
         );
         let result = super::pickers_groups_sort::settle_row_command(

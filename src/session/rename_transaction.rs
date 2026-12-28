@@ -24,6 +24,8 @@ pub enum RenameRefusal {
     /// The endpoint the session's container was built on cannot be asked, so nothing moved.
     #[error("{0}")]
     SandboxUnreachable(String),
+    #[error("{0}")]
+    ContainerLeaveRequired(String),
     #[error("Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead")]
     Tied,
 }

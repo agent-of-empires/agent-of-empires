@@ -129,6 +129,9 @@ pub enum ApiErrorCode {
     /// The change costs the session its sandbox container. A request that sets
     /// `remove_container` agrees to that.
     ContainerRemovalRequired,
+    /// The runtime the session's container was built on does not answer. A request that sets
+    /// `leave_container` agrees to go on and leave the container there.
+    ContainerLeaveRequired,
     /// The sandbox runtime a session's container was built on cannot be reached, so nothing
     /// changed.
     SandboxUnreachable,
@@ -315,6 +318,7 @@ impl ApiErrorCode {
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
             Self::ContainerRemovalRequired => "container_removal_required",
+            Self::ContainerLeaveRequired => "container_leave_required",
             Self::SandboxUnreachable => "sandbox_unreachable",
             Self::RenameBranchExists => "rename_branch_exists",
             Self::RenameBranchShared => "rename_branch_shared",
@@ -429,6 +433,7 @@ impl ApiErrorCode {
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
             | Self::ContainerRemovalRequired
+            | Self::ContainerLeaveRequired
             | Self::SandboxUnreachable
             | Self::RenameBranchExists
             | Self::RenameBranchShared
@@ -665,6 +670,7 @@ impl ApiErrorCode {
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
             b"container_removal_required" => Self::ContainerRemovalRequired,
+            b"container_leave_required" => Self::ContainerLeaveRequired,
             b"sandbox_unreachable" => Self::SandboxUnreachable,
             b"rename_branch_exists" => Self::RenameBranchExists,
             b"rename_branch_shared" => Self::RenameBranchShared,
@@ -1254,6 +1260,7 @@ mod tests {
             WorktreeNameUnchanged,
             WorktreeEditConflict,
             ContainerRemovalRequired,
+            ContainerLeaveRequired,
             SandboxUnreachable,
             RenameBranchExists,
             RenameBranchShared,

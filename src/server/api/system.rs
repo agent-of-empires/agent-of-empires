@@ -4020,6 +4020,7 @@ mod tests {
                     rename_branch: false,
                     cli: None,
                     remove_container: false,
+                    leave_container: false,
                 })),
             )
         };

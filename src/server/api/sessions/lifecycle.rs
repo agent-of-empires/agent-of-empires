@@ -1098,9 +1098,23 @@ pub async fn trash_session(
 pub async fn restore_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    body: Option<Json<crate::daemon::RestoreSessionBody>>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let remove_container = body.is_some_and(|Json(body)| body.remove_container);
+    // Not `Option<Json<_>>`: an older dashboard sends the JSON content type with no body.
+    let leave_container = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<crate::daemon::RestoreSessionBody>(&body) {
+            Ok(body) => body.leave_container,
+            Err(_) => {
+                return crate::server::api::api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    "The restore request body is not valid",
+                )
+            }
+        }
+    };
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
     }
@@ -1212,14 +1226,17 @@ pub async fn restore_session(
                 .is_some_and(|original| original != &instance.project_path);
             let mut left_behind = None;
             if moves {
-                if remove_container {
-                    left_behind =
-                        crate::session::worktree_edit::leave_unreachable_pin(&mut instance);
-                } else if let Some(unreachable) =
+                if leave_container {
+                    // A container that answers again stays refused by the move below, which
+                    // never removes one.
+                    left_behind = crate::session::worktree_edit::leave_unreachable_pin(&mut instance)
+                        .ok()
+                        .flatten();
+                } else if let Some(question) =
                     crate::session::worktree_edit::unreachable_pin(&instance)
                 {
                     release_claim()?;
-                    return Err(ConsentNeeded(unreachable.question).into());
+                    return Err(ConsentNeeded(question).into());
                 }
             }
             let warning = match crate::session::trash::restore_worktree_location(&mut instance) {
@@ -1268,7 +1285,7 @@ pub async fn restore_session(
             }
             if let Some(ConsentNeeded(question)) = error.downcast_ref::<ConsentNeeded>() {
                 return crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::ContainerRemovalRequired,
+                    crate::daemon::ApiErrorCode::ContainerLeaveRequired,
                     question.clone(),
                 );
             }

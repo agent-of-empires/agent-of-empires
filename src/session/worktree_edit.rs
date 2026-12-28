@@ -230,36 +230,45 @@ pub(crate) fn purge_pinned_sandbox_container(
     }
 }
 
-/// A pinned endpoint that does not answer, which the user may agree to leave behind.
-pub struct UnreachablePin {
-    pub question: String,
-    /// What to tell the user once the change went through without the container.
-    pub left_behind: String,
-}
-
-/// An endpoint that answers, whatever it says, is not unreachable.
-pub fn unreachable_pin(row: &super::Instance) -> Option<UnreachablePin> {
+/// The question to ask when the pinned endpoint does not answer. An endpoint that answers,
+/// whatever it says, is not unreachable.
+pub fn unreachable_pin(row: &super::Instance) -> Option<String> {
     let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
-    let name = DockerContainer::generate_name(&row.id);
-    match pin.runtime.exists_under_any_name(&name) {
-        Err(DockerError::PinnedUnreachable(question)) => Some(UnreachablePin {
-            question,
-            left_behind: format!(
-                "AoE left this session's sandbox container on {}, which it could not reach. It \
-                 may still be running on the session's folder. Remove the container {name} there.",
-                pin.runtime.place()
-            ),
-        }),
+    match pin
+        .runtime
+        .exists_under_any_name(&DockerContainer::generate_name(&row.id))
+    {
+        Err(DockerError::PinnedUnreachable(question)) => Some(question),
         _ => None,
     }
 }
 
-/// With the user's consent, drops an unreachable pin from `row` so the change does not consult
-/// it, and returns what to tell them. The saved row still has to forget it.
-pub fn leave_unreachable_pin(row: &mut super::Instance) -> Option<String> {
-    let unreachable = unreachable_pin(row)?;
+/// What `leave_container` does: drops an unreachable pin from `row`, so the change does not
+/// consult it, and returns what to tell the user. It never lets a container be deleted: one the
+/// endpoint answers for again is refused with the removal question, even alongside
+/// `remove_container`. The saved row still has to forget the pin.
+pub fn leave_unreachable_pin(row: &mut super::Instance) -> Result<Option<String>, RenameRefusal> {
+    let Some(pin) = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())
+    else {
+        return Ok(None);
+    };
+    let name = DockerContainer::generate_name(&row.id);
+    match pin.runtime.exists_under_any_name(&name) {
+        Err(DockerError::PinnedUnreachable(_)) => {}
+        Ok(true) => {
+            return Err(RenameRefusal::ContainerRemovalRequired(
+                crate::containers::aside::needs_new_container().to_string(),
+            ))
+        }
+        _ => return Ok(None),
+    }
+    let left_behind = format!(
+        "AoE left this session's sandbox container on {}, which it could not reach. It may still \
+         be running on the session's folder. Remove the container {name} there.",
+        pin.runtime.place()
+    );
     row.forget_sandbox_pin();
-    Some(unreachable.left_behind)
+    Ok(Some(left_behind))
 }
 
 /// [`super::Instance::forget_sandbox_pin`] on the saved row, once the change went through.
@@ -321,9 +330,11 @@ pub fn agree_to_new_mounts(
 
 fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
     match error {
-        // An unreachable pin asks the same way, with the same consent.
-        DockerError::ContainerRemovalRequired(reason) | DockerError::PinnedUnreachable(reason) => {
+        DockerError::ContainerRemovalRequired(reason) => {
             return RenameRefusal::ContainerRemovalRequired(reason)
+        }
+        DockerError::PinnedUnreachable(reason) => {
+            return RenameRefusal::ContainerLeaveRequired(reason)
         }
         DockerError::PinnedRefused(reason) => return RenameRefusal::SandboxUnreachable(reason),
         _ => {}
@@ -825,7 +836,7 @@ mod tests {
                 .err()
                 .expect("refused");
             assert_eq!(
-                matches!(refused, RenameRefusal::ContainerRemovalRequired(_)),
+                matches!(refused, RenameRefusal::ContainerLeaveRequired(_)),
                 said == down,
                 "{refused}"
             );
@@ -850,11 +861,11 @@ mod tests {
                     agree_to_container_loss(id, true, row.sandbox_pin.as_ref(), false, false);
                 assert!(matches!(
                     asked,
-                    Err(RenameRefusal::ContainerRemovalRequired(_))
+                    Err(RenameRefusal::ContainerLeaveRequired(_))
                 ));
                 assert_eq!(container_file_names(&containers), [name.as_str()]);
 
-                assert!(leave_unreachable_pin(&mut row).is_some());
+                assert!(leave_unreachable_pin(&mut row).unwrap().is_some());
                 assert!(row.sandbox_pin.is_none());
                 let remove = agree_to_container_loss(id, true, None, false, true).unwrap();
                 assert!(release_sandbox_container(id, true, None, root.path(), remove).is_ok());

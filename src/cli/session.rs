@@ -220,10 +220,10 @@ pub struct SessionIdArgs {
 pub struct RestoreArgs {
     /// Session ID or title
     identifier: String,
-    /// Restore even though the runtime the session's sandbox container was built on does not
-    /// answer. The container is left there and may still be running.
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
     #[arg(long)]
-    remove_container: bool,
+    leave_container: bool,
 }
 
 #[derive(Args)]
@@ -286,6 +286,10 @@ pub struct RenameArgs {
     /// folders are lost. Without this flag, AoE refuses the move and says so.
     #[arg(long)]
     remove_container: bool,
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
+    #[arg(long)]
+    leave_container: bool,
 }
 
 #[derive(Args)]
@@ -306,6 +310,10 @@ pub struct SetWorktreeNameArgs {
     /// folders are lost. Without this flag, AoE refuses the move and says so.
     #[arg(long)]
     remove_container: bool,
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
+    #[arg(long)]
+    leave_container: bool,
 }
 
 #[derive(Args)]
@@ -397,6 +405,10 @@ pub struct AddProjectArgs {
     /// outside its mounted folders are lost. Without this flag, AoE refuses and says so.
     #[arg(long)]
     pub remove_container: bool,
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
+    #[arg(long)]
+    pub leave_container: bool,
 }
 
 #[derive(Args)]
@@ -568,7 +580,7 @@ async fn restore_session(profile: &str, args: RestoreArgs) -> Result<()> {
         .restore_session(
             &row.id,
             &crate::daemon::RestoreSessionBody {
-                remove_container: args.remove_container,
+                leave_container: args.leave_container,
             },
             &info.epoch,
         )
@@ -748,11 +760,11 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
 /// Names the worktree reason the Daemon's refusal body carries, when it is readable.
 fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
     if let DaemonClientError::Status {
-        code: Some(ApiErrorCode::ContainerRemovalRequired),
+        code: Some(ApiErrorCode::ContainerLeaveRequired),
         ..
     } = &error
     {
-        return container_removal_required(&error);
+        return container_leave_required(&error);
     }
     if let DaemonClientError::Status {
         code: Some(ApiErrorCode::WorktreeRestoreFailed),
@@ -1865,6 +1877,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
                     branch: args.branch,
                 }),
                 remove_container: args.remove_container,
+                leave_container: args.leave_container,
             },
             &info.epoch,
         )
@@ -1905,7 +1918,15 @@ const RENAME_UNCONFIRMED: &str =
 /// The Daemon's refusal says what the removal loses.
 fn container_removal_required(error: &DaemonClientError) -> anyhow::Error {
     anyhow::anyhow!(
-        "{} If you agree, run the command again with --remove-container.",
+        "{} If you agree, run the command again with --remove-container, without --leave-container.",
+        super::terminal_text(&error.to_string())
+    )
+}
+
+/// The Daemon's refusal says what stays behind.
+fn container_leave_required(error: &DaemonClientError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} If you agree, run the command again, adding --leave-container.",
         super::terminal_text(&error.to_string())
     )
 }
@@ -1918,6 +1939,10 @@ fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
             code: Some(ApiErrorCode::ContainerRemovalRequired),
             ..
         } => container_removal_required(&error),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerLeaveRequired),
+            ..
+        } => container_leave_required(&error),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
@@ -2036,6 +2061,7 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
                 rename_branch: args.rename_branch,
                 expected_profile: Some(row.profile),
                 remove_container: args.remove_container,
+                leave_container: args.leave_container,
             },
             &info.epoch,
         )
@@ -2068,6 +2094,10 @@ fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
             code: Some(ApiErrorCode::ContainerRemovalRequired),
             ..
         } => container_removal_required(&error),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerLeaveRequired),
+            ..
+        } => container_leave_required(&error),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
@@ -2238,6 +2268,7 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
         attach_existing_branch: args.attach_existing_branch,
         expected_profile: Some(row.profile),
         remove_container: args.remove_container,
+        leave_container: args.leave_container,
     };
     let outcome = daemon
         .attach_session_project(&row.id, &body, &info.epoch)
@@ -2286,6 +2317,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
     let message = match error {
         DaemonClientError::Status { code: Some(code), .. } => match code {
             ApiErrorCode::ContainerRemovalRequired => return container_removal_required(&error),
+            ApiErrorCode::ContainerLeaveRequired => return container_leave_required(&error),
             ApiErrorCode::ProfileMismatch => "Session changed profiles; no project was attached",
             ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",

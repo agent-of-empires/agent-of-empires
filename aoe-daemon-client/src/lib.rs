@@ -257,6 +257,9 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
+        Some(ApiErrorCode::ContainerLeaveRequired) => rejection_message(body).unwrap_or_else(|| {
+            "The runtime this session's sandbox container was built on does not answer".into()
+        }),
         Some(ApiErrorCode::ContainerRemovalRequired) => rejection_message(body).unwrap_or_else(|| {
             "The session's folder can only move once AoE stops and removes its sandbox container. \
              That deletes the files the session wrote outside its mounted folders."
@@ -1592,6 +1595,7 @@ impl DaemonClient {
                             | ApiErrorCode::AgentExtensionRefused
                             | ApiErrorCode::PluginTerminalFailed
                             | ApiErrorCode::ContainerRemovalRequired
+                            | ApiErrorCode::ContainerLeaveRequired
                             | ApiErrorCode::SandboxUnreachable
                             | ApiErrorCode::ResumeTargetRefused
                             | ApiErrorCode::ImportRefused

@@ -416,6 +416,11 @@ pub struct RenameSessionBody {
     /// [`crate::ApiErrorCode::ContainerRemovalRequired`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_container: bool,
+    /// Go on when the runtime the session's container was built on does not answer, and leave
+    /// the container there. Never removes one. See
+    /// [`crate::ApiErrorCode::ContainerLeaveRequired`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_container: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -446,10 +451,9 @@ pub struct CliRenameOutcome {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RestoreSessionBody {
-    /// Go on when the endpoint the session's container was built on does not answer. The
-    /// container is left there.
+    /// See [`RenameSessionBody::leave_container`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_container: bool,
+    pub leave_container: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -462,6 +466,9 @@ pub struct SetWorktreeNameBody {
     /// See [`RenameSessionBody::remove_container`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_container: bool,
+    /// See [`RenameSessionBody::leave_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -629,6 +636,9 @@ pub struct AttachProjectBody {
     /// See [`RenameSessionBody::remove_container`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_container: bool,
+    /// See [`RenameSessionBody::leave_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

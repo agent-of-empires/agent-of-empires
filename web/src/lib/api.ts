@@ -3587,17 +3587,24 @@ export async function logout(): Promise<void> {
   }
 }
 
-const CONTAINER_KEPT = "Nothing changed.";
+const CONTAINER_KEPT = "Container kept, so nothing changed.";
 
 /** Sends an edit that may move the Session's folder. When that costs the Session its container, asks, and with
- *  the person's consent sends the edit again. */
+ *  the person's consent sends the edit again. One edit can ask both questions in turn. */
 async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Response>): Promise<Response> {
-  const response = await send({});
-  if (response.ok || response.headers.get("AoE-Error-Code") !== "container_removal_required") return response;
-  const reason = stringField((await response.json().catch(() => null)) as Payload | null, "message") ?? "";
-  return (await confirmContainerRemoval(reason))
-    ? send({ remove_container: true })
-    : Response.json({ message: CONTAINER_KEPT, kept: true }, { status: 409 });
+  let consent: Payload = {};
+  for (;;) {
+    const response = await send(consent);
+    const code = response.headers.get("AoE-Error-Code");
+    const leave = code === "container_leave_required";
+    if (response.ok || (!leave && code !== "container_removal_required")) return response;
+    const reason = stringField((await response.json().catch(() => null)) as Payload | null, "message") ?? "";
+    if (!(await confirmContainerRemoval(reason, leave))) {
+      return Response.json({ message: CONTAINER_KEPT, kept: true }, { status: 409 });
+    }
+    // Consent to remove drops the one to leave, which must never carry over into a deletion.
+    consent = leave ? { ...consent, leave_container: true } : { remove_container: true };
+  }
 }
 
 /**
