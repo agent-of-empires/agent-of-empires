@@ -14,7 +14,7 @@ import {
 } from "./bridge.ts";
 import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { linkTarget, windowTarget } from "./links.ts";
-import { parseServer, readStoredServers } from "./servers.ts";
+import { parseServer, readStoredServers, serverList, type Server } from "./servers.ts";
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
@@ -52,6 +52,24 @@ test("a stored server without a valid address is left out, and an address of num
     const parsed = parseServer(address, "", []);
     assert.equal(parsed.ok && parsed.server.name, new URL(address).host);
   }
+});
+
+test("the list changes only after it was read, and always the newest one", () => {
+  const stored: string[] = [];
+  let shown: Server[] | null = null;
+  const list = serverList(
+    (servers) => (shown = servers),
+    (json) => stored.push(json),
+  );
+  const add = { origin: "https://work.example.ts.net", name: "work" };
+  list.change((all) => [...all, add]);
+  assert.deepEqual([stored, shown], [[], null], "nothing is written over a list that could not be read");
+  list.read(JSON.stringify([HOME, add]));
+  const remove = () => list.change((all) => all.filter((s) => s.origin !== HOME.origin));
+  list.change((all) => all.map((s) => (s === all[1] ? { ...s, name: "office" } : s)));
+  remove();
+  assert.deepEqual(shown, [{ ...add, name: "office" }], "a new name from before the yes stays");
+  assert.deepEqual(readStoredServers(stored.at(-1)!), shown);
 });
 
 test("only the links aoe makes are read from a QR code", () => {

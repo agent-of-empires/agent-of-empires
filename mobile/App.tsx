@@ -16,10 +16,10 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { ScanScreen, type Found } from "./src/ScanScreen";
-import { askToLoad, ServerPage, type ServerPageHandle } from "./src/ServerPage";
+import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
-import { parseServer, readStoredServers, type Server } from "./src/servers.ts";
+import { parseServer, serverList, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
 import { loadAgain } from "./src/unsaved.ts";
@@ -66,22 +66,26 @@ function Home() {
   // These may carry a code or a token, so they are never stored, and go once their page has loaded.
   const [links, setLinks] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    void Promise.all([SERVERS_KEY, LAST_KEY, LOOKS_KEY].map((key) => AsyncStorage.getItem(key).catch(() => null))).then(
+  const [list] = useState(() =>
+    serverList(setServers, (json) =>
+      AsyncStorage.setItem(SERVERS_KEY, json).catch(() =>
+        Alert.alert("Not saved", "The server list could not be saved on this phone."),
+      ),
+    ),
+  );
+  const [unread, setUnread] = useState(false);
+  const read = () => {
+    setUnread(false);
+    void Promise.all([SERVERS_KEY, LAST_KEY, LOOKS_KEY].map((key) => AsyncStorage.getItem(key))).then(
       ([stored, used, looked]) => {
         setLooks(readStoredLooks(looked ?? null));
         setLast(used ?? null);
-        setServers(readStoredServers(stored ?? null));
+        list.read(stored ?? null);
       },
-    );
-  }, []);
-
-  const save = (next: Server[]) => {
-    setServers(next);
-    AsyncStorage.setItem(SERVERS_KEY, JSON.stringify(next)).catch(() =>
-      Alert.alert("Not saved", "The server list could not be saved on this phone."),
+      () => setUnread(true),
     );
   };
+  useEffect(read, []);
 
   const onState = useCallback(
     (origin: string, state: ServerState) => setStates((all) => ({ ...all, [origin]: state })),
@@ -92,17 +96,20 @@ function Home() {
     [],
   );
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
+  // Neither before the stored ones are read.
   useEffect(() => {
-    // Not before the stored ones are read.
     if (servers) void AsyncStorage.setItem(LOOKS_KEY, JSON.stringify(looks)).catch(() => {});
   }, [looks]);
+  useEffect(() => {
+    if (!servers) return;
+    void (last === null ? AsyncStorage.removeItem(LAST_KEY) : AsyncStorage.setItem(LAST_KEY, last)).catch(() => {});
+  }, [last]);
 
   const dropLink = (origin: string) => setLinks(({ [origin]: _, ...rest }) => rest);
 
   const show = (origin: string) => {
     setPanel(null);
     setLast(origin);
-    void AsyncStorage.setItem(LAST_KEY, origin).catch(() => {});
     pages.current[origin]?.retry();
   };
 
@@ -117,17 +124,13 @@ function Home() {
           text: "Remove",
           style: "destructive",
           onPress: () => {
-            const left = (servers ?? []).filter((s) => s.origin !== server.origin);
-            save(left);
+            list.change((all) => all.filter((s) => s.origin !== server.origin));
             setStates(({ [server.origin]: _, ...rest }) => rest);
             setSwitchers(({ [server.origin]: _, ...rest }) => rest);
             setLooks(({ [server.origin]: _, ...rest }) => rest);
             dropLink(server.origin);
-            if (last === server.origin) {
-              setLast(null);
-              void AsyncStorage.removeItem(LAST_KEY).catch(() => {});
-            }
-            if (left.length === 0) setPanel(null);
+            setLast((used) => (used === server.origin ? null : used));
+            if (list.now().length === 0) setPanel(null);
           },
         },
       ],
@@ -135,10 +138,10 @@ function Home() {
   };
 
   const add = (address: string, name: string): string | null => {
-    const parsed = parseServer(address, name, servers ?? []);
+    const parsed = parseServer(address, name, list.now());
     if (!parsed.ok) return parsed.error;
     setLinks((all) => ({ ...all, [parsed.server.origin]: parsed.firstUrl }));
-    save([...(servers ?? []), parsed.server]);
+    list.change((all) => [...all, parsed.server]);
     show(parsed.server.origin);
     return null;
   };
@@ -151,7 +154,7 @@ function Home() {
     if (states[server.origin]?.kind === "ready") return;
     const signIn = () => {
       setLinks((all) => ({ ...all, [server.origin]: firstUrl }));
-      if (!known) save([...(servers ?? []), server]);
+      if (!known) list.change((all) => [...all, server]);
       mountAgain(server.origin);
     };
     const ask = askToLoad(`Sign in to ${server.name} again?`, "Signing in with the code", "Sign in");
@@ -174,6 +177,10 @@ function Home() {
   // iOS colors the keyboard and its own dialogs by this, also in the page.
   useEffect(() => Appearance.setColorScheme(look.light ? "light" : "dark"), [look.light]);
 
+  if (unread) {
+    const text = "The app could not read what it stored on this phone. Nothing was changed.";
+    return <Failed title="Can't read your servers" text={text} onRetry={read} />;
+  }
   if (!servers) return <View style={styles.screen} />;
   // The sign-in page has no sidebar, and so no switcher. A page that has one keeps clear of the clock itself, as it does
   // when installed from Safari.
@@ -278,7 +285,7 @@ function Home() {
         onPick={show}
         onAdd={add}
         onScan={scan}
-        onRename={(origin, name) => save(servers.map((s) => (s.origin === origin ? { ...s, name } : s)))}
+        onRename={(origin, name) => list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)))}
         onRemove={remove}
       />
     </SafeAreaView>

@@ -54,3 +54,24 @@ export function readStoredServers(json: string | null): Server[] {
     return [];
   }
 }
+
+/**
+ * The list the user keeps. Each change works on the newest list, also after a question or a wait, and there is none
+ * before the stored list was read: it would be written over.
+ */
+export function serverList(show: (servers: Server[]) => void, store: (json: string) => void) {
+  let servers: Server[] | null = null;
+  return {
+    now: (): readonly Server[] => servers ?? [],
+    read(json: string | null) {
+      servers = readStoredServers(json);
+      show(servers);
+    },
+    change(edit: (servers: readonly Server[]) => Server[]) {
+      if (!servers) return;
+      servers = edit(servers);
+      show(servers);
+      store(JSON.stringify(servers));
+    },
+  };
+}

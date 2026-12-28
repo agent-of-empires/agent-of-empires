@@ -37,6 +37,19 @@ export const askToLoad = (title: string, how: string, button: string) => (load: 
     { text: button, style: "destructive", onPress: load },
   ]);
 
+export function Failed({ title, text, onRetry }: { title: string; text: string; onRetry: () => void }) {
+  const styles = useStyles(makeStyles);
+  return (
+    <View style={styles.failed}>
+      <Text style={styles.failedTitle}>{title}</Text>
+      <Text style={styles.failedText}>{text}</Text>
+      <Pressable accessibilityRole="button" style={styles.again} onPress={onRetry}>
+        <Text style={styles.againText}>Try again</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 /** One server's own dashboard. It signs in by itself; its sign-in never leaves this page. */
 export function ServerPage(props: {
   ref: Ref<ServerPageHandle>;
@@ -123,15 +136,11 @@ export function ServerPage(props: {
   };
 
   const cannotReach = (
-    <View style={styles.failed}>
-      <Text style={styles.failedTitle}>{`Can't reach ${name}`}</Text>
-      <Text style={styles.failedText}>
-        Check that the computer is on, that aoe serve runs there, and that this phone can connect to it.
-      </Text>
-      <Pressable accessibilityRole="button" style={styles.again} onPress={retry}>
-        <Text style={styles.againText}>Try again</Text>
-      </Pressable>
-    </View>
+    <Failed
+      title={`Can't reach ${name}`}
+      text="Check that the computer is on, that aoe serve runs there, and that this phone can connect to it."
+      onRetry={retry}
+    />
   );
 
   return (
