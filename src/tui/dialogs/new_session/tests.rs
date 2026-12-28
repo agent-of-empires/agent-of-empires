@@ -1845,6 +1845,8 @@ fn a_refresh_that_drops_the_agent_creates_nothing_and_keeps_it_selected() {
         // The `Create?` confirmation opens for codex, then codex goes away.
         dialog.handle_key(key(KeyCode::Enter));
         assert!(dialog.confirm_create_dir.is_some());
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["codex"]));
+        assert!(dialog.confirm_create_dir.is_some(), "unchanged refresh");
         dialog.refresh_available_tools(AvailableTools::with_tools(others));
 
         // Left answers an open confirmation with Yes; Enter sits on the Path row.
@@ -1856,4 +1858,11 @@ fn a_refresh_that_drops_the_agent_creates_nothing_and_keeps_it_selected() {
         assert_eq!(dialog.selected_tool(), "codex", "{others:?}");
         assert!(dialog.error_message.is_some(), "{others:?}");
     }
+
+    // A fork opened after its source agent is gone stays on it.
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
+    dialog.set_source_tool("codex");
+    let result = dialog.handle_key(key(KeyCode::Enter));
+    assert!(matches!(result, DialogResult::Continue));
+    assert_eq!(dialog.selected_tool(), "codex");
 }

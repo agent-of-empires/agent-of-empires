@@ -731,6 +731,7 @@ fn esc_in_the_form_during_an_extension_install_creates_no_session() {
             tool: "omp".to_string(),
             ..NewSessionData::default()
         },
+        stale: false,
     });
 
     env.view.handle_key(key(KeyCode::Esc), None);
@@ -785,6 +786,7 @@ fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
                 is_update: false,
                 installed: true,
                 data: NewSessionData::default(),
+                stale: false,
             });
 
         env.view.handle_key(key(KeyCode::Enter), None);

@@ -876,6 +876,7 @@ impl NewSessionDialog {
             dialog.worktree_enabled = false;
         }
         dialog.apply_structured_default();
+        dialog.reset_yolo();
         dialog
     }
 
@@ -964,6 +965,7 @@ impl NewSessionDialog {
             self.seed_defaults_for_path();
         }
         self.apply_structured_default();
+        self.reset_yolo();
     }
 
     /// A terminal fork resumes through the agent CLI; a structured child would
@@ -986,7 +988,9 @@ impl NewSessionDialog {
     }
 
     /// Takes a fresh detection while open, keeping the picked agent and what was typed for it.
-    pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) {
+    /// True when what would be created changed, so anything confirmed for it is stale.
+    pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) -> bool {
+        let shown = self.submit_shape();
         // The registry already changed, so only the drawn layout knows the focused row.
         let before = self.drawn_fields.take();
         let before = before.unwrap_or_else(|| self.field_indices());
@@ -1005,7 +1009,11 @@ impl NewSessionDialog {
         self.missing_plugin_agents = missing_plugin_agents();
         if let Some(index) = self.available_tools.iter().position(|t| *t == selected) {
             self.tool_index = index;
-            self.tool_held_path = Some(path_key(self.path.value()));
+            // Held only over a path already applied, or for a vanished agent.
+            let path = path_key(self.path.value());
+            let hold = self.unavailable_agent.is_some()
+                || self.overrides_resolved_for.as_ref() == Some(&path);
+            self.tool_held_path = hold.then_some(path);
             self.reload_tool_view(&config, &selected);
             self.drop_host_only_toggles();
         } else {
@@ -1015,13 +1023,25 @@ impl NewSessionDialog {
             self.seed_defaults_for_path();
             self.drop_host_only_toggles();
         }
-        let confirming =
-            self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some();
-        if confirming {
-            self.interrupt_submit();
-        }
         self.reset_yolo();
         self.follow_focus(&before);
+        let changed = self.unavailable_agent.is_some() || self.submit_shape() != shown;
+        if changed
+            && (self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some())
+        {
+            self.interrupt_submit();
+        }
+        changed
+    }
+
+    /// The submitted choices a refresh can change.
+    fn submit_shape(&self) -> (bool, bool, bool, bool) {
+        (
+            self.yolo_mode,
+            self.sandbox_enabled,
+            self.worktree_enabled,
+            self.structured_enabled && self.structured_capable,
+        )
     }
 
     /// An agent refresh drops whatever waited on an answer, so it is asked again.
@@ -1043,6 +1063,15 @@ impl NewSessionDialog {
         if let Some(index) = self.available_tools.iter().position(|t| t == tool) {
             self.pick_tool(index);
         }
+    }
+
+    /// Opens a fork on its source agent. A missing one is listed and refused, never replaced.
+    pub fn set_source_tool(&mut self, tool: &str) {
+        if !self.available_tools.iter().any(|t| t == tool) {
+            self.available_tools.push(tool.to_string());
+            self.unavailable_agent = Some(tool.to_string());
+        }
+        self.set_tool(tool);
     }
 
     /// Choose a tool the caller owns, so later path picks leave it alone. Yolo starts over
@@ -1309,8 +1338,9 @@ impl NewSessionDialog {
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
-        let held = self.tool_held_path.as_deref() == Some(path_key(self.path.value()).as_str());
-        if !self.tool_dirty && !held {
+        let path = path_key(self.path.value());
+        self.tool_held_path.take_if(|held| *held != path);
+        if !self.tool_dirty && self.tool_held_path.is_none() {
             // Falls back the way construction does, rather than keeping the agent of the project
             // this path replaced.
             let index = self.default_tool_index(
@@ -1703,6 +1733,7 @@ impl NewSessionDialog {
         // Each Agent can carry its own default view, so switch tools switches it.
         self.structured_default = starts_structured_in_tui(&config, &selected_tool);
         self.apply_structured_default();
+        self.reset_yolo();
         self.tool_config_mode = false;
         self.tool_config_focused_field = 0;
 
@@ -3155,7 +3186,7 @@ impl NewSessionDialog {
         if !gone && !self.available_tools.is_empty() {
             return false;
         }
-        let others = self.available_tools.len() > 1 && !self.structured_fork();
+        let others = self.available_tools.len() > 1 && self.fork_seed.is_none();
         self.error_message = Some(if gone {
             let next = if others {
                 "Pick another agent, or set it up again."

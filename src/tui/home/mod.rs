@@ -802,6 +802,8 @@ pub(super) struct PendingExtensionDecision {
     pub(super) installed: bool,
     /// Creation waits for the answer so the first session sees the files.
     pub(super) data: NewSessionData,
+    /// An agent refresh changed the form since: report the answer, create nothing.
+    pub(super) stale: bool,
 }
 
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.

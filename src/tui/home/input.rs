@@ -4430,7 +4430,7 @@ impl HomeView {
         dialog.set_title(format!("{} (fork)", title));
         // The seed forks the parent's agent, so the dialog opens on that agent rather
         // than the configured default; otherwise a Codex parent would land on claude.
-        dialog.set_tool(&tool);
+        dialog.set_source_tool(&tool);
         dialog.set_fork_from(seed);
         dialog.focus_title();
         self.new_dialog = Some(dialog);
@@ -8518,6 +8518,7 @@ impl HomeView {
             is_update: offer.is_update,
             installed: true,
             data,
+            stale: false,
         });
     }
 
@@ -8538,6 +8539,7 @@ impl HomeView {
             is_update: false,
             installed: false,
             data,
+            stale: false,
         });
     }
 

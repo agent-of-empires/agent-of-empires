@@ -24,8 +24,9 @@ impl HomeView {
     pub fn set_available_tools(&mut self, tools: AvailableTools) {
         tracing::debug!(target: "tui.home", count = tools.available_list().len(), "available tools refreshed");
         if let Some(dialog) = self.new_dialog.as_mut() {
-            dialog.refresh_available_tools(tools.clone());
-            self.drop_creation_prompts();
+            if dialog.refresh_available_tools(tools.clone()) {
+                self.drop_creation_prompts();
+            }
         }
         self.available_tools = tools;
     }
@@ -33,7 +34,6 @@ impl HomeView {
     /// Drops what the open form still waits on: it was asked for the agent as it was.
     fn drop_creation_prompts(&mut self) {
         let mut dropped = self.pending_extension_offer.take().is_some();
-        dropped |= self.pending_extension_decision.take().is_some();
         dropped |= self.extension_install_dialog.take().is_some();
         dropped |= self.hooks_install_dialog.take().is_some();
         dropped |= self.volume_ignores_glob_dialog.take().is_some();
@@ -44,6 +44,10 @@ impl HomeView {
         if self.repo_trust_dialog.is_some() && self.pending_repo_trust_recovery.is_none() {
             self.cancel_repo_trust();
             dropped = true;
+        }
+        // A sent answer is still reported, but no longer starts the session.
+        if let Some(pending) = self.pending_extension_decision.as_mut() {
+            pending.stale = true;
         }
         if let Some(dialog) = self.new_dialog.as_mut().filter(|_| dropped) {
             dialog.interrupt_submit();
