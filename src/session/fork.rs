@@ -848,28 +848,19 @@ mod tests {
             ("wrapper folder", "", wrapper, acct, false),
             ("hook may set a folder", "", hook, b, false),
             ("hook in both", hook, hook, b, false),
-            ("declared over a hook", &x, &format!("{hook}\n{x}"), b, true),
             (
-                "hook may move home",
-                &dir("~/x"),
-                &format!("{hook}\n{}", dir("~/x")),
+                "hook beside a declared folder",
+                &x,
+                &format!("{hook}\n{x}"),
                 b,
                 false,
             ),
         ]);
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
         let default = env(&format!("CLAUDE_CONFIG_DIR={home}/.claude"));
-        let hooked_default = format!("{hook}\n{tilde}\n{default}");
         assert_forks_from_profile_a(&[
             ("daemon folder", &default, "", b, false),
             ("daemon folder declared", &x, "", b, true),
-            (
-                "hook over the named default",
-                &default,
-                &hooked_default,
-                b,
-                false,
-            ),
         ]);
     }
 

@@ -1161,13 +1161,14 @@ is. An ID no session records does not count as sandboxed, so forking it on the
 host is accepted, and fails when the agent starts if the host does not have that
 conversation. A Structured view fork can use another profile than its source only
 when both profiles run the same registry adapter and the new profile uses the Claude
-folder that holds the conversation. Each side is judged by its profile and its
-repository's config. A folder that only the launch settles never matches: a new
-profile with a `before_session` hook needs an absolute `agent_config_dir` other than
-the default `~/.claude`, and so does the source's when no folder is recorded. A
-relative `CLAUDE_CONFIG_DIR` works only when the fork runs in the requested `path`,
-not in a worktree or scratch folder. Otherwise `fork_from` returns
-`400 fork_unsupported` and `fork_session_id` returns `409 fork_unsupported`.
+folder recorded with the conversation. When none is recorded, the source's current
+settings stand in, so a folder changed since then isn't noticed. Each side is judged
+by its profile and its repository's config. The fork is refused when only the launch
+settles the new session's folder: its profile has a `before_session` hook, or a
+relative `CLAUDE_CONFIG_DIR` and the session runs in a worktree or scratch folder. A
+source with that hook and no recorded folder is refused too. Refusals are
+`400 fork_unsupported` for `fork_from` and `409 fork_unsupported` for
+`fork_session_id`.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

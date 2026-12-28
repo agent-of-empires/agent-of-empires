@@ -2218,7 +2218,7 @@ pub(super) fn apply_declared_config_dir(
 
 /// The Claude folder a host launch reads for an `agent` that a registry row with `spec` serves;
 /// `None` when only the launch settles it: a relative folder without a `cwd`, or a
-/// `before_session` hook, whose output outranks all but an absolute, non-default `agent_config_dir`.
+/// `before_session` hook, which can set the folder or move the home it depends on.
 pub(crate) fn host_claude_config_dir(
     registry: &crate::acp::AgentRegistry,
     spec: &crate::acp::AgentSpec,
@@ -2230,6 +2230,9 @@ pub(crate) fn host_claude_config_dir(
     use crate::session::environment::{
         resolve_host_environment_pairs, resolve_host_environment_value,
     };
+    if !cfg.host_hooks.before_session.is_empty() {
+        return None;
+    }
     let substitution =
         wrapper_substitution_for(registry, tool, agent, true, &cfg.session.agent_detect_as);
     let (target, native) = launch_keys(agent, &substitution);
@@ -2238,20 +2241,6 @@ pub(crate) fn host_claude_config_dir(
     let home = resolve_host_environment_value(&cfg.environment, "HOME")
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
-    if !cfg.host_hooks.before_session.is_empty() {
-        let key = declared_config_key(&cfg.session, tool, target, native);
-        let entry = cfg.session.agent_config_dir.get(key)?;
-        let store = crate::session::capture::store::declared_store("claude")?;
-        let outranks_hook = std::path::Path::new(entry).is_absolute()
-            && !crate::session::capture::store::is_default(
-                store,
-                declared.as_deref()?,
-                home.as_deref()?,
-            );
-        if !outranks_hook {
-            return None;
-        }
-    }
     let ambient = resolve_host_environment_value(&cfg.environment, "CLAUDE_CONFIG_DIR")
         .or_else(|| {
             crate::acp::acp_client::forwarded_host_env_value(spec, cfg, "CLAUDE_CONFIG_DIR")
