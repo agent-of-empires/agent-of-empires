@@ -198,23 +198,35 @@ async fn pinned_model_refusal(state: &Arc<AppState>, id: &str, model: &str) -> O
     })
 }
 
-/// Show a pick that no worker is there to confirm.
-async fn show_pick(state: &AppState, id: &str, config_id: &str, value: &str) {
+/// Show a pick that no worker is there to confirm. False if it couldn't be.
+async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str) -> bool {
+    let supervisor = &state.acp_supervisor;
     // An event that lands in between is folded on the next try.
-    for _ in 0..3 {
-        let seq = state.acp_supervisor.latest_seq(id);
-        let fold = state.session_service.fold_control_state(id).await;
+    for _ in 0..5 {
+        // A worker that starts lists the pick itself.
+        if supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent {
+            return true;
+        }
+        let Some(seq) = supervisor.settled_seq(id) else {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            continue;
+        };
+        let flushing = Arc::clone(supervisor);
+        let _ = tokio::task::spawn_blocking(move || flushing.flush_events()).await;
+        let Some(fold) = state.session_service.try_fold_control_state(id).await else {
+            return false;
+        };
         let mut options = fold.config_options;
         let Some(option) = options.iter_mut().find(|opt| opt.id == config_id) else {
-            return;
+            return true;
         };
         option.current_value = value.to_string();
         let event = Event::ConfigOptionsUpdated { options };
-        if state.acp_supervisor.publish_if_seq(id, &event, seq) {
-            return;
+        if supervisor.publish_if_seq(id, &event, seq) {
+            return true;
         }
     }
-    tracing::warn!(target: "http.api.acp", session = %id, "saved pick not shown");
+    false
 }
 
 /// Set a selector via ACP `session/set_config_option` (#1403). Rejection
@@ -285,26 +297,34 @@ pub async fn acp_set_config_option(
             .acp_supervisor
             .set_config_option(&id, &req.config_id, &req.value, is_model_config)
     };
-    let mut waits_for_worker = false;
+    let mut stopped = None;
     if let Err(e) = send().await {
-        waits_for_worker = matches!(e, SupervisorError::UnknownSession(_))
-            && matches!(
-                selector,
-                Some(PersistedSelector::Model | PersistedSelector::ThoughtLevel)
-            )
-            && next_worker_takes_picks(&state, &id).await;
-        if !waits_for_worker {
+        let kept = matches!(
+            selector,
+            Some(PersistedSelector::Model | PersistedSelector::ThoughtLevel)
+        );
+        if !(kept && matches!(e, SupervisorError::UnknownSession(_))) {
             return supervisor_error_response("set_config_option failed", &e);
         }
-        if selector == Some(PersistedSelector::Model) {
-            if let Some(refused) = pinned_model_refusal(&state, &id, &req.value).await {
-                return refused;
+        // A start reads the stored picks under this lock.
+        let guard = state.instance_lock(&id).await.lock_owned().await;
+        if next_worker_takes_picks(&state, &id).await {
+            if selector == Some(PersistedSelector::Model) {
+                if let Some(refused) = pinned_model_refusal(&state, &id, &req.value).await {
+                    return refused;
+                }
+            }
+            stopped = Some(guard);
+        } else {
+            drop(guard);
+            if let Err(e) = send().await {
+                return supervisor_error_response("set_config_option failed", &e);
             }
         }
     }
     if let Some(selector) = selector {
         if let Err(e) = persist_selector(&state, &id, selector, &req.value).await {
-            if waits_for_worker {
+            if stopped.is_some() {
                 return super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "persist_failed",
@@ -329,14 +349,13 @@ pub async fn acp_set_config_option(
                 .await;
         }
     }
-    if waits_for_worker {
-        // A worker that began to start before the save may have read the old pick.
-        match send().await {
-            Ok(()) => {}
-            Err(SupervisorError::UnknownSession(_)) => {
-                show_pick(&state, &id, &req.config_id, &req.value).await;
-            }
-            Err(e) => return supervisor_error_response("set_config_option failed", &e),
+    if let Some(_guard) = stopped {
+        if !show_pick(&state, &id, &req.config_id, &req.value).await {
+            return super::super::api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "publish_failed",
+                "Your next message uses this choice, but AoE couldn't show it here yet.",
+            );
         }
     }
     if is_model_config {
@@ -620,14 +639,16 @@ mod tests {
             let now = "2026-07-24T00:00:00Z".to_string();
             crate::acp::option_catalog::record(agent, &[effort(values)], now).unwrap();
         }
+        let own_max = || Some(effort(&["max"]));
+        let unlisted = Some(effort(&[]));
         let mode = effort_option(ConfigOptionCategory::Mode, &["plan"]);
 
         for (agent, own, value, expected) in [
             ("codex", None, "hgih", StatusCode::BAD_REQUEST),
             ("codex", None, "high", StatusCode::ACCEPTED),
-            ("codex", Some(effort(&["max"])), "high", StatusCode::BAD_REQUEST),
-            ("codex", Some(effort(&["max"])), "max", StatusCode::ACCEPTED),
-            ("claude", Some(effort(&[])), "anything", StatusCode::ACCEPTED),
+            ("codex", own_max(), "high", StatusCode::BAD_REQUEST),
+            ("codex", own_max(), "max", StatusCode::ACCEPTED),
+            ("claude", unlisted, "anything", StatusCode::ACCEPTED),
             ("claude", Some(mode), "plan", StatusCode::NOT_FOUND),
         ] {
             let shows = own.is_some();
