@@ -264,6 +264,10 @@ mod platform {
         None
     }
 
+    pub(super) fn host_scope() -> Option<String> {
+        None
+    }
+
     pub(super) fn has_service_manager(_: super::ServiceManager) -> bool {
         false
     }
@@ -2877,6 +2881,13 @@ pub(crate) fn runner_group_identities(group: u32) -> anyhow::Result<Vec<PrimePro
         anyhow::bail!("runner group inspection unsupported on this platform")
     }
 }
+
+/// Names this machine, and on Linux its PID namespace. It survives a reboot, except on a Linux
+/// machine without a machine ID. Do not store it as it is: the app dir can be synced.
+pub fn host_scope() -> Option<String> {
+    platform::host_scope()
+}
+
 pub fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {

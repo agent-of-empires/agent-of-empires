@@ -1743,17 +1743,21 @@ async fn acquire_for_autostart(
 ) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
     use crate::daemon::serve_files::{not_restarted, recorded_service, still_busy};
     let mut announced = false;
-    let mut deadline = None;
+    let deadline = tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT;
     loop {
-        if deadline.is_none() && recorded_service().is_some() {
-            deadline = Some(tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT);
-        }
-        let acquire = crate::daemon::lifecycle::Transaction::acquire();
-        let transaction = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, acquire)
-                .await
-                .map_err(|_| ServiceDown(still_busy(SUPERVISED_RESTART_WAIT)))??,
-            None => acquire.await?,
+        let transaction = {
+            let mut acquire = std::pin::pin!(crate::daemon::lifecycle::Transaction::acquire());
+            loop {
+                tokio::select! {
+                    biased;
+                    transaction = &mut acquire => break transaction?,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+                // Checked each time: a service records itself once its first start has the lock.
+                if tokio::time::Instant::now() >= deadline && recorded_service().is_some() {
+                    return Err(ServiceDown(still_busy(SUPERVISED_RESTART_WAIT)).into());
+                }
+            }
         };
         let status = daemon_status();
         let Some(service) = recorded_service() else {
@@ -1764,7 +1768,7 @@ async fn acquire_for_autostart(
         let serving = matches!(status, DaemonStatus::Verified(_))
             && transaction.try_lifetime()?.is_none()
             && accepts_connections().await?;
-        let expired = deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        let expired = tokio::time::Instant::now() >= deadline;
         if serving || (expired && status != DaemonStatus::Absent) {
             return Ok((transaction, status));
         }
@@ -4066,33 +4070,70 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
-    /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait.
+    fn record_test_service() {
+        use crate::process::{Service, ServiceManager};
+        let manager = if cfg!(target_os = "macos") {
+            ServiceManager::Launchd
+        } else {
+            ServiceManager::SystemdUser
+        };
+        let service = Service {
+            manager,
+            name: None,
+        };
+        crate::daemon::serve_files::record_service(Some(service)).unwrap();
+    }
+
+    /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait, also one
+    /// whose first start records the service only after the Client began to wait.
     #[tokio::test(start_paused = true)]
     async fn a_busy_lifecycle_lock_does_not_extend_the_wait_for_the_service() {
-        use crate::process::{Service, ServiceManager};
+        for recorded_after in [0, 5] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _held = crate::daemon::lifecycle::Transaction::try_acquire().unwrap();
+            let started = tokio::time::Instant::now();
+            let (result, ()) = tokio::join!(acquire_for_autostart(false), async {
+                tokio::time::sleep(std::time::Duration::from_secs(recorded_after)).await;
+                record_test_service();
+            });
+            let error = result.err().expect("lock is held");
+
+            assert!(error.is::<ServiceDown>(), "{error:#}");
+            assert!(!error.to_string().contains("not running"), "{error:#}");
+            let waited = started.elapsed();
+            let limit = SUPERVISED_RESTART_WAIT;
+            assert!(waited >= limit && waited < limit * 3 / 2, "{waited:?}");
+        }
+    }
+
+    /// The app dir can be synced: a record from elsewhere must neither count here nor get lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_service_record_copied_from_elsewhere_does_not_hold_up_a_start() {
+        let app_dir = || crate::session::get_app_dir().unwrap();
+        let (name, record) = {
+            let _home = crate::session::test_support::isolate_app_dir();
+            record_test_service();
+            assert!(crate::daemon::serve_files::recorded_service().is_some());
+            let entry = std::fs::read_dir(app_dir())
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with("serve.supervisor")
+                })
+                .unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        };
         let _home = crate::session::test_support::isolate_app_dir();
-        crate::daemon::serve_files::record_service(Some(Service {
-            manager: if cfg!(target_os = "macos") {
-                ServiceManager::Launchd
-            } else {
-                ServiceManager::SystemdUser
-            },
-            name: None,
-        }))
-        .unwrap();
-        let _held = crate::daemon::lifecycle::Transaction::try_acquire().unwrap();
+        let copy = app_dir().join(name);
+        std::fs::write(&copy, record).unwrap();
 
         let started = tokio::time::Instant::now();
-        let error = acquire_for_autostart(false)
-            .await
-            .err()
-            .expect("lock is held");
-
-        assert!(error.is::<ServiceDown>(), "{error:#}");
-        assert!(!error.to_string().contains("not running"), "{error:#}");
-        let waited = started.elapsed();
-        let limit = SUPERVISED_RESTART_WAIT;
-        assert!(waited >= limit && waited < limit * 3 / 2, "{waited:?}");
+        let (_transaction, status) = acquire_for_autostart(false).await.unwrap();
+        assert_eq!(status, DaemonStatus::Absent);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        crate::daemon::serve_files::record_service(None).unwrap();
+        assert!(copy.exists(), "another machine lost its record");
     }
 
     #[tokio::test]

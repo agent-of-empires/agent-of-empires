@@ -412,13 +412,25 @@ impl Supervised {
         daemon
     }
 
+    /// The record's file name ends in a digest of this machine and the app dir.
+    fn record(&self) -> Option<std::path::PathBuf> {
+        fs::read_dir(app_dir_in(self.h.home_path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("serve.supervisor.")
+            })
+    }
+
     /// The unit is the one this test happens to run in, or none, so it needs a fixed name.
     fn name_unit(&self) {
-        fs::write(
-            app_dir_in(self.h.home_path()).join("serve.supervisor"),
-            r#"{"manager":"SystemdUser","name":"aoe.service"}"#,
-        )
-        .unwrap();
+        let path = self.record().unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["manager"] = "SystemdUser".into();
+        record["name"] = "aoe.service".into();
+        fs::write(path, record.to_string()).unwrap();
     }
 
     fn wait_for_log(&self, line: &str) {
@@ -570,8 +582,9 @@ async fn a_first_start_that_waits_for_its_cityhall_bundle_can_be_stopped() {
         .await
         .expect("the daemon never asked for its bundle")
         .unwrap();
-    let record = app_dir_in(service.h.home_path()).join("serve.supervisor");
-    assert!(record.exists(), "the held start did not record its service");
+    let record = service
+        .record()
+        .expect("the held start did not record its service");
 
     stop_blocked_start(&service.h);
     daemon.wait().await.unwrap();
