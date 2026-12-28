@@ -665,9 +665,13 @@ pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Res
 
 /// The drift-store identity of a native config file, lossless for any path.
 pub fn store_key(path: &Path) -> String {
+    // One key per file: a symlinked config directory must not get a second snapshot.
+    let resolved = follow_links(path)
+        .map(|p| crate::session::capture::canonicalize_allowing_missing_leaf(&p).unwrap_or(p));
+    let path = resolved.as_deref().unwrap_or(path);
     match path.to_str() {
         Some(path) => path.to_owned(),
-        // Canonical paths are absolute, so no UTF-8 path can equal this form.
+        // Hex has no separator and a joined config path does, so no UTF-8 key equals this.
         None => format!(
             "bytes:{}",
             super::mcp_auth::hex(path.as_os_str().as_encoded_bytes())
@@ -681,35 +685,36 @@ pub(crate) fn native_config_path(
     home: &Path,
     config_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let path = match native_config_for(agent_key)? {
+    Some(match native_config_for(agent_key)? {
         NativeMcpConfig::StandardJson(rel) => config_dir.unwrap_or(home).join(rel),
         NativeMcpConfig::GeminiJson(rel) => home.join(rel),
         NativeMcpConfig::CodexToml(rel) => match config_dir {
             Some(dir) => dir.join("config.toml"),
             None => home.join(rel),
         },
-    };
-    // One key per file: a symlinked config directory must not get a second snapshot.
-    let path = follow_links(&path);
-    Some(crate::session::capture::canonicalize_allowing_missing_leaf(&path).unwrap_or(path))
+    })
 }
 
 /// Replaces each symlink with its target, dangling ones too, so deleting a
-/// target does not change the store key.
-fn follow_links(path: &Path) -> PathBuf {
+/// target does not change the store key. `None` when `..` follows a non-directory:
+/// that path cannot be opened, so it must not share another file's key.
+fn follow_links(path: &Path) -> Option<PathBuf> {
     let mut resolved = PathBuf::new();
     // One budget for the whole path, so link loops end.
-    push_following(&mut resolved, path, &mut 32);
-    resolved
+    push_following(&mut resolved, path, &mut 32)?;
+    Some(resolved)
 }
 
-fn push_following(resolved: &mut PathBuf, path: &Path, hops: &mut u8) {
+fn push_following(resolved: &mut PathBuf, path: &Path, hops: &mut u8) -> Option<()> {
     for part in path.components() {
         match part {
             Component::CurDir => {}
             // The prefix holds no links, so popping it is safe.
             Component::ParentDir => match resolved.components().next_back() {
                 Some(Component::Normal(_)) => {
+                    if !resolved.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                        return None;
+                    }
                     resolved.pop();
                 }
                 Some(Component::RootDir) => {}
@@ -725,11 +730,12 @@ fn push_following(resolved: &mut PathBuf, path: &Path, hops: &mut u8) {
                 if let Ok(target) = std::fs::read_link(&resolved) {
                     *hops -= 1;
                     resolved.pop();
-                    push_following(resolved, &target, hops);
+                    push_following(resolved, &target, hops)?;
                 }
             }
         }
     }
+    Some(())
 }
 
 /// Enabled native servers under an injected `home`.
@@ -1285,7 +1291,8 @@ mod tests {
         let [real, link] = ["real", "link"].map(|dir| tmp.path().join(dir));
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let key = |dir: &Path| native_config_path("claude", tmp.path(), Some(dir)).unwrap();
+        let key =
+            |dir: &Path| store_key(&native_config_path("claude", tmp.path(), Some(dir)).unwrap());
         assert_eq!(key(&link), key(&real));
     }
 
@@ -1295,12 +1302,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target.json");
         std::os::unix::fs::symlink("target.json", tmp.path().join(".claude.json")).unwrap();
-        let key = || native_config_path("claude", tmp.path(), None).unwrap();
+        let key = || store_key(&native_config_path("claude", tmp.path(), None).unwrap());
         std::fs::write(&target, "{}").unwrap();
         let before = key();
         std::fs::remove_file(&target).unwrap();
         assert_eq!(key(), before);
-        assert_eq!(before.file_name(), target.file_name());
+        assert_eq!(Path::new(&before).file_name(), target.file_name());
     }
 
     #[cfg(unix)]
@@ -1310,11 +1317,14 @@ mod tests {
         let [dirlink, away] = ["dirlink", "away/x"].map(|dir| tmp.path().join(dir));
         std::os::unix::fs::symlink(&away, &dirlink).unwrap();
         std::os::unix::fs::symlink(dirlink.join("file"), tmp.path().join(".claude.json")).unwrap();
-        let key = || native_config_path("claude", tmp.path(), None).unwrap();
+        let key = || store_key(&native_config_path("claude", tmp.path(), None).unwrap());
         let during = key();
         std::fs::create_dir_all(&away).unwrap();
         assert_eq!(key(), during);
-        assert_eq!(during, away.canonicalize().unwrap().join("file"));
+        assert_eq!(
+            Path::new(&during),
+            away.canonicalize().unwrap().join("file")
+        );
     }
 
     #[cfg(unix)]
@@ -1328,10 +1338,27 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let target = tmp.path().join(std::ffi::OsStr::from_bytes(target));
             std::os::unix::fs::symlink(target, dir.join(".claude.json")).unwrap();
-            native_config_path("claude", tmp.path(), Some(&dir)).unwrap()
+            store_key(&native_config_path("claude", tmp.path(), Some(&dir)).unwrap())
         });
-        assert_eq!(a.to_string_lossy(), b.to_string_lossy());
-        assert_ne!(store_key(&a), store_key(&b));
+        // Lossy keys of the two targets would be equal.
+        assert!(a.starts_with("bytes:") && b.starts_with("bytes:"));
+        assert_ne!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_config_path_neither_reads_nor_keys_another_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "real.json",
+            r#"{"mcpServers":{"fs":{"command":"c"}}}"#,
+        );
+        let link = tmp.path().join(".claude.json");
+        std::os::unix::fs::symlink("missing/../real.json", link).unwrap();
+        let read = read_native("claude", tmp.path(), None, None).unwrap();
+        assert!(read.servers.is_empty());
+        assert_ne!(read.store, store_key(&tmp.path().join("real.json")));
     }
 
     #[test]
