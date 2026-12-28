@@ -250,6 +250,10 @@ custom agent that runs Claude, can share a directory. A refused session keeps it
 files: AoE does not move, refresh or delete its store, and `aoe migrate` leaves
 it pending until the directories are separate.
 
+An agent given a new directory starts with a fresh store there, and its old store
+stays in the shared directory. To keep using the old store, give the first agent
+its own directory instead.
+
 A session keeps the store it was given for as long as AoE can still prove it
 wrote that store. When it cannot, each of its content roots is moved intact
 under `.aoe-sandbox-recovery/<transaction>/<index>/original` beside the agent's

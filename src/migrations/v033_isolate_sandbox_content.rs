@@ -1784,16 +1784,23 @@ fn forget_unnamed_journals(
         .and_then(Value::as_str)
         .context("sandbox row has no id")?;
     for other in journals_over(app, id, tool, roots)?.difference(&row_tools(row)) {
-        let path = receipt_path(app, id, other)?;
-        let Some(mut receipt) = read_receipt(&path)? else {
-            continue;
-        };
-        discard_stage(app, &mut receipt, &path)?;
-        if receipt.phase == Phase::Planned {
-            drop_planned_receipt(&receipt, &path)?;
-        }
+        forget_journal(app, id, other)?;
     }
     Ok(())
+}
+
+/// Forget `tool`'s journal unless it began publishing. Whether one stays.
+fn forget_journal(app: &Path, id: &str, tool: &str) -> Result<bool> {
+    let path = receipt_path(app, id, tool)?;
+    let Some(mut receipt) = read_receipt(&path)? else {
+        return Ok(false);
+    };
+    discard_stage(app, &mut receipt, &path)?;
+    if receipt.phase != Phase::Planned {
+        return Ok(true);
+    }
+    drop_planned_receipt(&receipt, &path)?;
+    Ok(false)
 }
 
 /// Drop a stage that was built while a writer could still appear and return the
@@ -2510,7 +2517,14 @@ fn migrate_target_with(
     {
         return Ok(false);
     }
-    container_config::refuse_shared_config_dirs(&roots, home, &config.session)?;
+    if let Err(refused) = container_config::refuse_shared_config_dirs(&roots, home, &config.session)
+    {
+        // A journal kept here would refuse the separate directory too. One that
+        // began publishing is finished instead.
+        if !forget_journal(app, id, tool)? {
+            return Err(refused);
+        }
+    }
     let writes = |id: &str| Ok(running(id)? || detached_writer_live(app, id)?);
     if let Some(message) = content_deferral(app, id, &roots, &writes, exposure)? {
         progress::sandbox_deferred(id, message);
@@ -2835,7 +2849,8 @@ pub(super) fn reap_unlaunched_container(
     id: &str,
     runtime: &crate::containers::ContainerRuntime,
 ) -> Result<bool> {
-    match move_refusal(id) {
+    // The move checked the config directory before it started.
+    match refusal_of(id, unlaunched_refusal(id, false)) {
         Some(refusal) => Err(refusal.into()),
         None => layout::reap_migrated_container(id, runtime),
     }
@@ -2843,7 +2858,11 @@ pub(super) fn reap_unlaunched_container(
 
 /// Why no launch-independent move of `id` may start.
 pub(super) fn move_refusal(id: &str) -> Option<LaunchRefused> {
-    unlaunched_refusal(id)
+    refusal_of(id, unlaunched_refusal(id, true))
+}
+
+fn refusal_of(id: &str, checked: Result<Option<String>>) -> Option<LaunchRefused> {
+    checked
         .unwrap_or_else(|error| {
             tracing::warn!(target: "session.store", %id, "cannot check the credential a move carries: {error:#}");
             None
@@ -2851,7 +2870,7 @@ pub(super) fn move_refusal(id: &str) -> Option<LaunchRefused> {
         .map(LaunchRefused)
 }
 
-fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
+fn unlaunched_refusal(id: &str, starts: bool) -> Result<Option<String>> {
     let app = crate::session::get_app_dir()?;
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     for path in layout::registry_paths(&app)? {
@@ -2871,11 +2890,13 @@ fn unlaunched_refusal(id: &str) -> Result<Option<String>> {
         let legacy = legacy.then_some(stored.as_slice());
         let tool = row.get("tool").and_then(Value::as_str).unwrap_or_default();
         let roots = row_roots(&row, tool, &home, &config)?;
-        if let Err(error) =
-            container_config::refuse_shared_config_dirs(&roots, &home, &config.session)
-        {
-            let shared = error.downcast::<container_config::SharedConfigDir>()?;
-            return Ok(Some(shared.not_moved()));
+        if starts {
+            if let Err(error) =
+                container_config::refuse_shared_config_dirs(&roots, &home, &config.session)
+            {
+                let shared = error.downcast::<container_config::SharedConfigDir>()?;
+                return Ok(Some(shared.not_moved()));
+            }
         }
         for root in roots {
             let refusal = container_config::unlaunched_refusal(&root, id, legacy, &config)?;
@@ -5660,24 +5681,39 @@ mod tests {
             serde_json::to_vec(&rows).unwrap(),
         )
         .unwrap();
+        // What an interrupted move planned for Claude before.
+        let (second, root) = &sessions[1];
+        checked_receipt(&app, &rows[1], "claude", std::slice::from_ref(root)).unwrap();
         let reaped = std::cell::RefCell::new(Vec::new());
         let reap = |id: &str| {
             reaped.borrow_mut().push(id.to_owned());
             Ok(true)
         };
         let exposure = |_: &str| Ok(Vec::new());
-        reconcile_in(&app, &home, None, true, &|_| Ok(false), &reap, &exposure).unwrap();
+        let sweep = || reconcile_in(&app, &home, None, true, &|_| Ok(false), &reap, &exposure);
+        sweep().unwrap();
 
         let ready = sessions.each_ref().map(|(row, root)| {
             roots_ready(&app, &row.id, &row.tool, std::slice::from_ref(root)).unwrap()
         });
         assert_eq!(ready, [true, false]);
         assert_eq!(*reaped.borrow(), [sessions[0].0.id.clone()]);
-        let kept = fs::read(sessions[1].1.path.join("history.jsonl")).unwrap();
-        assert_eq!(kept, b"claude");
-        assert!(!has_pending_content(&app, &sessions[1].0.id).unwrap());
+        let kept = || fs::read(root.path.join("history.jsonl")).unwrap();
+        assert_eq!(kept(), b"claude");
+        assert!(!has_pending_content(&app, &second.id).unwrap());
         assert!(move_refusal(&sessions[0].0.id).is_none());
-        assert!(move_refusal(&sessions[1].0.id).is_some());
+        assert!(move_refusal(&second.id).is_some());
+
+        // With its own directory Claude starts; its old store stays where it was.
+        crate::session::config::update_config(|config| {
+            config.session.agent_config_dir.remove("claude");
+        })
+        .unwrap();
+        assert!(move_refusal(&second.id).is_none());
+        drop(admit_fresh_instance(second).unwrap());
+        sweep().unwrap();
+        assert!(instance_ready(second).unwrap());
+        assert_eq!(kept(), b"claude");
     }
 
     #[test]
