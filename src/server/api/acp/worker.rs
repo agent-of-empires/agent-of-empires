@@ -1395,12 +1395,14 @@ async fn agent_started(
     };
     match start {
         Ok(Ok(conversation)) => Ok(conversation),
-        _ if crate::process::worker_registry::stop_requested(id)
-            || state.acp_supervisor.current_lease(id).is_some() =>
-        {
+        _ if crate::process::worker_registry::stop_requested(id) => {
             Err(SupervisorError::spawn_cancelled(id))
         }
+        // Before the lease: a runner that is still being settled keeps it.
         Ok(Err(Some(error))) => Err(SupervisorError::Acp(error)),
+        _ if state.acp_supervisor.current_lease(id).is_some() => {
+            Err(SupervisorError::spawn_cancelled(id))
+        }
         Ok(Err(None)) | Err(_) => Err(SupervisorError::Acp(AcpError::AgentExited)),
     }
 }
@@ -2261,6 +2263,27 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         state
+    }
+
+    /// A Prime runner keeps its lease until it is settled, which must not hide why it ended.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_names_the_cause_while_its_runner_is_settled() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let row = crate::session::Instance::new("switched", "/tmp/acp");
+        let id = row.id.clone();
+        let state = durable_stop_state(row).await;
+        state.acp_supervisor.test_hold_stopping(&id).unwrap();
+        for (cause, named) in [
+            (Some(AcpError::AuthRequired("sign in".into())), true),
+            (None, false),
+        ] {
+            let (ended, started) = tokio::sync::oneshot::channel();
+            assert!(ended.send(Err(cause)).is_ok());
+            let error = agent_started(&state, &id, started).await.unwrap_err();
+            let kept = matches!(error, SupervisorError::Acp(AcpError::AuthRequired(_)));
+            assert_eq!(kept, named, "{error}");
+        }
     }
 
     /// The stop intent of a session whose worker the user stopped.
