@@ -1278,8 +1278,9 @@ impl SessionService {
         let service = state.session_service.clone();
         let id = id.to_owned();
         work.run("server.prompt_touch", async move {
-            service
-                .touch_and_wake_on_prompt_inner(&id, no_revive, refuse_if_ignored)
+            // On the heap: a wake can launch a worker, and its state is too large
+            // for the stack of the request that spawns it.
+            Box::pin(service.touch_and_wake_on_prompt_inner(&id, no_revive, refuse_if_ignored))
                 .await
         })
         .await
