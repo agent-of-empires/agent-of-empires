@@ -440,6 +440,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .patch(api::update_settings)
                 .layer(read_only.clone()),
         )
+        .route(
+            "/api/settings/serve",
+            patch(api::update_serve_settings).layer(read_only.clone()),
+        )
         .route("/api/settings/schema", get(api::get_settings_schema))
         .route("/api/settings/resolved", get(api::get_settings_resolved))
         // The CityHall config bundle an admin hands to CityHall.
