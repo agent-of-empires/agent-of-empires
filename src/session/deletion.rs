@@ -2171,14 +2171,14 @@ fn stage_collect_preserved_worktrees(
                 path.display(),
                 crate::session::trash::unproven_checkout(instance, &holding)
             ))
-        } else if let Some(holding) = crate::session::trash::left_holding_without_git(instance) {
-            // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
-            Some(format!(
-                "The checkout is no longer in the trash, so its branch was kept. {}",
-                crate::session::trash::settle_record(instance, &holding)
-            ))
         } else {
-            None
+            // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
+            crate::session::trash::left_holding_without_git(instance).map(|holding| {
+                format!(
+                    "The checkout is no longer in the trash, so its branch was kept. {}",
+                    crate::session::trash::settle_record(instance, &holding)
+                )
+            })
         };
         if let Some(kept) = kept {
             if preserved_worktree_paths.insert(path) {
