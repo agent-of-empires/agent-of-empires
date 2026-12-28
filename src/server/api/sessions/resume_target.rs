@@ -70,6 +70,10 @@ pub async fn set_resume_target(
     let Ok(guard) = state.instance_lock(&id).await.try_lock_owned() else {
         return busy();
     };
+    // A failed launch restores the row, which would drop this write.
+    if state.acp_supervisor.agent_switch_in_progress(&id) {
+        return crate::server::api::switch_in_progress_response();
+    }
     let identity = {
         let _publication = state.publication.read().await;
         let rows = state.instances.read().await;

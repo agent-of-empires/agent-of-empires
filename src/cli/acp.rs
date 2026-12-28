@@ -216,8 +216,11 @@ pub enum AcpCommands {
     /// transcript. Valid targets are built-in registry agents and any
     /// custom agent configured in `[session.agent_acp_cmd]`. The new
     /// agent starts fresh; use `aoe acp agents` to list built-in
-    /// targets. Handy for returning to claude after a rate-limit handoff
-    /// to codex.
+    /// targets. The target is saved before it launches, and a failed
+    /// launch puts the old agent back. Once the target starts, switching
+    /// back starts a fresh conversation. If the old agent could not be
+    /// put back, or the Daemon stopped during the launch, switching back
+    /// restores its saved conversation.
     SwitchAgent {
         /// Acp session id.
         session: String,

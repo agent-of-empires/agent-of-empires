@@ -1475,7 +1475,7 @@ async fn restore_previous_agent(
             }) {
                 saved.previous.apply(row);
                 row.agent_switch_undo = saved.older.clone();
-                // Only a resumed link lets `set-session-id` bind during the launch.
+                // A resumed launch can write these itself.
                 if let Some(left) = &saved.resumed {
                     row.resume_intent.clone_from(&left.resume_intent);
                     row.resume_binding.clone_from(&left.resume_binding);
@@ -4171,14 +4171,32 @@ mod tests {
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
     }
 
-    /// `set-session-id` can bind the resumed conversation while its launch is still running.
+    /// The restore would drop a resume target chosen during the launch, so it is refused.
+    /// What the launch itself writes is restored.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_switch_back_drops_a_conversation_choice_made_during_the_launch() {
+    async fn a_failed_switch_back_refuses_a_resume_target_and_drops_launch_writes() {
+        use crate::daemon::{ApiErrorCode, SetSessionIdBody};
         use crate::session::{ConversationBinding, ResumeIntent, Storage};
         let _tmp = crate::session::test_support::isolate_app_dir();
+        // The handler resolves the native program before it links the conversation.
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            _tmp.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
         let (launcher, entered, release) = held_launcher();
         let (_project, state, id) = switch_fixture(launcher).await;
+        let store = _tmp.path().join("store");
+        let cwd = _project.path().canonicalize().unwrap();
+        let transcripts =
+            store
+                .join("projects")
+                .join(crate::session::capture::encode_claude_project_path(
+                    cwd.to_str().unwrap(),
+                ));
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join("codex-old.jsonl"), "{}\n").unwrap();
         let mut rows = state.instances.read().await.clone();
         rows[0].agent_switch_undo = Some(Box::new(AgentSwitchUndo {
             agent: "codex".into(),
@@ -4187,9 +4205,44 @@ mod tests {
         }));
         crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
 
-        let switch = tokio::spawn(switch_to_codex(state, id));
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
         within("target launch starts", entered.notified()).await;
         let storage = Storage::open_unwatched("default").unwrap();
+        let row =
+            crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let response = crate::server::api::set_resume_target(
+            State(state),
+            Path(id),
+            headers,
+            Some(axum::Extension(
+                crate::server::principal::Principal::LocalPeer { uid: 0 },
+            )),
+            None,
+            None,
+            Json(SetSessionIdBody {
+                expected_profile: "default".into(),
+                expected_title: row.title.clone(),
+                expected_created_at: row.created_at.to_rfc3339(),
+                expected_generation: row.lifecycle_generation,
+                expected_view: row.view,
+                session_id: "codex-old".into(),
+                store: Some(store),
+            }),
+        )
+        .await;
+        assert_eq!(
+            (
+                response.status(),
+                ApiErrorCode::from_headers(response.status(), response.headers(), false)
+            ),
+            (StatusCode::CONFLICT, Some(ApiErrorCode::SwitchInProgress))
+        );
+        let chosen = &crate::server::test_support::load_instances_from_disk_for_test("default")[0];
+        assert_eq!(chosen.resume_intent, row.resume_intent);
         storage
             .update(|rows, _| {
                 rows[0].resume_intent = ResumeIntent::Use("codex-old".into());
