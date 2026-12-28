@@ -743,7 +743,7 @@ function PageHeader({
         type="button"
         onClick={onBack}
         aria-label="Back"
-        className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+        className="relative tap-44 w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>

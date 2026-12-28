@@ -56,6 +56,7 @@ pub mod test_support;
 #[cfg(test)]
 pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
+pub mod unused;
 pub mod worktree_edit;
 pub mod worktree_reconcile;
 
@@ -205,8 +206,8 @@ pub use config::profile_config::{
     load_profile_config, merge_configs, resolve_config, resolve_config_or_warn,
     save_profile_config, update_profile_config, validate_capability_format,
     validate_check_interval, validate_env_format, validate_memory_limit, validate_network_format,
-    validate_port_mapping_format, validate_security_opt_format, validate_systemd_slice,
-    validate_volume_format, validate_volume_ignore_format, ProfileConfig,
+    validate_port_mapping_format, validate_security_opt_format, validate_server_format,
+    validate_systemd_slice, validate_volume_format, validate_volume_ignore_format, ProfileConfig,
 };
 pub use config::repo_config::{
     check_repo_trust, execute_hooks, execute_hooks_in_container, load_repo_config,

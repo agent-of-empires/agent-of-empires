@@ -40,7 +40,7 @@ const SWITCHED_AGENT_SANDBOXED_FORK: &str = "This session was switched to anothe
 /// Why `store`'s agent can't fork from a sandbox, if it can't.
 pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
     store
-        .and_then(|store| store.conversation_files.as_ref())
+        .and_then(AgentStoreDeclaration::transcript_layout)
         .is_none()
         .then_some("This agent doesn't say which file holds its conversation, so a sandboxed session of it can't be forked. Nothing was created. Start a new session instead.")
 }
@@ -1044,7 +1044,11 @@ mod tests {
         let mut parent = parent_in_a();
         let mut binding = bound(ConversationProvenance::Observed);
         binding.execution.as_mut().unwrap().stores = vec!["/old".into()];
-        parent.record_observed_acp_store("sid", binding.execution.as_ref());
+        parent.record_observed_acp_store(
+            &crate::acp::AgentRegistry::with_defaults(),
+            "sid",
+            binding.execution.as_ref(),
+        );
         for (acp_id, profile, allowed) in [
             ("sid", "b", true),
             ("sid", "c", false),

@@ -8,6 +8,7 @@ import {
   fetchDevices,
   fetchPlugins,
   fetchSettings,
+  fetchSpeech,
   fetchThemes,
   type DeviceSession,
   type PluginView,
@@ -39,6 +40,7 @@ const SCHEMA = [
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchAgents: vi.fn(() => Promise.resolve(null)),
@@ -189,6 +191,28 @@ describe("SettingsView navigation", () => {
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
+  });
+
+  it("says at Speech how many suggested words wait, and finds their switch", async () => {
+    const suggestions = { on: true, waiting: 3, phrases: [] };
+    vi.mocked(fetchSpeech).mockResolvedValueOnce({
+      connection: null,
+      local_server: null,
+      cloud_providers: [],
+      suggestions,
+    });
+    renderView("theme");
+    expect(await screen.findByRole("button", { name: /^Speech, suggested words: ?3$/ })).toBeTruthy();
+    const find = async () =>
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "fix twice" } });
+    await find();
+    expect(await screen.findByTestId("settings-search-hit-row-suggest-words")).toBeTruthy();
+
+    // Without an own server there is no such switch.
+    cleanup();
+    renderView("theme");
+    await find();
+    expect(screen.queryByTestId("settings-search-hit-row-suggest-words")).toBeNull();
   });
 
   it("reads the installed plugins again on return to their page, and not for another page", async () => {
