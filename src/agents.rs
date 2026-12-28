@@ -1777,7 +1777,6 @@ static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
                 export_default: false,
                 pin_per_conversation: true,
                 transcript: Some("state/threads/{cwd}/{id}.log".into()),
-                conversation_files: None,
             },
         )));
         agents

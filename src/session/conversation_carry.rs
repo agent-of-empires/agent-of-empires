@@ -23,13 +23,15 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use aoe_plugin_api::agent_integration::TranscriptLayout;
+use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout};
 use nix::errno::Errno;
 
 use crate::agents::{native_definition, AgentDef};
 use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::capture::is_valid_session_id;
-use crate::session::capture::store::{host_store, transcript_layout, transcripts_by_id};
+use crate::session::capture::store::{
+    host_store, regular_transcripts, transcript_layout, transcript_name, transcripts_by_id,
+};
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
 use crate::session::{AnchoredDir, ConversationBinding, ExecutionBinding, Instance};
@@ -38,13 +40,9 @@ use crate::session::{AnchoredDir, ConversationBinding, ExecutionBinding, Instanc
 /// this, so the cap only exists to keep [`AnchoredDir::open_regular`] bounded.
 const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// Encoded-cwd directories scanned under `projects/`. One entry per directory
-/// an account has ever run the agent in.
-const PROJECT_DIR_SCAN_MAX: usize = 4096;
-
 const HELPER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 const HELPER_MOUNT: &str = "/aoe-source";
-/// Arguments: the mounted store, the pattern's folder, the file name and the size limit.
+/// Arguments: the mounted store, the layout's folder, the file name and the size limit.
 /// Exits 10 with no file, 11 for one that is not regular and 12 for one over the limit.
 /// The path is checked on the opened descriptor, since the source's sandbox can swap it.
 /// Opening a pipe swapped in there would block, so a signal ends it.
@@ -981,7 +979,8 @@ impl ConversationCarry {
             .with_context(|| format!("opening {}", self.target_root.display()))?;
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
-            let (relatives, capped) = transcripts_by_id(self.layout, &source, session_id)?;
+            let (found, capped) = transcripts_by_id(self.layout, &source, session_id)?;
+            let relatives = regular_transcripts(found);
             if relatives.is_empty() {
                 anyhow::ensure!(
                     !(self.required && capped),
@@ -1161,7 +1160,8 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while the agent wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (relatives, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
+        let (found, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
+        let relatives = regular_transcripts(found);
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -1314,19 +1314,19 @@ fn try_copy_fork_conversation(
     session_id: &str,
 ) -> Result<()> {
     let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
-    let pattern = agent
+    let layout = agent
         .native_store
-        .and_then(|store| store.conversation_files.as_deref())
+        .and_then(AgentStoreDeclaration::transcript_layout)
         .context("the fork's agent names no conversation file")?;
     let target = AnchoredDir::open(&child_store)?;
-    let (kept, _) = claude_transcripts_for(&target, pattern, session_id)?;
-    if !matched(kept).is_empty() {
+    let (kept, _) = transcripts_by_id(layout, &target, session_id)?;
+    if !regular_transcripts(kept).is_empty() {
         return Ok(());
     }
 
-    let (relative, file, len) = match read_directly(source_store, pattern, session_id) {
+    let (relative, file, len) = match read_directly(source_store, layout, session_id) {
         Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
-            read_through_helper(source_store, child, &child_store, pattern, session_id)?
+            read_through_helper(source_store, child, &child_store, layout, session_id)?
         }
         read => read?,
     };
@@ -1352,16 +1352,20 @@ fn is_errno(error: &anyhow::Error, any: &[Errno]) -> bool {
         .is_some_and(|errno| any.contains(errno))
 }
 
-/// The newest regular file `pattern` names for `session_id` in `store`, with its path there
+/// The newest regular file `layout` names for `session_id` in `store`, with its path there
 /// and its size when opened. No link below `store` is followed.
-fn read_directly(store: &Path, pattern: &str, session_id: &str) -> Result<(PathBuf, File, u64)> {
+fn read_directly(
+    store: &Path,
+    layout: TranscriptLayout,
+    session_id: &str,
+) -> Result<(PathBuf, File, u64)> {
     let root = match AnchoredDir::open(store) {
         Err(error) if is_errno(&error, &[Errno::ENOENT]) => {
             return Err(error.context(ForkCopyRefusal::StoreGone))
         }
         root => root?,
     };
-    let (found, _) = claude_transcripts_for(&root, pattern, session_id)?;
+    let (found, _) = transcripts_by_id(layout, &root, session_id)?;
     let mut newest: Option<(std::time::SystemTime, PathBuf, File)> = None;
     let mut irregular = false;
     for (relative, lookup) in found {
@@ -1398,7 +1402,7 @@ fn read_through_helper(
     store: &Path,
     child: &Instance,
     child_store: &Path,
-    pattern: &str,
+    layout: TranscriptLayout,
     session_id: &str,
 ) -> Result<(PathBuf, File, u64)> {
     let runtime = crate::containers::get_container_runtime();
@@ -1426,7 +1430,8 @@ fn read_through_helper(
         ":{HELPER_MOUNT}:ro{}",
         if relabel { ",z" } else { "" }
     ));
-    let (folder, leaf) = split_pattern(pattern, session_id)?;
+    let folder = Path::new(layout.directory);
+    let leaf = transcript_name(layout, session_id)?;
     let name = format!("aoe-fork-copy-{}", uuid::Uuid::new_v4().simple());
 
     let mut content = tempfile::tempfile_in(child_store)?;
@@ -1441,7 +1446,7 @@ fn read_through_helper(
         .arg(mount)
         .arg(image)
         .args(["-c", HELPER_SCRIPT, "sh", HELPER_MOUNT])
-        .arg(&folder)
+        .arg(folder)
         .arg(&leaf)
         .arg(TRANSCRIPT_MAX_BYTES.to_string())
         .stdin(Stdio::null())
@@ -1474,7 +1479,7 @@ fn read_through_helper(
             .context(ForkCopyRefusal::Helper(runtime_name)))
         }
     }
-    // The source's sandbox names the folder, so only a path the pattern names is used.
+    // The source's sandbox names the folder, so only a path the layout names is used.
     let mut reported = stderr.split(|byte| *byte == 0).skip(1);
     let relative = reported
         .next()
@@ -1483,9 +1488,9 @@ fn read_through_helper(
             path.components()
                 .all(|part| matches!(part, Component::Normal(_)))
                 && path.file_name() == Some(OsStr::new(&leaf))
-                && path.parent().and_then(Path::parent) == Some(&folder)
+                && path.parent().and_then(Path::parent) == Some(folder)
         })
-        .context("the fork helper reported no path the pattern names")?
+        .context("the fork helper reported no path the layout names")?
         .to_path_buf();
     // The size before the read, so a file cut during it is refused like a direct read's.
     let len = std::str::from_utf8(reported.next().unwrap_or_default())?.parse()?;
@@ -1627,72 +1632,6 @@ pub fn launched_account(instance: &Instance) -> Option<&str> {
         native,
     );
     (key == name).then_some(name)
-}
-
-/// The folder before `pattern`'s `*`, and the file name it gives `session_id`.
-fn split_pattern(pattern: &str, session_id: &str) -> Result<(PathBuf, String)> {
-    anyhow::ensure!(
-        is_valid_session_id(session_id),
-        "invalid conversation id {session_id:?}"
-    );
-    let (folder, name) = pattern
-        .split_once("*/")
-        .context("the conversation file pattern has no `*` folder")?;
-    Ok((
-        PathBuf::from(folder.trim_end_matches('/')),
-        name.replace("{session_id}", session_id),
-    ))
-}
-
-/// Each folder's path to the conversation file, and what is there, as
-/// [`AnchoredDir::regular_lookup`] answers it.
-type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
-
-fn matched(found: Transcripts) -> Vec<PathBuf> {
-    found
-        .into_iter()
-        .filter(|(_, lookup)| matches!(lookup, Ok(Some(true))))
-        .map(|(relative, _)| relative)
-        .collect()
-}
-
-/// Every file `pattern` can name for `session_id` under `root`.
-///
-/// The `*` folder is derived from the cwd the agent ran in, which for a
-/// sandboxed session is the container's workspace path rather than the host's,
-/// so this scans for it instead of recomputing it. A session that moved
-/// between directories has one transcript per cwd it spoke in.
-/// The second value says the scan stopped at [`PROJECT_DIR_SCAN_MAX`], so a transcript may
-/// exist beyond it.
-fn claude_transcripts_for(
-    root: &AnchoredDir,
-    pattern: &str,
-    session_id: &str,
-) -> Result<(Transcripts, bool)> {
-    let (projects, leaf) = split_pattern(pattern, session_id)?;
-    if root.directory_modified(&projects)?.is_none() {
-        return Ok((Vec::new(), false));
-    }
-    let encoded_dirs = root.read_dir(&projects, PROJECT_DIR_SCAN_MAX)?;
-    let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
-    if capped {
-        tracing::warn!(
-            target: "session.store",
-            root = %root.path().display(),
-            scanned = PROJECT_DIR_SCAN_MAX,
-            "stopped scanning the account's projects at the cap; a transcript \
-             beyond it will not be carried"
-        );
-    }
-    let found = encoded_dirs
-        .into_iter()
-        .map(|encoded| {
-            let relative = projects.join(encoded).join(&leaf);
-            let lookup = root.regular_lookup(&relative);
-            (relative, lookup)
-        })
-        .collect();
-    Ok((found, capped))
 }
 
 /// Copy `relative` from `source` to `target`.

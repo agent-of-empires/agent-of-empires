@@ -186,11 +186,6 @@ fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
             if declared.transcript.is_none() {
                 declared.transcript.clone_from(&bundled.transcript);
             }
-            if declared.conversation_files.is_none() {
-                declared
-                    .conversation_files
-                    .clone_from(&bundled.conversation_files);
-            }
             declared == *bundled
         })
 }
@@ -6611,12 +6606,9 @@ switches = ["--verbose", "--session"]
 
     #[test]
     fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
-        let files = |value: &str| format!("conversation_files = \"{value}\"\n");
         let layout = |value: &str| format!("transcript = \"{value}\"\n");
-        let bundled = files("projects/*/{session_id}.jsonl");
-        let other = files("chats/*/{session_id}.jsonl");
-        let same_layout = layout("projects/{cwd}/{id}.jsonl");
-        let other_layout = layout("sessions/{cwd}/{id}.jsonl");
+        let bundled = layout("projects/{cwd}/{id}.jsonl");
+        let other = layout("sessions/{cwd}/{id}.jsonl");
         for (tool, id, var, dir, extra, applies) in [
             (
                 "claude",
@@ -6640,22 +6632,6 @@ switches = ["--verbose", "--session"]
                 "CLAUDE_CONFIG_DIR",
                 ".claude",
                 Some(&other),
-                false,
-            ),
-            (
-                "claude",
-                "aoe.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
-                Some(&same_layout),
-                true,
-            ),
-            (
-                "claude",
-                "aoe.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
-                Some(&other_layout),
                 false,
             ),
             ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),

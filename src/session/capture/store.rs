@@ -102,7 +102,29 @@ pub fn host_store(agent: &str, declared: Option<&Path>, host_env: &[String]) -> 
     Ok(resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
 }
 
-/// Every transcript of `session_id` under `root`, in any working directory.
+/// The file name `layout` gives `session_id`.
+pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<String> {
+    anyhow::ensure!(
+        super::is_valid_session_id(session_id),
+        "invalid conversation id {session_id:?}"
+    );
+    Ok(format!("{session_id}{}", layout.suffix))
+}
+
+/// Each working directory's path to a transcript, and what is there, as
+/// [`AnchoredDir::regular_lookup`] answers it.
+pub type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
+
+/// The paths of `found` that are regular files.
+pub fn regular_transcripts(found: Transcripts) -> Vec<PathBuf> {
+    found
+        .into_iter()
+        .filter(|(_, lookup)| matches!(lookup, Ok(Some(true))))
+        .map(|(relative, _)| relative)
+        .collect()
+}
+
+/// Every file `layout` can name for `session_id` under `root`, in any working directory.
 ///
 /// The encoded directory is derived from the cwd the agent ran in, which for a
 /// sandboxed session is the container's workspace path rather than the host's,
@@ -114,12 +136,12 @@ pub fn transcripts_by_id(
     layout: TranscriptLayout,
     root: &AnchoredDir,
     session_id: &str,
-) -> Result<(Vec<PathBuf>, bool)> {
+) -> Result<(Transcripts, bool)> {
+    let leaf = transcript_name(layout, session_id)?;
     let projects = Path::new(layout.directory);
     if root.directory_modified(projects)?.is_none() {
         return Ok((Vec::new(), false));
     }
-    let leaf = format!("{session_id}{}", layout.suffix);
     let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
     let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
     if capped {
@@ -131,13 +153,14 @@ pub fn transcripts_by_id(
              beyond it will not be carried"
         );
     }
-    let mut found = Vec::new();
-    for encoded in encoded_dirs {
-        let relative = projects.join(encoded).join(&leaf);
-        if root.regular_exists(&relative) {
-            found.push(relative);
-        }
-    }
+    let found = encoded_dirs
+        .into_iter()
+        .map(|encoded| {
+            let relative = projects.join(encoded).join(&leaf);
+            let lookup = root.regular_lookup(&relative);
+            (relative, lookup)
+        })
+        .collect();
     Ok((found, capped))
 }
 
@@ -254,7 +277,6 @@ mod tests {
             export_default: false,
             pin_per_conversation: true,
             transcript: None,
-            conversation_files: None,
         };
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
@@ -344,7 +366,10 @@ mod tests {
         );
         let root = AnchoredDir::open(store.path()).unwrap();
         let (found, capped) = transcripts_by_id(layout, &root, "sid").unwrap();
-        assert_eq!(found, [Path::new("state/threads/-a-b/sid.log")]);
+        assert_eq!(
+            regular_transcripts(found),
+            [Path::new("state/threads/-a-b/sid.log")]
+        );
         assert!(!capped);
     }
 
