@@ -2451,12 +2451,12 @@ function AppContent({
 
   const handleCloseFile = useCallback(() => {
     if (!confirmOpenFileEdits()) return;
-    // Back returns to the Files sheet the file was opened from, whose row then takes focus.
-    if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) setDockCollapsed("right", false);
+    // Back returns to the Files sheet the file was opened from, on its Files tab, whose row then takes focus.
+    if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) activateTab("right", "files");
     sheetClosedFor.current = null;
     setTreeFocusPath(selectedFile?.fromTree ? selectedTreePath : null);
     closeFile();
-  }, [selectedFile, selectedTreePath, setDockCollapsed, closeFile]);
+  }, [selectedFile, selectedTreePath, activateTab, closeFile]);
 
   const handleGoDashboard = useCallback(() => {
     navigate("/");

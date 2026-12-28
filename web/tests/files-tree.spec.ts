@@ -51,6 +51,7 @@ test("dragging a file onto a folder moves it into that folder, and .git rows ref
 
 test("Back from a file opened in the desktop Files sheet reopens the sheet on its row", async ({ page }) => {
   await mockTerminalApis(page);
+  await openPanelsByDefault(page);
   // Between the phone and inline widths the right dock is a sheet over the main area.
   await page.setViewportSize({ width: 1000, height: 720 });
   await page.addInitScript(() =>
@@ -79,7 +80,8 @@ test("Back from a file opened in the desktop Files sheet reopens the sheet on it
 
   await expect(page.getByRole("button", { name: "a.rs", exact: true })).toBeFocused();
 
-  // Renamed from the reopened sheet while open, the file still leads Back to its row.
+  // Renamed from the reopened sheet while open, the file still leads Back to its row, and to the Files tab when
+  // another tab of its group was shown meanwhile.
   await page.getByRole("button", { name: "a.rs", exact: true }).click();
   await page.getByTestId("pane-menu-toggle").click();
   await page.getByTestId("pane-toggle-files").click();
@@ -88,6 +90,7 @@ test("Back from a file opened in the desktop Files sheet reopens the sheet on it
   await page.getByRole("textbox", { name: "New name" }).fill("b.rs");
   await page.getByRole("textbox", { name: "New name" }).press("Enter");
   await expect(page.getByRole("button", { name: "b.rs", exact: true })).toBeVisible();
+  await page.getByTestId("pane-tab-diff").click();
   await page.getByTestId("right-dock-sheet-backdrop").click({ position: { x: 10, y: 300 } });
   await page.getByRole("button", { name: /Back/ }).click();
   await expect(page.getByRole("button", { name: "b.rs", exact: true })).toBeFocused();
