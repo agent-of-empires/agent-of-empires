@@ -1781,19 +1781,29 @@ pub(crate) struct SharedConfigDir {
 }
 
 impl SharedConfigDir {
+    /// Whether the launched agent's own name is what runs it here.
+    fn runs_by_name(&self) -> bool {
+        crate::agents::native_definition(&self.tool).is_some_and(|own| own.name == self.launched)
+    }
+
     /// The name `session.agent_config_dir` knows the launched agent by.
     fn configured(&self) -> String {
-        match crate::agents::native_definition(&self.tool) {
-            Some(_) => agent_display_name(self.launched).to_owned(),
-            None => format!("`{}`", self.tool),
+        if self.runs_by_name() {
+            agent_display_name(self.launched).to_owned()
+        } else {
+            format!("`{}`", self.tool)
         }
     }
 
     fn problem(&self) -> String {
+        let mut launched = agent_display_name(self.launched).to_owned();
+        if !self.runs_by_name() {
+            launched = format!("{launched} (`{}`)", self.tool);
+        }
         format!(
             "{} cannot use the folder `{}` in this session, because the session keeps {}'s \
              files there.",
-            agent_display_name(self.launched),
+            launched,
             self.folder.display(),
             agent_display_name(self.earlier),
         )

@@ -140,6 +140,8 @@ pub enum RefusedLaunch {
     NotStarted,
     /// Refused before the restart touched anything.
     NothingChanged,
+    /// The same for a restart onto another agent, which a plain restart would not retry.
+    NothingSwitched,
     /// Refused after the restart may have stopped the agent.
     NotRestarted,
 }
@@ -282,6 +284,10 @@ impl std::fmt::Display for LaunchSettingsRefused {
             RefusedLaunch::NothingChanged => (
                 "The session was not restarted, and nothing changed.",
                 "restart the session",
+            ),
+            RefusedLaunch::NothingSwitched => (
+                "The session was not restarted, and nothing changed.",
+                "switch again",
             ),
             RefusedLaunch::NotRestarted => {
                 ("The session was not restarted.", "restart the session")

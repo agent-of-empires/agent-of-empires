@@ -1504,6 +1504,7 @@ pub async fn switch_acp_agent(
                 return stopped_launch_error_response(
                     &e,
                     "The agent was not switched, and the session was stopped.",
+                    "switch the agent again",
                 )
             }
         };
@@ -1848,6 +1849,7 @@ pub async fn switch_acp_provider(
             return stopped_launch_error_response(
                 &e,
                 "The provider was switched, but the session was not restarted.",
+                "restart the session",
             )
         }
     };

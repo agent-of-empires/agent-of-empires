@@ -382,12 +382,13 @@ async fn refuse_unlaunchable(
     })
 }
 
-/// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed.
-fn stopped_launch_error_response(error: &anyhow::Error, outcome: &str) -> Response {
+/// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed,
+/// `next` what retries it.
+fn stopped_launch_error_response(error: &anyhow::Error, outcome: &str, next: &str) -> Response {
     match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
         Some(refused) => crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::StartFailed,
-            refused.explain(outcome, "restart the session"),
+            refused.explain(outcome, next),
         ),
         None => launch_error_response("sandbox container ensure", error),
     }

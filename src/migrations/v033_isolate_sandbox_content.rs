@@ -5973,8 +5973,10 @@ mod tests {
                     "{launches}: {launch}: {admitted:?}"
                 );
                 if let (true, "work" | "view", Err(error)) = (refused, tool, &admitted) {
+                    let error = error.to_string();
+                    let named = format!("(`{tool}`) cannot use the folder");
                     let fix = format!("Give `{tool}` its own folder");
-                    assert!(error.to_string().contains(&fix), "{error}");
+                    assert!(error.contains(&named) && error.contains(&fix), "{error}");
                 }
                 // A refused switch changes nothing.
                 if !refused {

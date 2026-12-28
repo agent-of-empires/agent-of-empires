@@ -3106,9 +3106,13 @@ pub async fn restart_session(
 /// Whether a preferred-account move answered for the operation: it succeeded, or another lifecycle
 /// operation moved the session on first. Anything else falls back to the current account.
 fn preferred_move_settled(response: &axum::response::Response) -> bool {
-    let refused =
-        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false)
-            == Some(crate::daemon::ApiErrorCode::AccountSwapUnavailable);
+    let refused = matches!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(
+            crate::daemon::ApiErrorCode::AccountSwapUnavailable
+                | crate::daemon::ApiErrorCode::LaunchSettingsRefused
+        )
+    );
     response.status().is_success() || (response.status() == StatusCode::CONFLICT && !refused)
 }
 
@@ -3207,6 +3211,14 @@ pub(super) fn account_targets(row: &Instance) -> Vec<String> {
 /// own tool while its `agent_name` still launches another account.
 fn changes_account(row: &Instance, tool: &str) -> bool {
     row.tool != tool || crate::session::conversation_carry::launched_account(row).is_some()
+}
+
+/// What a restart of `row` refused before any effect became.
+fn refused_unchanged(row: &Instance, body: &crate::daemon::RestartSessionBody) -> RefusedLaunch {
+    match body.tool.as_deref() {
+        Some(tool) if changes_account(row, tool) => RefusedLaunch::NothingSwitched,
+        _ => RefusedLaunch::NothingChanged,
+    }
 }
 
 /// Why a restart that demands an account swap (`require_account_carry`) is malformed: the
@@ -3768,6 +3780,7 @@ async fn restart_after_hook(
     };
     let (native_state, body) = (state.clone(), restart.clone());
     let report_terminal = body.expected_terminal_profile.is_some();
+    let unchanged = refused_unchanged(&row, &body);
     let resolved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let _timeout = body.bound_hooks.then(|| {
             crate::session::recovery::HookTimeoutScope::new(
@@ -3800,7 +3813,7 @@ async fn restart_after_hook(
     })
     .await;
     if let Err(error) = resolved.unwrap_or_else(|error| Err(error.into())) {
-        let error = LaunchSettingsRefused::of_restart(error, RefusedLaunch::NothingChanged);
+        let error = LaunchSettingsRefused::of_restart(error, unchanged);
         return launch_rejection(&state, &error, report_terminal).unwrap_or_else(|| {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "restart hook not run");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -3832,7 +3845,9 @@ fn preflight_restart(
 ) -> anyhow::Result<()> {
     let hook_due = probe
         .preflight_relaunch(store, restart_replaces_container(body, outgoing))
-        .map_err(|error| LaunchSettingsRefused::of_restart(error, RefusedLaunch::NothingChanged))?;
+        .map_err(|error| {
+            LaunchSettingsRefused::of_restart(error, refused_unchanged(outgoing, body))
+        })?;
     // Once only: another launch may take the result, and this one then runs the hook again.
     anyhow::ensure!(!hook_due || hook_resolved, RestartHookDue);
     Ok(())

@@ -14338,6 +14338,7 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
         (true, "spawn", "root", not_started, &*root, "start"),
         (false, "restart", "file", unchanged, &*file, "restart"),
         (false, "restart", "root", unchanged, &*root, "restart"),
+        (false, "switch", "file", unchanged, &*file, "switch"),
         (false, "restart", "hook login", unchanged, login, "restart"),
         (false, "restart all", "file", "", "", ""),
         (false, "start", "file", not_started, &*file, "start"),
@@ -14398,6 +14399,10 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
                 let body = serde_json::from_value(body)?;
                 restart_session(app, id, headers, Ok(Some(Json(body)))).await
             }
+            "switch" => {
+                let body = serde_json::from_value(serde_json::json!({"tool": "codex"}))?;
+                restart_session(app, id, headers, Ok(Some(Json(body)))).await
+            }
             "restart all" => {
                 let body = serde_json::from_value(body)?;
                 restart_all::restart_all_sessions(app, None, headers, Ok(Json(body))).await
@@ -14434,7 +14439,11 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
         let message = body["message"].as_str().unwrap();
         assert!(message.starts_with(outcome), "{case}: {message}");
         let cost = if cause == "root" { cost } else { "" };
-        let end = format!("{reason} {next} the session.{cost}");
+        let next = match next {
+            "switch" => "switch again".to_owned(),
+            next => format!("{next} the session"),
+        };
+        let end = format!("{reason} {next}.{cost}");
         assert!(message.ends_with(&end), "{case}: {message}");
         let log = std::fs::read_to_string(&calls).unwrap_or_default();
         assert!(!log.contains("rm "), "{case}: {log}");
