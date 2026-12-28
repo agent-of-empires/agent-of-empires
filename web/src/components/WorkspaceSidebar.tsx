@@ -697,8 +697,8 @@ export function WorkspaceSidebar(props: Props) {
 
         {/* The rail is a fixed 88px, so its controls stack to fit a scaled root font. */}
         <div
-          className={`relative p-2 max-md:px-4 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))] max-md:sticky max-md:bottom-0 max-md:bg-surface-950 max-md:gap-2 max-md:flex-wrap flex items-center ${
-            compact ? "flex-col gap-2" : "gap-1"
+          className={`relative p-2 max-md:px-4 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))] max-md:sticky max-md:bottom-0 max-md:bg-surface-950 max-md:gap-2 flex items-center ${
+            compact ? "flex-col gap-2" : "flex-wrap gap-1"
           }`}
         >
           {!compact && props.serverSwitcher}
@@ -729,10 +729,7 @@ export function WorkspaceSidebar(props: Props) {
               <circle cx="12" cy="12" r="3" />
             </StrokeIcon>
           </button>
-          {/* Beside Settings on a wide screen; a phone gives it a line of its own above its controls. */}
-          <div className="contents max-md:flex max-md:order-first max-md:basis-full">
-            <SidebarSystemHealth />
-          </div>
+          <SidebarSystemHealth />
           {props.drawer && (
             <div className="order-first basis-full md:hidden">
               <PluginPageDrawerRows />

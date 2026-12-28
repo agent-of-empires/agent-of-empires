@@ -39,8 +39,8 @@ export function SidebarSystemHealth() {
   return <SystemHealthStrip health={health} expanded={expanded} onToggle={() => setExpanded((v) => !v)} />;
 }
 
-/** Compact host-health readout in the sidebar's footer row, beside Settings, with the per-agent table opening above
- *  it. Mirrors the TUI's strip and its drill-down. */
+/** Compact host-health readout on a line of its own above the sidebar's footer controls, with the per-agent table
+ *  opening above it. Mirrors the TUI's strip and its drill-down. */
 export function SystemHealthStrip({
   health,
   expanded,
@@ -65,21 +65,28 @@ export function SystemHealthStrip({
       : "none";
 
   return (
-    // Not positioned: the drill-down opens across the whole footer row above, not just this strip's width.
-    <div ref={ref} className="flex-1 min-w-0 text-[11px] md:text-meta" data-testid="system-health-strip">
+    <div
+      ref={ref}
+      className="order-first basis-full min-w-0 text-[11px] md:text-meta"
+      data-testid="system-health-strip"
+    >
       <button
         onClick={() => onToggle()}
         aria-expanded={expanded}
         title="System health"
-        className="w-full h-8 flex items-center gap-1.5 px-2 rounded-md hover:bg-surface-800/50 cursor-pointer transition-colors min-w-0"
+        className="@container w-full min-h-8 flex items-center gap-1.5 px-2 rounded-md hover:bg-surface-800/50 cursor-pointer transition-colors min-w-0"
       >
-        <span className="shrink-0 whitespace-nowrap font-medium tabular-nums">
-          CPU {formatPercent(health.cpu_fraction)}
+        {/* Large text at the narrowest width puts Mem on a second line rather than past the edge. */}
+        <span className="flex min-w-0 flex-wrap gap-x-2.5 text-left whitespace-nowrap font-medium tabular-nums">
+          {/* As wide as three digits, so Mem stays in place as the figure changes. */}
+          <span className="min-w-[4.75em]">CPU {formatPercent(health.cpu_fraction)}</span>
+          <span className={bandColor}>Mem {memory}</span>
         </span>
-        <span className="text-text-secondary">·</span>
-        <span className={`shrink-0 whitespace-nowrap font-medium tabular-nums ${bandColor}`}>Mem {memory}</span>
-        <span className="ml-auto min-w-0 truncate whitespace-nowrap text-text-secondary tabular-nums">
-          {health.agent_count} agents · {health.proc_count} procs
+        {/* Left out whole where it doesn't fit, like the TUI's. */}
+        <span className="flex-1 min-w-0 truncate text-right text-text-secondary tabular-nums">
+          <span className="hidden @min-[17rem]:inline">
+            {health.agent_count} agents · {health.proc_count} procs
+          </span>
         </span>
         <ChevronRight
           size={12}
