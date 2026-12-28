@@ -569,6 +569,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("DELETE", "/api/speech"),
     ("PUT", "/api/speech/words"),
     ("DELETE", "/api/speech/words"),
+    ("POST", "/api/speech/suggestions"),
+    ("PATCH", "/api/speech/suggestions"),
     ("POST", "/api/speech/transcriptions"),
     // Skills mutations.
     ("POST", "/api/skills"),
@@ -2024,6 +2026,8 @@ mod tests {
         ("DELETE", "/api/speech", Elevation::Elevated, "{}"),
         ("PUT", "/api/speech/words", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/speech/words", Elevation::NotElevated, "{}"),
+        ("POST", "/api/speech/suggestions", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/speech/suggestions", Elevation::NotElevated, "{}"),
         ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
