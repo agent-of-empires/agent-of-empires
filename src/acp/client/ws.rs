@@ -150,6 +150,7 @@ impl WsHandle {
             task,
             _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
+            opened: mpsc::unbounded_channel().0,
         }
     }
 
