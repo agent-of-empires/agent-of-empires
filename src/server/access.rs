@@ -1897,6 +1897,7 @@ mod tests {
             "img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com",
             "media-src 'self';",
             "connect-src 'self' ws: wss:",
+            "frame-src 'self' blob:;",
             "frame-ancestors 'none'",
         ] {
             assert!(
