@@ -5,6 +5,7 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import { sessionResponse } from "./helpers/sessions";
 import { installSidebarMocks } from "./helpers/sidebarMocks";
+import { iPhone13 } from "./helpers/viewports";
 
 const SESSIONS = [
   sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting" }),
@@ -146,3 +147,21 @@ for (const [waitingCount, errorCount] of [
     }
   });
 }
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("a waiting row says so in its second line, once to a screen reader", async ({ page }) => {
+    await page.route(/\/api\/sessions(\?.*)?$/, (route) =>
+      route.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: SESSIONS, workspace_ordering: [] },
+      }),
+    );
+    await page.goto("/");
+    await page.getByTestId("topbar-menu").click();
+    const row = page.getByTestId("sidebar-session-row").filter({ hasText: "Plan" });
+    await expect(row.getByTestId("sidebar-row-status-line")).toHaveText("Waiting for you");
+    await expect(row).toHaveAccessibleName(/^\S*\s*Plan\s*Waiting for you$/);
+  });
+});

@@ -1,0 +1,122 @@
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
+import { iPhone13 } from "./helpers/viewports";
+import { openWizard } from "./helpers/wizard";
+
+test("? opens Help with the symbols beside the keys, scrolls by keyboard and gives the focus back", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 480 });
+  await page.goto("/");
+  const more = page.getByRole("button", { name: "More options" });
+  await more.focus();
+  await page.keyboard.press("?");
+
+  const help = page.getByRole("dialog", { name: "Help" });
+  const symbols = help.getByTestId("help-symbols");
+  await expect(symbols.getByRole("heading", { name: "Symbols" })).toBeVisible();
+  // Every status row, generated from the glyph tables, plus the other marks.
+  await expect(symbols.getByTestId("help-symbol-status")).toHaveCount(10);
+  await expect(symbols).toContainText("Waiting · the Agent needs your input");
+  await expect(symbols).toContainText("Pinned project");
+  const keys = help.getByRole("heading", { name: "Dashboard" });
+  expect((await symbols.boundingBox())!.x).toBeGreaterThan((await keys.boundingBox())!.x + 200);
+
+  const last = symbols.getByText("Group dot");
+  await expect(last).not.toBeInViewport();
+  await page.keyboard.press("End");
+  await expect(last).toBeInViewport();
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(more).toBeFocused();
+});
+
+test("Escape closes Help from ⋯ alone: the file behind it stays and ⋯ has the focus", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const file = { path: "src/example.ts" };
+  await setupDiffSession(page, {
+    files: diffFilesResponse([file]),
+    contents: diffFileResponse(file, "const x = 42;\n", "const y = 43;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const code = page.getByText("const y = 43;").first();
+  await expect(code).toBeVisible({ timeout: 15000 });
+
+  const more = page.getByRole("button", { name: "More options" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Help" }).click();
+  await expect(page.getByTestId("help-symbols")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("help-overlay")).toBeHidden();
+  await expect(more).toBeFocused();
+  await expect(code).toBeVisible();
+});
+
+test("Escape closes only the top dialog, whichever one Help is stacked with", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const fromPalette = async (name: string) => {
+    await pressShortcut(page, "ControlOrMeta+k");
+    await page.getByPlaceholder("Search actions, sessions, settings…").fill(name);
+    await page.getByRole("option", { name }).click();
+  };
+  const help = page.getByRole("dialog", { name: "Help" });
+  const about = page.getByRole("dialog", { name: "Agent of Empires" });
+  const tips = page.getByRole("dialog", { name: "Tip of the day" });
+  const wizard = page.getByTestId("session-wizard");
+  await page.goto("/");
+  await page.getByRole("button", { name: "More options" }).focus();
+  await page.keyboard.press("?");
+  await expect(help).toBeVisible();
+  await fromPalette("About");
+  await expect(about).toBeVisible();
+  await openWizard(page);
+
+  await page.keyboard.press("Escape");
+  await expect(wizard).toBeHidden();
+  await expect(about).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(about).toBeHidden();
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+
+  // Tips is drawn over a Help opened after it.
+  await page.getByRole("button", { name: "More options" }).click();
+  await page.getByRole("menuitem", { name: "Tips" }).click();
+  await expect(tips).toBeVisible();
+  await fromPalette("About");
+  await expect(about).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(about).toBeHidden();
+  await expect(tips).toBeVisible();
+  await page.keyboard.press("?");
+  await expect(help).toBeVisible();
+  // Help leaves the keyboard to the dialog over it.
+  await page.keyboard.press("Shift+Tab");
+  await expect(tips.locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(tips).toBeHidden();
+  await expect(help).toBeVisible();
+});
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("⋯ › Help starts with the symbols, and the menu has no entry of their own", async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "More options" }).click();
+    await expect(page.getByRole("menuitem", { name: "Symbol legend" })).toHaveCount(0);
+    await page.getByRole("menuitem", { name: "Help" }).click();
+    const help = page.getByRole("dialog", { name: "Help" });
+    await expect(help.getByRole("heading", { level: 3 }).first()).toHaveText("Symbols");
+    await expect(help.getByText("Running · the Agent is working")).toBeInViewport();
+  });
+});
