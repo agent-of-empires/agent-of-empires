@@ -797,9 +797,10 @@ profile. The body is
 }
 ```
 
-`expected_session_ids` is optional: the Sessions the client shows under the
-source Group, its own and its subgroups'. When it is present and the Sessions
-under that path differ, the move is refused. Whether or not it is sent, the
+`expected_session_ids` is optional: the ids of every Session in the source
+profile whose group path is the source path or under it, trashed, archived and
+hidden ones included, not only the ones on screen. When it is present and the
+Sessions under that path differ, the move is refused. Whether or not it is sent, the
 Daemon reads the Sessions to move once before it takes its locks and again
 under them, and refuses a move whose Sessions changed in between. The response
 is `200 {"ok": true}` with the mutation receipt headers.
@@ -810,12 +811,14 @@ is `200 {"ok": true}` with the mutation receipt headers.
 | `403` | `read_only` | The Daemon runs `--read-only`. |
 | `403` | `cityhall_mode` | CityHall mode and the move changes profile. |
 | `403` | | CityHall mode and a Session under the Group is not in Structured view. |
-| `404` | | A profile or the source Group does not exist. |
-| `409` | `group_membership_changed` | The Sessions under the source Group are not the ones named, or changed before the move committed. |
-| `409` | | The target Group exists, a moved Session would duplicate one in the target profile, or a Session is being created or deleted. |
-| `503` | | The runtime is not healthy. |
+| `404` | | A profile does not exist, or, in a move within one profile without a non-empty `expected_session_ids`, the source Group does not exist. |
+| `409` | `group_membership_changed` | The Sessions under the source Group are not the ones named (a missing source Group with a non-empty list included), or changed before the move committed. |
+| `409` | | The target Group exists, a moved Session would duplicate one in the target profile, a Session is being created or deleted, or, in a move to another profile without a non-empty `expected_session_ids`, the source Group does not exist. |
+| `503` | | The runtime is not healthy, or the move failed after it started. |
 
-Nothing is written when a request is refused.
+Nothing is written when a request is refused with a `4xx` status. A `500` or
+`503` can come after the move was written in full or in part, so read the
+Groups again before retrying.
 
 ## GET /api/sessions
 

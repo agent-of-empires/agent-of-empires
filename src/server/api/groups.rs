@@ -111,6 +111,10 @@ fn check_members(rows: &[Instance], root: &str, ids: &[String], cityhall: bool) 
 }
 
 async fn failure(state: &AppState, error: anyhow::Error) -> Response {
+    let error = match error.downcast_ref::<crate::session::ProfileMoveRejected>() {
+        Some(rejected) if rejected.is_membership_change() => membership_changed(),
+        _ => error,
+    };
     if let Some(rejected) = error.downcast_ref::<GroupRejected>() {
         let mut response = (
             rejected.status,
@@ -186,15 +190,12 @@ pub async fn move_group(
                 None,
             )?)
         };
-        let mut ids = source
+        let rows: Vec<_> = source
             .load()?
             .into_iter()
             .filter(|row| belongs(&row.group_path, &body.source.path))
-            .map(|row| {
-                check_row(&row, worker_state.cityhall_mode)?;
-                Ok(row.id)
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
+        let mut ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
         ids.sort_unstable();
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(reject(
@@ -209,6 +210,10 @@ pub async fn move_group(
             if expected != ids {
                 return Err(membership_changed());
             }
+        }
+        // After the comparison, so a Session that joined while still being created is a membership change.
+        for row in &rows {
+            check_row(row, worker_state.cityhall_mode)?;
         }
         Ok((body, source, target, ids))
     })

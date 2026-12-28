@@ -658,7 +658,8 @@ pub struct CreateGroupBody {
 pub struct MoveGroupBody {
     pub source: GroupLocation,
     pub target: GroupLocation,
-    /// The Sessions the client shows under `source`; a different set is refused with `group_membership_changed`.
+    /// Every Session in the source profile whose group path is `source` or under it, trashed, archived and hidden
+    /// ones included; a different set is refused with `group_membership_changed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_session_ids: Option<Vec<String>>,
 }
