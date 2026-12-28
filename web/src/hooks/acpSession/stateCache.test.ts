@@ -385,11 +385,15 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-full")).toEqual([]);
   });
 
-  it("stores an edit that is no longer than the stored text, however full storage is", () => {
-    cacheSet("pr-same", withRows(row("a", { text: "short, but longer than the edit with its flag" })));
-    leaveRoom(0);
-    cacheSet("pr-same", withRows(row("a", { text: "edited", pendingEdit: true })));
-    expect(loadedPending("pr-same")).toEqual([{ id: "a", text: "edited" }]);
+  it("writes a row that fits, and edits a stored one, without evicting its own transcript", () => {
+    persistState("pr-own", withRows());
+    const entry = `${PENDING_KEY_PREFIX}pr-own:a${JSON.stringify({ savedAt: Date.now(), row: row("a") })}`;
+    leaveRoom(entry.length);
+    cacheSet("pr-own", withRows(row("a")));
+    expect(loadedIds("pr-own")).toEqual(["a"]);
+    cacheSet("pr-own", withRows(row("a", { text: "x".repeat(50) })));
+    expect(loadedPending("pr-own")).toEqual([{ id: "a", text: row("a").text }]);
+    expect(localStorage.getItem(key("pr-own"))).not.toBeNull();
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
@@ -440,14 +444,14 @@ describe("pending queued rows", () => {
   });
 
   it("retries a pending write that failed on quota", () => {
-    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
     });
     cacheSet("pr-quota", withRows(row("a")));
     expect(pendingKeys("pr-quota")).toEqual([]);
+    spy.mockRestore();
     cacheSet("pr-quota", withRows(row("a")));
     expect(pendingKeys("pr-quota")).toEqual(["a"]);
-    spy.mockRestore();
   });
 
   const rejection = { id: "rejected-7", text: "again", reason: "", rejectedAt: "" };
