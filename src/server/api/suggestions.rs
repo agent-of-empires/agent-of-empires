@@ -2095,34 +2095,6 @@ pub(super) async fn dispatch_from_worker(
             )
             .await
         }
-        "suggestions.auto_start.set" => {
-            write_guard(state)?;
-            let body: AutoStartBody = parse_params(params)?;
-            // Auto start sends the published draft prompt unattended, so any
-            // enable needs the session.prompt grant.
-            if body.enabled {
-                let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
-                if ctx.require(cap).is_err() {
-                    return Err(DispatchError {
-                        code: codes::POLICY_DENIED,
-                        message: "Enabling auto start needs the session.prompt grant".into(),
-                        data: Some(json!({
-                            "kind": "prompt_grant_required",
-                            "required_capability": cap,
-                        })),
-                    });
-                }
-            }
-            response_value(
-                put_suggestion_auto_start(
-                    State(state.clone()),
-                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
-                )
-                .await
-                .into_response(),
-            )
-            .await
-        }
         "suggestions.start" => {
             write_guard(state)?;
             let body: StartBody = parse_params(params)?;

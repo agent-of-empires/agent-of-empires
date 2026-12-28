@@ -661,6 +661,12 @@ describe("a restart of a start in progress", () => {
       false,
     ],
     ["another stop ends it", [restarted, stop(1, "idle_auto_stop"), stop(2)], true, false],
+    [
+      "an Agent switch ends it, ignoring a delayed restart acknowledgement",
+      [stop(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }), restarted, stop(3)],
+      true,
+      false,
+    ],
   ])("%s", (_label, actions, workerStopped, restartInFlight) => {
     const state = run(empty(), ...actions);
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);
