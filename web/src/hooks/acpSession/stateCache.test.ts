@@ -366,6 +366,15 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-edit")).toEqual([]);
   });
 
+  it("refuses an edit in full storage rather than evict its own transcript", () => {
+    cacheSet("pr-long", withRows(row("a", { text: "short" })));
+    flushPersist("pr-long");
+    leaveRoom(0);
+    cacheSet("pr-long", withRows(row("a", { text: "x".repeat(50) })));
+    expect(localStorage.getItem(key("pr-long"))).not.toBeNull();
+    expect(loadedPending("pr-long")).toEqual([{ id: "a", text: "short" }]);
+  });
+
   it("migrates pending rows from an older transcript before a flush strips them", () => {
     writeEntry("pr-up", withRows(row("a")), T);
     expect(loadedIds("pr-up")).toEqual(["a"]);

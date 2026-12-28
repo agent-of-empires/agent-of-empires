@@ -297,8 +297,10 @@ const writtenPendingText = new Map<string, Map<string, string>>();
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
-  // Also in place of this Session's own transcript: with an entry, no tab that evicts one can take the row along.
-  const ok = storeWithEviction(key, body);
+  // A new row also takes the place of this Session's own transcript: with an entry, no tab that evicts one can take the
+  // row along. An edit doesn't, because the mark of its removal could then find no room.
+  const own = hasStored(key) ? storageKey(sessionId) : key;
+  const ok = safeSetItem(key, body) || (evictOldestPersistedAcpState(own) && safeSetItem(key, body));
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
@@ -377,7 +379,7 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
 }
 
 // A replay reads only the latest events, so a rejected prompt has its own entry too, and leaves the transcript once that
-// is stored. A tab removes only entries it has shown: one on Dismiss, all of them on the next turn.
+// is stored. A tab removes the ones it has shown: one on Dismiss, all of them on the next turn.
 interface RejectedEntry {
   savedAt: number;
   prompt: RejectedPrompt;
@@ -391,6 +393,12 @@ const isSettled = (id: string, { state, rejected = [] }: PersistedEntry) =>
 // Per session, the ids this tab has stored or read, so it removes only those, and doesn't write one again that another
 // tab removed.
 const storedRejected = new Map<string, ReadonlySet<string>>();
+
+/** Removes the entries that a slower tab stored again. */
+function dropSettled(sessionId: string, transcript: PersistedEntry): void {
+  const prefix = rejectedPrefix(sessionId);
+  removePersisted(() => keysOf(prefix).filter((k) => isSettled(k.slice(prefix.length), transcript)));
+}
 
 function syncRejectedPrompts(sessionId: string, prompts: readonly RejectedPrompt[]): void {
   const before = storedRejected.get(sessionId);
@@ -412,6 +420,7 @@ function syncRejectedPrompts(sessionId: string, prompts: readonly RejectedPrompt
 /** An entry lasts as long as its transcript, or for two weeks without one. */
 function withStoredRejectedPrompts(sessionId: string, state: AcpState, transcript: PersistedEntry | null): AcpState {
   const stored: RejectedPrompt[] = [];
+  if (transcript) dropSettled(sessionId, transcript);
   for (const k of keysOf(rejectedPrefix(sessionId))) {
     const entry = parseEntry<RejectedEntry>(window.localStorage.getItem(k));
     if (entry?.prompt && (transcript || Date.now() - entry.savedAt <= 2 * STATE_TTL_MS)) stored.push(entry.prompt);
@@ -620,10 +629,8 @@ export function persistState(sessionId: string, state: AcpState, savedAt = Date.
   // As reading does, so that a dismissal outlasts this transcript even when that is evicted.
   for (const label of state.dismissedLabels) storeDismissal(labelledKey(sessionId, label));
   // On a quota failure evict one entry and retry once; the cache is best effort.
-  if (!safeSetItem(key, body) && evictOldestPersistedAcpState(key)) safeSetItem(key, body);
-  // A slower tab may have stored one again.
-  const prefix = rejectedPrefix(sessionId);
-  removePersisted(() => keysOf(prefix).filter((k) => isSettled(k.slice(prefix.length), entry)));
+  if (safeSetItem(key, body) || (evictOldestPersistedAcpState(key) && safeSetItem(key, body)))
+    dropSettled(sessionId, entry);
 }
 
 // Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay
