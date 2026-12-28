@@ -348,10 +348,12 @@ fn set_resume_target_in(
         && !binding
             .as_ref()
             .and_then(|binding| binding.execution.as_ref())
-            .is_some_and(|execution| execution.agent == "claude")
+            .is_some_and(|execution| {
+                crate::session::capture::store::transcript_layout(&execution.agent).is_some()
+            })
     {
         return Err(anyhow::anyhow!(
-            "ACP terminal handoff is supported only for an explicitly bound Claude conversation"
+            "This agent's conversation can't continue in Terminal view, so nothing was linked. The conversation stays in Structured view."
         )
         .context(ResumeRefused));
     }

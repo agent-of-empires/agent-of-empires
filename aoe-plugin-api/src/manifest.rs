@@ -969,18 +969,6 @@ fn declaration_rel_path_ok(path: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
-/// `[<folders>/]*/<name holding {session_id}>`.
-fn conversation_files_ok(pattern: &str) -> bool {
-    let mut parts = pattern.rsplit('/');
-    declaration_rel_path_ok(pattern)
-        && parts
-            .next()
-            .is_some_and(|file| file.contains("{session_id}"))
-        && parts.next() == Some("*")
-        && pattern.matches('*').count() == 1
-        && pattern.matches("{session_id}").count() == 1
-}
-
 /// A config-directory variable: a launch environment name that is not
 /// credential-shaped, since the host reads its value as a directory.
 fn declaration_config_dir_var_ok(name: &str) -> bool {
@@ -2101,13 +2089,17 @@ fn validate_agent_store(
         ),
     );
     check(
-        store
-            .conversation_files
-            .as_deref()
-            .is_none_or(conversation_files_ok),
-        format!(
-            "agent_integrations[{i}].store.conversation_files must be a relative path with `*` as the folder that holds the file and `{{session_id}}` once in the file name"
-        ),
+        store.transcript.is_none()
+            || store.transcript_layout().is_some_and(|layout| {
+                declaration_rel_path_ok(layout.directory)
+                    && !layout.directory.contains(['{', '}'])
+                    && layout.suffix.starts_with('.')
+                    && layout.suffix.len() <= 32
+                    && !layout
+                        .suffix
+                        .contains(|c: char| c.is_control() || matches!(c, '/' | '{' | '}'))
+            }),
+        format!("agent_integrations[{i}].store.transcript must be <dir>/{{cwd}}/{{id}}<suffix>"),
     );
 }
 
@@ -3081,10 +3073,8 @@ impl PluginManifest {
                     || integration
                         .store
                         .as_ref()
-                        .is_none_or(|store| store.conversation_files.is_none()),
-                format!(
-                    "agent_integrations[{i}].store.conversation_files requires api_version >= 75"
-                ),
+                        .is_none_or(|store| store.transcript.is_none()),
+                format!("agent_integrations[{i}].store.transcript requires api_version >= 75"),
             );
             if let Some(profile) = &integration.profile {
                 check(
@@ -3166,6 +3156,12 @@ impl PluginManifest {
                             .is_none_or(|adapter| adapter.agent_cli.is_none()),
                     format!(
                         "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || acp.transcript_shared_with_cli.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.transcript_shared_with_cli requires api_version >= 75"
                     ),
                 );
                 check(

@@ -1,4 +1,4 @@
-//! Migration v090: key MCP drift snapshots by native config file, not only by
+//! Migration v091: key MCP drift snapshots by native config file, not only by
 //! agent. The old state does not say which file it came from, so it moves to the
 //! home default.
 
@@ -20,7 +20,7 @@ type ByName = BTreeMap<String, BTreeMap<String, ProjectMcpServer>>;
 type ByStore = BTreeMap<String, ByName>;
 
 pub fn run() -> Result<()> {
-    let home = dirs::home_dir().context("could not resolve home dir for v090")?;
+    let home = dirs::home_dir().context("could not resolve home dir for v091")?;
     run_in(&crate::session::get_app_dir()?, &home)
 }
 
@@ -63,7 +63,7 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     let mut state = match parsed {
         Ok(state) => state,
         Err(error) => {
-            warn!(target: "migrations.v090", %error, path = %path.display(), "MCP drift state not migrated");
+            warn!(target: "migrations.v091", %error, path = %path.display(), "MCP drift state not migrated");
             return Ok(());
         }
     };
@@ -77,7 +77,7 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     let (old, mut stores) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
-            warn!(target: "migrations.v090", %error, path = %path.display(), "unexpected MCP drift state shape; not migrated");
+            warn!(target: "migrations.v091", %error, path = %path.display(), "unexpected MCP drift state shape; not migrated");
             return Ok(());
         }
     };
@@ -108,7 +108,7 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
     state.insert("store_snapshots".into(), json!(stores));
     crate::session::backup_before_migration(&path)?;
     lock.replace_and_sync(serde_json::to_string_pretty(&state)?.as_bytes())?;
-    info!(target: "migrations.v090", "keyed MCP drift snapshots by native config file");
+    info!(target: "migrations.v091", "keyed MCP drift snapshots by native config file");
     Ok(())
 }
 
@@ -132,7 +132,7 @@ mod tests {
             let state = state.to_string();
             std::fs::write(&path, &state).unwrap();
 
-            run_in(dir.path(), Path::new("/aoe-v090-test/u")).unwrap();
+            run_in(dir.path(), Path::new("/aoe-v091-test/u")).unwrap();
 
             assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
         }
@@ -143,7 +143,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("mcp_state.json")).unwrap();
 
-        assert!(run_in(dir.path(), Path::new("/aoe-v090-test/u")).is_err());
+        assert!(run_in(dir.path(), Path::new("/aoe-v091-test/u")).is_err());
     }
 
     #[cfg(unix)]
@@ -198,7 +198,7 @@ mod tests {
     fn moves_snapshots_to_the_home_stores_and_a_second_run_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         // Must not exist: the store key resolves symlinks, and macOS links /home.
-        let home = Path::new("/aoe-v090-test/u");
+        let home = Path::new("/aoe-v091-test/u");
         let path = dir.path().join("mcp_state.json");
         let old = json!({"native_snapshots": {
             "claude": {"fs": stdio("fs")},
@@ -214,8 +214,8 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first).unwrap(),
             json!({"store_snapshots": {
-                "claude": {"/aoe-v090-test/u/.claude.json": {"fs": stdio("fs")}},
-                "codex": {"/aoe-v090-test/u/.codex/config.toml": {"db": stdio("db")}},
+                "claude": {"/aoe-v091-test/u/.claude.json": {"fs": stdio("fs")}},
+                "codex": {"/aoe-v091-test/u/.codex/config.toml": {"db": stdio("db")}},
             }})
         );
     }
