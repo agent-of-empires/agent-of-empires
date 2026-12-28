@@ -919,13 +919,14 @@ fn try_copy_fork_conversation(
     if let Some(folder) = relative.parent() {
         target.ensure_dir(folder)?;
     }
-    target.publish_file(
+    let published = target.publish_file(
         &relative,
         &mut lines,
         std::fs::Permissions::from_mode(0o600),
         false,
         None,
     )?;
+    anyhow::ensure!(published, "the fork's store already has {relative:?}");
     Ok(())
 }
 
@@ -1075,8 +1076,21 @@ fn read_through_helper(
     Ok((relative, content, len))
 }
 
+/// Fails when the file ends before the limit, so a file cut mid-copy is never published.
+struct WholeTake(std::io::Take<File>);
+
+impl Read for WholeTake {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(buffer)?;
+        if read == 0 && !buffer.is_empty() && self.0.limit() > 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(read)
+    }
+}
+
 /// `file` up to and including the last newline within its first `len` bytes.
-fn complete_lines(file: File, len: u64) -> Result<std::io::Take<File>> {
+fn complete_lines(file: File, len: u64) -> Result<WholeTake> {
     let mut buffer = vec![0; 64 * 1024];
     let mut end = len;
     while end > 0 {
@@ -1084,7 +1098,7 @@ fn complete_lines(file: File, len: u64) -> Result<std::io::Take<File>> {
         let chunk = &mut buffer[..(end - start) as usize];
         file.read_exact_at(chunk, start)?;
         if let Some(newline) = chunk.iter().rposition(|byte| *byte == b'\n') {
-            return Ok(file.take(start + newline as u64 + 1));
+            return Ok(WholeTake(file.take(start + newline as u64 + 1)));
         }
         end = start;
     }
@@ -1737,6 +1751,38 @@ esac
             wrong.extend(stuck_helper_problem(bin, argv.as_deref().unwrap_or("")));
         }
         wrong
+    }
+
+    #[test]
+    fn a_source_cut_while_it_is_copied_fails_the_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = seed_transcript(temp.path(), "real", FORK_SID, "a\nb\n");
+        let mut lines = complete_lines(File::open(&path).unwrap(), 4).unwrap();
+        let source = File::options().write(true).open(&path).unwrap();
+        source.set_len(3).unwrap();
+
+        let error = lines.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_link_at_the_copys_destination_refuses_the_fork() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap();
+        seed_transcript(&source, "real", FORK_SID, "a\n");
+        let (child, store) = fork_child();
+        let link = seed_transcript(&store, "real", FORK_SID, "");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+
+        let error = copy_fork_conversation(&source, &child, FORK_SID).unwrap_err();
+        assert!(
+            error.to_string().contains("couldn't be copied"),
+            "{error:#}"
+        );
     }
 
     #[cfg(unix)]
