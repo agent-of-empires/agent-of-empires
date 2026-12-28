@@ -346,6 +346,10 @@ pub struct NewSessionDialog {
     fork_leaves_sandbox: bool,
     /// Inline confirm for that, with the Yes/No selection.
     pub(super) confirm_host_fork: Option<bool>,
+    /// The picked agent a refresh no longer found: still listed, refused on submit.
+    pub(super) unavailable_agent: Option<String>,
+    /// The path at the last refresh, which may not reseed the agent.
+    tool_held_path: Option<String>,
     /// Skips the path canonicalize/exists checks on submit: the server
     /// provisions the scratch directory. Mutually exclusive with worktree mode.
     pub(super) scratch: bool,
@@ -849,6 +853,8 @@ impl NewSessionDialog {
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
             confirm_host_fork: None,
+            unavailable_agent: None,
+            tool_held_path: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -987,28 +993,44 @@ impl NewSessionDialog {
         let selected = self.selected_tool().to_string();
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
-        self.available_tools = tools.for_session(&config.session).into_list();
+        let mut available = tools.for_session(&config.session).into_list();
+        // A refresh never switches agent: a vanished one stays where it was.
+        self.unavailable_agent =
+            (!selected.is_empty() && !available.contains(&selected)).then(|| selected.clone());
+        if let Some(gone) = &self.unavailable_agent {
+            available.insert(self.tool_index.min(available.len()), gone.clone());
+        }
+        self.available_tools = available;
         self.tools = tools;
         self.missing_plugin_agents = missing_plugin_agents();
         if let Some(index) = self.available_tools.iter().position(|t| *t == selected) {
             self.tool_index = index;
+            self.tool_held_path = Some(path_key(self.path.value()));
             self.reload_tool_view(&config, &selected);
             self.drop_host_only_toggles();
         } else {
-            let project = match self.resolve_overrides(&profile) {
-                ProjectOverridesLookup::Known(overrides) => overrides.and_then(|o| o.default_tool),
-                ProjectOverridesLookup::Unknown => None,
-            };
-            let profile_tool = profile_default_tool(&profile);
-            self.tool_index =
-                self.default_tool_index(project.as_deref(), profile_tool.as_deref(), &config);
-            self.tool_dirty = false;
-            self.yolo_choice = None;
-            self.drop_host_only_toggles();
+            // Nothing was picked yet.
+            self.tool_index = 0;
             self.reload_tool_config();
+            self.seed_defaults_for_path();
+            self.drop_host_only_toggles();
+        }
+        let confirming =
+            self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some();
+        if confirming {
+            self.interrupt_submit();
         }
         self.reset_yolo();
         self.follow_focus(&before);
+    }
+
+    /// An agent refresh drops whatever waited on an answer, so it is asked again.
+    pub(crate) fn interrupt_submit(&mut self) {
+        self.waiting_message = None;
+        self.error_message = Some(
+            "The list of agents was refreshed, so nothing was created. Press Enter to try again."
+                .into(),
+        );
     }
 
     /// Preselect a tool by name. No-op when the tool is not available.
@@ -1282,7 +1304,8 @@ impl NewSessionDialog {
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
-        if !self.tool_dirty {
+        let held = self.tool_held_path.as_deref() == Some(path_key(self.path.value()).as_str());
+        if !self.tool_dirty && !held {
             // Falls back the way construction does, rather than keeping the agent of the project
             // this path replaced.
             let index = self.default_tool_index(
@@ -1605,6 +1628,8 @@ impl NewSessionDialog {
         let before = self.field_indices();
         self.error_message = None;
         self.confirm_create_dir = None;
+        self.unavailable_agent = None;
+        self.tool_held_path = None;
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
@@ -1783,6 +1808,8 @@ impl NewSessionDialog {
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
             confirm_host_fork: None,
+            unavailable_agent: None,
+            tool_held_path: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1889,6 +1916,8 @@ impl NewSessionDialog {
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
             confirm_host_fork: None,
+            unavailable_agent: None,
+            tool_held_path: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -2289,10 +2318,26 @@ impl NewSessionDialog {
             }
             KeyCode::Enter => {
                 self.error_message = None;
-                if self.available_tools.is_empty() {
-                    self.error_message = Some(super::no_agent_error(self.selected_profile()));
-                    if fields.profile != FieldIndices::ABSENT {
-                        self.focused_field = fields.profile;
+                let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
+                if gone || self.available_tools.is_empty() {
+                    let others = self.available_tools.len() > 1 && !self.structured_fork();
+                    self.error_message = Some(if gone {
+                        let next = if others {
+                            "Pick another agent, or set it up again."
+                        } else {
+                            "Set it up again to create the session."
+                        };
+                        format!("{} is not available any more. {next}", self.selected_tool())
+                    } else {
+                        super::no_agent_error(self.selected_profile())
+                    });
+                    let row = if gone && others {
+                        fields.tool
+                    } else {
+                        fields.profile
+                    };
+                    if row != FieldIndices::ABSENT {
+                        self.focused_field = row;
                     }
                     return DialogResult::Continue;
                 }

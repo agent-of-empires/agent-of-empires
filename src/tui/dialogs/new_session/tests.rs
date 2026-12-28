@@ -1831,3 +1831,29 @@ fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
     assert!(!data.sandbox && !data.worktree_enabled);
 }
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_that_drops_the_agent_creates_nothing_and_keeps_it_selected() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    for others in [&["claude"][..], &[]] {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("new");
+        let mut dialog =
+            NewSessionDialog::new_with_tools(vec!["codex"], missing.display().to_string());
+        // The `Create?` confirmation opens for codex, then codex goes away.
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.confirm_create_dir.is_some());
+        dialog.refresh_available_tools(AvailableTools::with_tools(others));
+
+        // Left answers an open confirmation with Yes; Enter sits on the Path row.
+        for code in [KeyCode::Left, KeyCode::Enter, KeyCode::Enter] {
+            let result = dialog.handle_key(key(code));
+            assert!(matches!(result, DialogResult::Continue), "{others:?}");
+        }
+        assert!(!missing.exists(), "{others:?}");
+        assert_eq!(dialog.selected_tool(), "codex", "{others:?}");
+        assert!(dialog.error_message.is_some(), "{others:?}");
+    }
+}

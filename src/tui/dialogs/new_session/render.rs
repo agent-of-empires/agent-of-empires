@@ -301,9 +301,10 @@ impl NewSessionDialog {
             .sum();
         // A profile's custom agent of the same name is available, so it needs no plugin.
         let missing: Vec<Line> = super::missing_agent_rows(
-            self.missing_plugin_agents
-                .iter()
-                .filter(|offer| !self.available_tools.contains(&offer.agent)),
+            self.missing_plugin_agents.iter().filter(|offer| {
+                !self.available_tools.contains(&offer.agent)
+                    || self.unavailable_agent.as_ref() == Some(&offer.agent)
+            }),
             dialog_width.min(area.width).saturating_sub(4) as usize,
             area.height.saturating_sub(fields_height + 4) as usize,
         )
