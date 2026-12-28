@@ -222,6 +222,7 @@ struct DetectedTools {
 struct ToolDetection {
     cancel: tokio_util::sync::CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
+    forced: bool,
 }
 
 impl Drop for ToolDetection {
@@ -549,6 +550,7 @@ impl App {
                 self.tool_detection = Some(ToolDetection {
                     cancel,
                     thread: Some(thread),
+                    forced: force,
                 })
             }
             Err(error) => {
@@ -580,16 +582,19 @@ impl App {
                     }
                     self.home.set_available_tools(tools);
                 }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    // A forced probe follows a finished one, so startup need not wait for it.
+                    let rechecking = self.tool_detection.as_ref().is_some_and(|d| d.forced);
+                    return self.finish_startup_dialogs(rechecking);
+                }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
             }
             self.available_tools_rx = None;
             self.tool_detection = None;
             if std::mem::take(&mut self.pending_forced_tool_detection) {
                 self.spawn_tool_detection(true);
-            } else {
-                self.finish_startup_dialogs(true);
             }
+            self.finish_startup_dialogs(true);
             return true;
         }
         self.finish_startup_dialogs(true)
@@ -6370,12 +6375,10 @@ mod tests {
             assert!(crate::plugin::registry().get("acme.zz").is_none());
             assert!(draw_at(&mut app, 100).contains("gh:acme/zz"));
 
-            // The first revision seen is the baseline.
+            // The first revision seen counts: the install may precede the first poll.
             app.home.plugin_ui.seed_registry_revision(1);
             app.poll_plugin_ui();
-            assert!(app.available_tools_rx.is_none());
-            app.home.plugin_ui.seed_registry_revision(2);
-            app.poll_plugin_ui();
+            assert!(app.available_tools_rx.is_some());
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !app.poll_tool_detection() {
                 assert!(std::time::Instant::now() < deadline, "no detection result");
@@ -6387,7 +6390,44 @@ mod tests {
             let dialog = app.home.new_dialog.as_mut().unwrap();
             dialog.set_tool("zzmissing");
             assert_eq!(dialog.selected_tool() == "zzmissing", on_path);
+            app.home.plugin_ui.seed_registry_revision(1);
+            app.poll_plugin_ui();
+            assert!(app.available_tools_rx.is_none(), "same revision");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_or_running_recheck_does_not_hold_back_startup() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _memo = crate::tmux::AgentAvailabilityGuard::capture();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.suppress_first_run_dialogs = true;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        app.pending_forced_tool_detection = true;
+        let tools = AvailableTools::with_tools(&["claude"]);
+        tx.send(DetectedTools { tools }).unwrap();
+        app.poll_tool_detection();
+        assert!(!app.startup_dialogs_pending, "a re-check is queued");
+
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        app.tool_detection = Some(ToolDetection {
+            cancel: Default::default(),
+            thread: None,
+            forced: true,
+        });
+        app.startup_dialogs_pending = true;
+        app.poll_tool_detection();
+        assert!(!app.startup_dialogs_pending, "a re-check is running");
     }
 
     fn start_app_with_claude() -> App {

@@ -337,12 +337,11 @@ impl PluginUiState {
                         let changed = self.snapshot.entries != snapshot.entries
                             || self.snapshot.terminal_pages != snapshot.terminal_pages
                             || commands_changed;
+                        // The first one seen counts too: an install may precede this poll.
                         // `!=`, since a restarted Daemon counts from zero again.
-                        let revision = snapshot.registry_revision;
-                        self.registry_moved |= self
-                            .registry_revision
-                            .replace(revision)
-                            .is_some_and(|seen| seen != revision);
+                        let revision = Some(snapshot.registry_revision);
+                        self.registry_moved |= self.registry_revision != revision;
+                        self.registry_revision = revision;
                         self.snapshot = snapshot;
                         if let Some(commands) = commands {
                             self.commands = commands;
@@ -361,8 +360,7 @@ impl PluginUiState {
                         self.snapshot = UiSnapshot::default();
                         self.terminal_unavailable = false;
                         self.commands.clear();
-                        // The next Daemon may have started for an install: always reload for it.
-                        self.registry_revision = Some(u64::MAX);
+                        self.registry_revision = None;
                         shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
