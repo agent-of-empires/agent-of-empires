@@ -101,6 +101,7 @@ mod v086_retire_bundled_acp_agent;
 mod v087_plugin_grant_run_files;
 mod v088_suggestion_link_displaced;
 mod v089_push_login_ids;
+mod v090_drop_event_sequence_index;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -135,7 +136,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 89;
+const CURRENT_VERSION: u32 = 90;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -419,6 +420,11 @@ const MIGRATIONS: &[Migration] = &[
         v088_suggestion_link_displaced::run,
     ),
     (89, "push_login_ids", v089_push_login_ids::run),
+    (
+        90,
+        "drop_event_sequence_index",
+        v090_drop_event_sequence_index::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

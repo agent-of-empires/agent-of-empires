@@ -272,6 +272,11 @@ html {
      making the document taller than the viewport (which lets iOS scroll
      the page when the keyboard opens, breaking keyboard-height math). */
   --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  /* Where a page starts: under the safe area, or up to 8px higher where that ends below the 54px status bar of an
+     iPhone with a Dynamic Island. Never higher than 54px, so a safe area up to there, as with a notch, stays. */
+  --page-top: min(env(safe-area-inset-top, 0px), max(54px, env(safe-area-inset-top, 0px) - 8px));
+  /* A phone's header. */
+  --phone-bar: 3.5rem;
   --typing-bar-edge-gap: calc(env(safe-area-inset-bottom, 0px) + 0.375rem);
   /* Live sidebar width, published by WorkspaceSidebar so the TopBar's left
      zone can match the column and extend the divider up through the header.
@@ -282,6 +287,12 @@ html {
   --aoe-right-panel-width: 380px;
   /* The phone session drawer's width; the Session it pushes aside moves by as much. */
   --aoe-drawer-w: min(85vw, 400px);
+}
+/* Under a phone's clock the header needs less air of its own. In a browser tab there is no clock above it. */
+@media (width < 40rem) {
+  html {
+    --phone-bar: calc(3.5rem - min(6px, env(safe-area-inset-top, 0px)));
+  }
 }
 
 body {
@@ -818,7 +829,7 @@ select:focus-visible,
      clipped at the padding edge on iOS. Instead each bottom-anchored surface
      owns its own `env(safe-area-inset-bottom)` clearance, and the composer
      hugs the bottom with no reservation. */
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  padding: var(--page-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 
 /* Line-wrapped code: each source line hangs 2ch, and a corner arrow in that
@@ -909,6 +920,15 @@ select:focus-visible,
   background-color: var(--color-surface-800);
   border: 1px solid color-mix(in srgb, var(--color-text-primary) 9%, transparent);
   box-shadow: var(--float-shadow);
+}
+/* Takes taps 2px past the edge of a positioned 40px control, for the 44px a finger needs. */
+@utility tap-44 {
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
+  }
 }
 /* A frosted popover for menus: translucent surface, blur behind, a deep soft shadow. */
 @utility glass-menu {
