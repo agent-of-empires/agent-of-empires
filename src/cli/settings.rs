@@ -51,8 +51,16 @@ fn run_explain(profile: &str, key: &str) -> Result<()> {
         );
     }
     if !profile.is_empty() {
-        if let Some(err) = crate::session::probe_profile_config(profile).load_err {
-            eprintln!("warning: {err}. The overrides of profile '{profile}' are ignored.\n");
+        let probe = crate::session::probe_profile_config(profile);
+        if let Some(err) = probe.load_err {
+            eprintln!(
+                "warning: the config of profile '{profile}' failed to load; its overrides are ignored.\n  reason: {err}\n"
+            );
+        } else if !probe.ignored_keys.is_empty() {
+            eprintln!(
+                "note: some keys in the config of profile '{profile}' were not recognized and were ignored: {}\n",
+                probe.ignored_keys.join(", ")
+            );
         }
     }
 
