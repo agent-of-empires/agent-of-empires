@@ -374,14 +374,18 @@ pub fn structured_fork_profile_compatible(
         let row = registry
             .launched_row(&agent, &cfg.session)
             .filter(|row| row.paired_tool.as_deref() == Some("claude"))?;
-        let dir = crate::acp::supervisor::host_claude_config_dir(
-            &registry,
-            &row.spec,
-            &cfg,
-            &side.tool,
-            &agent,
-            std::path::Path::new(&side.project_path),
-        );
+        let dir = (!sandboxed)
+            .then(|| {
+                crate::acp::supervisor::host_claude_config_dir(
+                    &registry,
+                    &row.spec,
+                    &cfg,
+                    &side.tool,
+                    &agent,
+                    std::path::Path::new(&side.project_path),
+                )
+            })
+            .flatten();
         Some((row.id.clone(), dir))
     };
     let parent_source = repo_config::repo_config_source_path(parent.repo_config_path());
@@ -1071,56 +1075,46 @@ mod tests {
         ]);
     }
 
-    /// A linked worktree of such a repository reads its config from the git directory.
+    /// A linked worktree of a repository whose `.git` is a link reads its config from the git
+    /// directory, and so does a checkout still to be created.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn a_structured_fork_reads_the_config_a_linked_worktree_would() {
+    fn a_structured_fork_reads_the_config_its_planned_checkout_would() {
         let _home = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, admin) = (temp.path().join("repo"), temp.path().join("admin"));
+        let init = ["init", "-q", "--separate-git-dir", "admin", "repo"];
+        crate::git::test_support::run_git(temp.path(), &init);
+        std::fs::remove_file(repo.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&admin, repo.join(".git")).unwrap();
+        let path = temp.path().join("planned");
+        let mut worktree = at(
+            &side("b", "claude-acct", Some("claude")),
+            path.to_str().unwrap(),
+        );
+        let mut workspace = worktree.clone();
+        worktree.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: repo.to_str().unwrap().into(),
+            managed_by_aoe: false,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        workspace.workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
+            &path,
+            &[("repo", &repo)],
+        ));
         let a = "session.agent_config_dir.claude = \"/x\"";
         let b = "session.agent_config_dir.claude-acct = \"/x\"";
-        let map = |dir: &std::path::Path| {
-            std::fs::create_dir_all(dir.join(".agent-of-empires")).unwrap();
+        for (mapped, allowed) in [(&repo, false), (&admin, true)] {
+            std::fs::create_dir_all(mapped.join(".agent-of-empires")).unwrap();
             let mapping = "session.agent_detect_as.claude-acct = \"claude\"";
-            std::fs::write(dir.join(".agent-of-empires/config.toml"), mapping).unwrap();
-        };
-        for symlinked in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let (repo, admin) = (temp.path().join("repo"), temp.path().join("admin"));
-            let init = ["init", "-q", "--separate-git-dir", "admin", "repo"];
-            crate::git::test_support::run_git(temp.path(), &init);
-            if symlinked {
-                std::fs::remove_file(repo.join(".git")).unwrap();
-                std::os::unix::fs::symlink(&admin, repo.join(".git")).unwrap();
-            }
-            let main_repo = crate::git::GitWorktree::find_main_repo(&repo).unwrap();
-            let acct = side("b", "claude-acct", Some("claude"));
-            let in_place = &at(&acct, repo.to_str().unwrap());
-            let mut planned = at(&acct, temp.path().join("planned").to_str().unwrap());
-            planned.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feature".into(),
-                main_repo_path: main_repo.to_str().unwrap().into(),
-                managed_by_aoe: false,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-            let linked = temp.path().join("linked");
-            let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"];
-            let commit = [&commit[..], &["--allow-empty", "-m", "c"]].concat();
-            crate::git::test_support::run_git(&repo, &commit);
-            let add = ["worktree", "add", "-q", linked.to_str().unwrap()];
-            crate::git::test_support::run_git(&repo, &add);
-            let reused = &at(&planned, linked.to_str().unwrap());
-            for (mapped, unmapped) in [(&repo, &admin), (&admin, &repo)] {
-                let _ = std::fs::remove_dir_all(unmapped.join(".agent-of-empires"));
-                map(mapped);
-                let in_admin = mapped == &admin;
-                assert_forks_from_profile_a(&[
-                    ("in place", a, b, in_place, !in_admin),
-                    ("new worktree", a, b, &planned, in_admin),
-                    ("reused worktree", a, b, reused, in_admin),
-                ]);
-            }
+            std::fs::write(mapped.join(".agent-of-empires/config.toml"), mapping).unwrap();
+            assert_forks_from_profile_a(&[
+                ("new worktree", a, b, &worktree, allowed),
+                ("new workspace", a, b, &workspace, allowed),
+            ]);
         }
     }
 

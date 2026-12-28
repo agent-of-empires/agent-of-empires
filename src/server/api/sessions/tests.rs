@@ -5046,6 +5046,7 @@ fn a_structured_fork_runs_the_parents_agent() {
 #[serial_test::serial]
 async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let project = tempfile::tempdir().unwrap();
     let adapter = project.path().join("acct-acp.sh");
     std::fs::write(&adapter, "#!/bin/sh\n").unwrap();
@@ -5105,27 +5106,17 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     }
 
     // `fork_session_id`.
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "path": project.path(), "tool": "claude", "agent_name": "claude-acct",
-        "view": "structured", "fork_session_id": parent_id,
+        "view": "structured", "fork_session_id": parent_id, "idempotency_key": "fork",
     });
-    let (status, _, refused) = post_create_raw(&state, request).await;
+    let (status, _, refused) = post_create_raw(&state, request.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["error"], "fork_unsupported");
-    let own_profile = create_body_from_json(serde_json::json!({
-        "path": project.path(), "profile": "work", "tool": "claude",
-        "agent_name": "claude-acct", "view": "structured",
-    }));
-    let seed = create::resolve_canonical_fork_seed(&state, &own_profile, &parent_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        seed,
-        crate::session::ForkSeed::Structured {
-            parent_acp_session_id: acp_id.into(),
-            source_store: None,
-        }
-    );
+    // The refusal doesn't stick to the key, so the corrected request runs.
+    request["profile"] = "work".into();
+    let (status, _, created) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
 }
 
 fn save_claude_folder_profile(profile: &str, dir: &str, session: serde_json::Value) {
@@ -5177,7 +5168,10 @@ async fn assert_both_fork_routes(
         }
         request["view"] = "structured".into();
         request[field] = source.into();
+        let before = state.instances.read().await.len();
         let (status, _, body) = post_create_raw(state, request).await;
+        let made = state.instances.read().await.len() - before;
+        assert_eq!(made, usize::from(allowed), "{field} with {extra}: {body}");
         let want = if allowed {
             StatusCode::CREATED
         } else {
@@ -5288,16 +5282,22 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
         "-q",
         linked.to_str().unwrap(),
     ]);
-    // The host fork takes nothing from this row, whose first repository maps no wrapper.
-    let mut boxed = parent.clone();
-    boxed.id = "a-boxed".into();
-    boxed.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
-    boxed.workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
+    let mut in_workspace = parent.clone();
+    in_workspace.workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
         &repo,
         &[("unmapped", &unmapped)],
     ));
+    // The host fork takes nothing from this row, whose first repository maps no wrapper.
+    let mut boxed = in_workspace.clone();
+    boxed.id = "a-boxed".into();
+    boxed.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let state = state_in_work(vec![boxed, parent]).await;
-    for (mapped, other) in [(&repo, &admin), (&admin, &repo)] {
+    let wrapper = |mut extra: serde_json::Value| {
+        extra["tool"] = "claude-acct".into();
+        extra["agent_name"] = "claude".into();
+        extra
+    };
+    for (mapped, other) in [(&admin, &repo), (&repo, &admin)] {
         let _ = std::fs::remove_dir_all(other.join(".agent-of-empires"));
         map_wrapper_in_repo(mapped);
         for (checkout, allowed) in [
@@ -5311,12 +5311,12 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
                 mapped == &admin,
             ),
         ] {
-            let mut extra = checkout;
-            extra["tool"] = "claude-acct".into();
-            extra["agent_name"] = "claude".into();
-            assert_both_fork_routes(&state, &repo, extra, allowed).await;
+            assert_both_fork_routes(&state, &repo, wrapper(checkout), allowed).await;
         }
     }
+    // A fork in the workspace folder inherits the workspace, so its first repository decides.
+    let state = state_in_work(vec![in_workspace]).await;
+    assert_both_fork_routes(&state, &repo, wrapper(serde_json::json!({})), false).await;
 }
 
 #[cfg(unix)]
@@ -5426,7 +5426,9 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
         return false;
     }
     if matches!(want, ForkOutcome::Host) {
-        return !row.is_sandboxed() && row.fork_source_store.is_none();
+        return !row.is_sandboxed()
+            && row.fork_source_store.is_none()
+            && row.mcp_toggles.keys().eq(["host"]);
     }
     let home = dirs::home_dir().unwrap();
     let store = crate::session::config::container_config::sandbox_store_dir(
@@ -5474,13 +5476,17 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     let mut was_codex = fork_source("switched", &switched, true);
     was_codex.tool = "codex".into();
     was_codex.agent_name = Some("claude".into());
+    let toggled = |mut row: Instance, key: &str| {
+        row.mcp_toggles.insert(key.into(), false);
+        row
+    };
     let rows = vec![
         stale,
         was_codex,
         source,
-        fork_source("host", &host, false),
-        fork_source("shared-boxed", &shared, true),
-        fork_source("shared-host", &shared, false),
+        toggled(fork_source("host", &host, false), "host"),
+        toggled(fork_source("shared-boxed", &shared, true), "boxed"),
+        toggled(fork_source("shared-host", &shared, false), "host"),
         not_moved,
         with_pending_reset(fork_source("resetting", &resetting, true)),
     ];

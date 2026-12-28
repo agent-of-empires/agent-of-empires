@@ -295,7 +295,7 @@ pub(super) async fn resolve_canonical_fork_seed(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
     source_id: &str,
-) -> Result<crate::session::ForkSeed, axum::response::Response> {
+) -> Result<(crate::session::ForkSeed, Instance), axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return Err(api_error(
@@ -399,7 +399,7 @@ pub(super) async fn resolve_canonical_fork_seed(
                 "A CLI fork must use the terminal view",
             ));
         }
-        return crate::session::fork::terminal_fork_seed(
+        let seed = crate::session::fork::terminal_fork_seed(
             source.fork_parent_ref().ok().flatten(),
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
@@ -410,7 +410,8 @@ pub(super) async fn resolve_canonical_fork_seed(
                 "fork_unsupported",
                 denied.user_message(&source.title, &source.id, &source.effective_profile()),
             )
-        });
+        })?;
+        return Ok((seed, source));
     }
     // Judged for the request's agent, which the checks below hold to the source's.
     let profile = body
@@ -465,7 +466,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             "The source session has no valid conversation id to fork",
         )
     })?;
-    resolve_create_fork_seed(
+    let seed = resolve_create_fork_seed(
         parent_id,
         source.is_structured(),
         std::slice::from_ref(&source),
@@ -476,7 +477,8 @@ pub(super) async fn resolve_canonical_fork_seed(
             "fork_unsupported",
             denied.user_message(&source.title, &source.id, &source.effective_profile()),
         )
-    })
+    })?;
+    Ok((seed, source))
 }
 
 /// The ACP registry key a create request resolves to: an explicit `agent_name`
@@ -2491,22 +2493,14 @@ pub(crate) async fn create_session_with(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        fork_seed = match resolve_canonical_fork_seed(&state, &body, source_id).await {
-            Ok(seed) => Some(seed),
+        let (seed, source) = match resolve_canonical_fork_seed(&state, &body, source_id).await {
+            Ok(found) => found,
             Err(response) => return response,
         };
-        fork_parents = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .filter(|row| row.id == source_id)
-            .cloned()
-            .collect();
-        (fork_toggles, fork_workspace) = fork_parents
-            .first()
-            .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
-            .unwrap_or_default();
+        fork_seed = Some(seed);
+        (fork_toggles, fork_workspace) =
+            (source.mcp_toggles.clone(), source.workspace_info.clone());
+        fork_parents = vec![source];
         fork_profile_refusal = StatusCode::CONFLICT;
     }
 
@@ -2873,6 +2867,7 @@ pub(super) fn create_failure(
     // the same contract, and so is each refusal this branch added.
     if e.downcast_ref::<HooksNeedTrust>().is_some()
         || e.downcast_ref::<CreationTrustChanged>().is_some()
+        || e.is::<crate::session::fork::ForkProfileMismatch>()
         || sandbox_refusal(e).is_some()
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
