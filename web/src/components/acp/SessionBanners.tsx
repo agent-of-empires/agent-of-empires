@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
-import { useRespawnSession } from "../../hooks/useRespawnSession";
+import { useLatestRef } from "../../hooks/useLatestRef";
+import { useRespawnSession, type RespawnState } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
@@ -8,6 +9,7 @@ import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
+import { isRetryingStart } from "./startupWait";
 import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
 
 /** Worker lifecycle and triage banners stacked above the transcript. */
@@ -16,6 +18,7 @@ export function SessionBanners({
   tool,
   state,
   acpWorkerState,
+  sessionStopped = false,
   trashedAt,
   archivedAt,
   snoozedUntil,
@@ -38,6 +41,8 @@ export function SessionBanners({
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
+  /** The row's durable Stop, rather than an old Worker's restart stop event. */
+  sessionStopped?: boolean;
   trashedAt: string | null;
   archivedAt: string | null;
   snoozedUntil: string | null;
@@ -56,6 +61,33 @@ export function SessionBanners({
   const healthy = !state.startupError && !state.integrationLost && !state.workerStopped && !state.workerRestarting;
   const idle = healthy && !state.turnActive;
   const errorMessage = state.interactionError?.message ?? state.lastError;
+  // A list poll can temporarily hide the startup line without ending the start. Keep its
+  // clock until an authoritative lifecycle event, but do not claim an absent Worker is starting.
+  const [episode, setEpisode] = useState<{
+    sessionId: string;
+    epoch: number;
+    agent: string | null;
+    nonStoppedSeen: boolean;
+  } | null>(null);
+  const previous = episode?.sessionId === sessionId && episode.epoch === state.restartEpoch ? episode : null;
+  // A stale Stopped row from before a launch is not a new Stop. Once the list
+  // has shown a non-stopped row, a durable Stop ends this episode.
+  const nonStoppedSeen = !!previous?.nonStoppedSeen || !sessionStopped;
+  const durableStopped = sessionStopped && !!previous?.nonStoppedSeen;
+  const ended =
+    state.sessionAssigned || state.startupError || state.workerStopped || state.workerRestarting || durableStopped;
+  // Retry can still be marked in flight after a real Stop. Retain the retired episode's
+  // non-stopped observation until the row starts again or the lifecycle epoch changes.
+  const retiredRetry = durableStopped && isRetryingStart(state);
+  const clockAgent = retiredRetry ? null : (startingAgent ?? (ended ? null : (previous?.agent ?? null)));
+  const keepEpisode = clockAgent !== null || retiredRetry;
+  if (
+    (episode && !previous) ||
+    keepEpisode !== !!previous ||
+    (keepEpisode && (clockAgent !== previous?.agent || nonStoppedSeen !== previous?.nonStoppedSeen))
+  ) {
+    setEpisode(keepEpisode ? { sessionId, epoch: state.restartEpoch, agent: clockAgent, nonStoppedSeen } : null);
+  }
   return (
     <>
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
@@ -83,25 +115,24 @@ export function SessionBanners({
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
-      {startingAgent ? (
+      {clockAgent && (
         <StartupWaitLine
+          key={`${sessionId}:${state.restartEpoch}`}
           sessionId={sessionId}
-          agent={startingAgent}
+          agent={clockAgent}
+          visible={startingAgent !== null}
           queuedPending={state.queuedPrompts.length > 0}
           canRestart={canRestart}
           restartEpoch={state.restartEpoch}
           onRestarted={onRestarted}
           onRestartFailed={onRestartFailed}
         />
-      ) : (
-        acpWorkerState === "resuming" &&
-        healthy &&
-        state.lastSeq > 0 && (
-          <PulseBanner>
-            Resuming structured view worker… cached transcript still available. Queued prompts will send once the agent
-            is back online.
-          </PulseBanner>
-        )
+      )}
+      {!startingAgent && acpWorkerState === "resuming" && healthy && state.lastSeq > 0 && (
+        <PulseBanner>
+          Resuming structured view worker… cached transcript still available. Queued prompts will send once the agent is
+          back online.
+        </PulseBanner>
       )}
       {showWorkerStoppingBanner({
         acpWorkerState,
@@ -130,10 +161,11 @@ const RESTART_OFFERED_AFTER_S = 30;
 const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
 /** The one line shown while a new Session starts: the Agent, an elapsed count and
- *  Starting's breathe glyph. Mounting or a restart starts the count; unmounting resets it. */
+ *  Starting's breathe glyph. An episode's mount or accepted restart starts the count. */
 export function StartupWaitLine({
   sessionId,
   agent,
+  visible = true,
   queuedPending,
   canRestart,
   restartEpoch,
@@ -142,6 +174,8 @@ export function StartupWaitLine({
 }: {
   sessionId: string;
   agent: string;
+  /** False through a transient poll that hides the line without ending the startup episode. */
+  visible?: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
   queuedPending: boolean;
   canRestart: boolean;
@@ -150,10 +184,8 @@ export function StartupWaitLine({
   onRestartFailed?: (epoch: number, message: string) => void;
 }) {
   const [startedAt, setStartedAt] = useState(() => Date.now());
-  const [seconds, setSeconds] = useState(0);
-  const [frame, setFrame] = useState(0);
-  const [still] = useState(reducedMotion);
   const mounted = useRef(true);
+  const visibleRef = useLatestRef(visible);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -169,9 +201,52 @@ export function StartupWaitLine({
     // A mounted line shows the failure itself; once the restart's stop has unmounted it, or for a server
     // error, which only follows the stop, the stopped banner names it.
     onFailed: (status, error) => {
-      if ((status !== null && status >= 500) || !mounted.current) onRestartFailed?.(restartEpoch, error);
+      if ((status !== null && status >= 500) || !mounted.current || !visibleRef.current)
+        onRestartFailed?.(restartEpoch, error);
     },
   });
+  const restart = async () => {
+    const epoch = restartEpoch;
+    if (!(await respawn())) return;
+    onRestarted?.(epoch);
+    setStartedAt(Date.now());
+  };
+  return visible ? (
+    <StartupWaitDisplay
+      key={startedAt}
+      startedAt={startedAt}
+      agent={agent}
+      queuedPending={queuedPending}
+      canRestart={canRestart}
+      restartState={restartState}
+      restartError={restartError}
+      restart={restart}
+    />
+  ) : null;
+}
+
+/** Only a visible clock ticks; a reappearing line counts from the episode's original time. */
+function StartupWaitDisplay({
+  startedAt,
+  agent,
+  queuedPending,
+  canRestart,
+  restartState,
+  restartError,
+  restart,
+}: {
+  startedAt: number;
+  agent: string;
+  queuedPending: boolean;
+  canRestart: boolean;
+  restartState: RespawnState;
+  restartError: string | null;
+  restart: () => Promise<void>;
+}) {
+  const count = () => Math.floor((Date.now() - startedAt) / 1000);
+  const [seconds, setSeconds] = useState(count);
+  const [frame, setFrame] = useState(0);
+  const [still] = useState(reducedMotion);
   useEffect(() => {
     const tick = setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
     return () => clearInterval(tick);
@@ -183,13 +258,6 @@ export function StartupWaitLine({
   }, [still]);
   const glyph = still ? "⣿" : RATTLES.breathe.frames[frame];
   const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  const restart = async () => {
-    const epoch = restartEpoch;
-    if (!(await respawn())) return;
-    onRestarted?.(epoch);
-    setStartedAt(Date.now());
-    setSeconds(0);
-  };
   const costId = useId();
   const cost = queuedPending ? `Queued messages are sent once ${agent} is ready.` : "";
   const offerRestart =

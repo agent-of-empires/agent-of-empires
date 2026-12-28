@@ -19,7 +19,6 @@ import {
   BACKDROP,
   MENU,
   MENU_HEADING,
-  MENU_HEADING_TEXT,
   MENU_ITEM,
   MENU_ITEM_DANGER,
   MENU_PHONE,
@@ -32,7 +31,6 @@ import { moveMenuFocus } from "./menuFocus";
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
-/** MENU_HEADING's type, for a heading row that sets its own padding. */
 
 export function ContextMenu({
   menu,
@@ -57,8 +55,7 @@ export function ContextMenu({
   role?: "menu";
   /** Accessible name of the sheet dialog. */
   label?: string;
-  /** Sticky title row, set as a menu heading when it is plain text; on the phone sheet it carries the grab
-   *  handle and a close button. */
+  /** Sticky title row; on the phone sheet it carries the grab handle and a close button. */
   heading?: ReactNode;
   /** Escape, the close button, and a swipe down on the sheet header close it. */
   onClose?: () => void;
@@ -129,9 +126,7 @@ export function ContextMenu({
           <div {...swipe} className="sticky top-0 z-10 bg-surface-800 max-md:-mt-1 max-md:touch-none">
             {sheetOnMobile && <div className={`md:hidden mb-1 ${SHEET_HANDLE}`} aria-hidden="true" />}
             <div className="flex items-center gap-2 px-3 pt-1.5 pb-1 max-md:pt-0">
-              <div className="min-w-0 flex-1">
-                {typeof heading === "string" ? <span className={MENU_HEADING_TEXT}>{heading}</span> : heading}
-              </div>
+              <div className="min-w-0 flex-1">{heading}</div>
               {sheetOnMobile && onClose && (
                 <span className="md:hidden flex">
                   <CloseButton onClick={onClose} testId={`${testId}-close`} />

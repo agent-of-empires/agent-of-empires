@@ -2038,29 +2038,6 @@ async fn worker_rpc_round_trips_suggestion_data_and_actions() {
     .unwrap();
     assert_eq!(reset, json!({}));
 
-    let granted = worker_ctx(&[
-        CAP_SUGGESTIONS_READ,
-        CAP_SUGGESTIONS_WRITE,
-        crate::plugin::session_rpc::CAP_SESSION_PROMPT,
-    ]);
-    let auto = call_rpc(
-        &f.state,
-        &granted,
-        "suggestions.auto_start.set",
-        json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": true,
-            "cap": 2, "in_flight": 2 }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(auto["auto_start"]["cap"], 2);
-    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
-        .await
-        .unwrap();
-    assert_eq!(
-        snapshot["providers"][0]["sources"][0]["auto_start"]["cap"],
-        2
-    );
-
     let projects = call_rpc(&f.state, &read, "suggestions.projects", json!({}))
         .await
         .unwrap();
@@ -2250,37 +2227,6 @@ async fn worker_rpc_preset_set_requires_prompt_grant_for_a_prompt() {
         &granted,
         "suggestions.preset.set",
         json!({ "provider_id": PROVIDER, "criterion": "assigned", "preset": preset }),
-    )
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn worker_rpc_auto_start_set_requires_prompt_grant() {
-    use crate::plugin::suggestions_rpc::CAP_SUGGESTIONS_WRITE;
-    let f = fixture();
-    let write = worker_ctx(&[CAP_SUGGESTIONS_WRITE]);
-    let err = call_rpc(
-        &f.state,
-        &write,
-        "suggestions.auto_start.set",
-        json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": true }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.code, crate::plugin::protocol::codes::POLICY_DENIED);
-    let data = err.data.unwrap();
-    assert_eq!(data["kind"], "prompt_grant_required");
-    let granted = worker_ctx(&[
-        CAP_SUGGESTIONS_WRITE,
-        crate::plugin::session_rpc::CAP_SESSION_PROMPT,
-    ]);
-    call_rpc(
-        &f.state,
-        &granted,
-        "suggestions.auto_start.set",
-        json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": true }),
     )
     .await
     .unwrap();

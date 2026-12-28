@@ -4,6 +4,54 @@ import { sessionResponse } from "./helpers/sessions";
 const NEW_SESSION_PANE_NAME = /New session Pick a project, then launch a new session/i;
 
 test.describe("Sidebar", () => {
+  test("closing a focused sidebar returns focus to its visible toggle", async ({ page }) => {
+    await page.route(/\/api\/sessions(\?.*)?$/, (route) =>
+      route.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: {
+          sessions: [sessionResponse({ id: "s", title: "Focus me", project_path: "/repo" })],
+          workspace_ordering: [],
+        },
+      }),
+    );
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    const sidebar = page.getByRole("navigation", { name: "Sessions sidebar" });
+    const row = sidebar.getByTestId("sidebar-session-row");
+    await row.focus();
+    await expect(row).toBeFocused();
+    await pressShortcut(page, "ControlOrMeta+b");
+    await expect(sidebar).toBeHidden();
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeFocused();
+
+    await pressShortcut(page, "ControlOrMeta+b");
+    const outside = page.getByRole("button", { name: "Go to dashboard" });
+    await outside.focus();
+    await pressShortcut(page, "ControlOrMeta+b");
+    await expect(sidebar).toBeHidden();
+    await expect(outside).toBeFocused();
+
+    await page.setViewportSize({ width: 375, height: 812 });
+    const phoneToggle = page.getByRole("button", { name: "Show sessions" });
+    await phoneToggle.click();
+    await row.focus();
+    await expect(row).toBeFocused();
+    await pressShortcut(page, "ControlOrMeta+b");
+    await expect(sidebar).toBeHidden();
+    await expect(phoneToggle).toBeFocused();
+  });
+
+  test("a breakpoint that hides the focused resize handle leaves focus on the phone toggle", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    const handle = page.getByRole("separator", { name: "Resize sidebar" });
+    await handle.focus();
+    await expect(handle).toBeFocused();
+    await page.setViewportSize({ width: 375, height: 812 });
+    await expect(handle).toBeHidden();
+    await expect(page.getByRole("button", { name: "Show sessions" })).toBeFocused();
+  });
+
   test("sidebar can be toggled closed and open on desktop", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");

@@ -38,6 +38,12 @@ function entriesForSession(sessionId: string, sortValue: number, status: string)
   ];
 }
 
+const options = [
+  { value: "running", label: "Running", tone: "success" },
+  { value: "idle", label: "Idle" },
+  { value: "failed", label: "Failed" },
+];
+
 const GLOBAL_ENTRIES = [
   {
     plugin_id: "acme.kit",
@@ -52,11 +58,7 @@ const GLOBAL_ENTRIES = [
     payload: {
       label: "Status",
       column: "status-col",
-      options: [
-        { value: "running", label: "Running", tone: "success" },
-        { value: "idle", label: "Idle" },
-        { value: "failed", label: "Failed" },
-      ],
+      options,
     },
   },
 ];
@@ -145,5 +147,13 @@ test.describe("Plugin sort-key and filter-facet slots (#2401)", () => {
     await page.locator("[data-testid='sidebar-facet-option-by-status-failed']").click();
     await expect(page.getByText("No Sessions match")).toBeVisible();
     await expect(page.getByText("Nothing passes the filters.")).toBeVisible();
+
+    // After a reload the pick is on again, until its plugin no longer offers it.
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Remove filter: Status Failed" })).toBeVisible();
+    options.pop();
+    await page.reload();
+    // The plugin's order shows that its entries are there.
+    await expect.poll(() => readWorkspaceTitles(page), { timeout: 4000 }).toEqual(["high-ws", "mid-ws", "low-ws"]);
   });
 });

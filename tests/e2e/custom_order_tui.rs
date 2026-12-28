@@ -81,14 +81,13 @@ fn test_tui_custom_sort_reorders_and_persists() {
     let before = order_on_screen(&h);
     assert_eq!(before.len(), 2, "both sessions on screen: {before:?}");
 
-    // Under Groups, Home selects the `work` header and Down its first session.
+    // Under Groups, End selects the second session of `work`.
     h.send_keys("g");
     h.wait_for(" Group By ");
     h.send_keys("g");
     h.wait_for_absent(" Group By ", Duration::from_secs(10));
-    h.send_keys("Home");
-    h.send_keys("Down");
-    h.send_keys("C-Down");
+    h.send_keys("End");
+    h.send_keys("C-Up");
     let expected = vec![before[1].clone(), before[0].clone()];
     // Input ACK fences submission, not the daemon's committed publication.
     let moved = wait_for_order(&h, &expected);

@@ -16472,8 +16472,29 @@ async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Resul
     assert_eq!(body["terminal"], serde_json::Value::Null, "{body}");
     assert_eq!(body["structured"]["approvals"], "control", "{body}");
 
+    let response = session_surfaces(State(state.clone()), Path("missing".into()))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "session_not_found",
+        "the surfaces refusal names the missing Session in its error code",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn surfaces_refuse_in_cityhall_mode() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut pane = Instance::new("surfaces cityhall", "/tmp");
+    pane.source_profile = "default".into();
+    let state = crate::server::test_support::build_test_app_state_cityhall(vec![pane.clone()]);
+    let (status, _) = surfaces_body(&state, pane.id.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = surfaces_body(&state, "missing".into()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
 

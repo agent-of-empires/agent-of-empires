@@ -11,6 +11,8 @@ interface Props {
   /** False while the stack is covered (file viewer, other mobile pane). */
   active?: boolean;
   activeSessionId: string;
+  /** A create this tab opened before its list row arrived. */
+  missingCreating?: boolean;
   sessions: SessionResponse[];
   persistent: boolean;
   maxPersistentViews?: number;
@@ -22,6 +24,7 @@ interface Props {
 export function StructuredSessionStack({
   active = true,
   activeSessionId,
+  missingCreating = false,
   sessions,
   persistent,
   maxPersistentViews = DEFAULT_PERSISTENT_STRUCTURED_VIEWS,
@@ -30,9 +33,9 @@ export function StructuredSessionStack({
 }: Props) {
   const limit = normalizePersistentStructuredViewLimit(maxPersistentViews);
   const sessionsById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
-  const visibleIds = usePersistentSessionIds(activeSessionId, sessionsById, persistent, limit);
+  const visibleIds = usePersistentSessionIds(missingCreating ? null : activeSessionId, sessionsById, persistent, limit);
 
-  if (!sessionsById.has(activeSessionId)) return null;
+  if (!missingCreating && !sessionsById.has(activeSessionId)) return null;
 
   // A Session still being created sits in the stack, so opening one keeps the kept views mounted.
   const creatingView = (session: SessionResponse, selected: boolean) =>
@@ -46,6 +49,11 @@ export function StructuredSessionStack({
 
   return (
     <div className="flex-1 min-h-0 overflow-hidden relative">
+      {missingCreating && (
+        <div className="absolute inset-0 flex flex-col min-h-0">
+          <CreatingSessionView sessionId={activeSessionId} />
+        </div>
+      )}
       {/* Recency order would make React re-insert kept views, and re-insertion resets their scroll. */}
       {[...visibleIds].sort().map((sessionId) => {
         const session = sessionsById.get(sessionId);

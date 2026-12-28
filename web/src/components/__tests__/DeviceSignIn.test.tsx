@@ -81,9 +81,12 @@ it("offers Back while the code is checked and while the Daemon can't be reached"
   vi.mocked(collectDeviceSignIn).mockResolvedValue({ ok: false, waiting: true });
   render(<DeviceSignIn code="BCDFGHJK" onSuccess={() => {}} onCancel={() => {}} />);
   screen.getByText(/Checking the code/);
-  screen.getByRole("button", { name: "Back" });
+  const back = screen.getByRole("button", { name: "Back" });
+  back.focus();
   claimed({ ok: true, number: 47 });
   await tick();
+  screen.getByText(/Waiting for Allow/);
+  expect(document.activeElement).toBe(back);
   await tick(5000);
   screen.getByText(/Waiting for Allow/);
   fireEvent.click(screen.getByRole("button", { name: "Back" }));
