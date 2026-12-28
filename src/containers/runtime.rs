@@ -16,8 +16,6 @@ use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::{RuntimeBase, PULL_TIMEOUT};
 
-const RECORDED_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeKind {
     Docker,
@@ -84,13 +82,6 @@ impl ContainerRuntime {
     /// "Docker", "Podman" or "Apple Container".
     pub fn display_name(&self) -> &'static str {
         self.base.name
-    }
-
-    /// The runtime a session's container is on: its recorded endpoint, else the configured one.
-    pub fn recorded_or_configured(pin: Option<&crate::session::SandboxPin>) -> Self {
-        pin.map_or_else(super::get_container_runtime, |pin| {
-            pin.runtime.runtime_here()
-        })
     }
 
     /// False when `read_only` volumes are mounted read-write instead.
@@ -183,7 +174,7 @@ impl ContainerRuntime {
         mut now: impl FnMut() -> Instant + Send + 'static,
     ) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
-            base: self.base.clone(),
+            base: self.base,
             kind: self.kind,
         };
         let pulled = image.to_string();
@@ -236,11 +227,6 @@ impl ContainerRuntime {
     fn pull_key(&self, image: &str) -> image_pull::PullKey {
         image_pull::PullKey {
             runtime: self.display_name(),
-            endpoint: self
-                .base
-                .endpoint
-                .as_ref()
-                .map(|endpoint| endpoint.endpoint.clone()),
             image: image.to_string(),
         }
     }
@@ -1362,16 +1348,6 @@ impl ContainerRuntime {
             .collect()
     }
 
-    /// A recorded endpoint may be a host that no longer answers, and polls wait here.
-    fn list_output(&self, cmd: &mut std::process::Command) -> Result<std::process::Output> {
-        match &self.base.endpoint {
-            Some(_) => self
-                .base
-                .probe_output_with_timeout(cmd, RECORDED_LIST_TIMEOUT),
-            None => self.base.probe_output(cmd),
-        }
-    }
-
     /// Empty when the runtime cannot list, so an absent name means unknown, not stopped.
     pub fn batch_container_states(&self, prefix: &str) -> HashMap<String, ContainerState> {
         match self.kind {
@@ -1385,7 +1361,7 @@ impl ContainerRuntime {
                     "--format",
                     "{{.Names}}\t{{.State}}",
                 ]);
-                let output = match self.list_output(&mut cmd) {
+                let output = match self.base.probe_output(&mut cmd) {
                     Ok(output) if output.status.success() => output,
                     _ => return HashMap::new(),
                 };
@@ -1410,7 +1386,7 @@ impl ContainerRuntime {
                     "--format",
                     "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.PIDs}}",
                 ]);
-                let output = match self.list_output(&mut cmd) {
+                let output = match self.base.probe_output(&mut cmd) {
                     Ok(output) if output.status.success() => output,
                     _ => return super::stats::StatsMap::new(),
                 };
@@ -1519,7 +1495,7 @@ struct RuntimeImages<'a> {
 
 impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
     fn exists_locally(&self, image: &str) -> bool {
-        let base = &self.runtime.base;
+        let base = self.runtime.base;
         let exists = base.image_exists_locally(image);
         if exists {
             tracing::info!(target: "containers.runtime", "Using local {} image '{}'", base.name, image);

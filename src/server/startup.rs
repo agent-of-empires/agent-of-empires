@@ -32,9 +32,7 @@ use super::state::{
     AppState, CleanupDefaultsCache, ACP_CHANNEL_CAPACITY, CLEANUP_DEFAULTS_TTL,
     PENDING_ATTACHMENT_TTL,
 };
-use super::status_poll::{
-    maintenance_loop, sandbox_health_loop, sandbox_store_loop, status_poll_loop,
-};
+use super::status_poll::{maintenance_loop, status_poll_loop};
 use super::token::{
     load_or_generate_token, test_token_grace_override, test_token_lifetime_override,
     write_secret_file, TokenManager, DEFAULT_TOKEN_GRACE,
@@ -1476,21 +1474,7 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.maintenance_loop", async move {
-            maintenance_loop(maintenance_state).await;
-        });
-    let health_state = state.clone();
-    state
-        .runtime
-        .work
-        .spawn("server.sandbox_health_loop", async move {
-            sandbox_health_loop(health_state, sandbox_health_tx).await;
-        });
-    let store_state = state.clone();
-    state
-        .runtime
-        .work
-        .spawn("server.sandbox_store_loop", async move {
-            sandbox_store_loop(store_state).await;
+            maintenance_loop(maintenance_state, sandbox_health_tx).await;
         });
 
     // Per-call-site counts of event-store reads, logged once a minute. Diagnostic only.
@@ -1792,20 +1776,16 @@ fn bind_plugin_socket(_: bool) -> Option<std::convert::Infallible> {
 #[cfg(target_os = "linux")]
 fn plugin_socket_probe(
     bound: bool,
-) -> Option<fn(&crate::containers::DockerContainer) -> crate::server::daemon_endpoint::SandboxSocket>
-{
+) -> Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket> {
     bound.then_some(
         super::plugin_mcp_socket::sandbox_socket
-            as fn(
-                &crate::containers::DockerContainer,
-            ) -> crate::server::daemon_endpoint::SandboxSocket,
+            as fn(&str) -> crate::server::daemon_endpoint::SandboxSocket,
     )
 }
 #[cfg(not(target_os = "linux"))]
 fn plugin_socket_probe(
     _: bool,
-) -> Option<fn(&crate::containers::DockerContainer) -> crate::server::daemon_endpoint::SandboxSocket>
-{
+) -> Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket> {
     None
 }
 
@@ -2003,9 +1983,7 @@ fn record_daemon_endpoint(
     addr: SocketAddr,
     allowed_hosts: &[String],
     allow_plaintext_remote: bool,
-    sandbox_socket: Option<
-        fn(&crate::containers::DockerContainer) -> crate::server::daemon_endpoint::SandboxSocket,
-    >,
+    sandbox_socket: Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket>,
     secret: Option<Arc<crate::server::session_credential::McpSessionSecret>>,
     serves: EndpointServes,
 ) {

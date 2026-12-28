@@ -81,7 +81,7 @@ export interface SessionResponse {
   last_idle_at?: string | null;
   last_error: string | null;
   last_error_evidence?: OperationErrorEvidence | null;
-  /** Set while the session runs in another sandbox container: where the old one is and how to go back to it. */
+  /** Set while an old sandbox container is left on another address: where it is and how to go back to it. */
   left_container?: string | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;

@@ -272,67 +272,6 @@ impl HomeView {
         new_extra_args: Option<&str>,
         new_command_override: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.restart_selected_with(crate::daemon::RestartSessionBody {
-            profile: new_profile.map(str::to_owned),
-            tool: new_tool.map(str::to_owned),
-            extra_args: new_extra_args.map(str::to_owned),
-            command_override: new_command_override.map(str::to_owned),
-            ..Default::default()
-        })
-    }
-
-    pub(super) fn confirm_recreate_container(&mut self) {
-        let Some(id) = self.selected_session.clone() else {
-            return;
-        };
-        let Some(inst) = self.get_instance(&id) else {
-            return;
-        };
-        if !inst.is_sandboxed() {
-            self.info_dialog = Some(InfoDialog::new(
-                "No Container to Recreate",
-                "Only a sandboxed session has a container to recreate.",
-            ));
-            return;
-        }
-        let message = format!(
-            "Restart '{}' on a new container? Its container is removed, with the files the \
-             session wrote outside its mounted folders. A running turn stops.",
-            inst.title
-        );
-        self.confirm_dialog = Some(
-            crate::tui::dialogs::ConfirmDialog::new(
-                "Recreate Container",
-                &message,
-                "recreate_container",
-            )
-            .buttons("Recreate", "Cancel"),
-        );
-        self.pending_recreate_container = Some(id);
-    }
-
-    pub(super) fn recreate_confirmed_container(&mut self) -> anyhow::Result<()> {
-        // The selection can move under the open dialog when a snapshot drops the row.
-        anyhow::ensure!(
-            self.pending_recreate_container.take() == self.selected_session,
-            "The selected session changed. No container was removed."
-        );
-        let restarting =
-            (self.selected_session.as_ref()).is_some_and(|id| self.restart_in_flight.contains(id));
-        anyhow::ensure!(
-            !restarting,
-            "This session is still restarting. No container was removed. Try again when it is done."
-        );
-        self.restart_selected_with(crate::daemon::RestartSessionBody {
-            discard_sandbox_container: true,
-            ..Default::default()
-        })
-    }
-
-    fn restart_selected_with(
-        &mut self,
-        body: crate::daemon::RestartSessionBody,
-    ) -> anyhow::Result<()> {
         let id = match &self.selected_session {
             Some(id) => id.clone(),
             None => return Ok(()),
@@ -378,8 +317,12 @@ impl HomeView {
                     rows: std::num::NonZeroU16::new(rows)?,
                 })
             }),
+            profile: new_profile.map(str::to_owned),
+            tool: new_tool.map(str::to_owned),
+            extra_args: new_extra_args.map(str::to_owned),
+            command_override: new_command_override.map(str::to_owned),
             unsnooze: wake_snooze,
-            ..body
+            ..Default::default()
         };
         if let Err(error) = self
             .session_feed

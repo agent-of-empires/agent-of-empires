@@ -44,7 +44,6 @@ pub(super) async fn handle_create_terminal(
         res.sandbox
             .as_ref()
             .map(|s| crate::acp::terminal_handler::TerminalSandbox {
-                runtime: s.runtime.clone(),
                 container_name: s.container_name.clone(),
                 env_entries: s.current_env_entries(),
             });

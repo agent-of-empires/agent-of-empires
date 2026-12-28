@@ -2492,8 +2492,8 @@ pub struct SessionResponse {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_evidence: Option<crate::OperationErrorEvidence>,
-    /// Set while the session runs in a new sandbox container because the address of its old one
-    /// gave no answer: where the old one is and how to go back to it.
+    /// Set while a sandbox container of this session is left on a runtime address it was moved
+    /// away from: where that is and how to go back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_container: Option<String>,
     /// Why the initial prompt was not typed into a terminal session.

@@ -204,7 +204,7 @@ pub(crate) async fn ensure_container_for_session(
     store: Arc<NativeSessionStore>,
     instance: Instance,
     exclusion: LaunchExclusion,
-) -> Result<(Option<crate::session::LaunchSandbox>, LaunchExclusion)> {
+) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
     ensure_container_for_session_with_request_env(store, instance, exclusion, None, Vec::new())
         .await
 }
@@ -221,7 +221,7 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
     exclusion: LaunchExclusion,
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
-) -> Result<(Option<crate::session::LaunchSandbox>, LaunchExclusion)> {
+) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
     ensure_container_holding_exclusion(store, instance, exclusion, launch_agent, request_env)
         .await
         .map_err(|(error, _)| error)
@@ -236,7 +236,7 @@ pub(crate) async fn ensure_container_holding_exclusion(
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
 ) -> std::result::Result<
-    (Option<crate::session::LaunchSandbox>, LaunchExclusion),
+    (Option<crate::session::SandboxInfo>, LaunchExclusion),
     (anyhow::Error, Option<LaunchExclusion>),
 > {
     let ensured = tokio::task::spawn_blocking(move || {
@@ -269,7 +269,7 @@ pub(crate) async fn ensure_container_for_switch(
     agent: String,
     provider: Option<String>,
 ) -> Result<(
-    Option<crate::session::LaunchSandbox>,
+    Option<crate::session::SandboxInfo>,
     Option<UnsavedContainer>,
     LaunchExclusion,
 )> {
@@ -304,7 +304,7 @@ impl UnsavedContainer {
     /// Names it in the row, with the agent or provider it was built for.
     pub(crate) fn record(&self, row: &mut Instance) {
         row.sandbox_info.clone_from(&self.sandbox);
-        row.sandbox_pin.clone_from(&self.pin);
+        row.record_sandbox_pin(self.pin.clone());
     }
 
     /// Removes the replaced container, once the switch is saved.
@@ -370,15 +370,10 @@ fn ensure_container_blocking(
     launch_agent: Option<&str>,
     request_env: &[(String, String)],
     switch: Option<(Option<&str>, &mut Option<UnsavedContainer>)>,
-) -> Result<Option<crate::session::LaunchSandbox>> {
+) -> Result<Option<crate::session::SandboxInfo>> {
     validate_launch(&**store, instance)?;
     if !instance.is_sandboxed() {
         return Ok(None);
-    }
-    // First, so the undo below asks the endpoint the launch uses.
-    let lease = exclusion.state.acp_supervisor.running_lease(&instance.id);
-    if lease.is_none() || instance.terminal_destination_preflight {
-        instance.settle_sandbox_endpoint(&**store)?;
     }
     let provider = switch.as_ref().and_then(|(provider, _)| *provider);
     instance.ensure_sandbox_launchable_for(
@@ -395,11 +390,11 @@ fn ensure_container_blocking(
         .running_lease(&instance.id)
         .is_some();
     if worker_up && !instance.terminal_destination_preflight {
-        return Ok(instance.launch_sandbox());
+        return Ok(instance.sandbox_info.clone());
     }
     let recorded = instance.sandbox_info.as_ref();
     let recorded = recorded.and_then(|sandbox| sandbox.container_id.clone());
-    let current = crate::containers::DockerContainer::for_session(instance);
+    let current = crate::containers::DockerContainer::from_session_id(&instance.id);
     // The target of a switch under way may be starting in the container it would remove.
     let undoes = !worker_up
         && (switch.is_some() || !exclusion.state.acp_supervisor.is_switching(&instance.id));
@@ -450,11 +445,11 @@ fn ensure_container_blocking(
             sandbox: instance.sandbox_info.clone(),
             pin: instance.sandbox_pin.clone(),
         });
-        return Ok(instance.launch_sandbox());
+        return Ok(instance.sandbox_info.clone());
     }
     publish_built_sandbox(store, instance, &container, created)
         .context("recording the sandbox container")?;
-    Ok(instance.launch_sandbox())
+    Ok(instance.sandbox_info.clone())
 }
 
 fn validate_launch(store: &dyn SessionStore, expected: &Instance) -> Result<()> {
@@ -539,7 +534,7 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
             crate::session::LifecycleReservationError::Superseded
         );
         row.sandbox_info = instance.sandbox_info.clone();
-        row.sandbox_pin = instance.sandbox_pin.clone();
+        row.record_sandbox_pin(instance.sandbox_pin.clone());
         Ok(())
     })?;
     store
@@ -902,176 +897,87 @@ mod tests {
         .unwrap()
     }
 
-    /// #8313: a start uses the pinned container where it was built. Only when that address does not
-    /// answer does it build a new one, with a warning that says how to go back.
+    /// #8313: a start on another endpoint says where the old container stays, and no restart
+    /// removes one that was left on the endpoint the session goes back to.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
-    async fn a_start_leaves_the_pinned_container_only_when_its_endpoint_is_silent() {
-        use crate::session::test_support::{fake_sandbox_pin, EnvGuard};
-        const PINNED: &str = "fake://pinned";
-        const HERE: &str = "fake://launch";
-        // (case, pinned endpoint, container there, endpoint answers, configured,
-        //  configured holds the same ID, what a restart does first, expected)
-        // Two entry points over one set of fakes, so the table is longer than the guard.
-        use crate::session::OldContainer;
-        use OldContainer::{Discard, Keep};
-        let replace = || OldContainer::Replace { built_for: None };
+    async fn a_start_on_another_endpoint_leaves_the_old_container_there() {
+        use crate::session::OldContainer::{self, Discard, Keep};
+        const OLD: &str = "fake://old";
+        const HERE: &str = "fake://here";
+        // (case, pinned container, left container, container here, restart, reused, left after)
+        type Pin = Option<(&'static str, &'static str)>;
+        type Case = (&'static str, Pin, Pin, Pin, OldContainer, bool, Pin);
         #[rustfmt::skip]
-        let cases = [
-            ("present", Some(PINNED), true, true, Some(HERE), false, Keep, "reused"),
-            ("unreachable", Some(PINNED), true, false, Some(HERE), false, Keep, "built"),
-            ("answers after a failed start", Some(PINNED), true, true, Some(HERE), false, Keep, "reused"),
-            ("recreate, back on the left one", Some(PINNED), true, true, Some(HERE), false, Discard, "reused"),
-            ("recreate, back, the newer one dead", Some(PINNED), true, false, Some(HERE), false, Discard, "reused"),
-            ("recreate, back, the newer one gone", Some(PINNED), false, true, Some(HERE), false, Discard, "reused"),
-            ("recreate, back, second try", Some(PINNED), false, true, Some(HERE), false, Discard, "reused"),
-            ("recreate, moved on by choice", Some(PINNED), true, true, Some(HERE), false, Discard, "built"),
-            ("gone", Some(PINNED), false, true, Some(HERE), false, Keep, "built"),
-            ("same endpoint", Some(HERE), false, true, Some(HERE), false, Keep, "built"),
-            ("other address", Some(PINNED), true, true, Some(HERE), true, Keep, "reused"),
-            ("switch, old address dead", Some(PINNED), true, false, Some(HERE), true, replace(), "built"),
-            ("recreate, old address dead", Some(PINNED), true, false, Some(HERE), true, Discard, "built"),
-            ("second address dead", Some(PINNED), true, false, Some(HERE), false, Keep, "built"),
-            ("unidentified", Some(PINNED), true, true, None, false, Keep, "reused"),
-            ("no pin", None, false, true, Some(HERE), false, Keep, "built"),
+        let cases: [Case; 6] = [
+            ("moved", Some((OLD, "old")), None, None, Keep, false, Some((OLD, "old"))),
+            ("gone here", Some((HERE, "old")), None, None, Keep, false, None),
+            ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), Keep, true, None),
+            ("recreate", Some((HERE, "old")), None, Some((HERE, "old")), Discard, false, None),
+            ("recreate on the way back", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), Discard, true, Some((OLD, "old"))),
+            ("recreate, second try", None, Some((HERE, "left")), Some((HERE, "left")), Discard, true, None),
         ];
-        for (case, pinned, present, answers, configured, same_id, old, expected) in cases {
-            let warns = !answers && !same_id;
-            for structured in [false, true] {
-                let case = format!("{case}, structured={structured}");
-                let _app = crate::session::test_support::isolate_app_dir();
-                crate::session::config::update_config(|config| {
-                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-                })
-                .unwrap();
-                let (runtime, _path) = construction_runtime();
-                let _host = match configured {
-                    Some(host) => EnvGuard::set(&[("DOCKER_HOST", host)]),
-                    None => EnvGuard::unset(&["DOCKER_HOST"]),
-                };
-                let project = runtime.path().join("project");
-                std::fs::create_dir(&project).unwrap();
-                let mut instance = construction_instance(&project);
-                if !structured {
-                    instance.view = crate::session::View::Terminal;
-                }
-                let _hooks = ConstructionHookCleanup(instance.id.clone());
-                let (other, path) = construction_runtime();
-                drop(path);
-                if let Some(endpoint) = pinned {
-                    let dead = "error during connect: ssh: connect to host old port 22: \
-                                Connection refused";
-                    let (mut pin, _) = fake_sandbox_pin(other.path(), "old", 1, dead);
-                    pin.runtime.endpoint = endpoint.into();
-                    if answers {
-                        pin.runtime.program = other.path().join("bin/docker");
-                    }
-                    let sandbox = instance.sandbox_info.as_mut().unwrap();
-                    sandbox.container_id = Some("old".into());
-                    if present {
-                        seed_running_resource(other.path(), "old", &sandbox.container_name);
-                    }
-                    if case.starts_with("answers after") {
-                        instance.left_sandbox_pins = vec![pin];
-                    } else {
-                        instance.sandbox_pin = Some(pin);
-                    }
-                    if case.starts_with("recreate, back") {
-                        seed_running_resource(runtime.path(), "left", &sandbox.container_name);
-                        let mut left = instance.sandbox_pin.clone().unwrap();
-                        left.runtime.endpoint = HERE.into();
-                        left.container_id = "left".into();
-                        instance.left_sandbox_pins = vec![left];
-                    }
-                    // The first try removed the newer container, and its start failed.
-                    if case.contains("second try") {
-                        instance.sandbox_pin = None;
-                    }
-                    if case.contains("moved on") {
-                        instance
-                            .left_sandbox_pins
-                            .extend(instance.sandbox_pin.clone());
-                    }
-                    if case.starts_with("second") {
-                        let mut left = instance.sandbox_pin.clone().unwrap();
-                        left.runtime.endpoint = "ssh://older".into();
-                        instance.left_sandbox_pins = vec![left];
-                    }
-                    if same_id {
-                        seed_running_resource(runtime.path(), "old", &sandbox.container_name);
-                    }
-                }
-                let before = instance.sandbox_pin.clone();
-                if old != Keep {
-                    crate::server::test_support::seed_instances_on_disk_for_test(
-                        "default",
-                        vec![instance.clone()],
-                    );
-                    let old = old.clone();
-                    instance = tokio::task::spawn_blocking(move || {
-                        let store = crate::session::Storage::new_unwatched("default").unwrap();
-                        let launch = crate::session::LifecycleOperation::Launch;
-                        let generation = instance
-                            .acquire_lifecycle_reservation(&store, launch, None)
-                            .unwrap();
-                        instance
-                            .clear_reserved_restart_container(&store, generation, old)
-                            .unwrap();
-                        instance.release_lifecycle_reservation_if_owned(launch, generation);
-                        instance
-                    })
-                    .await
-                    .unwrap();
-                }
-                let error = if structured {
-                    let (state, store) = native(&instance).await;
-                    let exclusion = LaunchExclusion::acquire(state, &instance.id, false)
-                        .await
-                        .unwrap();
-                    ensure_container_for_session(store, instance, exclusion)
-                        .await
-                        .err()
-                } else {
-                    crate::server::test_support::seed_instances_on_disk_for_test(
-                        "default",
-                        vec![instance.clone()],
-                    );
-                    tokio::task::spawn_blocking(move || {
-                        let store = crate::session::Storage::new_unwatched("default").unwrap();
-                        instance
-                            .ensure_container_with_hook_in(
-                                &store,
-                                &tokio_util::sync::CancellationToken::new(),
-                                None,
-                                Instance::mint_before_start_env,
-                            )
-                            .err()
-                    })
-                    .await
-                    .unwrap()
-                };
-
-                let calls = std::fs::read_to_string(runtime.path().join("calls"));
-                let built = calls
-                    .unwrap_or_default()
-                    .lines()
-                    .any(|l| l.starts_with("run "));
-                assert_eq!(built, expected == "built", "{case}: {error:?}");
-                assert!(error.is_none(), "{case}: {error:?}");
-                let row = crate::server::test_support::load_instances_from_disk_for_test("default")
-                    .remove(0);
-                let warned = row.left_container_warning();
-                assert_eq!(warned.is_some(), warns, "{case}: {warned:?}");
-                if warns {
-                    assert_eq!(row.left_sandbox_pins.last(), before.as_ref(), "{case}");
-                    let warned = warned.unwrap();
-                    assert!(warned.contains(PINNED), "{case}");
-                    let second = case.starts_with("second");
-                    assert_eq!(warned.contains("ssh://older"), second, "{case}");
-                }
+        for (case, pinned, left, here, restart, reused, left_after) in cases {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let _host = crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", HERE)]);
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let pin = |(endpoint, id): (&str, &str)| {
+                let (mut pin, _) =
+                    crate::session::test_support::fake_sandbox_pin(runtime.path(), id, 0, "");
+                pin.runtime.endpoint = endpoint.into();
+                pin
+            };
+            instance.sandbox_pin = pinned.map(pin);
+            instance.left_sandbox_pins = left.map(pin).into_iter().collect();
+            let sandbox = instance.sandbox_info.as_mut().unwrap();
+            sandbox.container_id = pinned.map(|(_, id)| id.to_owned());
+            if let Some((_, id)) = here {
+                seed_running_resource(runtime.path(), id, &sandbox.container_name);
             }
+            let (state, store) = native(&instance).await;
+            let exclusion = LaunchExclusion::acquire(state, &instance.id, false)
+                .await
+                .unwrap();
+            let instance = tokio::task::spawn_blocking(move || {
+                let store = crate::session::Storage::new_unwatched("default").unwrap();
+                let generation = instance.lifecycle_generation;
+                instance
+                    .clear_reserved_restart_container(&store, generation, restart)
+                    .unwrap();
+                instance
+            })
+            .await
+            .unwrap();
+            ensure_container_for_session(store, instance, exclusion)
+                .await
+                .unwrap();
+
+            let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap_or_default();
+            assert_eq!(
+                !calls.lines().any(|l| l.starts_with("run ")),
+                reused,
+                "{case}"
+            );
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(
+                row.left_sandbox_pins,
+                Vec::from_iter(left_after.map(pin)),
+                "{case}"
+            );
+            let warning = row.left_container_warning();
+            assert_eq!(warning.is_some(), left_after.is_some(), "{case}");
+            assert!(warning.is_none_or(|text| text.contains(OLD)), "{case}");
         }
     }
 
@@ -1104,6 +1010,9 @@ mod tests {
                 std::fs::write(old.join("running"), "false").unwrap();
                 std::fs::write(old.join("agent"), "another-tool").unwrap();
             }
+            let (left, _) =
+                crate::session::test_support::fake_sandbox_pin(runtime.path(), "elsewhere", 0, "");
+            instance.sandbox_pin = Some(left.clone());
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
                 vec![instance.clone()],
@@ -1140,6 +1049,7 @@ mod tests {
                 "{replaces}"
             );
             assert_eq!(row.sandbox_pin.map(|pin| pin.container_id), container_id);
+            assert_eq!(row.left_sandbox_pins, [left]);
         }
     }
 

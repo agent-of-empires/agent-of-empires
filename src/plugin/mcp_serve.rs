@@ -1157,10 +1157,8 @@ mod tests {
         let endpoint = |mcp: bool, sandbox_url: Option<&str>, socket: bool| DaemonEndpoint {
             host_url: Some("http://127.0.0.1:4321".into()),
             sandbox_url: sandbox_url.map(str::to_string),
-            sandbox_socket: socket.then_some(
-                (|_: &crate::containers::DockerContainer| SandboxSocket::Reachable)
-                    as fn(&crate::containers::DockerContainer) -> SandboxSocket,
-            ),
+            sandbox_socket: socket
+                .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
             mcp,
             secret: secret.clone(),
             plugin_endpoints: true,

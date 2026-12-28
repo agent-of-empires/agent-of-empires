@@ -2,11 +2,9 @@
 //! so sandbox rows use the runtime's own accounting.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-use super::EndpointKey;
-use crate::session::SandboxPin;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ContainerStats {
@@ -18,75 +16,62 @@ pub struct ContainerStats {
 
 pub type StatsMap = HashMap<String, ContainerStats>;
 
-/// Per endpoint, since a container left on one can share its name with its replacement.
-pub(crate) type EndpointStats = HashMap<EndpointKey, Arc<StatsMap>>;
-
 /// `docker stats` takes ~2s with many sandboxes, so refreshes run off-thread on this TTL.
 const STATS_TTL: Duration = Duration::from_secs(15);
 
-#[derive(Default)]
-struct Engine {
-    stats: Arc<StatsMap>,
+struct Cache {
+    map: Arc<StatsMap>,
     fetched_at: Option<Instant>,
-    refreshing: bool,
 }
 
 /// Recover from poisoning: the map has no invariant a panic could break.
-fn cache() -> std::sync::MutexGuard<'static, HashMap<EndpointKey, Engine>> {
-    static CACHE: OnceLock<Mutex<HashMap<EndpointKey, Engine>>> = OnceLock::new();
+fn cache() -> std::sync::MutexGuard<'static, Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE
-        .get_or_init(Mutex::default)
+        .get_or_init(|| {
+            Mutex::new(Cache {
+                map: Arc::default(),
+                fetched_at: None,
+            })
+        })
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One engine's running refresh. Ends on drop, also when its thread panics or never starts.
-struct Refresh(EndpointKey);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 
-impl Drop for Refresh {
+struct RefreshGuard;
+
+impl Drop for RefreshGuard {
     fn drop(&mut self) {
-        if let Some(engine) = cache().get_mut(&self.0) {
-            engine.refreshing = false;
-            engine.fetched_at = Some(Instant::now());
-        }
+        REFRESHING.store(false, Ordering::SeqCst);
     }
 }
 
-/// Never blocks; returns each engine's last completed figures, for the sessions with these pins.
-/// Every engine refreshes on its own thread, so one that does not answer delays no other.
-pub(crate) fn cached_stats<'a>(
-    pins: impl Iterator<Item = Option<&'a SandboxPin>>,
-) -> EndpointStats {
-    let pins: HashMap<EndpointKey, Option<&SandboxPin>> =
-        pins.map(|pin| (super::endpoint_key(pin), pin)).collect();
-    let mut stale = Vec::new();
-    let figures = {
-        let mut cache = cache();
-        cache.retain(|key, engine| engine.refreshing || pins.contains_key(key));
-        for (key, pin) in pins {
-            let engine = cache.entry(key.clone()).or_default();
-            if !engine.refreshing && engine.fetched_at.is_none_or(|at| at.elapsed() >= STATS_TTL) {
-                engine.refreshing = true;
-                stale.push((Refresh(key), pin.cloned()));
-            }
-        }
-        (cache.iter())
-            .map(|(key, engine)| (key.clone(), engine.stats.clone()))
-            .collect()
+/// Never blocks; returns the last completed map.
+pub fn cached_stats() -> Arc<StatsMap> {
+    let (map, stale) = {
+        let cache = cache();
+        (
+            cache.map.clone(),
+            cache.fetched_at.is_none_or(|at| at.elapsed() >= STATS_TTL),
+        )
     };
-    for (refresh, pin) in stale {
-        // One that fails to spawn drops its `refresh`, and the next TTL tries again.
-        let _ = std::thread::Builder::new()
+    if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
+        let spawned = std::thread::Builder::new()
             .name("aoe-container-stats".to_string())
-            .spawn(move || {
-                let runtime = super::ContainerRuntime::recorded_or_configured(pin.as_ref());
-                let fresh = Arc::new(super::batch_container_stats(&runtime));
-                if let Some(engine) = cache().get_mut(&refresh.0) {
-                    engine.stats = fresh;
-                }
+            .spawn(|| {
+                let _guard = RefreshGuard;
+                let fresh = super::batch_container_stats();
+                let mut cache = cache();
+                cache.map = Arc::new(fresh);
+                cache.fetched_at = Some(Instant::now());
             });
+        if spawned.is_err() {
+            REFRESHING.store(false, Ordering::SeqCst);
+        }
     }
-    figures
+    map
 }
 
 pub(crate) fn parse_stats_output(stdout: &str, prefix: &str) -> StatsMap {
@@ -152,42 +137,5 @@ mod tests {
         let map = parse_stats_output(stdout, "aoe-sandbox-");
         assert_eq!(map.keys().collect::<Vec<_>>(), ["aoe-sandbox-a1"]);
         assert_eq!(map["aoe-sandbox-a1"].pids, 7);
-    }
-
-    #[test]
-    fn an_engine_that_does_not_answer_delays_no_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let release = dir.path().join("release");
-        let engine = |name: &str, script: String| {
-            let home = dir.path().join(name);
-            std::fs::create_dir(&home).unwrap();
-            let (mut pin, _) = crate::session::test_support::fake_sandbox_pin(&home, name, 0, "");
-            std::fs::write(&pin.runtime.program, format!("#!/bin/sh\n{script}\n")).unwrap();
-            pin.runtime.endpoint = format!("fake://{name}");
-            pin
-        };
-        let wait = format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done",
-            release.display()
-        );
-        let row = "printf 'aoe-sandbox-a1\\t1.00%%\\t100MiB / 20GiB\\t7\\n'";
-        let pins = [engine("dead", wait), engine("healthy", row.to_owned())];
-        let [dead, healthy] = [0, 1].map(|at| super::super::endpoint_key(Some(&pins[at])));
-
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let stats = loop {
-            let stats = cached_stats(pins.iter().map(Some));
-            if !stats[&healthy].is_empty() {
-                break stats;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the healthy engine has no figures"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(cache()[&dead].refreshing, "the dead engine answered");
-        assert_eq!(stats[&healthy]["aoe-sandbox-a1"].pids, 7);
-        std::fs::write(release, "").unwrap();
     }
 }

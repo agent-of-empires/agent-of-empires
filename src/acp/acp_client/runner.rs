@@ -742,22 +742,19 @@ mod tests {
             })
         );
 
-        config.sandbox_info = Some(
-            crate::session::SandboxInfo {
-                provider: None,
-                enabled: true,
-                container_id: Some("abc123".into()),
-                image: "alpine:latest".into(),
-                container_name: "c".into(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-                workspace_root_identity: None,
-            }
-            .into(),
-        );
+        config.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: Some("abc123".into()),
+            image: "alpine:latest".into(),
+            container_name: "c".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
         assert_eq!(
             proxy_launch_config_json(&config, "sess-1", root)["container_id"],
             "abc123"

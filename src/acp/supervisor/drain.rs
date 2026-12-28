@@ -637,7 +637,7 @@ impl<S: BroadcastSink> Drain<S> {
     /// restart was asked for. A missing worker record says neither: the runner deletes its own
     /// when the agent exits. A stop or restart asked for during the probe voids a `Gone` answer.
     async fn probe_container(&self, lease: &Lease) -> Option<(ContainerState, Instant)> {
-        let container = self
+        let name = self
             .workers
             .lock()
             .await
@@ -652,7 +652,7 @@ impl<S: BroadcastSink> Drain<S> {
             return None;
         }
         let began = Instant::now();
-        let state = match probe_sandbox_container(container).await {
+        let state = match probe_sandbox_container(name).await {
             ContainerState::Gone if asked() => ContainerState::Present,
             state => state,
         };
@@ -1817,14 +1817,13 @@ const CONTAINER_REMOVAL_POLL: Duration = Duration::from_millis(50);
 const CONTAINER_ANSWER_DEADLINE: Duration = Duration::from_secs(3);
 
 async fn ask_container_remains(
-    container: &crate::containers::DockerContainer,
+    name: &str,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<bool> {
-    let (container, cancel) = (container.clone(), cancel.clone());
+    let (name, cancel) = (name.to_string(), cancel.clone());
     tokio::task::spawn_blocking(move || {
-        container
-            .runtime()
-            .does_container_remain_until_cancelled(&container.name, &cancel)
+        crate::containers::get_container_runtime()
+            .does_container_remain_until_cancelled(&name, &cancel)
     })
     .await
     .ok()?
@@ -1833,10 +1832,10 @@ async fn ask_container_remains(
 
 /// Asks once whether the container exists and is not being removed, for up to `RESPAWN_BACKOFF`.
 /// `None` when the runtime fails or does not answer; the probe is killed at the deadline.
-pub async fn container_remains(container: &crate::containers::DockerContainer) -> Option<bool> {
+pub async fn container_remains(name: &str) -> Option<bool> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let _kill = cancel.clone().drop_guard();
-    tokio::time::timeout(RESPAWN_BACKOFF, ask_container_remains(container, &cancel))
+    tokio::time::timeout(RESPAWN_BACKOFF, ask_container_remains(name, &cancel))
         .await
         .ok()?
 }
@@ -1844,9 +1843,7 @@ pub async fn container_remains(container: &crate::containers::DockerContainer) -
 /// Asks again while the container exists: `docker rm -f` ends the agent first, and the runtime
 /// still calls the container running for a moment after that. Docker can also hold its answer
 /// during the removal, so a question already asked may outlast `RESPAWN_BACKOFF`.
-pub(super) async fn probe_sandbox_container(
-    container: crate::containers::DockerContainer,
-) -> ContainerState {
+pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     let cancel = tokio_util::sync::CancellationToken::new();
     // Also kills the probe when its caller is dropped.
     let _kill = cancel.clone().drop_guard();
@@ -1854,7 +1851,7 @@ pub(super) async fn probe_sandbox_container(
     loop {
         let answer = tokio::time::timeout_at(
             began + CONTAINER_ANSWER_DEADLINE,
-            ask_container_remains(&container, &cancel),
+            ask_container_remains(&name, &cancel),
         )
         .await;
         match answer {
@@ -3639,25 +3636,6 @@ mod tests {
         );
     }
 
-    /// A worker's exit asks the engine its container was built on; the configured one has none.
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_worker_exit_asks_the_recorded_engine() {
-        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
-        let root = tempfile::tempdir().unwrap();
-        let (path, containers) = container_files_runtime(&root.path().join("pinned"), ":");
-        drop(path);
-        let (_path, _) = container_files_runtime(&root.path().join("configured"), ":");
-        std::fs::write(containers.join("aoe-test"), "true").unwrap();
-        let (mut pin, _) = fake_sandbox_pin(root.path(), "aoe-test", 0, "");
-        pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
-        for (pin, remains) in [(Some(&pin), true), (None, false)] {
-            let container = crate::containers::DockerContainer::named("aoe-test", pin);
-            assert_eq!(container_remains(&container).await, Some(remains));
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn a_crash_respawn_parks_only_when_the_sandbox_container_is_gone() {
@@ -3993,11 +3971,7 @@ exit 0
             problems.extend(run_container_gone_row(tmp.path(), index, row).await);
         }
         std::fs::write(tmp.path().join("mode"), "stalling").unwrap();
-        let stalled = probe_sandbox_container(crate::containers::DockerContainer::named(
-            "aoe-test-sandbox",
-            None,
-        ))
-        .await;
+        let stalled = probe_sandbox_container("aoe-test-sandbox".into()).await;
         if stalled != ContainerState::Unknown {
             problems.push(format!(
                 "runtime stalls after one answer: {stalled:?}, want Unknown"
@@ -4094,7 +4068,7 @@ exit 0
                 .await
         } else {
             let mut config = runner_config(worker_registry::socket_path_for(&id).unwrap());
-            config.sandbox_info = row.sandboxed.then(|| sandbox_info().into());
+            config.sandbox_info = row.sandboxed.then(sandbox_info);
             sup.test_install_runner(&id, config, Some(identity)).await
         };
         let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);

@@ -138,7 +138,7 @@ pub async fn try_smart_rename(
         project_path,
         config_path,
         repo_path,
-        sandbox,
+        sandboxed,
         container_workdir,
         title,
         structured,
@@ -153,8 +153,7 @@ pub async fn try_smart_rename(
                 i.project_path.clone(),
                 i.repo_config_path().to_path_buf(),
                 i.repo_path().to_string(),
-                i.is_sandboxed()
-                    .then(|| crate::containers::DockerContainer::for_session(i)),
+                i.is_sandboxed(),
                 i.container_workdir(),
                 i.title.clone(),
                 i.is_structured(),
@@ -184,7 +183,7 @@ pub async fn try_smart_rename(
         &title,
         &tool,
         cfg.rename_agent,
-        sandbox.is_some(),
+        sandboxed,
         &command,
         &resolved.session,
     ) {
@@ -212,7 +211,7 @@ pub async fn try_smart_rename(
 
     let Some(target) = resolve_oneshot_target(
         &session_id,
-        sandbox,
+        sandboxed,
         &container_workdir,
         &project_path,
         argv,

@@ -875,25 +875,13 @@ impl Instance {
         generation: u64,
         old_container: OldContainer,
     ) -> Result<bool> {
-        let checks_mount = self.is_structured() && self.sandbox_info.is_some();
-        // First, since what follows asks the recorded endpoint.
-        let settled = if checks_mount || old_container != OldContainer::Keep {
-            self.settle_sandbox_endpoint(storage)
+        let planned = if self.is_structured() && self.sandbox_info.is_some() {
+            self.ensure_workspace_mount_is_project(storage, true)
         } else {
-            Ok(false)
+            Ok(())
         };
-        settled
-            .and_then(|left| {
-                if checks_mount {
-                    self.ensure_workspace_mount_is_project(storage, true)?;
-                }
-                let old_container = if left {
-                    OldContainer::Keep
-                } else {
-                    old_container
-                };
-                self.clear_old_sandbox_container(old_container)
-            })
+        planned
+            .and_then(|()| self.clear_old_sandbox_container(old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
 
@@ -922,15 +910,7 @@ impl Instance {
             && self.is_sandboxed()
             && !self.is_structured()
         {
-            // Settled before the pane is killed.
-            let result = self.settle_sandbox_endpoint(storage).and_then(|left| {
-                let old_container = if left {
-                    OldContainer::Keep
-                } else {
-                    old_container
-                };
-                self.retire_terminal_sandbox(revival.as_ref(), old_container)
-            });
+            let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
             match result {
                 Ok((publication, aside)) => {
                     set_aside = aside;
@@ -1234,7 +1214,7 @@ impl Instance {
             container.settle_aside();
             if matches!(container.is_running(), Ok(true)) {
                 self.sandbox_info = sandbox;
-                self.sandbox_pin = pin;
+                self.record_sandbox_pin(pin);
                 if let Err(error) = self.save_built_container(storage, None) {
                     tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
                         "could not record the replacement container");
@@ -1574,7 +1554,7 @@ impl Instance {
         old_container: OldContainer,
     ) -> Result<(Option<PrimeRootPublication>, bool)> {
         if matches!(old_container, OldContainer::Replace { .. }) {
-            DockerContainer::for_session(self)
+            DockerContainer::from_session_id(&self.id)
                 .yields_to_agent(&self.container_agent_identity()?)?;
         }
         let publication = self.prime_root_publication(true);
@@ -1586,10 +1566,13 @@ impl Instance {
     /// A failure fails the restart: relaunching into the old container would run the new tool
     /// against the previous tool's config store. Whether the container was set aside.
     fn clear_old_sandbox_container(&self, old_container: OldContainer) -> Result<bool> {
-        if !self.is_sandboxed() || old_container == OldContainer::Keep {
+        if !self.is_sandboxed()
+            || old_container == OldContainer::Keep
+            || self.returns_to_left_container()
+        {
             return Ok(false);
         }
-        let mut container = DockerContainer::for_session(self);
+        let mut container = DockerContainer::from_session_id(&self.id);
         if let OldContainer::Replace { built_for } = old_container {
             let recorded = self
                 .sandbox_info

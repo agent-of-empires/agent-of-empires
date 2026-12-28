@@ -366,16 +366,6 @@ pub fn forget_before_start_resolution(session_id: &str) {
     }
 }
 
-/// What a create would route by, as `DockerContainer::pin` records it.
-fn endpoint_overrides(
-    config: &crate::session::LaunchConfig,
-    sandbox: &crate::session::SandboxInfo,
-) -> Vec<(String, String)> {
-    let environment =
-        crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
-    containers::container_interface::docker_env_args(&environment).inherit
-}
-
 impl Instance {
     /// Resolve the effective `environment` list for this session's profile,
     /// falling back to the global list when the profile has no override.
@@ -489,7 +479,7 @@ impl Instance {
         if launch_generation.is_some() || !container.leave_unsaved(recorded_id(self).as_deref())? {
             self.refresh_container_id(container)?;
             if let Some(id) = recorded_id(self) {
-                self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
+                self.record_sandbox_pin(container.pin(&id, self.sandbox_pin.as_ref(), None));
             }
         }
         self.reconcile_container_workdir(container);
@@ -590,7 +580,7 @@ impl Instance {
                         .container_workdir
                         .clone_from(&built.container_workdir);
                     sandbox.workspace_root_identity = built.workspace_root_identity;
-                    row.sandbox_pin.clone_from(&self.sandbox_pin);
+                    row.record_sandbox_pin(self.sandbox_pin.clone());
                 }
             }
             Ok(())
@@ -609,135 +599,53 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true)
     }
 
-    /// Where a start finds the container `pin` records. Changes nothing.
-    fn check_sandbox_endpoint(
-        &self,
-        config: &crate::session::LaunchConfig,
-        pin: &crate::session::SandboxPin,
-    ) -> containers::PinMove {
-        let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) else {
-            return containers::PinMove::Keep;
-        };
-        pin.runtime.settle_start(
-            &config.global.sandbox.container_runtime.into(),
-            &endpoint_overrides(config, sandbox),
-            &DockerContainer::generate_name(&self.id),
-            &pin.container_id,
-        )
-    }
-
-    /// The runtime of the session's container: where it was built, else what `global` configures.
-    fn container_runtime(&self, global: &crate::session::Config) -> containers::ContainerRuntime {
-        self.sandbox_pin.as_ref().map_or_else(
-            || global.sandbox.container_runtime.into(),
-            |pin| pin.runtime.runtime_here(),
-        )
-    }
-
-    /// Decides it before anything is removed, renamed or built, and saves the decision. `true`
-    /// when the container of this name on the configured endpoint is not the one the session ran
-    /// in last, but perhaps one an earlier start left there: no restart may clear that away.
-    pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<bool> {
-        Ok(self.move_sandbox_pin(store)? || self.returns_to_left_container(store)?)
-    }
-
-    /// Whether the session, on no endpoint now, goes to one where a start left its container.
-    fn returns_to_left_container(&self, store: &dyn SessionStore) -> Result<bool> {
-        let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) else {
-            return Ok(false);
-        };
-        if self.sandbox_pin.is_some() || self.left_sandbox_pins.is_empty() {
-            return Ok(false);
+    /// Names the container a start runs in. The one it ran in before is left behind when that is
+    /// another container on another endpoint.
+    pub fn record_sandbox_pin(&mut self, pin: Option<crate::session::SandboxPin>) {
+        let before = std::mem::replace(&mut self.sandbox_pin, pin);
+        if let Some(now) = &self.sandbox_pin {
+            self.left_sandbox_pins.extend(before);
+            self.left_sandbox_pins.retain(|left| {
+                left.container_id != now.container_id && !left.runtime.same_endpoint(&now.runtime)
+            });
         }
-        let config = store.launch_configuration(self.repo_config_path())?;
-        let configured = containers::RuntimeExecutionSnapshot::capture_with(
-            &config.global.sandbox.container_runtime.into(),
-            &endpoint_overrides(&config, sandbox),
-        );
-        Ok(configured.map_or(true, |now| {
-            (self.left_sandbox_pins.iter()).any(|left| left.runtime.place() == now.place())
-        }))
     }
 
-    /// `true` when the old container stays on an endpoint that gives no answer.
-    fn move_sandbox_pin(&mut self, store: &dyn SessionStore) -> Result<bool> {
-        use containers::PinMove::{Forget, Keep, Leave, Repoint};
-        let mut left = self.left_sandbox_pins.clone();
-        let recorded = (self.sandbox_info.as_ref()).and_then(|info| info.container_id.as_deref());
-        // One just left behind counts until a new container is recorded: it may answer again.
-        let unbuilt =
-            |left: &crate::session::SandboxPin| recorded == Some(left.container_id.as_str());
-        let pin = self
-            .sandbox_pin
-            .clone()
-            .or_else(|| left.iter().rposition(unbuilt).map(|at| left.remove(at)));
-        let Some(mut pin) = pin else {
-            return Ok(false);
-        };
-        let config = store.launch_configuration(self.repo_config_path())?;
-        let moved = self.check_sandbox_endpoint(&config, &pin);
-        let leaves = matches!(moved, Leave);
-        // The session is back on this endpoint, so an older container left there is gone.
-        left.retain(|left| left.runtime.place() != pin.runtime.place());
-        let pin = match moved {
-            Keep => Some(pin),
-            Forget => None,
-            Repoint(runtime) => {
-                pin.runtime = *runtime;
-                Some(pin)
-            }
-            Leave => {
-                left.push(pin);
-                None
-            }
-        };
-        if (&pin, &left) == (&self.sandbox_pin, &self.left_sandbox_pins) {
-            return Ok(leaves);
-        }
-        let before = std::mem::replace(&mut self.sandbox_pin, pin.clone());
-        self.left_sandbox_pins.clone_from(&left);
-        store.update(|rows, _| {
-            if let Some(row) = rows
-                .iter_mut()
-                .find(|row| row.id == self.id && row.sandbox_pin == before)
-            {
-                row.sandbox_pin.clone_from(&pin);
-                row.left_sandbox_pins.clone_from(&left);
-            }
-            Ok(())
-        })?;
-        Ok(leaves)
+    /// Whether the container of this name on the configured endpoint is one that an earlier start
+    /// left there, so not the one a restart replaces.
+    pub(super) fn returns_to_left_container(&self) -> bool {
+        !self.left_sandbox_pins.is_empty()
+            && containers::RuntimeExecutionSnapshot::capture(&containers::get_container_runtime())
+                .map_or(true, |now| {
+                    (self.left_sandbox_pins.iter()).any(|left| left.runtime.same_endpoint(&now))
+                })
     }
 
-    /// The left containers, without one on the endpoint the session runs on again.
-    pub(crate) fn left_elsewhere(&self) -> impl Iterator<Item = &crate::session::SandboxPin> {
-        let now = self.sandbox_pin.as_ref().map(|pin| pin.runtime.place());
-        (self.left_sandbox_pins.iter()).filter(move |left| Some(left.runtime.place()) != now)
-    }
-
-    /// What to tell the user once a start built a new container because the endpoint of the old
-    /// one gave no answer.
+    /// What to tell the user while containers of this session are left on other endpoints.
     pub fn left_container_warning(&self) -> Option<String> {
-        self.sandbox_pin.as_ref()?;
-        let places: Vec<_> = self.left_elsewhere().map(|l| l.runtime.place()).collect();
-        let (at, again) = match places.as_slice() {
+        let places: Vec<_> = (self.left_sandbox_pins.iter())
+            .map(|left| {
+                let local = left.runtime.endpoint.starts_with("local://");
+                format!(
+                    "{}{}",
+                    if local { "local " } else { "" },
+                    left.runtime.place()
+                )
+            })
+            .collect();
+        let (built, again) = match places.as_slice() {
             [] => return None,
-            [place] => (
-                format!("{place}, where its old one was built"),
-                place.as_str(),
-            ),
+            [place] => (format!("its old one was built on {place}"), place.as_str()),
             _ => (
-                format!("{}, where its old ones were built", places.join(" and ")),
+                format!("its old ones were built on {}", places.join(" and ")),
                 "one of those addresses",
             ),
         };
         Some(format!(
-            "This session now runs in another sandbox container, because AoE could not reach \
-             {at}. A container named {} may still be running there, and holds any files saved \
+            "This session now runs in another sandbox container: {built}, which AoE no longer \
+             uses. A container named {} may still be running there, and holds any files saved \
              outside the mounted folders. To go back to it, set AoE to use {again} again, then \
-             choose Recreate container in the dashboard or in the TUI's command palette, or run \
-             `aoe session restart --recreate-container` for this session. That removes the \
-             container the session runs in now.",
+             restart this session.",
             DockerContainer::generate_name(&self.id),
         ))
     }
@@ -753,8 +661,6 @@ impl Instance {
         agent_launch: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
         let acp_workspace_guard = self.is_structured();
-        // Before anything is recovered, removed or built, on every path into a container.
-        self.settle_sandbox_endpoint(store)?;
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
@@ -773,9 +679,11 @@ impl Instance {
             .ok_or_else(|| anyhow::anyhow!("Cannot ensure container for non-sandboxed session"))?
             .image
             .clone();
-        let mut container =
-            DockerContainer::new(&self.id, &image, self.container_runtime(global_config));
-        let runtime = container.runtime().clone();
+        let mut container = DockerContainer::new(
+            &self.id,
+            &image,
+            global_config.sandbox.container_runtime.into(),
+        );
         let recorded = self
             .sandbox_info
             .as_ref()
@@ -795,11 +703,13 @@ impl Instance {
             if let Some(resolved) = &resolved_image {
                 return Ok(resolved.clone());
             }
-            let resolved = runtime.ensure_image(
-                &image,
-                launch_config.sandbox().picks_automatic_image(&image),
-                cancel,
-            )?;
+            let resolved =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
+                    .ensure_image(
+                        &image,
+                        launch_config.sandbox().picks_automatic_image(&image),
+                        cancel,
+                    )?;
             checkpoint()?;
             Ok(resolved_image.insert(resolved).clone())
         };
@@ -1176,7 +1086,7 @@ impl Instance {
             || hook_runtime_available(&container),
         );
 
-        self.sandbox_pin = container.pin(&container_id, None, Some(&config));
+        self.record_sandbox_pin(container.pin(&container_id, None, Some(&config)));
         if let Some(ref mut sandbox) = self.sandbox_info {
             sandbox.container_id = Some(container_id);
             // Pin the workdir to exactly what the container was built with, so
@@ -1276,7 +1186,7 @@ impl Instance {
     /// cannot keep the container of the agent the session has now.
     pub fn ensure_agent_can_change(&self) -> Result<()> {
         if self.is_sandboxed() {
-            DockerContainer::for_session(self)
+            DockerContainer::from_session_id(&self.id)
                 .ensure_agent_can_change(&self.container_agent_identity()?)?;
         }
         Ok(())
@@ -1302,15 +1212,6 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         );
-        // The launch leaves that container where it is, so it replaces none.
-        if (self.sandbox_pin.as_ref()).is_some_and(|pin| {
-            matches!(
-                self.check_sandbox_endpoint(&config, pin),
-                containers::PinMove::Leave
-            )
-        }) {
-            return Ok(());
-        }
         if !config.profile.host_hooks.before_start.is_empty() || self.sandbox_store_move_pending() {
             return Ok(());
         }
@@ -1327,7 +1228,7 @@ impl Instance {
             return Ok(());
         };
         sandbox.provider.clone_from(&switched.agent_provider);
-        let runtime = self.container_runtime(&config.global);
+        let runtime = config.global.sandbox.container_runtime.into();
         let container = DockerContainer::new(&self.id, &sandbox.image, runtime);
         if !container.exists()? {
             return Ok(());
@@ -1876,7 +1777,7 @@ impl Instance {
         }?;
         let gate = container_config::login_gate(
             mode,
-            containers::ContainerRuntime::recorded_or_configured(self.sandbox_pin.as_ref()).kind,
+            containers::get_container_runtime().kind,
             target.login,
             &self.launch_auth(
                 config,
@@ -2016,7 +1917,7 @@ impl Instance {
 
     /// Adopts the workdir of this session's live container without persisting it.
     pub fn adopt_live_container_workdir(&mut self) {
-        self.reconcile_container_workdir(&containers::DockerContainer::for_session(self));
+        self.reconcile_container_workdir(&containers::DockerContainer::from_session_id(&self.id));
     }
 
     /// Get the container working directory for this instance.
@@ -2193,8 +2094,7 @@ impl Instance {
             )
             .with_providers(&providers)
             .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold)
-            .with_runtime(&self.container_runtime(&config.global)),
+            .with_credential_fold(fold),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
@@ -2228,7 +2128,7 @@ impl Instance {
         let container = DockerContainer::new(
             &self.id,
             &sandbox.image,
-            self.container_runtime(&launch_config.global),
+            launch_config.global.sandbox.container_runtime.into(),
         );
         let exists = container.exists()?;
         // A replacement discards the old container, so its planned mount decides.

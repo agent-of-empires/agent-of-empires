@@ -16,7 +16,7 @@ use crate::acp::acp_client::{known_container_workdir, AcpError, SandboxLayout};
 use crate::plugin::mcp_serve::{PluginListing, ServedServer};
 use crate::session::mcp::daemon_endpoint::SandboxSocket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
-use crate::session::{LaunchSandbox, WorkspaceInfo};
+use crate::session::{SandboxInfo, WorkspaceInfo};
 
 pub const METHOD: &str = "mcp.rewrite";
 
@@ -155,25 +155,25 @@ impl McpSandbox {
     /// asks the container runtime, unless `runtime` is [`RuntimeUse::Skip`]: then the workdir
     /// is the pinned or computed one and the socket route is unchecked.
     pub fn resolve(
-        info: &LaunchSandbox,
+        info: &SandboxInfo,
         cwd: &Path,
         workspace: Option<&WorkspaceInfo>,
         session_id: &str,
         runtime: RuntimeUse,
     ) -> Self {
-        let known = || match runtime {
+        let known = |info: &SandboxInfo| match runtime {
             RuntimeUse::Ask => known_container_workdir(info),
             RuntimeUse::Skip => info.container_workdir.clone(),
         };
         let mut sandbox = Self::from_layout(
-            SandboxLayout::resolve_with(info, cwd, workspace, |_| known()),
-            known,
+            SandboxLayout::resolve_with(info, cwd, workspace, known),
+            || known(info),
             session_id,
         );
         sandbox.plugin_socket = crate::session::mcp::daemon_endpoint::daemon_endpoint()
             .and_then(|endpoint| endpoint.sandbox_socket)
             .map_or(SandboxSocket::Unmounted, |reach| match runtime {
-                RuntimeUse::Ask => reach(&info.container()),
+                RuntimeUse::Ask => reach(session_id),
                 RuntimeUse::Skip => SandboxSocket::Unchecked,
             });
         sandbox

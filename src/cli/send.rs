@@ -53,10 +53,13 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
                 PromptDispositionWire::Replayed => "Already accepted",
             })
     } else {
-        client
-            .send_message(&session.id, &args.message, args.no_revive)
-            .await
-            .map(|()| "Sent")
+        super::session::with_left_container_warning(
+            None,
+            Some(&session.id),
+            client.send_message(&session.id, &args.message, args.no_revive),
+        )
+        .await
+        .map(|()| "Sent")
     };
     let verb = result.map_err(|e| refusal(e, &args.identifier))?;
     println!("{verb} message to '{}'", session.title);

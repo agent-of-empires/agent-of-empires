@@ -1089,7 +1089,7 @@ pub(crate) async fn spawn_structured_session(
                 };
                 let launch_native = native.clone();
                 let admission_row = response_instance.clone();
-                let sandbox_info = response_instance.launch_sandbox();
+                let sandbox_info = response_instance.sandbox_info.clone();
                 let generation = response_instance.lifecycle_generation;
                 let spawn_state = state.clone();
                 let claude_store_pin = response_instance.selected_claude_store_pin();
@@ -1589,7 +1589,6 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let key = PullKey {
-            endpoint: None,
             runtime: crate::containers::get_container_runtime().display_name(),
             image: IMAGE.to_string(),
         };

@@ -526,7 +526,7 @@ async fn toggle_scope(
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
                 inst.mcp_toggles.clone(),
-                inst.launch_sandbox().filter(|info| info.enabled),
+                inst.sandbox_info.clone().filter(|info| info.enabled),
                 inst.workspace_info.clone(),
                 std::path::PathBuf::from(&inst.project_path),
             )

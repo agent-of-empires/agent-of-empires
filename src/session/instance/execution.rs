@@ -1676,9 +1676,7 @@ impl Instance {
         let identity_extension = self.identity_extension_launch();
         if let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) {
             let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
-                &crate::containers::ContainerRuntime::recorded_or_configured(
-                    self.sandbox_pin.as_ref(),
-                ),
+                &crate::containers::get_container_runtime(),
             )?;
             let container = crate::containers::ContainerExecutionSnapshot::capture(
                 runtime,

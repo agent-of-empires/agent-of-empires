@@ -92,7 +92,6 @@ export const HOST_STATE_VARS = new Set([
   "TMUX_PANE",
   "DBUS_SESSION_BUS_ADDRESS",
   "INVOCATION_ID",
-  "SSH_AUTH_SOCK", // the host SSH agent, which a container client could sign in with
   "NOTIFY_SOCKET", // the host service manager's notification endpoint
   "XPC_SERVICE_NAME", // names a host launchd job, which keeps `aoe serve` in the foreground
   // Re-pinned to the private socket by spawnAoeServe.

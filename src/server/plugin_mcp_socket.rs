@@ -27,7 +27,7 @@ mod linux {
     use tokio::net::UnixListener;
 
     use super::SOCKET_HOST;
-    use crate::containers::{DockerContainer, InspectedContainer};
+    use crate::containers::InspectedContainer;
     use crate::server::daemon_endpoint::SandboxSocket;
     use crate::server::state::AppState;
     use crate::session::mcp::plugin_socket::{
@@ -53,11 +53,12 @@ mod linux {
     }
 
     /// How the session's container reaches the socket. Blocking: asks the container runtime.
-    pub(crate) fn sandbox_socket(container: &DockerContainer) -> SandboxSocket {
+    pub(crate) fn sandbox_socket(session_id: &str) -> SandboxSocket {
+        let container = crate::containers::DockerContainer::from_session_id(session_id);
         let dir = match host_dir().and_then(|dir| Ok(real_path(&dir)?)) {
             Ok(dir) => dir,
             Err(error) => {
-                tracing::warn!(target: "plugin.mcp", container = %container.name, error = %format_args!("{error:#}"),
+                tracing::warn!(target: "plugin.mcp", session = %session_id, error = %format_args!("{error:#}"),
                     "cannot check the sandbox's plugin MCP socket: app dir unavailable");
                 return SandboxSocket::Unchecked;
             }
@@ -66,12 +67,12 @@ mod linux {
         let inspected = match container.inspect() {
             Ok(Some(inspected)) => inspected,
             Ok(None) => {
-                tracing::warn!(target: "plugin.mcp", container = %container.name,
+                tracing::warn!(target: "plugin.mcp", session = %session_id, container = %container.name,
                     "cannot check the sandbox's plugin MCP socket: container not found");
                 return SandboxSocket::Unchecked;
             }
             Err(error) => {
-                tracing::warn!(target: "plugin.mcp", container = %container.name, %error,
+                tracing::warn!(target: "plugin.mcp", session = %session_id, container = %container.name, %error,
                     "cannot check the sandbox's plugin MCP socket: inspect failed");
                 return SandboxSocket::Unchecked;
             }
@@ -79,14 +80,14 @@ mod linux {
         socket_reach(
             &inspected,
             &dir,
-            || shares_kernel(container),
+            || shares_kernel(&container),
             || {
                 probe(
-                    container,
+                    &container,
                     &format!("test -x {CONTAINER_DIR} && test -w {CONTAINER_DIR}/{SOCKET_FILE}"),
                 )
             },
-            || probe(container, "command -v node"),
+            || probe(&container, "command -v node"),
         )
     }
 

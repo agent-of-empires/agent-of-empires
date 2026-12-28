@@ -61,8 +61,6 @@ pub enum ActionId {
     Profiles,
     Projects,
     Restart,
-    /// Restart the selected sandboxed session on a new container, after a confirm (palette only).
-    RecreateContainer,
     Update,
     ToggleArchive,
     TogglePin,
@@ -187,7 +185,6 @@ impl ActionId {
                 | Self::AddProject
                 | Self::Diff
                 | Self::Restart
-                | Self::RecreateContainer
                 | Self::ToggleArchive
                 | Self::TogglePin
                 | Self::ToggleSnooze
@@ -1425,18 +1422,6 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
-        id: ActionId::RecreateContainer,
-        non_strict: &[],
-        strict: &[],
-        context: Context::Always,
-        help: None,
-        palette: Some(PaletteMeta {
-            title: "Recreate container",
-            keywords: &["sandbox", "docker", "podman", "restart", "image", "reset"],
-            group: PaletteGroup::Actions,
-        }),
-    },
-    Binding {
         id: ActionId::EmptyTrash,
         non_strict: &[],
         strict: &[],
@@ -1576,7 +1561,6 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::Profiles => "profiles",
         ActionId::Projects => "projects",
         ActionId::Restart => "restart",
-        ActionId::RecreateContainer => "recreate-container",
         ActionId::ToggleArchive => "archive",
         ActionId::TogglePin => "pin",
         ActionId::MoveRowUp => "move-row-up",

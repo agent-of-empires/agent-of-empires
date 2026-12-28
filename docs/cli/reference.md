@@ -561,7 +561,6 @@ Restart session (or all sessions with `--all`)
   Default value: `3`
 * `--tool <TOOL>` — Restart as this tool, through the Daemon. Swapping between tools that run the same agent under different `[session.agent_config_dir]` accounts keeps the conversation (Claude). Any other swap starts a fresh conversation. Use `aoe acp switch-account` to refuse instead
 * `--to-profile <TO_PROFILE>` — Move the session to this existing profile while restarting, through the Daemon
-* `--recreate-container` — Remove the session's sandbox container and restart on a new one, created from the current local image, through the Daemon. The files the session wrote outside its mounted folders are lost. If the configured runtime still has a container an earlier start left there, the session goes back to that one instead
 
 
 

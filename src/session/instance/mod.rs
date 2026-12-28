@@ -189,8 +189,8 @@ pub use types::{
     MAX_INITIAL_PROMPT_BYTES,
 };
 pub use types::{
-    LaunchSandbox, PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin,
-    SandboxStoreTransitionPath, SessionSidecarSource,
+    PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,
+    SessionSidecarSource,
 };
 
 // Sibling items the submodules reach through `use super::*`.
@@ -1036,8 +1036,7 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
-    /// The containers that starts left behind because their endpoints gave no answer, one per
-    /// endpoint.
+    /// The containers that starts on another endpoint left behind, one per endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_sandbox_pins: Vec<SandboxPin>,
     /// Filesystem generation used by this container's private agent stores.

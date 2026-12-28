@@ -1587,7 +1587,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let probed =
             futures_util::future::join_all(candidates.iter().map(|(_, container)| async {
                 match container {
-                    Some(container) => Some(probe_sandbox_container(container.clone()).await),
+                    Some(name) => Some(probe_sandbox_container(name.clone()).await),
                     None => None,
                 }
             }))
@@ -1604,9 +1604,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Each candidate with the container worth probing: none when a stop or a restart of its
     /// runner was asked for, since the answer would be ignored.
-    async fn disowned_candidates(
-        &self,
-    ) -> Vec<(ReapCandidate, Option<crate::containers::DockerContainer>)> {
+    async fn disowned_candidates(&self) -> Vec<(ReapCandidate, Option<String>)> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers

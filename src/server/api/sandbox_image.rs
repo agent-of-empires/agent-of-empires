@@ -666,7 +666,6 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let runtime = ContainerRuntime::from(ContainerRuntimeName::default());
         let pull_key = image_pull::PullKey {
-            endpoint: None,
             runtime: runtime.display_name(),
             image: IMAGE.into(),
         };

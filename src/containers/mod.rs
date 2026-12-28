@@ -24,7 +24,6 @@ pub use container_interface::{
 use error::Result;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
-pub(crate) use execution::PinMove;
 pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
 pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
@@ -38,6 +37,14 @@ impl ContainerRuntimeName {
             Self::Podman => "podman",
         }
     }
+}
+
+/// Returns the CLI binary name for the configured container runtime.
+pub fn runtime_binary() -> &'static str {
+    Config::load()
+        .map(|cfg| cfg.sandbox.container_runtime)
+        .unwrap_or_default()
+        .binary()
 }
 
 /// Name prefix every aoe sandbox container carries. Also the filter a batch
@@ -60,11 +67,11 @@ pub fn get_container_runtime() -> ContainerRuntime {
         .unwrap_or_default()
 }
 
-/// Check running state of all aoe sandbox containers of `runtime` in a single subprocess call.
+/// Check running state of all aoe sandbox containers in a single subprocess call.
 /// Returns a map of container name -> is_running.
-pub fn batch_container_health(runtime: &ContainerRuntime) -> HashMap<String, bool> {
+pub fn batch_container_health() -> HashMap<String, bool> {
     let start = std::time::Instant::now();
-    let map = runtime.batch_running_states(SANDBOX_NAME_PREFIX);
+    let map = get_container_runtime().batch_running_states(SANDBOX_NAME_PREFIX);
     tracing::debug!(
         target: "containers.runtime",
         count = map.len(),
@@ -89,32 +96,12 @@ pub fn batch_container_states() -> HashMap<String, ContainerState> {
     map
 }
 
-/// The endpoint a pin names, to group sessions by. `None` is the configured one.
-pub type EndpointKey = Option<(ContainerRuntimeName, String)>;
-
-/// The runtimes the sessions with these pins are on, each once.
-pub fn runtimes_in_use<'a>(
-    pins: impl Iterator<Item = Option<&'a crate::session::SandboxPin>>,
-) -> HashMap<EndpointKey, ContainerRuntime> {
-    let mut runtimes = HashMap::new();
-    for pin in pins {
-        runtimes
-            .entry(endpoint_key(pin))
-            .or_insert_with(|| ContainerRuntime::recorded_or_configured(pin));
-    }
-    runtimes
-}
-
-pub fn endpoint_key(pin: Option<&crate::session::SandboxPin>) -> EndpointKey {
-    pin.map(|pin| (pin.runtime.kind, pin.runtime.endpoint.clone()))
-}
-
-/// Resource usage of every aoe sandbox container of `runtime`, in a single subprocess call.
+/// Resource usage of every aoe sandbox container, in a single subprocess call.
 /// Returns a map of container name -> stats; a container the runtime has no
 /// usable sample for is absent rather than zeroed.
-pub fn batch_container_stats(runtime: &ContainerRuntime) -> stats::StatsMap {
+pub fn batch_container_stats() -> stats::StatsMap {
     let start = std::time::Instant::now();
-    let map = runtime.batch_stats(SANDBOX_NAME_PREFIX);
+    let map = get_container_runtime().batch_stats(SANDBOX_NAME_PREFIX);
     tracing::debug!(
         target: "containers.runtime",
         count = map.len(),
@@ -211,43 +198,8 @@ impl DockerContainer {
         Self::new(session_id, "", get_container_runtime())
     }
 
-    /// The session's container, on the endpoint it was built on.
-    pub fn for_session(session: &crate::session::Instance) -> Self {
-        Self::named(
-            &Self::generate_name(&session.id),
-            session.sandbox_pin.as_ref(),
-        )
-    }
-
-    pub(crate) fn named(name: &str, pin: Option<&crate::session::SandboxPin>) -> Self {
-        Self {
-            name: name.to_string(),
-            image: String::new(),
-            runtime: ContainerRuntime::recorded_or_configured(pin),
-            aside: false,
-            stranded_volumes: None,
-        }
-    }
-
     pub fn runtime(&self) -> &ContainerRuntime {
         &self.runtime
-    }
-
-    /// `argv` run in the container.
-    pub fn exec_client(&self, argv: &[&str]) -> std::process::Command {
-        let mut command = self.runtime.base.command();
-        command.args(["exec", &self.name]).args(argv);
-        command
-    }
-
-    /// [`Self::exec_client`] for the user to run by hand. Blocking.
-    pub fn exec_text(&self, argv: &[&str]) -> String {
-        let base = &self.runtime.base;
-        let elsewhere = base.endpoint.as_ref().filter(|pin| pin.is_elsewhere());
-        let client =
-            elsewhere.map_or_else(|| vec![base.binary.to_owned()], |pin| pin.client_text());
-        let exec = ["exec", &self.name].into_iter().chain(argv.iter().copied());
-        shell_words::join(client.into_iter().chain(exec.map(str::to_string)))
     }
 
     /// Best effort: an unpinned container is left running by a structured stop, never failed.
@@ -538,11 +490,7 @@ fn reconcile_pin(
         container_id: id.to_owned(),
     };
     match (current.filter(|pin| pin.container_id == id), fresh) {
-        (Some(pin), Some(fresh))
-            if fresh.kind == pin.runtime.kind && fresh.endpoint == pin.runtime.endpoint =>
-        {
-            Some(build(fresh))
-        }
+        (Some(pin), Some(fresh)) if fresh.same_endpoint(&pin.runtime) => Some(build(fresh)),
         (Some(pin), _) => Some(pin.clone()),
         (None, fresh) => fresh.map(build),
     }
@@ -551,27 +499,6 @@ fn reconcile_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[serial_test::serial]
-    fn a_printed_command_carries_the_tls_settings_of_its_engine() {
-        let temp = tempfile::tempdir().unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            "DOCKER_HOST",
-            "tcp://configured:2375",
-        )]);
-        let (mut pin, _) = crate::session::test_support::fake_sandbox_pin(temp.path(), "c", 0, "");
-        pin.runtime.endpoint = "tcp://old:2376".into();
-        pin.runtime.routing = vec![
-            ("DOCKER_TLS_VERIFY".into(), Some("1".into())),
-            ("DOCKER_CERT_PATH".into(), Some("/my certs".into())),
-            ("PATH".into(), Some("/bin".into())),
-        ];
-        assert_eq!(
-            DockerContainer::named("box", Some(&pin)).exec_text(&["ls"]),
-            "env 'DOCKER_TLS_VERIFY=1' 'DOCKER_CERT_PATH=/my certs' docker '--host=tcp://old:2376' exec box ls"
-        );
-    }
 
     /// Create ran with an inherited `DOCKER_HOST`, so the pin must name that endpoint and the
     /// later stop must reach it, not the daemon's ambient one.

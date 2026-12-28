@@ -205,10 +205,8 @@ pub(crate) fn purge_pinned_sandbox_containers(row: &super::Instance, remove: boo
     if !row.is_sandboxed() {
         return Vec::new();
     }
-    pinned_elsewhere(row.sandbox_pin.as_ref())
-        .into_iter()
-        .chain(row.left_elsewhere())
-        .filter_map(|pin| purge_container(row, pin, remove))
+    (row.sandbox_pin.iter().chain(&row.left_sandbox_pins))
+        .filter_map(|pin| purge_container(row, pinned_elsewhere(Some(pin))?, remove))
         .collect()
 }
 
@@ -226,12 +224,7 @@ fn purge_container(row: &super::Instance, pin: &SandboxPin, remove: bool) -> Opt
                 .release_stopped_slot(&name, &pin.container_id, true, true)
         });
     match removed {
-        Ok(removed) => {
-            if remove {
-                DockerContainer::named(&name, Some(pin)).remove_named_ignore_volumes(&row.id);
-            }
-            removed.then(|| "Container removed".to_string())
-        }
+        Ok(removed) => removed.then(|| "Container removed".to_string()),
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %row.id, %error,
                 "could not stop or remove the pinned sandbox container");

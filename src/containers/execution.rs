@@ -5,17 +5,6 @@ use serde_json::Value;
 use super::runtime::RuntimeKind;
 use super::ContainerRuntime;
 
-/// What a start does with the recorded endpoint, which it otherwise runs on.
-pub(crate) enum PinMove {
-    Keep,
-    /// The container is gone there, so nothing is left to track.
-    Forget,
-    /// This endpoint gave no answer, so the start leaves its container there and builds a new one.
-    Leave,
-    /// The configured endpoint is the same engine, under this address or with these settings.
-    Repoint(Box<RuntimeExecutionSnapshot>),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeExecutionSnapshot {
     pub kind: crate::session::ContainerRuntimeName,
@@ -46,7 +35,7 @@ pub(crate) fn persisted_sample() -> Value {
 /// 15 s a client waits for a rename or a restore, so it gets the question and not a timeout.
 const RECORDED_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(super) const RUNTIME_ROUTING_KEYS: &[&str] = &[
+const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
     "XDG_CONFIG_HOME",
@@ -79,13 +68,6 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
-    /// This endpoint's runtime, with every command running here.
-    pub(crate) fn runtime_here(&self) -> ContainerRuntime {
-        let mut runtime = self.runtime();
-        runtime.base.endpoint = Some(std::sync::Arc::new(self.clone()));
-        runtime
-    }
-
     /// [`Self::runtime`] with the short limit, for questions about a container's state.
     fn asking(&self) -> ContainerRuntime {
         let mut runtime = self.runtime();
@@ -110,10 +92,14 @@ impl RuntimeExecutionSnapshot {
         entry.1 = value;
     }
 
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.endpoint == other.endpoint
+    }
+
     /// Whether the configured runtime does not reach this endpoint.
     pub(crate) fn is_elsewhere(&self) -> bool {
         !Self::capture(&super::get_container_runtime())
-            .is_ok_and(|ambient| ambient.kind == self.kind && ambient.endpoint == self.endpoint)
+            .is_ok_and(|ambient| ambient.same_endpoint(self))
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
@@ -130,16 +116,6 @@ impl RuntimeExecutionSnapshot {
         } else {
             format!("{runtime} at {}", self.endpoint)
         }
-    }
-
-    /// The recorded client, or the installed one when an upgrade removed that path.
-    fn client(&self) -> std::path::PathBuf {
-        if self.program.is_file() {
-            return self.program.clone();
-        }
-        let binary = self.runtime().base.binary;
-        which::which_in(binary, self.value("PATH"), self.working_dir())
-            .unwrap_or_else(|_| self.program.clone())
     }
 
     /// Replaces a failure to ask this endpoint with what the user can do about it.
@@ -187,39 +163,6 @@ impl RuntimeExecutionSnapshot {
         }
     }
 
-    /// Where a start finds `name`, built as `id`: still here, on the configured endpoint, or
-    /// nowhere.
-    pub(crate) fn settle_start(
-        &self,
-        configured: &ContainerRuntime,
-        inherit: &[(String, String)],
-        name: &str,
-        id: &str,
-    ) -> PinMove {
-        let now = Self::capture_with(configured, inherit).ok();
-        if let Some(now) = &now {
-            // Asked before this endpoint: it needs nothing from an address that may be gone.
-            if (now.kind == self.kind && now.endpoint == self.endpoint)
-                || configured
-                    .inspect_container_id_with_command(name, &mut now.command(&[]))
-                    .is_ok_and(|found| found == id)
-            {
-                return if now == self {
-                    PinMove::Keep
-                } else {
-                    PinMove::Repoint(Box::new(now.clone()))
-                };
-            }
-        }
-        match self.exists_under_any_name(name) {
-            Ok(true) => PinMove::Keep,
-            Ok(false) => PinMove::Forget,
-            // Perhaps the configured endpoint itself, down: the start says so.
-            Err(_) if now.is_none() => PinMove::Keep,
-            Err(_) => PinMove::Leave,
-        }
-    }
-
     /// Whether this endpoint has a container under any of `name`'s names.
     pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
         let runtime = self.asking();
@@ -233,90 +176,19 @@ impl RuntimeExecutionSnapshot {
     }
 
     pub(crate) fn command(&self, args: &[String]) -> std::process::Command {
-        let mut command = std::process::Command::new(self.client());
-        command.args(&self.global_arguments).args(args);
-        self.route(&mut command);
+        let mut command = std::process::Command::new(&self.program);
         command
-    }
-
-    /// Points `command`, which runs this endpoint's client, at the endpoint.
-    pub(crate) fn route(&self, command: &mut std::process::Command) {
-        command.current_dir(self.working_dir());
-        for (key, value) in self.live_routing() {
+            .current_dir(&self.cwd)
+            .args(&self.global_arguments)
+            .args(args);
+        for (key, value) in &self.routing {
             if let Some(value) = value {
                 command.env(key, value);
             } else {
                 command.env_remove(key);
             }
         }
-    }
-
-    /// The recorded directory can be a worktree that is gone, which would fail every command.
-    pub(crate) fn working_dir(&self) -> &std::path::Path {
-        if self.cwd.is_dir() {
-            &self.cwd
-        } else {
-            std::path::Path::new("/")
-        }
-    }
-
-    /// The recorded routing, except that the SSH agent's socket changes with every login.
-    pub(crate) fn live_routing(&self) -> Vec<(String, Option<String>)> {
-        let agent = std::env::var("SSH_AUTH_SOCK").ok();
-        self.routing
-            .iter()
-            .map(|(key, value)| match &agent {
-                Some(agent) if key == "SSH_AUTH_SOCK" => (key.clone(), Some(agent.clone())),
-                _ => (key.clone(), value.clone()),
-            })
-            .collect()
-    }
-
-    /// `argv[1..]` of a client command as one argv that needs nothing from its parent's
-    /// environment, for a launcher that must not take on the routing itself.
-    pub(crate) fn routed_argv(&self, args: &[String]) -> Vec<String> {
-        let (mut unset, mut set) = (Vec::new(), Vec::new());
-        for (key, value) in self.live_routing() {
-            match value {
-                Some(value) => set.push(format!("{key}={value}")),
-                None => unset.extend(["-u".to_owned(), key]),
-            }
-        }
-        let mut argv = vec!["env".to_owned()];
-        argv.extend(unset);
-        argv.extend(set);
-        argv.push(self.client().to_string_lossy().into_owned());
-        argv.extend(self.global_arguments.iter().cloned());
-        argv.extend(args.iter().cloned());
-        argv
-    }
-
-    /// The client and the settings that reach this endpoint, for a command shown to the user.
-    pub(crate) fn client_text(&self) -> Vec<String> {
-        // What no flag carries, or only as the paths of files the client looks up itself.
-        let set: Vec<String> = [
-            "DOCKER_CONFIG",
-            "DOCKER_TLS",
-            "DOCKER_TLS_VERIFY",
-            "DOCKER_CERT_PATH",
-            "CONTAINER_SSHKEY",
-        ]
-        .into_iter()
-        .filter_map(|key| Some(format!("{key}={}", self.value(key)?)))
-        .collect();
-        let env = (!set.is_empty()).then(|| "env".to_owned());
-        let flag = match self.kind {
-            crate::session::ContainerRuntimeName::Docker => "--host",
-            _ => "--url",
-        };
-        let host =
-            (!self.endpoint.starts_with("local://")).then(|| format!("{flag}={}", self.endpoint));
-        env.into_iter()
-            .chain(set)
-            .chain([self.runtime().base.binary.to_owned()])
-            .chain(self.global_arguments.iter().cloned())
-            .chain(host)
-            .collect()
+        command
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
@@ -465,9 +337,6 @@ impl RuntimeExecutionSnapshot {
         overrides: &[(String, String)],
     ) -> anyhow::Result<Self> {
         use crate::session::ContainerRuntimeName as Name;
-        if let Some(endpoint) = &runtime.base.endpoint {
-            return Ok((**endpoint).clone());
-        }
         let routing = RUNTIME_ROUTING_KEYS
             .iter()
             .map(|key| {
@@ -720,7 +589,9 @@ impl RuntimeExecutionSnapshot {
         let command = runtime.exec_command(name, options, command, interactive);
         format!(
             "{}{}{}",
-            crate::session::environment::shell_escape(&self.client().to_string_lossy()),
+            crate::session::environment::shell_escape(
+                self.program.to_str().expect("validated runtime path")
+            ),
             self.global_arguments
                 .iter()
                 .map(|arg| format!(

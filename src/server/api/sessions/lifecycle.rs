@@ -1294,7 +1294,7 @@ pub async fn force_smart_rename(
         return resp;
     }
 
-    let Some((profile, tool, command, config_path, sandbox, title, structured)) = ({
+    let Some((profile, tool, command, config_path, sandboxed, title, structured)) = ({
         let instances = state.instances.read().await;
         instances.iter().find(|i| i.id == id).map(|i| {
             (
@@ -1302,8 +1302,7 @@ pub async fn force_smart_rename(
                 i.tool.clone(),
                 i.command.clone(),
                 i.repo_config_path().to_path_buf(),
-                i.is_sandboxed()
-                    .then(|| crate::containers::DockerContainer::for_session(i)),
+                i.is_sandboxed(),
                 i.title.clone(),
                 i.is_structured(),
             )
@@ -1325,7 +1324,7 @@ pub async fn force_smart_rename(
         &title,
         &tool,
         &config.smart_rename_agent,
-        sandbox.is_some(),
+        sandboxed,
         &command,
         config,
     ) {
@@ -1337,9 +1336,13 @@ pub async fn force_smart_rename(
     // after the static gate passed. Without probing here this would answer 202
     // while nothing renames. The spawned try_smart_rename re-probes and stays
     // the authority.
-    if let Some(container) = sandbox {
+    if sandboxed {
         use crate::containers::Probe;
-        let probe = tokio::task::spawn_blocking(move || container.probe_running()).await;
+        let sid = id.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            crate::containers::DockerContainer::from_session_id(&sid).probe_running()
+        })
+        .await;
         // A failed inspection is not a stopped container: telling the user to
         // start one that may already be running sends them the wrong way, so the
         // runtime error is its own state. Same split as the TUI preflight.
@@ -3045,11 +3048,6 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
-    if body.discard_sandbox_container {
-        if let Some(response) = nothing_to_recreate(&state, &id).await {
-            return response;
-        }
-    }
     if body.expected_terminal_profile.is_some() {
         if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
             return crate::server::api::api_error_with_code_header(
@@ -3128,7 +3126,6 @@ pub async fn restart_session(
         && body.profile.is_none()
         && body.command_override.is_none()
         && !body.require_account_carry
-        && !body.discard_sandbox_container
     {
         if let Some((tool, generation)) = preferred_account_move(&state, &id).await {
             let stay = body.clone();
@@ -3155,24 +3152,6 @@ fn preferred_move_settled(response: &axum::response::Response) -> bool {
     response.status().is_success() || (response.status() == StatusCode::CONFLICT && !refused)
 }
 
-/// The refusal to recreate the container of a session that has none.
-async fn nothing_to_recreate(state: &Arc<AppState>, id: &str) -> Option<axum::response::Response> {
-    let sandboxed = {
-        let instances = state.instances.read().await;
-        let Some(instance) = instances.iter().find(|row| row.id == id) else {
-            return Some(crate::server::api::session_not_found());
-        };
-        instance.is_sandboxed()
-    };
-    (!sandboxed).then(|| {
-        api_error(
-            StatusCode::CONFLICT,
-            "not_sandboxed",
-            "Only a sandboxed session has a container to recreate".to_string(),
-        )
-    })
-}
-
 /// Restart a sandboxed session on a new container, created from the current local image. The
 /// container's filesystem outside its mounts is lost; the conversation resumes as on a restart.
 pub async fn recreate_container(
@@ -3184,8 +3163,19 @@ pub async fn recreate_container(
     {
         return response;
     }
-    if let Some(response) = nothing_to_recreate(&state, &id).await {
-        return response;
+    let sandboxed = {
+        let instances = state.instances.read().await;
+        let Some(instance) = instances.iter().find(|row| row.id == id) else {
+            return crate::server::api::session_not_found();
+        };
+        instance.is_sandboxed()
+    };
+    if !sandboxed {
+        return api_error(
+            StatusCode::CONFLICT,
+            "not_sandboxed",
+            "Only a sandboxed session has a container to recreate".to_string(),
+        );
     }
     prepare_agent_session(
         state,
@@ -3664,7 +3654,7 @@ fn undo_failed_switch_launch(
             crate::session::LifecycleReservationError::Superseded
         );
         if set_aside {
-            crate::containers::DockerContainer::for_session(admitted)
+            crate::containers::DockerContainer::from_session_id(&admitted.id)
                 .undo_switch(&admitted.container_agent_identity()?)?;
         }
         Ok(())
@@ -4268,8 +4258,11 @@ async fn finish_structured_restart(
                 started.repo_config_path(),
             )
             .await;
-        let mut request =
-            crate::server::api::acp::spawn_request_for(&started, agent, started.launch_sandbox());
+        let mut request = crate::server::api::acp::spawn_request_for(
+            &started,
+            agent,
+            started.sandbox_info.clone(),
+        );
         request.launch_admission = Some(crate::acp::supervisor::LaunchAdmission {
             store: native.clone(),
             generation,

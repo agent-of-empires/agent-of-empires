@@ -272,13 +272,8 @@ fn sandbox_container_name(inst: &Instance) -> Option<&str> {
         .map(|s| s.container_name.as_str())
 }
 
-fn container_figures(
-    stats: &crate::containers::stats::EndpointStats,
-    pin: Option<&crate::session::SandboxPin>,
-    name: &str,
-) -> RowFigures {
-    let endpoint = crate::containers::endpoint_key(pin);
-    match stats.get(&endpoint).and_then(|stats| stats.get(name)) {
+fn container_figures(stats: &crate::containers::stats::StatsMap, name: &str) -> RowFigures {
+    match stats.get(name) {
         Some(stats) => (
             // `cpu_percent` is per-core; the table shows a share of the whole host.
             Some(stats.cpu_percent / 100.0 / logical_cpus() as f64),
@@ -351,13 +346,10 @@ fn aggregate_agents(
             .any(|i| i.id == rec.session_id && sandbox_container_name(i).is_some())
     });
 
-    let container_stats =
-        if eligible.iter().any(|i| sandbox_container_name(i).is_some()) || sandboxed_worker {
-            let sandboxed = instances.iter().filter(|i| i.is_sandboxed());
-            crate::containers::stats::cached_stats(sandboxed.map(|i| i.sandbox_pin.as_ref()))
-        } else {
-            Default::default()
-        };
+    let container_stats = (eligible.iter().any(|i| sandbox_container_name(i).is_some())
+        || sandboxed_worker)
+        .then(crate::containers::stats::cached_stats)
+        .unwrap_or_default();
     for inst in &eligible {
         let Some(root) = roots.root_for(inst, &by_pid) else {
             continue;
@@ -377,7 +369,7 @@ fn aggregate_agents(
         // where the agent actually runs.
         let sandbox_container = sandbox_container_name(inst);
         let (cpu_fraction, rss_bytes, procs) = match sandbox_container {
-            Some(name) => container_figures(&container_stats, inst.sandbox_pin.as_ref(), name),
+            Some(name) => container_figures(&container_stats, name),
             None => host_figures(&pids, &by_pid, elapsed, previous),
         };
         rows.push(AgentMetric {
@@ -411,10 +403,7 @@ fn aggregate_agents(
         let inst = instances.iter().find(|i| i.id == rec.session_id);
         let sandbox_container = inst.and_then(sandbox_container_name);
         let (cpu_fraction, rss_bytes, procs) = match sandbox_container {
-            Some(name) => {
-                let pin = inst.and_then(|i| i.sandbox_pin.as_ref());
-                container_figures(&container_stats, pin, name)
-            }
+            Some(name) => container_figures(&container_stats, name),
             None => host_figures(&pids, &by_pid, elapsed, previous),
         };
         let title = inst

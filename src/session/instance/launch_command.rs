@@ -1630,9 +1630,7 @@ impl Instance {
                 .is_none()
                 .then(|| {
                     crate::containers::RuntimeExecutionSnapshot::capture(
-                        &crate::containers::ContainerRuntime::recorded_or_configured(
-                            self.sandbox_pin.as_ref(),
-                        ),
+                        &crate::containers::get_container_runtime(),
                     )
                 })
                 .transpose()?;
@@ -1844,11 +1842,10 @@ impl Instance {
             } else {
                 raw_command
             };
-            let runtime_cwd = runtime.working_dir();
-            let runtime_cwd = runtime_cwd.to_str().context("runtime cwd is not UTF-8")?;
-            let runtime_routing = runtime.live_routing();
+            let runtime_cwd = runtime.cwd.to_str().context("runtime cwd is not UTF-8")?;
+            let runtime_routing = runtime.routing.as_slice();
             let wrapped =
-                wrap_command_ignore_suspend(&launch_command, runtime_cwd, &runtime_routing, &[]);
+                wrap_command_ignore_suspend(&launch_command, runtime_cwd, runtime_routing, &[]);
             LaunchCommandParts {
                 command: Some(wrapped),
                 is_existing,

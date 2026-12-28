@@ -211,7 +211,6 @@ async fn sample_sandbox_health(
                     row.id.clone(),
                     row.lifecycle_generation,
                     sandbox.container_name.clone(),
-                    row.sandbox_pin.clone(),
                 )
             })
         })
@@ -220,25 +219,10 @@ async fn sample_sandbox_health(
         return Arc::default();
     }
     match tokio::task::spawn_blocking(move || {
-        let pins = candidates.iter().map(|(.., pin)| pin.as_ref());
-        let runtimes = crate::containers::runtimes_in_use(pins);
-        let states: std::collections::HashMap<_, _> = std::thread::scope(|scope| {
-            let listed: Vec<_> = runtimes
-                .iter()
-                .map(|(key, runtime)| {
-                    let states = scope.spawn(|| crate::containers::batch_container_health(runtime));
-                    (key, states)
-                })
-                .collect();
-            listed
-                .into_iter()
-                .map(|(key, states)| (key, states.join().unwrap_or_default()))
-                .collect()
-        });
+        let states = crate::containers::batch_container_health();
         candidates
             .into_iter()
-            .filter_map(|(id, generation, container_name, pin)| {
-                let states = states.get(&crate::containers::endpoint_key(pin.as_ref()))?;
+            .filter_map(|(id, generation, container_name)| {
                 states.get(&container_name).copied().map(|running| {
                     (
                         id,
@@ -271,11 +255,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
         .await
         .iter()
         .filter(|row| row.is_sandboxed() && !row.is_trashed())
-        .map(|row| {
-            let pinned = row.sandbox_pin.is_some();
-            let container = pinned.then(|| crate::containers::DockerContainer::for_session(row));
-            (row.id.clone(), container)
-        })
+        .map(|row| row.id.clone())
         .collect();
     if candidates.is_empty() {
         return;
@@ -291,16 +271,9 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
             return;
         }
     };
-    for (id, pinned) in candidates {
+    for id in candidates {
         if state.shutdown.is_cancelled() {
             return;
-        }
-        // Before the locks below: a recorded address that is gone can take a minute to say so.
-        if let Some(container) = pinned {
-            let answers = tokio::task::spawn_blocking(move || container.is_running().is_ok());
-            if !answers.await.unwrap_or(false) {
-                continue;
-            }
         }
         let namespace = state.profile_namespace.read().await;
         let worker_state = state.clone();
@@ -337,7 +310,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
                 return Ok(());
             }
             let config = store.configuration(Some(store.storage().profile()))?;
-            let container = crate::containers::DockerContainer::for_session(&row);
+            let container = crate::containers::DockerContainer::from_session_id(&id);
             let command = row.get_tool_command();
             if row.predates_shared_credential(&container, &command, &config.session)? {
                 return Ok(());
@@ -367,35 +340,13 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
     }
 }
 
-/// On its own, since a container engine that does not answer holds it up for seconds.
-pub(super) async fn sandbox_health_loop(
+/// Slow maintenance never delays the native terminal sampler.
+pub(super) async fn maintenance_loop(
     state: Arc<AppState>,
     health: tokio::sync::watch::Sender<
         Arc<std::collections::HashMap<String, super::reload::SandboxHealth>>,
     >,
 ) {
-    loop {
-        health.send_replace(sample_sandbox_health(&state).await);
-        tokio::select! {
-            _ = state.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-        }
-    }
-}
-
-/// On its own for the same reason, with up to a minute for each session on such an engine.
-pub(super) async fn sandbox_store_loop(state: Arc<AppState>) {
-    loop {
-        tokio::select! {
-            _ = state.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1800)) => {}
-        }
-        refresh_sandbox_stores(&state).await;
-    }
-}
-
-/// Slow maintenance never delays the native terminal sampler.
-pub(super) async fn maintenance_loop(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut attempted_acp_spawns: std::collections::HashSet<String> =
@@ -410,6 +361,8 @@ pub(super) async fn maintenance_loop(state: Arc<AppState>) {
     let mut acp_capacity_deferred: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut acp_stop_notified = std::collections::HashSet::new();
+    let mut last_container_check: Option<std::time::Instant> = None;
+    let mut last_credential_refresh = std::time::Instant::now();
     let mut last_purge_recovery = std::time::Instant::now() - std::time::Duration::from_secs(30);
     loop {
         let mut rate_limit_parked = false;
@@ -434,10 +387,20 @@ pub(super) async fn maintenance_loop(state: Arc<AppState>) {
                 &mut acp_capacity_deferred,
             );
         }
+        if last_container_check
+            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
+        {
+            health.send_replace(sample_sandbox_health(&state).await);
+            last_container_check = Some(std::time::Instant::now());
+        }
         if last_purge_recovery.elapsed() >= std::time::Duration::from_secs(30) {
             super::api::sessions::recover_pending_purges(&state).await;
             super::attach_project::recover_pending_moves(&state).await;
             last_purge_recovery = std::time::Instant::now();
+        }
+        if last_credential_refresh.elapsed() >= std::time::Duration::from_secs(1800) {
+            refresh_sandbox_stores(&state).await;
+            last_credential_refresh = std::time::Instant::now();
         }
         drain_session_id_updates_in_state(&state).await;
         acp_reconciler::reconcile_acp_workers(

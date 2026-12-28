@@ -3921,7 +3921,7 @@ pub struct SandboxConfig {
 }
 
 /// Container runtime options for sandboxing
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerRuntimeName {
     AppleContainer,

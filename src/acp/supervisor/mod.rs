@@ -32,7 +32,7 @@ use super::runner_lifecycle::{
 };
 use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
-use crate::session::LaunchSandbox;
+use crate::session::SandboxInfo;
 use teardown::OrphanStops;
 pub use teardown::{Observed, RetirementResources, RetirementTarget};
 
@@ -275,7 +275,7 @@ struct WorkerHandle {
     launch_epoch: u64,
     lease: Lease,
     native_session_id: Option<String>,
-    container: Option<crate::containers::DockerContainer>,
+    container: Option<String>,
     /// The agent and execution resolved at spawn and restored from the runner record on
     /// attach, so a plugin change cannot make prompts disagree with the running adapter.
     /// `None` only for test fixtures, which resolve live.
@@ -610,7 +610,7 @@ pub struct SpawnRequest {
     /// Parent ACP session id to `session/fork` from.
     pub fork_from: Option<String>,
     pub sandbox_continuation: SandboxContinuation,
-    pub sandbox_info: Option<LaunchSandbox>,
+    pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.
     pub workspace_info: Option<crate::session::WorkspaceInfo>,
     /// The stored row's profile. Every production launch sets it, and the launch rechecks that

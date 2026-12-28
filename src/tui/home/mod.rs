@@ -766,8 +766,6 @@ pub struct HomeView {
     pub(super) prompt_failures_seeded: bool,
     /// Announced failures waiting for the tick path: session id and message.
     pub(super) prompt_failure_queue: Vec<(String, String)>,
-    /// The session the open Recreate Container dialog asks about.
-    pub(super) pending_recreate_container: Option<String>,
     /// Each session's last seen warning about a sandbox container a start left behind, with
     /// those an earlier TUI showed.
     pub(super) left_containers: HashMap<String, String>,

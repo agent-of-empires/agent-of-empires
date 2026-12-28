@@ -138,7 +138,7 @@ pub use instance::{
     ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
     OperationErrorEvidence, RuntimeEvidence,
 };
-pub use instance::{Held, LaunchSandbox, SandboxPin, Unserved};
+pub use instance::{Held, SandboxPin, Unserved};
 pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 pub use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,

@@ -89,34 +89,49 @@ async fn install_on_host(package: &str) -> Result<std::process::Output, Response
 }
 
 /// Whether the session's sandbox container is running.
-pub(super) async fn container_running(session: &crate::session::Instance) -> bool {
-    let container = crate::containers::DockerContainer::for_session(session);
-    tokio::task::spawn_blocking(move || container.is_running().unwrap_or(false))
-        .await
-        .unwrap_or(false)
+pub(super) async fn container_running(session_id: &str) -> bool {
+    let sid = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::containers::DockerContainer::from_session_id(&sid)
+            .is_running()
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
-/// What `install-agent` runs in a sandboxed session's container, and `install-info` shows.
-fn container_install(package: &str) -> [&str; 4] {
-    ["npm", "install", "-g", package]
+/// The command `install-agent` runs for a sandboxed session, which
+/// `install-info` also shows for running by hand.
+fn container_install_argv(session_id: &str, package: &str) -> [String; 7] {
+    [
+        crate::containers::runtime_binary(),
+        "exec",
+        crate::containers::DockerContainer::generate_name(session_id).as_str(),
+        "npm",
+        "install",
+        "-g",
+        package,
+    ]
+    .map(str::to_string)
 }
 
 /// Install inside the session's running sandbox container via `<runtime> exec`.
 async fn install_in_container(
-    session: &crate::session::Instance,
+    session_id: &str,
     package: &str,
 ) -> Result<std::process::Output, Response> {
-    if !container_running(session).await {
+    if !container_running(session_id).await {
         return Err(refusal(InstallBlock::ContainerNotRunning, None));
     }
 
-    let container = crate::containers::DockerContainer::for_session(session);
-    let runtime = container.runtime().display_name();
+    let [runtime_bin, args @ ..] = container_install_argv(session_id, package);
+    let mut command = tokio::process::Command::new(&runtime_bin);
+    command.args(args);
     run_install(
-        container.exec_client(&container_install(package)).into(),
+        command,
         (
             "exec_start_failed",
-            format!("`{runtime} exec` failed to start"),
+            format!("`{runtime_bin} exec` failed to start"),
         ),
         "`npm install -g` in the sandbox did not finish within 180s.",
     )
@@ -195,19 +210,10 @@ pub async fn agent_install_info(
     let install_blocked = match install_block(&state) {
         block @ Some(InstallBlock::ReadOnly | InstallBlock::Cityhall) => block,
         _ if managed => managed_by,
-        _ if instance.is_sandboxed() && !container_running(&instance).await => {
+        _ if instance.is_sandboxed() && !container_running(&id).await => {
             Some(InstallBlock::ContainerNotRunning)
         }
         block => block,
-    };
-    let container_install_command = match package.clone().filter(|_| instance.is_sandboxed()) {
-        Some(package) => {
-            let container = crate::containers::DockerContainer::for_session(&instance);
-            tokio::task::spawn_blocking(move || container.exec_text(&container_install(&package)))
-                .await
-                .ok()
-        }
-        None => None,
     };
     Json(AgentInstallInfo {
         display_name: crate::acp::display_name_for(&agent)
@@ -220,7 +226,9 @@ pub async fn agent_install_info(
         install_allowed: install_blocked.is_none(),
         install_blocked,
         sandboxed: instance.is_sandboxed(),
-        container_install_command,
+        container_install_command: package
+            .filter(|_| instance.is_sandboxed())
+            .map(|package| container_install_argv(&id, &package).join(" ")),
         doctor_command: pinned
             .filter(|_| managed_by == Some(InstallBlock::AutoInstallOff))
             .map(|adapter| adapter.install_command()),
@@ -373,7 +381,7 @@ pub async fn install_agent(
     let _guard = inst_lock.lock().await;
 
     let installed = if instance.is_sandboxed() {
-        install_in_container(&instance, &package).await
+        install_in_container(&id, &package).await
     } else {
         install_on_host(&package).await
     };
