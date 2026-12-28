@@ -500,6 +500,13 @@ impl<S: BroadcastSink> Drain<S> {
                         end.startup_failed = true;
                         continue;
                     }
+                    // The connection may stay open, with its frames ignored.
+                    Event::IntegrationLost { .. } => {
+                        end.startup_failed = true;
+                        let message = "the agent's plugin integration was lost".into();
+                        *lock_recover(&self.startup_error) = Some(AcpError::Spawn(message));
+                        break;
+                    }
                     _ => {}
                 }
             }

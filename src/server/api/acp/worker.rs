@@ -1715,7 +1715,9 @@ async fn switch_agent(
             .await
             .map_err(|error| before.not_started(&state, "agent", &error))?;
         let launch_epoch = reservation.lease().epoch();
-        let started = reservation.lease().note_switch(&instance);
+        let started = state
+            .acp_supervisor
+            .note_switch(reservation.lease(), &instance);
         drop(exclusion);
         let spawned = state.acp_supervisor.spawn_inner(request, reservation).await;
         if let Err(error) = spawned {
@@ -2238,7 +2240,9 @@ async fn switch_provider_checked(
         .await
         .map_err(|error| before.not_started(&state, "provider", &error))?;
     let launch_epoch = reservation.lease().epoch();
-    let started = reservation.lease().note_switch(&instance);
+    let started = state
+        .acp_supervisor
+        .note_switch(reservation.lease(), &instance);
     drop(exclusion);
     let spawned = state.acp_supervisor.spawn_inner(request, reservation).await;
     if let Err(error) = spawned {
@@ -2350,6 +2354,7 @@ mod tests {
             ("hangs", "You can switch again."),
             ("signed out", "sign in here"),
             ("not installed", "no CLI"),
+            ("integration lost", "integration was lost"),
         ];
         for ((what, pick), (end, says)) in picks.into_iter().flat_map(|p| ends.map(|e| (p, e))) {
             let case = format!("{what}, {end}");
@@ -2410,6 +2415,11 @@ mod tests {
                 // The connection ends with it.
                 let sender = senders.lock().unwrap().pop().unwrap();
                 sender.try_send(error).unwrap();
+            } else if end == "integration lost" {
+                let reason = crate::acp::state::IntegrationLostReason::ProxyExited;
+                // Its connection stays open: a broken contract alone does not close one.
+                let sender = senders.lock().unwrap().last().cloned().unwrap();
+                sender.try_send(Event::IntegrationLost { reason }).unwrap();
             }
             let answer = tokio::time::timeout(limit, switch).await.expect(&case);
             let body = axum::body::to_bytes(answer.unwrap().into_body(), usize::MAX).await;
@@ -2421,7 +2431,10 @@ mod tests {
             );
 
             let events = state.acp_event_store.replay_from(&id, 0);
-            let told = |(_, event): &(u64, Event)| matches!(event, Event::AgentStartupError { .. });
+            let told = |(_, event): &(u64, Event)| {
+                use Event::{AgentStartupError, IntegrationLost};
+                matches!(event, AgentStartupError { .. } | IntegrationLost { .. })
+            };
             assert!(!events.iter().any(told), "{case}: {events:?}");
             let control = state.session_service.fold_control_state(&id).await;
             assert!(!control.turn_active, "{case}: {events:?}");
