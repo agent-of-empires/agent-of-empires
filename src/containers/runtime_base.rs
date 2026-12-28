@@ -150,7 +150,7 @@ pub(crate) fn stop_args_for(
 }
 
 /// `docker pull` has no timeout of its own; this only fires on a wedged pull.
-const PULL_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Sized above the default 10s stop grace so a slow but legitimate stop completes.
 const RUNTIME_CMD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -453,13 +453,22 @@ impl RuntimeBase {
         cmd: &mut Command,
         cancel: &CancellationToken,
     ) -> Result<std::process::Output> {
+        self.probe_output_with_timeout_until_cancelled(cmd, RUNTIME_CMD_TIMEOUT, cancel)
+    }
+
+    pub(super) fn probe_output_with_timeout_until_cancelled(
+        &self,
+        cmd: &mut Command,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<std::process::Output> {
+        let timeout = timeout.min(RUNTIME_CMD_TIMEOUT);
         cmd.stdin(Stdio::null());
-        let result =
-            crate::process::run_until_cancelled_process_group(cmd, RUNTIME_CMD_TIMEOUT, cancel);
+        let result = crate::process::run_until_cancelled_process_group(cmd, timeout, cancel);
         if matches!(result, Ok(None)) && cancel.is_cancelled() {
             return Err(DockerError::Cancelled(format!("{} probe", self.binary)));
         }
-        self.probe_result(result, RUNTIME_CMD_TIMEOUT)
+        self.probe_result(result, timeout)
     }
 
     fn probe_result(
@@ -513,11 +522,12 @@ impl RuntimeBase {
         self.probe_succeeds(&["image", "inspect", image])
     }
 
-    pub(crate) fn pull_until_cancelled(&self, image: &str, pull: &PullContext) -> Result<()> {
-        self.pull_with_timeout(image, pull, PULL_TIMEOUT)
-    }
-
-    fn pull_with_timeout(&self, image: &str, pull: &PullContext, timeout: Duration) -> Result<()> {
+    pub(super) fn pull_with_timeout(
+        &self,
+        image: &str,
+        pull: &PullContext,
+        timeout: Duration,
+    ) -> Result<()> {
         let cancel = pull.kill;
         let mut cmd = self.command();
         cmd.args(self.pull_prefix);
