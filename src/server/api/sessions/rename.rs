@@ -713,6 +713,11 @@ async fn edit_session(
             "Target profile does not exist",
         ));
     }
+    // A failed switch restores the row in the profile it launched from.
+    if requested_profile != live.source_profile && state.acp_supervisor.agent_switch_in_progress(id)
+    {
+        return Err(crate::server::api::switch_in_progress_response());
+    }
     let target_profile = requested_profile.to_owned();
     let prepare_state = state.clone();
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {

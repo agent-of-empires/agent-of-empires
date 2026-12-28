@@ -1978,6 +1978,8 @@ between attempts. If the Session is only saving a prompt's receipt, the edit
 waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
+While an agent switch of the Session runs, a `profile` change returns `409` with `AoE-Error-Code: switch_in_progress`. So do a group move that would take the Session to another Profile and a rename or delete of its Profile.
+
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 
 A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.

@@ -3034,6 +3034,15 @@ async fn commit_bound_profile(
             Json(serde_json::json!({"error": "lifecycle_busy", "message": "Profile has an active creation"})),
         ).into_response();
     }
+    // A failed switch restores the row in the profile it launched from.
+    if let ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } = &mutation {
+        let rows = state.instances.read().await;
+        if rows.iter().any(|row| {
+            row.source_profile == *name && state.acp_supervisor.agent_switch_in_progress(&row.id)
+        }) {
+            return super::switch_in_progress_response();
+        }
+    }
     let file_watch = state.file_watch.clone();
     let service = state.session_service.clone();
     let runtime = tokio::runtime::Handle::current();

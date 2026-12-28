@@ -4054,6 +4054,81 @@ mod tests {
         assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
     }
 
+    /// The restore opens the launch profile, so nothing may take the row out of it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_row_cannot_change_profile_while_its_agent_switch_launches() {
+        use crate::daemon::{ApiErrorCode, GroupLocation, MoveGroupBody};
+        let mut answers = Vec::new();
+        for mover in ["group move", "session move", "profile rename"] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let (launcher, entered, release) = held_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let mut rows = state.instances.read().await.clone();
+            rows[0].group_path = "team".into();
+            state.instances.write().await.clone_from(&rows);
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+            crate::server::test_support::seed_instances_on_disk_for_test("other", vec![]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+            within("target launch starts", entered.notified()).await;
+
+            let at = |profile: &str| GroupLocation {
+                profile: profile.into(),
+                path: "team".into(),
+            };
+            let moved = match mover {
+                "group move" => {
+                    let body = MoveGroupBody {
+                        source: at("default"),
+                        target: at("other"),
+                    };
+                    crate::server::api::move_group(State(state), Ok(Json(body))).await
+                }
+                "session move" => {
+                    let body = serde_json::from_value(serde_json::json!({"profile": "other"}));
+                    crate::server::api::rename_session(
+                        State(state),
+                        Path(id),
+                        Default::default(),
+                        Ok(Json(body.unwrap())),
+                    )
+                    .await
+                    .into_response()
+                }
+                _ => {
+                    let body = crate::daemon::RenameProfileBody {
+                        new_name: "moved".into(),
+                    };
+                    crate::server::api::rename_profile(
+                        State(state),
+                        Path("default".into()),
+                        Ok(Json(body)),
+                    )
+                    .await
+                    .into_response()
+                }
+            };
+            let status = moved.status();
+            let code = ApiErrorCode::from_headers(status, moved.headers(), false);
+            answers.push((mover, code));
+            release.notify_one();
+            within("switch returns", switch).await.unwrap();
+            if code == Some(ApiErrorCode::SwitchInProgress) {
+                assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "{mover}");
+            }
+        }
+        let refused = Some(ApiErrorCode::SwitchInProgress);
+        assert_eq!(
+            answers,
+            [
+                ("group move", refused),
+                ("session move", refused),
+                ("profile rename", refused)
+            ]
+        );
+    }
+
     /// A stop advances the lifecycle generation, which must not block the restore.
     #[tokio::test]
     #[serial_test::serial]
