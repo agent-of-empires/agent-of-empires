@@ -1350,9 +1350,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         client
             .conversation_store
             .clone_from(&record.conversation_store);
-        client
-            .conversation_files
-            .clone_from(&record.conversation_files);
+        client.store_agent.clone_from(&record.store_agent);
         client
             .keep_conversation
             .store(keep_conversation, std::sync::atomic::Ordering::Relaxed);

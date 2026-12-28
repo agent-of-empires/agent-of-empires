@@ -70,7 +70,7 @@ pub struct WorkerRecord {
     #[serde(default)]
     pub conversation_store: Option<PathBuf>,
     #[serde(default)]
-    pub conversation_files: Option<String>,
+    pub store_agent: Option<String>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -114,7 +114,7 @@ impl WorkerRecord {
             adapter_compat: None,
             execution: None,
             conversation_store: None,
-            conversation_files: None,
+            store_agent: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -171,7 +171,7 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
         },
         "degraded": "Proxy",
         "conversation_store": "/store",
-        "conversation_files": "projects/*/{session_id}.jsonl",
+        "store_agent": "claude",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
         "last_attached_at": 5_000_000_001_u64,

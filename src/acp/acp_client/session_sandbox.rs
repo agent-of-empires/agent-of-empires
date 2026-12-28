@@ -4,6 +4,7 @@
 use crate::acp::fs_handler::SandboxPathMap;
 use crate::containers::container_interface::VolumeMount;
 use crate::session::{SandboxInfo, WorkspaceInfo};
+use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 use std::path::{Path, PathBuf};
 
 use super::errors::AcpError;
@@ -246,7 +247,7 @@ pub(super) fn build_sandbox_docker_argv(
             !env_entries
                 .iter()
                 .any(|entry| entry.key() == store.config_dir_env || entry.key() == "HOME")
-                && !volume_hides_store(&sandbox_config.extra_volumes, &store.default_dir)
+                && !volume_hides_store(&sandbox_config.extra_volumes, store)
         })
     });
 
@@ -261,11 +262,20 @@ pub(super) fn build_sandbox_docker_argv(
 }
 
 /// Whether one of `extra_volumes` mounts over the agent's store or its conversations.
-fn volume_hides_store(extra_volumes: &[String], store_dir: &str) -> bool {
-    let store = Path::new(crate::session::config::container_config::CONTAINER_HOME).join(store_dir);
+fn volume_hides_store(extra_volumes: &[String], declared: &AgentStoreDeclaration) -> bool {
+    let store = Path::new(crate::session::config::container_config::CONTAINER_HOME)
+        .join(&declared.default_dir);
+    let conversations = declared
+        .transcript_layout()
+        .map(|layout| store.join(layout.directory));
     extra_volumes.iter().any(|volume| {
         let target = volume.split(':').nth(1).map(Path::new);
-        target.is_some_and(|target| target == store || target.starts_with(store.join("projects")))
+        target.is_some_and(|target| {
+            target == store
+                || conversations
+                    .as_ref()
+                    .is_some_and(|folder| target.starts_with(folder))
+        })
     })
 }
 
@@ -398,6 +408,7 @@ mod tests {
             let argv = build_sandbox_docker_argv(&config, &info, "/workspace").unwrap();
             assert_eq!(argv.conversation_store.is_some(), recorded, "{entry}");
         }
+        let claude = crate::session::capture::store::declared_store("claude").unwrap();
         for (volume, hidden) in [
             ("/h:/root", false),
             ("/h:/root/.claude/skills", false),
@@ -406,7 +417,7 @@ mod tests {
             ("/h:/root/.claude/projects/-workspace:ro", true),
         ] {
             assert_eq!(
-                volume_hides_store(&[volume.into()], ".claude"),
+                volume_hides_store(&[volume.into()], claude),
                 hidden,
                 "{volume}"
             );

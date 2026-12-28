@@ -4176,7 +4176,7 @@ impl HomeView {
 
     /// Confirm before flipping the selected session's view: enabling structured view
     /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable (claude), where the conversation continues via `--resume`
+    /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
     /// only an action string.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
@@ -4187,9 +4187,15 @@ impl HomeView {
             return;
         };
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
-        let keeps_context = self
-            .get_instance(&id)
-            .is_some_and(|inst| inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
+        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let agent = inst.effective_acp_agent();
+            if to_structured {
+                inst.acp_transcript_cli_resumable(&registry, &agent)
+            } else {
+                inst.terminal_resumes_acp_transcript(&registry, &agent)
+            }
+        });
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",

@@ -476,8 +476,8 @@ pub(super) async fn spawn_runner_detached(
     if let Some(store) = &launched_store.conversation {
         cmd.arg("--conversation-store").arg(store);
     }
-    if let Some(files) = crate::session::capture::store::conversation_files(&config.store_agent) {
-        cmd.arg("--conversation-files").arg(files);
+    if !config.store_agent.is_empty() {
+        cmd.arg("--store-agent").arg(&config.store_agent);
     }
     let explicit_version_dir = || {
         if sandbox_argv.is_some() {

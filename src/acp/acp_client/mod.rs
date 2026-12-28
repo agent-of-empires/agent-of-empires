@@ -105,7 +105,7 @@ use self::runner::spawn_runner_detached;
 #[cfg(debug_assertions)]
 use self::runner::take_injected_fresh_handshake_failure;
 use self::spawn::spawn_subprocess;
-use crate::session::capture::store::{conversation_files, transcript_dirs, LostProof};
+use crate::session::capture::store::{transcript_dirs, transcript_layout, LostProof};
 const CONNECTION_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a confirmed mode switch waits for the adapter's answer.
 const MODE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -144,8 +144,8 @@ pub struct AcpClient {
     runner_pid: Option<u32>,
     pub native_store: Option<crate::session::ExecutionBinding>,
     pub(crate) conversation_store: Option<PathBuf>,
-    /// The store's declared conversation file pattern.
-    pub(crate) conversation_files: Option<String>,
+    /// The agent whose declared store holds the conversation.
+    pub(crate) store_agent: Option<String>,
     adapter_name: Arc<std::sync::OnceLock<String>>,
     pub(crate) keep_conversation: Arc<std::sync::atomic::AtomicBool>,
     connection_shutdown: tokio_util::sync::CancellationToken,
@@ -453,7 +453,7 @@ impl Launch {
             runner_pid: None,
             native_store: None,
             conversation_store: None,
-            conversation_files: None,
+            store_agent: None,
             adapter_name: self.state.adapter_name.clone(),
             keep_conversation: self.state.keep_conversation.clone(),
             connection_shutdown: shutdown,
@@ -486,7 +486,7 @@ impl AcpClient {
             runner_pid: None,
             native_store: None,
             conversation_store: None,
-            conversation_files: None,
+            store_agent: None,
             adapter_name: Arc::default(),
             keep_conversation: Arc::default(),
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -827,7 +827,7 @@ impl AcpClient {
                     .and_then(|last| {
                         Some(Box::new(LostProof {
                             store: last.store.clone()?,
-                            pattern: conversation_files(&config.store_agent)?,
+                            layout: transcript_layout(&config.store_agent)?,
                             dirs: *last.transcripts.clone()?,
                         }))
                     }),
@@ -895,7 +895,7 @@ impl AcpClient {
             client.runner_pid = Some(runner_pid);
             client.native_store = launched_store.native;
             client.conversation_store = launched_store.conversation;
-            client.conversation_files = conversation_files(&config.store_agent);
+            client.store_agent = Some(config.store_agent.clone());
             client.reattach = Some(Box::new(reattach));
             return Ok(client);
         }
@@ -929,7 +929,7 @@ impl AcpClient {
         }
         client.native_store = launched_store.native;
         client.conversation_store = launched_store.conversation;
-        client.conversation_files = conversation_files(&config.store_agent);
+        client.store_agent = Some(config.store_agent.clone());
         Ok(client)
     }
 
@@ -1172,9 +1172,7 @@ impl AcpClient {
         client
             .conversation_store
             .clone_from(&self.conversation_store);
-        client
-            .conversation_files
-            .clone_from(&self.conversation_files);
+        client.store_agent.clone_from(&self.store_agent);
         Ok(client)
     }
 
@@ -1188,8 +1186,8 @@ impl AcpClient {
             transcripts: self
                 .conversation_store
                 .as_deref()
-                .zip(self.conversation_files.as_deref())
-                .and_then(|(store, pattern)| transcript_dirs(store, pattern, acp_session_id))
+                .zip(self.store_agent.as_deref().and_then(transcript_layout))
+                .and_then(|(store, layout)| transcript_dirs(layout, store, acp_session_id))
                 .map(Box::new),
         }
     }

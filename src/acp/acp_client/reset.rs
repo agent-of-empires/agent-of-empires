@@ -1004,9 +1004,9 @@ done
         std::fs::create_dir_all(used.join("projects/p")).unwrap();
         std::fs::write(used.join("projects/p/child.jsonl"), "").unwrap();
         // Recorded while `deleted` had its file, which is then removed.
-        let files = crate::session::capture::store::conversation_files("claude").unwrap();
+        let layout = crate::session::capture::store::transcript_layout("claude").unwrap();
         std::fs::write(used.join("projects/p/deleted.jsonl"), "").unwrap();
-        let seen = crate::session::capture::store::transcript_dirs(&used, &files, "deleted");
+        let seen = crate::session::capture::store::transcript_dirs(layout, &used, "deleted");
         std::fs::remove_file(used.join("projects/p/deleted.jsonl")).unwrap();
         // `deleted` was last used on this store and its transcript is gone, so it starts over.
         for (case, stored, fork_child, expected) in [

@@ -78,8 +78,9 @@ type PromptSendResult =
 
 /** What one send did, and where it left its text. `message` says why a send failed when the sender knows. */
 export type PromptSendOutcome =
-  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn. */
-  | { kind: "accepted"; promptId: string; queued: boolean }
+  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn, and
+   *  `edited` is its text when that was changed before it went out. */
+  | { kind: "accepted"; promptId: string; queued: boolean; edited?: string }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
   /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
@@ -1186,6 +1187,7 @@ export function useAcpSession(
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
       const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+        const edited = sent === text ? undefined : sent;
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
@@ -1227,7 +1229,7 @@ export function useAcpSession(
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
           reportAcpInteraction("prompt_queued");
           // The daemon parked it under this row id, which is the id it delivers under.
-          outcome = { kind: "accepted", promptId: result.queuedId, queued: true };
+          outcome = { kind: "accepted", promptId: result.queuedId, queued: true, edited };
           return;
         }
         if (result.kind === "worker_not_ready") {
@@ -1253,7 +1255,7 @@ export function useAcpSession(
             outcome = { kind: "uncertain", rowId: promptId, message };
             return;
           }
-          outcome = { kind: "accepted", promptId, queued: true };
+          outcome = { kind: "accepted", promptId, queued: true, edited };
           return;
         }
         if (result.kind === "queued_gone") {
@@ -1264,7 +1266,7 @@ export function useAcpSession(
           outcome = { kind: "refused", message: "This message was removed before it was sent." };
           return;
         }
-        outcome = { kind: "accepted", promptId, queued: false };
+        outcome = { kind: "accepted", promptId, queued: false, edited };
       });
       if (!admitted) {
         return {

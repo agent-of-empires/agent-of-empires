@@ -1,12 +1,17 @@
-//! An agent's native conversation store, routed from its declared `store`.
+//! An agent's native conversation store and the transcripts in it, from its declared `store`.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
+use anyhow::{Context, Result};
+use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout};
 
-use crate::session::conversation_carry::split_pattern;
+use crate::session::anchored_fs::missing_or_hostile;
+use crate::session::AnchoredDir;
+
+/// Encoded-cwd directories scanned for one session id. One entry per directory
+/// an account has ever run the agent in.
+const PROJECT_DIR_SCAN_MAX: usize = 4096;
 
 /// The store `agent` declares, under its native identity; an ACP key such as
 /// `claude-code` maps to the agent whose config it reads.
@@ -15,6 +20,97 @@ pub fn declared_store(agent: &str) -> Option<&'static AgentStoreDeclaration> {
         .native_config_agent
         .unwrap_or(agent);
     crate::agents::native_definition(native)?.native_store
+}
+
+pub fn transcript_layout(agent: &str) -> Option<TranscriptLayout<'static>> {
+    declared_store(agent)?.transcript_layout()
+}
+
+/// The `{cwd}` of a transcript layout: every char other than ASCII alphanumerics and `-`
+/// becomes `-`.
+pub fn encode_claude_project_path(project_path: &str) -> String {
+    project_path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+pub fn transcript_path(
+    layout: TranscriptLayout,
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+) -> PathBuf {
+    store
+        .join(layout.directory)
+        .join(encode_claude_project_path(agent_cwd))
+        .join(format!("{session_id}{}", layout.suffix))
+}
+
+/// Whether the transcript is a file. Only a lookup that reports it missing is `Some(false)`;
+/// one that can't tell (permissions, I/O, a link loop) is `None`, so neither a fresh launch
+/// nor a confirmation rests on it.
+pub fn transcript_lookup(
+    layout: TranscriptLayout,
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+) -> Option<bool> {
+    match std::fs::metadata(transcript_path(layout, store, agent_cwd, session_id)) {
+        Ok(metadata) => Some(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// [`transcript_lookup`] in the store a host launch of `agent` resolves; `None` when the
+/// agent declares no layout or its store doesn't resolve.
+pub fn host_transcript_lookup(
+    agent: &str,
+    project_path: &str,
+    session_id: &str,
+    host_env: &[String],
+    declared: Option<&Path>,
+) -> Option<bool> {
+    let layout = transcript_layout(agent)?;
+    let store = host_store(agent, declared, host_env).ok()?;
+    let cwd = super::canonicalize_or_raw(project_path);
+    transcript_lookup(layout, &store, &cwd.to_string_lossy(), session_id)
+}
+
+/// The store the launched pane of `agent` will read and write: the declared
+/// `session.agent_config_dir`, which wrappers export after AoE hands the launch
+/// its environment, then `config_dir_env` from the host environment or AoE's
+/// own, then the default, as `crate::hooks::agent_settings_path_in` resolves it.
+pub fn host_store(agent: &str, declared: Option<&Path>, host_env: &[String]) -> Result<PathBuf> {
+    let store =
+        declared_store(agent).with_context(|| format!("{agent} declares no native store"))?;
+    let ambient = crate::hooks::resolve_config_dir_override(&store.config_dir_env, host_env)
+        .map(PathBuf::from);
+    let home = dirs::home_dir();
+    let inputs = StoreInputs {
+        recorded: None,
+        declared,
+        ambient: ambient.as_deref(),
+        home: home.as_deref(),
+        container: false,
+    };
+    Ok(resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
+}
+
+/// The file name `layout` gives `session_id`.
+pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<String> {
+    anyhow::ensure!(
+        super::is_valid_session_id(session_id),
+        "invalid conversation id {session_id:?}"
+    );
+    Ok(format!("{session_id}{}", layout.suffix))
 }
 
 /// A directory as it was: a retargeted link, a swapped mount or a new folder differs.
@@ -38,19 +134,23 @@ impl DirId {
     }
 }
 
-/// The directories a store's declared `conversation_files` pattern led to for one conversation.
+/// The directories a store's declared `transcript` layout led to for one conversation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TranscriptDirs {
-    /// The folder before the pattern's `*`.
+    /// The layout's `<dir>`.
     root: DirId,
-    /// The `*` folder that held the conversation, by name.
+    /// The `{cwd}` folder that held the conversation, by name.
     folder: (String, DirId),
 }
 
 /// Where `store` holds `session_id`; `None` unless its file is there.
-pub fn transcript_dirs(store: &Path, pattern: &str, session_id: &str) -> Option<TranscriptDirs> {
-    let (root, leaf) = split_pattern(pattern, session_id).ok()?;
-    let root = store.join(root);
+pub fn transcript_dirs(
+    layout: TranscriptLayout,
+    store: &Path,
+    session_id: &str,
+) -> Option<TranscriptDirs> {
+    let leaf = transcript_name(layout, session_id).ok()?;
+    let root = store.join(layout.directory);
     let folder = std::fs::read_dir(&root)
         .ok()?
         .flatten()
@@ -67,16 +167,16 @@ pub fn transcript_dirs(store: &Path, pattern: &str, session_id: &str) -> Option<
 /// Whether the conversation is certainly gone, for a caller about to replace its id: the
 /// directories it was seen under are still there, and each one can be searched.
 pub fn transcript_certainly_absent(
+    layout: TranscriptLayout,
     store: &Path,
-    pattern: &str,
     session_id: &str,
     last: &TranscriptDirs,
 ) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
-    let Ok((root, leaf)) = split_pattern(pattern, session_id) else {
+    let Ok(leaf) = transcript_name(layout, session_id) else {
         return false;
     };
-    let root = store.join(root);
+    let root = store.join(layout.directory);
     let (name, folder) = &last.folder;
     // A folder that is gone may have been moved with the conversation in it.
     if DirId::of(&root).as_ref() != Some(&last.root)
@@ -105,19 +205,77 @@ pub fn transcript_certainly_absent(
 #[derive(Debug, Clone)]
 pub struct LostProof {
     pub store: PathBuf,
-    pub pattern: String,
+    pub layout: TranscriptLayout<'static>,
     pub dirs: TranscriptDirs,
 }
 
 impl LostProof {
     pub fn certainly_gone(&self, session_id: &str) -> bool {
-        transcript_certainly_absent(&self.store, &self.pattern, session_id, &self.dirs)
+        transcript_certainly_absent(self.layout, &self.store, session_id, &self.dirs)
     }
 }
 
-/// The conversation file pattern `agent`'s store declares.
-pub fn conversation_files(agent: &str) -> Option<String> {
-    declared_store(agent)?.conversation_files.clone()
+/// Each working directory's path to a transcript, and what is there, as
+/// `AnchoredDir::regular_lookup` answers it.
+pub type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
+
+/// The paths of `found` that are regular files, and the first lookup that couldn't tell
+/// whether one is there. A stray file or link among the directories holds none.
+pub fn regular_transcripts(found: Transcripts) -> (Vec<PathBuf>, Option<anyhow::Error>) {
+    let mut files = Vec::new();
+    let mut unknown = None;
+    for (relative, lookup) in found {
+        match lookup {
+            Ok(Some(true)) => files.push(relative),
+            Err(error) if !missing_or_hostile(&error) => {
+                unknown.get_or_insert_with(|| {
+                    error.context(format!("looking up {}", relative.display()))
+                });
+            }
+            _ => {}
+        }
+    }
+    (files, unknown)
+}
+
+/// Every file `layout` can name for `session_id` under `root`, in any working directory.
+///
+/// The encoded directory is derived from the cwd the agent ran in, which for a
+/// sandboxed session is the container's workspace path rather than the host's,
+/// so this scans instead of recomputing it. A session that moved between
+/// directories has one transcript per cwd it spoke in.
+/// The second value says the scan stopped at `PROJECT_DIR_SCAN_MAX`, so a transcript may
+/// exist beyond it.
+pub fn transcripts_by_id(
+    layout: TranscriptLayout,
+    root: &AnchoredDir,
+    session_id: &str,
+) -> Result<(Transcripts, bool)> {
+    let leaf = transcript_name(layout, session_id)?;
+    let projects = Path::new(layout.directory);
+    if root.directory_modified(projects)?.is_none() {
+        return Ok((Vec::new(), false));
+    }
+    let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
+    let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
+    if capped {
+        tracing::warn!(
+            target: "session.store",
+            root = %root.path().display(),
+            scanned = PROJECT_DIR_SCAN_MAX,
+            "stopped scanning the account's projects at the cap; a transcript \
+             beyond it will not be carried"
+        );
+    }
+    let found = encoded_dirs
+        .into_iter()
+        .map(|encoded| {
+            let relative = projects.join(encoded).join(&leaf);
+            let lookup = root.regular_lookup(&relative);
+            (relative, lookup)
+        })
+        .collect();
+    Ok((found, capped))
 }
 
 /// The identity a store path is compared by: symlinks resolved, a missing
@@ -232,7 +390,7 @@ mod tests {
             default_dir: ".example".into(),
             export_default: false,
             pin_per_conversation: true,
-            conversation_files: None,
+            transcript: None,
         };
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
@@ -288,18 +446,34 @@ mod tests {
     }
 
     #[test]
+    fn encode_claude_project_path_replaces_non_alphanumerics() {
+        for (input, expected) in [
+            ("/Users/foo/bar", "-Users-foo-bar"),
+            ("my-project-123", "my-project-123"),
+            (
+                "/home/user/my project (copy)",
+                "-home-user-my-project--copy-",
+            ),
+        ] {
+            assert_eq!(encode_claude_project_path(input), expected);
+        }
+    }
+
+    #[test]
     fn claude_keeps_its_bundled_store_under_both_native_names() {
         for name in ["claude", "claude-code"] {
             let store = declared_store(name).expect("bundled Claude declares a store");
             assert_eq!(store.config_dir_env, "CLAUDE_CONFIG_DIR");
             assert_eq!(store.default_dir, ".claude");
+            let layout = transcript_layout(name).expect("bundled Claude declares a layout");
+            assert_eq!((layout.directory, layout.suffix), ("projects", ".jsonl"));
         }
     }
 
     /// Only a search of the same, readable directories proves a conversation gone.
     #[test]
     fn a_transcript_is_gone_only_from_the_directories_that_held_it() {
-        const FILES: &str = "projects/*/{session_id}.jsonl";
+        let layout = transcript_layout("claude").unwrap();
         let id = "11111111-1111-4111-8111-111111111111";
         let tmp = tempfile::tempdir().unwrap();
         let at = |path: &str| tmp.path().join(path);
@@ -312,8 +486,8 @@ mod tests {
         link("one", "store/projects");
         std::fs::write(&file, "").unwrap();
         let store = at("store");
-        let seen = transcript_dirs(&store, FILES, id).unwrap();
-        let gone = || transcript_certainly_absent(&store, FILES, id, &seen);
+        let seen = transcript_dirs(layout, &store, id).unwrap();
+        let gone = || transcript_certainly_absent(layout, &store, id, &seen);
         assert!(!gone(), "it is there");
         std::fs::remove_file(&file).unwrap();
         assert!(gone(), "deleted");
@@ -345,12 +519,12 @@ mod tests {
 
         std::fs::remove_file(at("store/projects")).unwrap();
         link("two", "store/projects");
-        assert_eq!(transcript_dirs(&store, FILES, id), None, "nothing seen");
+        assert_eq!(transcript_dirs(layout, &store, id), None, "nothing seen");
         let file = at(&format!("two/launch/{id}.jsonl"));
         std::fs::write(&file, "").unwrap();
-        let seen = transcript_dirs(&store, FILES, id).unwrap();
+        let seen = transcript_dirs(layout, &store, id).unwrap();
         std::fs::remove_file(&file).unwrap();
-        let gone = || transcript_certainly_absent(&store, FILES, id, &seen);
+        let gone = || transcript_certainly_absent(layout, &store, id, &seen);
         mode(0o000);
         let denied = gone();
         let enforced = std::fs::read_dir(at("two/launch")).is_err();

@@ -252,6 +252,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
     }
     if (acp.profile?.initial_mode) details.push(`ACP initial mode: ${acp.profile.initial_mode}`);
+    if (acp.transcript_shared_with_cli !== undefined) {
+      details.push(`ACP conversation resumable in the agent's CLI: ${acp.transcript_shared_with_cli ? "yes" : "no"}`);
+    }
     details.push(
       `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );

@@ -125,9 +125,9 @@ pub struct AcpRunnerArgs {
     /// Native store of the agent's conversations.
     #[arg(long)]
     pub conversation_store: Option<PathBuf>,
-    /// The store's declared conversation file pattern.
+    /// The agent whose declared store holds the conversations.
     #[arg(long)]
-    pub conversation_files: Option<String>,
+    pub store_agent: Option<String>,
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
@@ -254,9 +254,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     record
         .conversation_store
         .clone_from(&args.conversation_store);
-    record
-        .conversation_files
-        .clone_from(&args.conversation_files);
+    record.store_agent.clone_from(&args.store_agent);
     record.adapter_compat = args
         .adapter_compat
         .as_deref()
@@ -809,7 +807,7 @@ mod tests {
             adapter_compat: None,
             execution: None,
             conversation_store: None,
-            conversation_files: None,
+            store_agent: None,
             proxy_launch_config: None,
             adapter_version_dir: None,
             agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
