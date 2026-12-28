@@ -260,8 +260,8 @@ pub(crate) async fn ensure_container_holding_exclusion(
 }
 
 /// [`ensure_container_holding_exclusion`] for a switch to `agent`, or to `provider` with the
-/// same agent. The row names either only once the agent runs, so a container that replaced
-/// another one, or was planned for `provider`, comes back unsaved.
+/// same agent. The row names either only once the agent runs, so its container comes back
+/// unsaved.
 pub(crate) async fn ensure_container_for_switch(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
@@ -290,10 +290,11 @@ pub(crate) async fn ensure_container_for_switch(
 }
 
 /// The container of an agent or provider switch that is not saved yet. The row still names the one
-/// it replaced, which stays set aside, so no other launch removes that one.
+/// it replaced, if any, which stays set aside, so no other launch removes that one.
 #[derive(Clone)]
 pub(crate) struct UnsavedContainer {
     session: String,
+    from: crate::process::worker_registry::SwitchedFrom,
     container: crate::containers::DockerContainer,
     created: bool,
     sandbox: Option<crate::session::SandboxInfo>,
@@ -312,8 +313,8 @@ impl UnsavedContainer {
         self.container.settle_aside();
     }
 
-    /// Takes the replaced container back after a failed switch, unless the switch was saved or
-    /// a worker still runs. The next launch then takes it back.
+    /// Removes the container of a failed switch and takes the one it replaced back, unless the
+    /// switch was saved or a worker still runs. The next launch then settles them.
     pub(crate) async fn undo(
         self,
         state: &Arc<crate::server::AppState>,
@@ -336,7 +337,7 @@ impl UnsavedContainer {
         .await;
         if let Err(error) = undone {
             tracing::warn!(target: "containers.runtime", %session, error = %format_args!("{error:#}"),
-                "kept both sandbox containers of a failed switch; the next start of the session takes the old one back");
+                "kept the sandbox container of a failed switch; the next start of the session goes back to the old one");
         }
     }
 
@@ -356,15 +357,22 @@ impl UnsavedContainer {
         store.storage().verify_bound_profile()?;
         let (rows, _) = store.storage().load_complete_with_groups()?;
         let row = rows.iter().find(|row| row.id == self.session);
-        if row.is_none_or(|row| id(&row.sandbox_info).as_ref() == Some(&built)) {
+        let Some(row) = row else {
+            return Ok(());
+        };
+        // The id alone does not say that the switch was saved: a paired terminal records the
+        // container it finds, and Apple Container gives a new one the id of the last.
+        let unsaved = row.is_structured()
+            && crate::process::worker_registry::SwitchedFrom::of(row) == self.from;
+        if !unsaved && id(&row.sandbox_info).as_ref() == Some(&built) {
             return Ok(());
         }
         Ok(self.container.abandon_created(&built, false)?)
     }
 }
 
-/// Refuses a switch to the Terminal view while the session's container is one that an agent or
-/// provider switch has not saved yet.
+/// Refuses a switch to the Terminal view while the session's container may be one that an agent
+/// or provider switch has not saved yet.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "The session stays in the structured view, because a switch of its agent or provider is not \
@@ -405,12 +413,11 @@ fn ensure_container_blocking(
     let recorded = recorded.and_then(|sandbox| sandbox.container_id.clone());
     let current = crate::containers::DockerContainer::from_session_id(&instance.id);
     // The target of a switch under way may be starting in the container it would remove.
-    let undoes = !worker_up
-        && (switch.is_some() || !exclusion.state.acp_supervisor.is_switching(&instance.id));
+    let switching = switch.is_none() && exclusion.state.acp_supervisor.is_switching(&instance.id);
+    let undoes = !worker_up && !switching;
     // The Terminal launch that follows would record the container of an unsaved switch.
     if instance.terminal_destination_preflight
-        && !undoes
-        && current.replaced_is(recorded.as_deref())?
+        && (switching || worker_up && current.replaced_is(recorded.as_deref())?)
     {
         return Err(SwitchUnfinished.into());
     }
@@ -437,8 +444,7 @@ fn ensure_container_blocking(
     let (container, created) = instance
         .ensure_structured_agent_container_in(&**store, exclusion.before_start_hook(store))
         .context("ensuring sandbox container")?;
-    let unsaved = switch.filter(|_| provider.is_some() || container.has_aside());
-    if let Some((_, unsaved)) = unsaved {
+    if let Some((_, unsaved)) = switch {
         let current = store
             .storage()
             .acquire_instance_lifecycle_lock(&instance.id)
@@ -446,6 +452,7 @@ fn ensure_container_blocking(
         abandon_if_superseded(current, store, instance, &container, created)?;
         *unsaved = Some(UnsavedContainer {
             session: instance.id.clone(),
+            from: crate::process::worker_registry::SwitchedFrom::of(instance),
             container,
             created,
             sandbox: instance.sandbox_info.clone(),
@@ -621,7 +628,8 @@ find_resource() {
             return 0
         fi
     done
-    echo "Error: No such container: $1" >&2
+    # As Docker and as Apple Container say it.
+    echo "Error: No such container: $1, container not found: $1" >&2
     return 1
 }
 # One `-e` value or env-file entry; a bare name takes the caller's value, if it has one.
@@ -1758,6 +1766,43 @@ mod tests {
         }
     }
 
+    /// A restart into another tool that fails removes the container it built, also when the
+    /// session had none to take back.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_failed_tool_switch_keeps_no_container_when_there_was_none() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (_state, store) = native(&instance).await;
+        let built = runtime.path().join("resources/built-original");
+        let target = built.clone();
+        tokio::task::spawn_blocking(move || {
+            let built_for = Some("fish".into());
+            let old = crate::session::OldContainer::Replace { built_for };
+            let generation = instance.lifecycle_generation;
+            assert!(instance.clear_reserved_restart_container(&*store, generation, old)?);
+            let hook = &mut Instance::mint_before_start_env;
+            let (container, _) = instance.ensure_structured_agent_container_in(&*store, hook)?;
+            assert!(target.exists(), "precondition");
+            container.undo_switch(&instance.container_agent_identity()?)?;
+            anyhow::Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!built.exists());
+    }
+
     /// No label says which tool an old container was built for. After a switch that fails, the
     /// new tool never runs in it, and switching back does.
     #[cfg(unix)]
@@ -2463,6 +2508,95 @@ mod tests {
             live.reconcile_from_store(&stored).unwrap();
             let planned = live.sandbox_info.unwrap().provider;
             assert_eq!(planned.as_deref(), Some(provider), "{what}, {end}");
+        }
+    }
+
+    /// A session may have no container, as after one was removed by hand. A switch that fails
+    /// removes the one it built, and one that is cut off leaves none that a stop does not stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_failed_switch_keeps_no_container_when_there_was_none() {
+        use crate::server::test_support as support;
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        use axum::extract::{Path, Query, State};
+        let _env = crate::session::test_support::unset_claude_auth_routes();
+        // Apple Container gives the new one the id that the row still has.
+        let rows = [
+            (Docker, None, false),
+            (Docker, None, true),
+            (AppleContainer, Some("built-target"), false),
+        ];
+        let runs = [("agent", "codex"), ("provider", "api")];
+        for (what, pick, (binary, recorded, cut)) in runs
+            .into_iter()
+            .flat_map(|(what, pick)| rows.map(|row| (what, pick, row)))
+        {
+            let case = format!("{what} {binary:?} cut={cut}");
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| c.sandbox.container_runtime = binary)
+                .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let bin = runtime.path().join("bin");
+            std::os::unix::fs::symlink(bin.join("docker"), bin.join("container")).unwrap();
+            std::fs::write(runtime.path().join("next-id"), "built-target").unwrap();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut row = construction_instance(&project);
+            (row.tool, row.agent_name) = ("claude".into(), Some("claude".into()));
+            row.agent_provider = Some("vertex".into());
+            let sandbox = row.sandbox_info.as_mut().unwrap();
+            sandbox.provider = Some("vertex".into());
+            sandbox.container_id = recorded.map(Into::into);
+            let _hooks = ConstructionHookCleanup(row.id.clone());
+            let id = row.id.clone();
+            let built = runtime.path().join("resources/built-target");
+            let stored = || {
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                let sandbox = row.sandbox_info.unwrap();
+                (row.agent_name, sandbox.provider, sandbox.container_id)
+            };
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let before = stored();
+            let launching = Arc::new(tokio::sync::Notify::new());
+            let (started, target) = (launching.clone(), built.clone());
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
+                assert!(target.exists(), "precondition");
+                started.notify_one();
+                Box::pin(async move {
+                    if cut {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(crate::acp::acp_client::AcpError::Spawn("no adapter".into()))
+                })
+            });
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let switch = crate::server::api::switch_for_test(state.clone(), id.clone(), what, pick);
+            if cut {
+                tokio::select! {
+                    _ = switch => panic!("{case}: the launch waits"),
+                    () = launching.notified() => {}
+                }
+                assert_eq!(stored(), before, "{case}");
+                let stop = crate::server::api::shutdown_acp(
+                    State(state),
+                    Path(id),
+                    Query(Default::default()),
+                );
+                let status = axum::response::IntoResponse::into_response(stop.await).status();
+                assert!(status.is_success(), "{case}: {status}");
+                let running = std::fs::read_to_string(built.join("running")).unwrap();
+                assert_eq!(running, "false", "{case}");
+            } else {
+                let answer = switch.await;
+                assert!(!answer.status().is_success(), "{case}");
+                let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+                assert!(calls.lines().any(|call| call.starts_with("run ")), "{case}");
+                assert!(!built.exists(), "{case}");
+            }
+            assert_eq!(stored(), before, "{case}");
         }
     }
 
