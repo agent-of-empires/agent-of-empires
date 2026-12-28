@@ -373,15 +373,25 @@ describe("pending queued rows", () => {
     expect(loadedIds("pr-full")).toEqual(["a"]);
   });
 
-  it("keeps no outdated text of a row when storage refuses its edit, and stores the edit once it fits", () => {
-    cacheSet("pr-old", withRows(row("a", { text: "deploy" })));
-    leaveRoom(0);
+  it("keeps no outdated text of a row when storage refuses its edit, and stores the edit once it fits", async () => {
     const edited = row("a", { text: "do not deploy", pendingEdit: true });
-    cacheSet("pr-old", withRows(edited));
-    expect(pendingKeys("pr-old")).toEqual([]);
-    vi.restoreAllMocks();
+    const refuse = (id: string) => {
+      cacheSet(id, withRows(row("a", { text: "deploy" })));
+      leaveRoom(0);
+      cacheSet(id, withRows(edited));
+      vi.restoreAllMocks();
+      expect(pendingKeys(id)).toEqual([]);
+    };
+    refuse("pr-old");
     cacheSet("pr-old", withRows(edited));
     expect(loadedPending("pr-old")).toEqual([{ id: "a", text: "do not deploy" }]);
+
+    // Unless another tab dropped the row meanwhile.
+    refuse("pr-gone");
+    localStorage.setItem(`${PENDING_DONE_KEY_PREFIX}pr-gone:a`, JSON.stringify({ savedAt: Date.now() }));
+    cacheSet("pr-gone", withRows(edited));
+    expect(pendingKeys("pr-gone")).toEqual([]);
+    expect(isQueuedReplayBlocked("pr-gone", "a")).toBe(true);
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
