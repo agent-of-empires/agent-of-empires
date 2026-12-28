@@ -870,6 +870,32 @@ fn carry_refuses_unproven_destination_before_writing() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn a_required_carry_refuses_a_project_directory_it_cannot_search() {
+    use std::fs::{set_permissions, Permissions};
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("source/projects/-work");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(home.path().join("source/projects/.DS_Store"), "").unwrap();
+    let carry = ConversationCarry {
+        agent: "claude",
+        layout: transcript_layout("claude").unwrap(),
+        source_root: home.path().join("source"),
+        target_root: home.path().join("target"),
+        session_ids: vec!["11111111-2222-3333-4444-555555555555".into()],
+        required: true,
+    };
+    set_permissions(&project, Permissions::from_mode(0o000)).unwrap();
+    let refused = carry.execute();
+    set_permissions(&project, Permissions::from_mode(0o700)).unwrap();
+    assert!(refused.is_err(), "an unsearched project passed as empty");
+    assert!(carry.execute().unwrap().is_empty());
+}
+
 /// A restart's copy to the new account failed, so its row goes back to the account it was on.
 #[derive(Debug, thiserror::Error)]
 #[error("Could not copy your conversation to the new account. Your conversation is safe.")]
@@ -913,7 +939,14 @@ impl ConversationCarry {
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
             let (found, capped) = transcripts_by_id(self.layout, &source, session_id)?;
-            let relatives = regular_transcripts(found);
+            let (relatives, mut unknown) = regular_transcripts(found);
+            if self.required {
+                if let Some(error) = unknown.take() {
+                    return Err(error);
+                }
+            } else if let Some(error) = &unknown {
+                tracing::warn!(target: "session.store", error = %format_args!("{error:#}"), "could not search every project for the transcript");
+            }
             if relatives.is_empty() {
                 anyhow::ensure!(
                     !(self.required && capped),
@@ -927,7 +960,8 @@ impl ConversationCarry {
                     copied = false;
                 }
             }
-            if copied {
+            // An unsearched directory may hold a newer transcript.
+            if copied && unknown.is_none() {
                 confirmed.insert(session_id.clone());
             } else {
                 anyhow::ensure!(
@@ -1094,7 +1128,10 @@ fn relocate_known_bindings(
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
         let (found, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
-        let relatives = regular_transcripts(found);
+        let (relatives, unknown) = regular_transcripts(found);
+        if let Some(error) = unknown {
+            return Err(error);
+        }
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -1253,7 +1290,8 @@ fn try_copy_fork_conversation(
         .context("the fork's agent names no conversation file")?;
     let target = AnchoredDir::open(&child_store)?;
     let (kept, _) = transcripts_by_id(layout, &target, session_id)?;
-    if !regular_transcripts(kept).is_empty() {
+    // A lookup that can't tell is left to the publish below, which never replaces.
+    if !regular_transcripts(kept).0.is_empty() {
         return Ok(());
     }
 

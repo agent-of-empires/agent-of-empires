@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout};
 
+use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::AnchoredDir;
 
 /// Encoded-cwd directories scanned for one session id. One entry per directory
@@ -115,13 +116,23 @@ pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<Str
 /// `AnchoredDir::regular_lookup` answers it.
 pub type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
 
-/// The paths of `found` that are regular files.
-pub fn regular_transcripts(found: Transcripts) -> Vec<PathBuf> {
-    found
-        .into_iter()
-        .filter(|(_, lookup)| matches!(lookup, Ok(Some(true))))
-        .map(|(relative, _)| relative)
-        .collect()
+/// The paths of `found` that are regular files, and the first lookup that couldn't tell
+/// whether one is there. A stray file or link among the directories holds none.
+pub fn regular_transcripts(found: Transcripts) -> (Vec<PathBuf>, Option<anyhow::Error>) {
+    let mut files = Vec::new();
+    let mut unknown = None;
+    for (relative, lookup) in found {
+        match lookup {
+            Ok(Some(true)) => files.push(relative),
+            Err(error) if !missing_or_hostile(&error) => {
+                unknown.get_or_insert_with(|| {
+                    error.context(format!("looking up {}", relative.display()))
+                });
+            }
+            _ => {}
+        }
+    }
+    (files, unknown)
 }
 
 /// Every file `layout` can name for `session_id` under `root`, in any working directory.
