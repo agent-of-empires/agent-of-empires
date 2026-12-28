@@ -2484,7 +2484,7 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
 }
 
 /// A `tailscale` whose Serve config is the returned file. With `AOE_TEST_SERVE_GO` set, adding a
-/// route returns once that file exists.
+/// route returns once that file exists. With `AOE_TEST_SERVE_OFF_HANGS` set, removing one hangs.
 fn fake_tailnet(h: &mut TuiTestHarness) -> std::path::PathBuf {
     let bin = h.home_path().join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -2498,7 +2498,9 @@ case "$*" in
   "serve --bg "*)
     route "$4" > "$AOE_TEST_SERVE_STATE"
     until test -z "$AOE_TEST_SERVE_GO" || test -f "$AOE_TEST_SERVE_GO"; do sleep 0.05; done ;;
-  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --https=443 off")
+    test -z "$AOE_TEST_SERVE_OFF_HANGS" || exec sleep 10
+    echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
 esac
 "#,
     );
@@ -2591,50 +2593,65 @@ fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
 }
 
 /// The plugin host starts last, after the route, and its start can wait on the plugin database.
+/// Whether that step ends before the forced exit begins, during its cleanup or never, a start that
+/// got a signal must not say that it is ready.
 #[test]
 #[parallel]
 fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
-    let mut h = TuiTestHarness::new_in_tmp("serve_plugin_blocked_start");
-    h.append_config("[logging]\nfile_path = \"start.log\"\nrotation = \"never\"");
-    h.set_env("AOE_LOG_LEVEL", "info");
-    let state = fake_tailnet(&mut h);
-    let go = h.home_path().join("serve.go");
-    h.set_env("AOE_TEST_SERVE_GO", &go);
-    let app = app_dir_in(h.home_path());
-    // Each owed cleanup waits out SQLite's 5 s busy timeout, so together they outlast this test.
-    let owed = app.join("suggestions-cleanup-pending");
-    std::fs::create_dir_all(&owed).unwrap();
-    for n in 0..12 {
-        std::fs::write(owed.join(format!("acme.gone{n}")), "").unwrap();
-    }
-    let port = pick_free_port().to_string();
-    let mut daemon = h
-        .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
-        .spawn()
-        .unwrap();
-    let wait_for_file = |path: &std::path::Path, text: &str| {
-        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
-            let found = std::fs::read_to_string(path).unwrap_or_default();
-            found.contains(text).then_some(()).ok_or(found)
-        });
-    };
-    wait_for_file(&state, "Proxy");
-    // The host has opened its database by now, and does not write to it before it starts.
-    let db = rusqlite::Connection::open(app.join("plugin_events.db")).unwrap();
-    db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::fs::write(&go, "").unwrap();
-    wait_for_file(
-        &app.join("start.log"),
-        "could not clear published suggestions",
-    );
+    for unblocked in ["never", "at once", "during the forced exit"] {
+        let mut h = TuiTestHarness::new_in_tmp("serve_plugin_blocked_start");
+        h.append_config("[logging]\nfile_path = \"start.log\"\nrotation = \"never\"");
+        h.set_env("AOE_LOG_LEVEL", "info");
+        let state = fake_tailnet(&mut h);
+        let go = h.home_path().join("serve.go");
+        h.set_env("AOE_TEST_SERVE_GO", &go);
+        if unblocked == "during the forced exit" {
+            h.set_env("AOE_TEST_SERVE_OFF_HANGS", "1");
+        }
+        let app = app_dir_in(h.home_path());
+        // Each owed cleanup waits out SQLite's 5 s busy timeout, so together they outlast this test.
+        let owed = app.join("suggestions-cleanup-pending");
+        std::fs::create_dir_all(&owed).unwrap();
+        for n in 0..12 {
+            std::fs::write(owed.join(format!("acme.gone{n}")), "").unwrap();
+        }
+        let port = pick_free_port().to_string();
+        let mut daemon = h
+            .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
+            .spawn()
+            .unwrap();
+        let wait_for_file = |path: &std::path::Path, text: &str| {
+            wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+                let found = std::fs::read_to_string(path).unwrap_or_default();
+                found.contains(text).then_some(()).ok_or(found)
+            });
+        };
+        wait_for_file(&state, "Proxy");
+        // The host has opened its database by now, and does not write to it before it starts.
+        let db = rusqlite::Connection::open(app.join("plugin_events.db")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(&go, "").unwrap();
+        let log = app.join("start.log");
+        wait_for_file(&log, "could not clear published suggestions");
 
-    let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-    wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
-        let exited = daemon.try_wait().unwrap();
-        exited.ok_or_else(|| "still starting".to_string())
-    });
-    assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+        let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        if unblocked == "during the forced exit" {
+            wait_for_file(&log, "forcing exit");
+        }
+        if unblocked != "never" {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+            let exited = daemon.try_wait().unwrap();
+            exited.ok_or_else(|| "still starting".to_string())
+        });
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("daemon ready"), "{unblocked}: {log}");
+        if unblocked != "during the forced exit" {
+            assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+        }
+    }
 }
 
 /// Answer one CityHall bundle request and report its head.

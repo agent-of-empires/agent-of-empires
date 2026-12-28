@@ -1758,45 +1758,53 @@ pub(crate) async fn start_server(
         .await;
     };
 
-    tracing::info!(
-        target: "serve.lifecycle",
-        host,
-        port = local_port,
-        socket = %socket_path.display(),
-        auth_mode = ?auth_mode,
-        remote,
-        core_only,
-        "daemon ready"
-    );
-    drop(progress);
-    notify_ready("daemon ready").await;
-    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
-    // slow first install never holds the readiness deadline. The job waits out the auto-update
-    // sweep itself, so the daemon is not blocked while plugins download/build.
-    if !cityhall_plugins.is_empty() {
-        let started = super::api::plugins::start_bundle_plugins_job(
-            state.clone(),
-            cityhall_plugins,
-            crate::session::cityhall_bundle::PluginApproval::Publisher,
-            crate::session::cityhall_bundle::ApplyReport::default(),
-            None,
-            Some(auto_update_complete_rx),
-        );
-        if !started {
-            tracing::warn!(
-                target: "serve.cityhall",
-                "another plugin operation is running; CityHall bundle plugins were not provisioned"
-            );
-        }
-    }
-    // Publish counts after readiness so its initial status cannot overwrite them.
-    super::systemd_reconcile::push_status(&state).await;
-
-    drop(transaction);
     let signal_task = tokio::spawn(shutdown_signal);
     serving.cancel();
-    // A forced exit that has already begun finishes its cleanup and ends the process here.
+    // A forced exit that has already begun finishes its cleanup and ends the process here, so
+    // nothing below can announce a Daemon that never serves.
     let _ = forced_exit.await;
+    // After a signal, the lock stays held until this process is gone: a Client that gets the lock
+    // while the socket still accepts would select this Daemon and not wait for the next one.
+    let _never_ready = if state.shutdown.is_cancelled() {
+        Some((transaction, progress))
+    } else {
+        tracing::info!(
+            target: "serve.lifecycle",
+            host,
+            port = local_port,
+            socket = %socket_path.display(),
+            auth_mode = ?auth_mode,
+            remote,
+            core_only,
+            "daemon ready"
+        );
+        drop(progress);
+        notify_ready("daemon ready").await;
+        // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+        // slow first install never holds the readiness deadline. The job waits out the auto-update
+        // sweep itself, so the daemon is not blocked while plugins download/build.
+        if !cityhall_plugins.is_empty() {
+            let started = super::api::plugins::start_bundle_plugins_job(
+                state.clone(),
+                cityhall_plugins,
+                crate::session::cityhall_bundle::PluginApproval::Publisher,
+                crate::session::cityhall_bundle::ApplyReport::default(),
+                None,
+                Some(auto_update_complete_rx),
+            );
+            if !started {
+                tracing::warn!(
+                    target: "serve.cityhall",
+                    "another plugin operation is running; CityHall bundle plugins were not provisioned"
+                );
+            }
+        }
+        // Publish counts after readiness so its initial status cannot overwrite them.
+        super::systemd_reconcile::push_status(&state).await;
+
+        drop(transaction);
+        None
+    };
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
     let tcp_app = app.clone();
