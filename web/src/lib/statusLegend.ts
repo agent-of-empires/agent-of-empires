@@ -2,7 +2,7 @@ import type { SessionStatus } from "./types";
 import { STATUS_TEXT_CLASS } from "./session";
 import { meaningText } from "./sidebarMarks";
 
-/** One meaning of a status glyph, shared by the sidebar legend and the glyph's tooltip. */
+/** One meaning of a status glyph, shared by Help and the glyph's tooltip. */
 export interface StatusMeaning {
   label: string;
   description: string;
@@ -64,7 +64,7 @@ export function glyphTooltip(
   return { text: meaningText(statusMeaning(status, { fresh, dormant })), detail: null };
 }
 
-/** One legend row: the statuses it stands for, how to draw its glyph, and what it means. */
+/** One status row in Help: the statuses it stands for, how to draw its glyph, and what it means. */
 export interface StatusLegendRow extends StatusMeaning {
   statuses: SessionStatus[];
   variant: "status" | "fresh" | "dormant";
@@ -72,8 +72,8 @@ export interface StatusLegendRow extends StatusMeaning {
 }
 
 /**
- * The sidebar legend's status rows, generated from the tables above in the order the legend
- * shows them. Every status lands in exactly one row; Deleting shares Error's.
+ * Help's status rows, generated from the tables above in the order Help shows them.
+ * Every status lands in exactly one row; Deleting shares Error's.
  */
 export function statusLegend(): StatusLegendRow[] {
   const row = (status: SessionStatus, extra: SessionStatus[] = []): StatusLegendRow => ({

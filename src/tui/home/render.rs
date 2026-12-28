@@ -2257,19 +2257,7 @@ impl HomeView {
                                     Status::Creating => spinner_starting(&inst.created_at),
                                 }
                             };
-                            // Unread paints only on resting rows (Idle/Unknown); a
-                            // live status keeps its own color and spinner. Sunk rows
-                            // (archived/snoozed) never paint it, since the user
-                            // dismissed them; the flag stays on disk and comes back on
-                            // restore. Snooze is checked in every sort mode here, not
-                            // just Attention, so a snoozed unread row still drops the
-                            // dot (#2571).
-                            let unread_resting = crate::session::unread_enabled()
-                                && inst.is_unread()
-                                && !inst.is_archived()
-                                && !inst.is_ignored()
-                                && !inst.is_snoozed()
-                                && matches!(inst.status, Status::Idle | Status::Unknown);
+                            let unread_resting = inst.shows_unread();
                             let color = if is_shown_dormant && !unread_resting {
                                 theme.dormant()
                             } else {

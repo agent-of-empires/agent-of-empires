@@ -111,4 +111,43 @@ test.describe("sidebar filter bar (#6450)", () => {
     await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("3 of 4 Sessions");
     await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
   });
+
+  test("a reload brings the open bar back without what is gone by then, and a closed one stays closed", async ({
+    page,
+  }) => {
+    const gone = {
+      id: "s-g",
+      title: "gone-session",
+      project_path: "/gone",
+      branch: "feat/g",
+      fields: { tool: "codex" },
+    };
+    await installSidebarMocks(page, { sessions: [...SESSIONS, gone] });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    const field = await openFilter(page);
+    await field.fill("session");
+    await sidebar(page).getByTestId("sidebar-filter-needs-you").click();
+    await sidebar(page).getByTestId("sidebar-filter-menu").click();
+    for (const option of ["status-Waiting", "agent-fake-agent", "agent-codex", "project-/tmp/repo", "project-/gone"])
+      await sidebar(page).getByTestId(`sidebar-filter-option-${option}`).check();
+
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    const loaded = Promise.withResolvers<void>();
+    await page.route(/\/api\/sessions\?/, (r) => loaded.promise.then(() => r.fallback()));
+    await page.reload();
+    await expect(field).toHaveValue("session");
+    await expect(sidebar(page).getByText("No Sessions match")).toHaveCount(0);
+    loaded.resolve();
+    await expect(sidebar(page).getByTestId("sidebar-filter-chip")).toHaveText([/Waiting/, "fake-agent", "repo"]);
+    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("1 of 3 Sessions");
+    await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toHaveAttribute("aria-pressed", "true");
+    await expect(field).not.toBeFocused();
+
+    await sidebar(page).getByTestId("sidebar-view-toggle").click();
+    await page.getByTestId("sidebar-filter-toggle").click();
+    await page.reload();
+    await expect(sidebar(page).getByTestId("sidebar-session-row")).toHaveCount(3);
+    await expect(field).toHaveCount(0);
+  });
 });

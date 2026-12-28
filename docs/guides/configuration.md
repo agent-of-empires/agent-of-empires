@@ -583,8 +583,11 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. Turning the switch off clears the saved Web launch policy. It does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+
 ```toml
 [serve]
+enabled = false           # start the dashboard automatically with saved settings
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
 remote = false            # open a public tunnel when AoE autostarts the Daemon
@@ -597,7 +600,9 @@ no_tailscale = false      # use Cloudflare even when Tailscale is installed
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
 
-`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. A change applies the next time AoE autostarts the Daemon; `aoe serve --restart` replays the recorded launch and keeps the running exposure. `config.toml` never holds the passphrase: autostart reads it from `AOE_SERVE_PASSPHRASE`, a running Daemon keeps a plaintext copy in the app directory, and an autostart with `remote` on fails without a passphrase of at least 8 characters. Global only; saving them from the web dashboard needs the passphrase step-up.
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` configure Tunnel replay on CLI and TUI autostart. The Tunnel opens only if Web TCP serving is enabled, `remote` is on, and either MCP is enabled or the Tunnel was explicitly enabled through the Daemon. To enable replay through the Daemon, run `aoe serve --remote` against a running Daemon or save `serve.remote = true` through its settings API. Promoting a private Daemon with only `--port` does not enable a dormant Tunnel.
+
+An explicit fresh `aoe serve` uses its own flags. `aoe serve --restart` replays the recorded launch and keeps its exposure. Tunnel autostart requires `AOE_SERVE_PASSPHRASE` with at least 8 characters. `config.toml` never holds that passphrase, but a running Daemon keeps a plaintext copy in the app directory. These settings are global. Saving them from the web dashboard requires passphrase step-up.
 
 ## Tools
 

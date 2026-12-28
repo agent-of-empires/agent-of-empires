@@ -2943,9 +2943,30 @@ const fn default_serve_port() -> u16 {
     DEFAULT_SERVE_PORT
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "serve", category = "Web")]
 pub struct ServeConfig {
+    /// Start the Web dashboard when a CLI or TUI client autostarts the Daemon.
+    #[serde(default)]
+    #[setting(
+        label = "Web dashboard on autostart",
+        widget = "toggle",
+        global_only,
+        web = "elevation:changes the Daemon's network exposure",
+        summary = "Start the dashboard with the saved Web settings on the next automatic start."
+    )]
+    pub enabled: bool,
+
+    /// The last exposure policy committed by the Daemon's managed settings update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(skip)]
+    pub bootstrap: Option<ServeBootstrap>,
+
+    /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[setting(skip)]
+    pub tunnel_opt_in: bool,
+
     /// TCP port for a newly started `aoe serve` daemon. `--port` and the
     /// `AOE_SERVE_PORT` environment variable take precedence. A running daemon
     /// keeps its recorded port across `--restart`.
@@ -2982,7 +3003,7 @@ pub struct ServeConfig {
         widget = "toggle",
         global_only,
         web = "elevation:exposes the Daemon to the public internet",
-        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs a Daemon passphrase."
+        summary = "Open a public tunnel on autostart. Without MCP, a manually configured tunnel must first be enabled from the command line. Requires a Daemon passphrase."
     )]
     pub remote: bool,
 
@@ -3025,6 +3046,9 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
+            bootstrap: None,
+            tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
             remote: false,
@@ -3033,6 +3057,20 @@ impl Default for ServeConfig {
             no_tailscale: false,
         }
     }
+}
+
+/// Companion policy needed to autostart the last configured Web exposure safely.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServeBootstrap {
+    pub host: String,
+    pub auth: crate::daemon::serve_launch::AuthMode,
+    pub require_passphrase: bool,
+    pub behind_proxy: bool,
+    pub tailnet: bool,
+    pub read_only: bool,
+    pub cityhall: bool,
+    pub allowed_host: Vec<String>,
+    pub allowed_origin: Vec<String>,
 }
 
 /// The ports Tailscale Funnel can listen on.
