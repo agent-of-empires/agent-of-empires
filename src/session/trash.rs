@@ -29,6 +29,10 @@ use crate::session::Instance;
 /// cross-device copy that git refuses.
 const TRASH_DIR_NAME: &str = ".aoe-trash";
 
+/// In the admin directory of a checkout that Trash moved: the id of its session. Git keeps the
+/// directory when the checkout moves, so another worktree at the holding path does not have it.
+const TRASH_MARKER: &str = "aoe-trash-session";
+
 /// Where a trashed session's worktree is parked. `None` when `original` has no
 /// parent (a filesystem root), in which case relocation is skipped.
 pub fn trash_holding_path(original: &Path, session_id: &str) -> Option<PathBuf> {
@@ -255,6 +259,14 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             };
         }
     }
+    // Before the move, so that a crash cannot leave the checkout in the trash without it.
+    if let Some(admin) = checkout_record(inst, &current) {
+        if let Err(e) = std::fs::write(admin.join(TRASH_MARKER), &inst.id) {
+            return RelocateOutcome::Failed {
+                reason: format!("mark the checkout in {}: {e}", admin.display()),
+            };
+        }
+    }
     let warning = if let Some(admin) = moved_back_record(inst, &current) {
         match return_to_holding(&git, &admin, &current, &target) {
             Ok(warning) => warning,
@@ -410,31 +422,84 @@ fn recorded_path(admin: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(recorded.parent().map(Path::to_path_buf))
 }
 
-/// The session's admin directory while git records its checkout in the holding area. Fails when a
-/// record that cannot be read may be that one.
-fn holding_record(inst: &Instance) -> std::io::Result<Option<PathBuf>> {
+/// The admin directories of the worktrees in the session's repository.
+fn worktree_records(inst: &Instance) -> std::io::Result<Vec<PathBuf>> {
     let Some(info) = inst.worktree_info.as_ref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let repo = match git2::Repository::open(&info.main_repo_path) {
         Ok(repo) => repo,
-        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(std::io::Error::other(error)),
     };
     let records = repo.commondir().join("worktrees").canonicalize();
     let Some(records) = if_present(records)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
+    std::fs::read_dir(records)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect()
+}
+
+/// The admin directory that git records in the holding area: the session's, unless another worktree
+/// took its place ([`is_own_record`]). Fails when a record that cannot be read may be that one.
+fn holding_record(inst: &Instance) -> std::io::Result<Option<PathBuf>> {
     let mut unread = None;
-    for entry in std::fs::read_dir(records)? {
-        let admin = entry?.path();
+    let mut unmarked = None;
+    for admin in worktree_records(inst)? {
         match recorded_path(&admin) {
-            Ok(Some(path)) if is_holding_path(&path, &inst.id) => return Ok(Some(admin)),
+            Ok(Some(path)) if is_holding_path(&path, &inst.id) => {
+                if marked_session(&admin).is_ok_and(|id| id.as_ref() == Some(&inst.id)) {
+                    return Ok(Some(admin));
+                }
+                unmarked = Some(admin);
+            }
             Ok(_) => {}
             Err(error) => unread = Some(error),
         }
     }
-    unread.map_or(Ok(None), Err)
+    match (unmarked, unread) {
+        (None, Some(error)) => Err(error),
+        (unmarked, _) => Ok(unmarked),
+    }
+}
+
+fn marked_session(admin: &Path) -> std::io::Result<Option<String>> {
+    if_present(std::fs::read_to_string(admin.join(TRASH_MARKER)))
+}
+
+/// Whether Trash marked a record for this session, wherever its checkout is now.
+fn has_marked_record(inst: &Instance) -> std::io::Result<bool> {
+    for admin in worktree_records(inst)? {
+        if marked_session(&admin)?.as_ref() == Some(&inst.id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether git made the record `admin` before the session was trashed. Git writes `commondir` only
+/// when it adds the worktree.
+fn precedes_trash(inst: &Instance, admin: &Path) -> bool {
+    let added = std::fs::metadata(admin.join("commondir")).and_then(|file| file.modified());
+    inst.trashed_at
+        .is_none_or(|trashed| added.is_ok_and(|added| Timestamp::from(added) <= trashed))
+}
+
+/// Whether `admin` belongs to the checkout that Trash moved. Versions before [`TRASH_MARKER`] left
+/// none; such a record counts while it is on the session's branch and is older than the trashing.
+fn is_own_record(inst: &Instance, admin: &Path) -> bool {
+    match marked_session(admin) {
+        Ok(Some(id)) => id == inst.id,
+        Ok(None) => {
+            let on_branch = inst.worktree_info.as_ref().is_some_and(|info| {
+                std::fs::read_to_string(admin.join("HEAD"))
+                    .is_ok_and(|head| head.trim() == format!("ref: refs/heads/{}", info.branch))
+            });
+            on_branch && precedes_trash(inst, admin) && matches!(has_marked_record(inst), Ok(false))
+        }
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn records_are_readable(inst: &Instance) -> bool {
@@ -574,11 +639,8 @@ fn main_repo_arg(inst: &Instance) -> String {
 /// The git commands that update the record of a checkout that left `holding` without git.
 pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
     match holding_record(inst) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return "Git no longer records a checkout there, so check the files before you delete them"
-                .to_string()
-        }
+        Ok(Some(admin)) if !holding.exists() || is_own_record(inst, &admin) => {}
+        Ok(_) => return "Check the files before you delete them".to_string(),
         Err(error) => {
             return format!(
                 "Git's worktree records in {} cannot be read ({error})",
@@ -600,12 +662,16 @@ pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
     )
 }
 
-/// Whether the files at `holding` are this session's checkout: git's record and their `.git` file name
-/// each other, or git has pruned the record that the file names (#3171).
+/// Whether the files at `holding` are this session's checkout: git's record of it and their `.git`
+/// file name each other, or git has pruned the record that the file names (#3171).
 fn holds_own_checkout(inst: &Instance, holding: &Path) -> bool {
     match holding_record(inst) {
-        Ok(Some(admin)) => checkout_record(inst, holding) == Some(admin),
-        Ok(None) => names_pruned_record(inst, holding),
+        Ok(Some(admin)) => {
+            is_own_record(inst, &admin) && checkout_record(inst, holding) == Some(admin)
+        }
+        Ok(None) => {
+            matches!(has_marked_record(inst), Ok(false)) && names_pruned_record(inst, holding)
+        }
         Err(_) => false,
     }
 }
