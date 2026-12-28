@@ -90,13 +90,6 @@ async fn assert_scratch_delete_cancels_initialize(daemon: ServeDaemon) {
     .unwrap();
     std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
     let client = reqwest::Client::new();
-    let profile = client
-        .post(daemon.url("/api/profiles"))
-        .json(&serde_json::json!({"name": "scratch-cancellation"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(profile.status().as_u16(), 201);
     let created = client
         .post(daemon.url("/api/sessions"))
         .json(&serde_json::json!({
@@ -322,6 +315,12 @@ impl ServeDaemon {
             None => "[systemd]\nenabled = false\n".to_string(),
         };
         std::fs::write(app.join("config.toml"), scope_config).unwrap();
+        {
+            let _home = set_temp_home(daemon.home.path());
+            for profile in ["main", "scratch-cancellation"] {
+                agent_of_empires::session::Storage::new_unwatched(profile).unwrap();
+            }
+        }
 
         let mut cmd = manager_command(aoe, daemon._runtime.path(), daemon.scope_slice.is_some());
         cmd.args([

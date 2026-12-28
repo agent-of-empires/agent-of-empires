@@ -3653,6 +3653,10 @@ impl Instance {
             crate::session::capture::is_valid_session_id(sid),
             "invalid conversation ID"
         );
+        anyhow::ensure!(
+            store.is_none() || !self.is_sandboxed(),
+            "sandbox recovery must use its managed mounted store"
+        );
         let (mut execution, plugin_launch) = if store.is_none() {
             self.active_execution
                 .as_ref()
@@ -3692,7 +3696,7 @@ impl Instance {
         ) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
-                !self.is_sandboxed() && file.is_absolute(),
+                file.is_absolute(),
                 "recovery requires an absolute host transcript path"
             );
             let file = file.canonicalize().context("transcript is unavailable")?;
@@ -3719,10 +3723,6 @@ impl Instance {
             anyhow::ensure!(
                 capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
                 "--store routing is only supported for Claude; other agents resolve their store from configuration"
-            );
-            anyhow::ensure!(
-                !self.is_sandboxed(),
-                "sandbox recovery must use its managed mounted store"
             );
             let primary = execution
                 .stores
