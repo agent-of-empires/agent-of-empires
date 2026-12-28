@@ -1049,9 +1049,10 @@ fn row_roots(
 }
 
 /// Refuse `launched`, the roots of one agent, when the session `row` already
-/// has another agent in one of them. Its history is the agents the row names,
-/// at the directory each is set to now, and the finished transactions of the
-/// stores still in place, which also know an agent that left no conversation.
+/// has another agent in one of them. Its history is the finished transactions
+/// of the stores still in place, which also know an agent that left no
+/// conversation, and the agents the row names. Those count at the directory
+/// each is set to now, unless every transaction of the agent was elsewhere.
 fn refuse_second_agent(
     app: &Path,
     row: &Value,
@@ -1064,12 +1065,7 @@ fn refuse_second_agent(
         return Ok(());
     };
     let mut earlier = Vec::new();
-    for tool in row_tools(row) {
-        let roots = row_roots(row, &tool, home, config)?;
-        if let Some(agent) = agent_of(&roots) {
-            earlier.extend(roots.into_iter().map(|root| (agent, root.path)));
-        }
-    }
+    let mut published = Vec::new();
     let id = row.get("id").and_then(Value::as_str);
     for receipt in committed_receipts(app, id.context("sandbox row has no id")?)? {
         let roots = row_roots(&receipt.retired_identity, &receipt.tool, home, config)?;
@@ -1077,8 +1073,25 @@ fn refuse_second_agent(
             continue;
         };
         for part in receipt.roots {
-            if part.published.is_some() && identity(&part.root.path)? == part.published {
-                earlier.push((agent, part.root.path));
+            if part.published.is_none() {
+                continue;
+            }
+            if identity(&part.root.path)? == part.published {
+                earlier.push((agent, part.root.path.clone()));
+            }
+            published.push((agent, part.root.path));
+        }
+    }
+    for tool in row_tools(row) {
+        let roots = row_roots(row, &tool, home, config)?;
+        let Some(agent) = agent_of(&roots) else {
+            continue;
+        };
+        let known = published.iter().any(|(other, _)| *other == agent);
+        for root in roots {
+            let used = (agent, root.path);
+            if !known || published.contains(&used) {
+                earlier.push(used);
             }
         }
     }
@@ -5773,7 +5786,7 @@ mod tests {
     /// Each session has its own store in a shared config directory, so only a
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
-    /// directory, `!` marks a refusal.
+    /// directory, `=` the shared one again, `!` marks a refusal.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
@@ -5782,6 +5795,7 @@ mod tests {
             "claude codex! claude",
             "codex claude! -claude codex",
             "claude work claude",
+            "-codex claude =codex! claude",
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -5803,14 +5817,20 @@ mod tests {
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
                     point(tool, "own");
+                } else if launch.starts_with('=') {
+                    point(tool, ".claude");
                 }
-                instance.swap_tool(tool);
-                let admitted = admit_fresh_instance(&instance).map(drop);
+                let mut next = instance.clone();
+                next.swap_tool(tool);
+                let config = crate::session::Config::load().unwrap();
+                let selection = container_config::ContainerAgentSelection::new(tool, None);
+                let admitted = check_launched_agent(&next, selection, &config)
+                    .and_then(|()| admit_fresh_instance(&next).map(drop));
                 let refused = admitted
                     .as_ref()
                     .is_err_and(|error| error.is::<container_config::SharedConfigDir>());
@@ -5823,6 +5843,11 @@ mod tests {
                     refused || admitted.is_ok(),
                     "{launches}: {launch}: {admitted:?}"
                 );
+                // A refused switch changes nothing.
+                if !refused {
+                    next.agent_session_id = Some(tool.to_owned());
+                    instance = next;
+                }
             }
         }
     }
