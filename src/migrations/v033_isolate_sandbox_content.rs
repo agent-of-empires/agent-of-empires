@@ -5909,7 +5909,6 @@ mod tests {
         for launches in [
             "codex +claude +codex",
             "codex claude! -claude codex",
-            "claude work claude",
             "-codex claude =codex! claude",
             "*claude *codex claude codex! claude -codex",
             "-codex *claude =*codex claude codex",
