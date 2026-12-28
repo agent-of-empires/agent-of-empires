@@ -3,7 +3,7 @@
 use super::acp_client::{provider_env_denyreason, ProxyFailurePolicy, ProxySpec};
 use super::adapters::{AgentCli, PluginAdapter};
 use super::agent_compat::DeclaredCompat;
-use super::agent_registry::AgentSpec;
+use super::agent_registry::{AgentSpec, LEGACY_AGENT};
 use super::install_hints::env_allowlist_for;
 use aoe_plugin_api::agent_integration::{
     AcpAdapter, AcpCompat, AcpDeclaration, AcpEnv, AcpFailurePolicy, AcpMode,
@@ -266,7 +266,7 @@ impl ResolvedAcpAgent {
         std::iter::once(self.id.as_str())
             .chain(self.aliases.iter().map(String::as_str))
             .chain(tool)
-            .chain((tool == Some("claude")).then_some("claude-code"))
+            .chain((tool == Some(LEGACY_AGENT.1)).then_some(LEGACY_AGENT.0))
     }
 }
 
