@@ -307,15 +307,32 @@ impl RuntimeExecutionSnapshot {
         argv
     }
 
-    /// The client flags that reach this endpoint, for a command shown to the user.
-    pub(crate) fn endpoint_flags(&self) -> Vec<String> {
+    /// The client and the settings that reach this endpoint, for a command shown to the user.
+    pub(crate) fn client_text(&self) -> Vec<String> {
+        // What no flag carries, or only as the paths of files the client looks up itself.
+        let set: Vec<String> = [
+            "DOCKER_CONFIG",
+            "DOCKER_TLS",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+            "CONTAINER_SSHKEY",
+        ]
+        .into_iter()
+        .filter_map(|key| Some(format!("{key}={}", self.value(key)?)))
+        .collect();
+        let env = (!set.is_empty()).then(|| "env".to_owned());
         let flag = match self.kind {
             crate::session::ContainerRuntimeName::Docker => "--host",
             _ => "--url",
         };
         let host =
             (!self.endpoint.starts_with("local://")).then(|| format!("{flag}={}", self.endpoint));
-        self.global_arguments.iter().cloned().chain(host).collect()
+        env.into_iter()
+            .chain(set)
+            .chain([self.runtime().base.binary.to_owned()])
+            .chain(self.global_arguments.iter().cloned())
+            .chain(host)
+            .collect()
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.

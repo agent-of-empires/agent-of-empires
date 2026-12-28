@@ -10,7 +10,8 @@ import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { CLAUDE_PROFILE, CODEX_PROFILE } from "../../lib/__tests__/agentProfileFixtures";
 import { UsageLimitBanner, UsageLimitSection } from "./UsageLimitBanner";
 
-vi.mock("../../lib/api", () => ({
+vi.mock("../../lib/api", async (importOriginal) => ({
+  sendAskingToLeaveContainer: (await importOriginal<typeof import("../../lib/api")>()).sendAskingToLeaveContainer,
   fetchAgents: vi.fn(),
   fetchAccountTargets: vi.fn(),
   fetchAcpAgents: vi.fn(),

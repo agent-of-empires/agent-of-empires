@@ -244,10 +244,10 @@ impl DockerContainer {
     pub fn exec_text(&self, argv: &[&str]) -> String {
         let base = &self.runtime.base;
         let elsewhere = base.endpoint.as_ref().filter(|pin| pin.is_elsewhere());
-        let flags = elsewhere.map(|pin| pin.endpoint_flags());
-        let client = std::iter::once(base.binary.to_string()).chain(flags.into_iter().flatten());
+        let client =
+            elsewhere.map_or_else(|| vec![base.binary.to_owned()], |pin| pin.client_text());
         let exec = ["exec", &self.name].into_iter().chain(argv.iter().copied());
-        shell_words::join(client.chain(exec.map(str::to_string)))
+        shell_words::join(client.into_iter().chain(exec.map(str::to_string)))
     }
 
     /// Best effort: an unpinned container is left running by a structured stop, never failed.
@@ -551,6 +551,27 @@ fn reconcile_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_printed_command_carries_the_tls_settings_of_its_engine() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[(
+            "DOCKER_HOST",
+            "tcp://configured:2375",
+        )]);
+        let (mut pin, _) = crate::session::test_support::fake_sandbox_pin(temp.path(), "c", 0, "");
+        pin.runtime.endpoint = "tcp://old:2376".into();
+        pin.runtime.routing = vec![
+            ("DOCKER_TLS_VERIFY".into(), Some("1".into())),
+            ("DOCKER_CERT_PATH".into(), Some("/my certs".into())),
+            ("PATH".into(), Some("/bin".into())),
+        ];
+        assert_eq!(
+            DockerContainer::named("box", Some(&pin)).exec_text(&["ls"]),
+            "env 'DOCKER_TLS_VERIFY=1' 'DOCKER_CERT_PATH=/my certs' docker '--host=tcp://old:2376' exec box ls"
+        );
+    }
 
     /// Create ran with an inherited `DOCKER_HOST`, so the pin must name that endpoint and the
     /// later stop must reach it, not the daemon's ambient one.
