@@ -15,6 +15,8 @@ export const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export interface PersistedEntry {
   savedAt: number;
   state: AcpState;
+  /** Ids of all its rejected prompts, also of those that have an entry of their own. */
+  rejected?: string[];
 }
 
 // Only while this browser's connection to the session is open and its queue came from the Daemon, so a

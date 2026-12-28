@@ -504,6 +504,27 @@ describe("pending queued rows", () => {
     expect(isQueuedReplayBlocked("pr-full", "a")).toBe(true);
   });
 
+  it("stores a waiting prompt again when it is queued again before its mark was", () => {
+    // The mark of a Session with a long id needs more room than a short prompt gives up.
+    const id = "pr-short".padEnd(64, "0");
+    const waiting = withRows(row("a", { text: "go" }));
+    cacheSet(id, waiting);
+    leaveRoom(0);
+    cacheSet(id, withRows());
+    expect(loadedIds(id)).toBeUndefined();
+    cacheSet(id, { ...waiting });
+    expect(loadedIds(id)).toEqual(["a"]);
+  });
+
+  it("doesn't show a retried prompt again when a slower tab stores it later", async () => {
+    vi.resetModules();
+    const slowTab = await import("./stateCache");
+    cacheSet("pr-late", { ...withRows(), lastSeq: 30 });
+    flushPersist("pr-late");
+    slowTab.cacheSet("pr-late", { ...rejected, lastSeq: 7 });
+    expect(rejectedIds("pr-late")).toEqual([]);
+  });
+
   it("throws nothing when the browser refuses storage", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new DOMException("denied", "SecurityError");
@@ -512,21 +533,26 @@ describe("pending queued rows", () => {
     expect(() => flushPersist("pr-denied")).not.toThrow();
   });
 
-  it("removes a rejected prompt's entry with its Session, or once nobody opened it for a week", async () => {
+  it("removes a rejected prompt's entry with its Session, or once its transcript expires", async () => {
     cacheSet("pr-gone", rejected);
     expect(storedAcpSessionIds()).toEqual(["pr-gone"]);
     clearAcpCache("pr-gone");
     expect(localStorage).toHaveLength(0);
 
-    cacheSet("pr-gone", rejected);
+    const sweep = async () => {
+      vi.resetModules();
+      (await import("./stateCache")).sweepExpiredStorage();
+    };
+    cacheSet("pr-gone", { ...rejected, lastSeq: 7 });
     vi.setSystemTime(T + 6 * DAY_MS);
-    expect(rejectedIds("pr-gone")).toEqual(["rejected-7"]);
+    cacheSet("pr-gone", { ...rejected, lastSeq: 9 });
+    flushPersist("pr-gone");
     vi.setSystemTime(T + 12 * DAY_MS);
+    await sweep();
+    expect(evictOldestPersistedAcpState("")).toBe(false);
     expect(rejectedIds("pr-gone")).toEqual(["rejected-7"]);
     vi.setSystemTime(T + 20 * DAY_MS);
-    expect(rejectedIds("pr-gone")).toEqual([]);
-    vi.resetModules();
-    (await import("./stateCache")).sweepExpiredStorage();
+    await sweep();
     expect(localStorage).toHaveLength(0);
   });
 
