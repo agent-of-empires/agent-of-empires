@@ -328,31 +328,34 @@ async fn force_startup_exit(
 /// Sends READY, then drops `held` to let waiting Clients in. Returns `held` if a signal came first:
 /// they must wait for the next Daemon, and the service manager must not see this one as ready.
 async fn hand_off<T>(
-    shutdown: &CancellationToken,
+    termination: &Termination,
     held: T,
     mut try_ready: impl FnMut() -> std::io::Result<()>,
 ) -> Option<T> {
     let deadline = tokio::time::Instant::now() + READY_SEND_LIMIT;
-    // A send that waits could still deliver READY after the signal, so each try ends at once, and
-    // nothing awaits between the check and the release.
-    while !shutdown.is_cancelled() {
-        match try_ready() {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    loop {
+        {
+            // A signal counts either before the check or after the release. Each try ends at once,
+            // so it never waits long for this lock.
+            let _ordered = termination.order();
+            if termination.token.is_cancelled() {
+                return Some(held);
             }
-            sent => {
-                drop(held);
-                if let Err(error) = sent {
-                    tracing::warn!(target: "serve.lifecycle", %error, "sd_notify READY failed");
+            match try_ready() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && tokio::time::Instant::now() < deadline => {}
+                sent => {
+                    drop(held);
+                    if let Err(error) = sent {
+                        tracing::warn!(target: "serve.lifecycle", %error, "sd_notify READY failed");
+                    }
+                    return None;
                 }
-                return None;
             }
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Some(held)
 }
 
 /// How long a service manager that reads nothing can delay a start.
@@ -603,11 +606,32 @@ async fn until_terminated<T>(
     }
 }
 
-/// Cancelled by the first SIGINT, SIGTERM or SIGHUP. Registered up front so a signal during
-/// startup stops it, rather than killing the process with no `Drop` run.
-fn watch_termination_signals() -> CancellationToken {
-    let token = CancellationToken::new();
-    let cancel = token.clone();
+/// The first SIGINT, SIGTERM or SIGHUP cancels `token`.
+#[derive(Clone, Default)]
+pub(crate) struct Termination {
+    pub(crate) token: CancellationToken,
+    handoff: Arc<std::sync::Mutex<()>>,
+}
+
+impl Termination {
+    /// Held by whichever of the signal and the readiness handoff comes first.
+    fn order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn signal(&self) {
+        let _ordered = self.order();
+        self.token.cancel();
+    }
+}
+
+/// Registered up front so a signal during startup stops it, rather than killing the process with
+/// no `Drop` run and a status that makes a service manager start it again.
+pub(crate) fn watch_termination_signals() -> Termination {
+    let termination = Termination::default();
+    let cancel = termination.clone();
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -618,11 +642,12 @@ fn watch_termination_signals() -> CancellationToken {
                 })
                 .ok()
         };
+        let mut sigint = register(SignalKind::interrupt(), "SIGINT");
         let mut sigterm = register(SignalKind::terminate(), "SIGTERM");
         let mut sighup = register(SignalKind::hangup(), "SIGHUP");
         tokio::spawn(async move {
             tokio::select! {
-                _ = async { if tokio::signal::ctrl_c().await.is_err() { std::future::pending().await } } => {
+                _ = async { match sigint { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
                     tracing::info!(target: "serve.shutdown", signal = "SIGINT", "received signal, shutting down");
                 }
                 _ = async { match sigterm { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
@@ -632,7 +657,7 @@ fn watch_termination_signals() -> CancellationToken {
                     tracing::info!(target: "serve.shutdown", signal = "SIGHUP", "received signal, shutting down");
                 }
             }
-            cancel.cancel();
+            cancel.signal();
         });
     }
     #[cfg(not(unix))]
@@ -641,9 +666,9 @@ fn watch_termination_signals() -> CancellationToken {
             return;
         }
         tracing::info!(target: "serve.shutdown", "received ctrl-c, shutting down");
-        cancel.cancel();
+        cancel.signal();
     });
-    token
+    termination
 }
 
 type RecoveryInputs = (
@@ -711,11 +736,12 @@ pub(crate) async fn start_server(
     config: ServerConfig<'_>,
     transaction: crate::daemon::lifecycle::Transaction,
     progress: crate::daemon::lifecycle::StartupProgress,
+    termination: Termination,
 ) -> anyhow::Result<()> {
     // A start that ends early keeps the lock until the process exits, so that a waiting Client does
     // not take the stopping Daemon for a running one.
     let transaction = std::mem::ManuallyDrop::new(transaction);
-    let terminated = watch_termination_signals();
+    let terminated = termination.token.clone();
     let tunnel_handle = Arc::new(tokio::sync::Mutex::new(None));
     let serving = CancellationToken::new();
     let started_plugin_host = Arc::new(std::sync::OnceLock::new());
@@ -1817,7 +1843,7 @@ pub(crate) async fn start_server(
     // waiting Client selects the next one.
     // In this order, so the report is gone before the next Daemon can write its own.
     let transaction = std::mem::ManuallyDrop::into_inner(transaction);
-    let retained = hand_off(&state.shutdown, (progress, transaction), try_notify_ready)
+    let retained = hand_off(&termination, (progress, transaction), try_notify_ready)
         .await
         .map(|(progress, transaction)| {
             // Only the process exit releases it, after the PID file is gone.
@@ -2209,18 +2235,18 @@ mod tests {
             crate::session::test_support::EnvGuard::set(&[("NOTIFY_SOCKET", path.as_os_str())]);
         for signalled in [true, false] {
             while crate::process::systemd::notify::try_send(b"occupied").is_ok() {}
-            let shutdown = CancellationToken::new();
+            let termination = Termination::default();
             let transaction = Transaction::try_acquire().unwrap();
             let mut client = tokio::spawn(Transaction::acquire());
             let (tried, mut full) = tokio::sync::mpsc::unbounded_channel();
-            let token = shutdown.clone();
+            let signal = termination.clone();
             let handoff = tokio::spawn(async move {
                 let try_ready = || try_notify_ready().inspect_err(|_| tried.send(()).unwrap());
-                hand_off(&token, transaction, try_ready).await
+                hand_off(&termination, transaction, try_ready).await
             });
             full.recv().await.unwrap();
             if signalled {
-                shutdown.cancel();
+                signal.signal();
             }
             let mut buf = [0; 64];
             while systemd.recv(&mut buf).is_ok() {}
@@ -2238,6 +2264,36 @@ mod tests {
             drop(retained);
             client.await.unwrap().unwrap();
         }
+    }
+
+    /// A signal on another thread must not land between the check and the lock release.
+    #[tokio::test]
+    async fn a_signal_during_the_ready_attempt_counts_after_the_handoff() {
+        struct Held(CancellationToken);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                assert!(!self.0.is_cancelled(), "released after the signal");
+            }
+        }
+        let termination = Termination::default();
+        let token = termination.token.clone();
+        let mut signal = None;
+        let retained = hand_off(&termination, Held(token.clone()), || {
+            let (started, running) = std::sync::mpsc::channel();
+            let termination = termination.clone();
+            signal = Some(std::thread::spawn(move || {
+                started.send(()).unwrap();
+                termination.signal();
+            }));
+            running.recv().unwrap();
+            // The window in which an unordered signal would land.
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        })
+        .await;
+        assert!(retained.is_none());
+        signal.unwrap().join().unwrap();
+        assert!(token.is_cancelled());
     }
 
     #[test]

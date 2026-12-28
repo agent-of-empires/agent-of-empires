@@ -385,10 +385,11 @@ impl Supervised {
     }
 
     fn start(&self) -> tokio::process::Child {
-        let command = self
-            .h
-            .cli_command(&["serve", "--foreground", "--core-only"]);
-        tokio::process::Command::from(command)
+        self.start_with(&["serve", "--foreground", "--core-only"])
+    }
+
+    fn start_with(&self, args: &[&str]) -> tokio::process::Child {
+        tokio::process::Command::from(self.h.cli_command(args))
             .env("NOTIFY_SOCKET", &self.notify_path)
             .env("MANAGERPID", std::process::id().to_string())
             .kill_on_drop(true)
@@ -567,6 +568,35 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
     assert!(!launcher.wait().unwrap().success());
 }
 
+/// The documented units start a Daemon that fails again, so a stopped one must not fail.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_while_the_tunnel_starts_is_no_failure_to_restart() {
+    let mut service = Supervised::new("autostart_tunnel_stop");
+    service
+        .h
+        .set_env("AOE_SERVE_PASSPHRASE", "fixture-passphrase");
+    let waiting = service.h.home_path().join("tunnel-waiting");
+    let bin = service.h.install_path_command("cloudflared");
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+                  : > \"$HOME/tunnel-waiting\"\nexec sleep 3600\n";
+    fs::write(bin.join("cloudflared"), script).unwrap();
+    let port = crate::harness::pick_free_port().to_string();
+    let args = ["serve", "--foreground", "--remote", "--no-tailscale"];
+    let mut daemon = service.start_with(&[&args[..], &["--port", port.as_str()]].concat());
+    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        waiting
+            .exists()
+            .then_some(())
+            .ok_or_else(|| "no tunnel start yet".into())
+    });
+
+    stop_blocked_start(&service.h);
+    let status = daemon.wait().await.unwrap();
+    assert!(status.success(), "systemd would start it again: {status}");
+}
+
 /// The bundle is fetched before the server starts, so this start has only its PID file to be found by.
 /// It is also the first start of this service, which Clients must know about from then on.
 #[cfg(target_os = "linux")]
@@ -587,7 +617,8 @@ async fn a_first_start_that_waits_for_its_cityhall_bundle_can_be_stopped() {
         .expect("the held start did not record its service");
 
     stop_blocked_start(&service.h);
-    daemon.wait().await.unwrap();
+    let status = daemon.wait().await.unwrap();
+    assert!(status.success(), "launchd would start it again: {status}");
     assert!(record.exists(), "the stop forgot the service");
 
     fs::remove_file(&record).unwrap();

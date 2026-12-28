@@ -1510,17 +1510,34 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
+    let termination = crate::server::watch_termination_signals();
     // Before the bundle, which can take long: `--stop` only signals a start it can verify by PID.
     if let Ok(path) = pid_file_path() {
         publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
     let progress = crate::daemon::lifecycle::StartupProgress::begin();
-    let cityhall_plugins = match apply_cityhall_bundle(args.bundle_token.take()).await {
+    // Applying the bundle blocks, and nothing needs cleanup yet. Success keeps launchd from
+    // starting the Daemon again.
+    let exit_on_signal = tokio::spawn({
+        let token = termination.token.clone();
+        async move {
+            token.cancelled().await;
+            clear_serve_state(std::process::id() as i32);
+            std::process::exit(0);
+        }
+    });
+    let bundle = apply_cityhall_bundle(args.bundle_token.take()).await;
+    exit_on_signal.abort();
+    let cityhall_plugins = match bundle {
         Ok(plugins) => plugins,
         Err(error) => {
             clear_serve_state(std::process::id() as i32);
-            return Err(error);
+            return if termination.token.is_cancelled() {
+                Ok(())
+            } else {
+                Err(error)
+            };
         }
     };
     // After the bundle, which can name the tmux server: the first tmux command settles it.
@@ -1570,12 +1587,20 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         },
         transaction,
         progress,
+        termination.clone(),
     )
     .await;
 
     clear_serve_state(std::process::id() as i32);
 
-    result
+    match result {
+        // A failure would make the service manager start the Daemon that was told to stop.
+        Err(error) if termination.token.is_cancelled() => {
+            tracing::warn!(target: "serve.shutdown", error = %format_args!("{error:#}"), "ended by a signal");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// URL a CityHall-hosted workspace fetches its config bundle from. Unset means

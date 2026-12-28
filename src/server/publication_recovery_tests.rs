@@ -59,6 +59,7 @@ async fn publication_restart_child() {
         },
         transaction,
         crate::daemon::lifecycle::StartupProgress::begin(),
+        super::watch_termination_signals(),
     )
     .await
     .unwrap();
