@@ -621,7 +621,7 @@ impl Instance {
         )?)
     }
 
-    /// [`Self::check_sandbox_endpoint`] for a caller that only asks.
+    /// Runs the recorded endpoint check for a caller that only needs it to pass.
     pub fn ensure_local_sandbox_endpoint(&self) -> Result<()> {
         self.check_sandbox_endpoint(&crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
