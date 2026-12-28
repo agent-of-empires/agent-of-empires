@@ -1191,6 +1191,7 @@ export function useAcpSession(
       const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
+          dropPendingRow(sessionId, promptId);
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
           outcome = {
             kind: "unsent",
@@ -1203,6 +1204,8 @@ export function useAcpSession(
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
+        // Not ready yet queues it again, from its entry. Any other answer is the last word on it.
+        if (result.kind !== "worker_not_ready") dropPendingRow(sessionId, promptId);
         if (result.kind === "non_retryable_failure") {
           outcome = {
             kind: "unsent",

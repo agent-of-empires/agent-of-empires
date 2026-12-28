@@ -296,8 +296,8 @@ function writeDoneMark(sessionId: string, id: string): boolean {
   return safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
 }
 
-/** Empties the entry of a row the user drops, before the row goes. That always fits and makes room for its terminal
- *  mark, so a reload can't send it. A send keeps the entry until then: a refusal queues the row again. */
+/** Empties the entry of a row that must not be sent again: dropped, or answered. That always fits and makes room for its
+ *  terminal mark, so a reload can't send it either. */
 export function dropPendingRow(sessionId: string, id: string): void {
   const key = pendingPrefix(sessionId) + id;
   if (hasStored(key)) safeSetItem(key, JSON.stringify({ savedAt: Date.now() }));

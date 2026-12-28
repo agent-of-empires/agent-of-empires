@@ -2459,45 +2459,65 @@ describe("server queue", () => {
     }
   });
 
-  it.each(["drop", "clear"])(
-    "never sends a waiting prompt after a %s in full storage and a page reload",
-    async (how) => {
-      serverBusy = true;
-      const id = `sess-waiting-full-${how}`;
-      const hook = await openSession(id);
-      const { finish } = await holdFirstWhileSecondWaits(hook);
-      const used = () => Object.entries(localStorage).reduce((sum, [k, v]) => sum + k.length + v.length, 0);
-      const { setItem } = Storage.prototype;
-      const limit = used();
-      // Not even room for the mark of the removal.
-      const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
-        const old = this.getItem(key);
-        const freed = old === null ? 0 : key.length + old.length;
-        if (used() - freed + key.length + value.length > limit) throw new DOMException("full", "QuotaExceededError");
-        setItem.call(this, key, value);
-      });
-      let closeReloaded = () => {};
-      try {
-        const rowId = hook.result.current.state.queuedPrompts[0]!.id;
-        act(() =>
-          how === "drop" ? hook.result.current.removeQueuedPrompt(rowId) : hook.result.current.clearQueue([rowId]),
-        );
-        hook.unmount();
-        vi.resetModules();
-        const reloadedPage = await import("./useAcpSession");
-        const reloaded = renderHook(() => reloadedPage.useAcpSession(id), { wrapper: profileWrapper });
-        closeReloaded = reloaded.unmount;
-        lastSocket().open();
+  it.each([
+    ["never sends a dropped", "drop"],
+    ["never sends a cleared", "clear"],
+    ["never sends a refused", "refusal"],
+    ["keeps an unanswered", "not ready"],
+  ])("%s waiting prompt after a page reload with full storage", async (_, how) => {
+    serverBusy = true;
+    const id = `sess-waiting-full-${how.replaceAll(" ", "-")}`;
+    const hook = await openSession(id);
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    const used = () => Object.entries(localStorage).reduce((sum, [k, v]) => sum + k.length + v.length, 0);
+    const { setItem } = Storage.prototype;
+    const limit = used();
+    // Not even room for the mark of the removal.
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      const old = this.getItem(key);
+      const freed = old === null ? 0 : key.length + old.length;
+      if (used() - freed + key.length + value.length > limit) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    const fallback = Promise.withResolvers<void>();
+    let closeReloaded = () => {};
+    try {
+      const rowId = hook.result.current.state.queuedPrompts[0]!.id;
+      if (how === "drop") act(() => hook.result.current.removeQueuedPrompt(rowId));
+      else if (how === "clear") act(() => hook.result.current.clearQueue([rowId]));
+      else {
+        if (how === "refusal") promptFailures.set("second", 429);
+        else {
+          workerDown = true;
+          queuePostUncommitted = fallback.promise;
+        }
+        await answerFirst();
+        await waitFor(() => expect(timesPosted("second")).toBeGreaterThan(0));
         await flushAsync();
-        expect(reloaded.result.current.state.queuedPrompts).toEqual([]);
-        expect(timesPosted("second")).toBe(0);
-      } finally {
-        full.mockRestore();
-        closeReloaded();
-        await finish();
       }
-    },
-  );
+      const posted = timesPosted("second");
+      const lists = () => calls.filter((c) => c.method === "GET" && c.url.includes("/queue")).length;
+      const listed = lists();
+      hook.unmount();
+      vi.resetModules();
+      const reloadedPage = await import("./useAcpSession");
+      const reloaded = renderHook(() => reloadedPage.useAcpSession(id), { wrapper: profileWrapper });
+      closeReloaded = reloaded.unmount;
+      await flushAsync();
+      const shown = () => reloaded.result.current.state.queuedPrompts.map((q) => q.text);
+      if (how === "not ready") return expect(shown()).toEqual(["second"]);
+      act(() => lastSocket().open());
+      // The list follows the replay of stored rows.
+      await waitFor(() => expect(lists()).toBeGreaterThan(listed));
+      expect(shown()).not.toContain("second");
+      expect(timesPosted("second")).toBe(posted);
+    } finally {
+      full.mockRestore();
+      fallback.resolve();
+      closeReloaded();
+      await finish();
+    }
+  });
 
   it.each(["page reload", "leave and reopen"])(
     "re-sends an edited waiting prompt whose /queue fallback failed after a %s, under the same id",
