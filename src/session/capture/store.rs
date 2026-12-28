@@ -112,7 +112,7 @@ pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<Str
 }
 
 /// Each working directory's path to a transcript, and what is there, as
-/// [`AnchoredDir::regular_lookup`] answers it.
+/// `AnchoredDir::regular_lookup` answers it.
 pub type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
 
 /// The paths of `found` that are regular files.
