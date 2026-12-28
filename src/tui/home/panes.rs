@@ -493,34 +493,17 @@ impl HomeView {
         error: &str,
     ) -> Option<ReadyNativeAttachment> {
         pending.preparation.lease.cancel_continuation();
-        let asking = self
-            .container_removal_queue
-            .iter()
-            .chain(&self.pending_container_removal)
-            .any(|asked| asked.id == pending.id);
         let title = match pending.intent {
             PaneIntent::Preview => "Tool preview failed",
             PaneIntent::Attach => "Attachment failed",
             PaneIntent::LiveSend(_) | PaneIntent::Focus(_) => "Live send failed",
-            PaneIntent::Send { message, target } if asking => {
-                self.keep_unsent(
-                    &pending.id,
-                    target,
-                    &message,
-                    super::send::Dropped::Superseded,
-                );
-                return None;
-            }
             PaneIntent::Send { message, target } => {
                 let title = self.send_title(&pending.id);
                 self.refuse_send(&pending.id, target, &title, &message, error);
                 return None;
             }
         };
-        // The question about the container says it instead.
-        if !asking {
-            self.info_dialog = Some(InfoDialog::sized_to_fit(title, error));
-        }
+        self.info_dialog = Some(InfoDialog::sized_to_fit(title, error));
         None
     }
 

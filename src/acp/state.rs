@@ -393,9 +393,6 @@ pub struct ConfigOptionSwitchFailure {
 pub enum StartupCause {
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
-    /// The address the Session's container was built on does not answer. An explicit start asks
-    /// whether to leave the container there.
-    ContainerUnreachable,
     /// The launch waits for the sandbox login. `tool`, `command` and `profile` are what its
     /// `aoe sandbox login` needs: the session's tool and profile and, only when it matters,
     /// its command.
@@ -473,11 +470,6 @@ impl StartupCause {
         if error.is::<crate::session::SandboxLoginUnsupported>() {
             return Some(Self::SandboxLoginUnsupported);
         }
-        if let Some(crate::containers::error::DockerError::PinnedUnreachable(_)) =
-            error.downcast_ref()
-        {
-            return Some(Self::ContainerUnreachable);
-        }
         error
             .downcast_ref::<crate::session::SandboxConfigUnreadable>()
             .map(|unreadable| Self::SandboxConfigUnreadable {
@@ -530,9 +522,6 @@ impl StartupCause {
                 "Give the Daemon's user access to {path}, then Retry"
             )),
             Self::AuthRequired => Some("Sign in to the agent where it runs, then Retry".into()),
-            Self::ContainerUnreachable => Some(
-                "Restart the session: AoE then asks whether to leave the container there".into(),
-            ),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported

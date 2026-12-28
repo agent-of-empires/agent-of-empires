@@ -599,25 +599,25 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true)
     }
 
-    /// Where a start finds the session's container. Changes nothing.
+    /// Where a start finds the container `pin` records. Changes nothing.
     fn check_sandbox_endpoint(
         &self,
         config: &crate::session::LaunchConfig,
-    ) -> Result<containers::PinMove> {
-        let sandbox = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled);
-        let (Some(pin), Some(sandbox)) = (&self.sandbox_pin, sandbox) else {
-            return Ok(containers::PinMove::Keep);
+        pin: &crate::session::SandboxPin,
+    ) -> containers::PinMove {
+        let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) else {
+            return containers::PinMove::Keep;
         };
         // What a create would route by, as `DockerContainer::pin` records it.
         let environment =
             crate::session::environment::collect_environment(config.sandbox(), sandbox, &[]);
         let inherit = containers::container_interface::docker_env_args(&environment).inherit;
-        Ok(pin.runtime.settle_start(
+        pin.runtime.settle_start(
             &config.global.sandbox.container_runtime.into(),
             &inherit,
             &DockerContainer::generate_name(&self.id),
             &pin.container_id,
-        )?)
+        )
     }
 
     /// The runtime of the session's container: where it was built, else what `global` configures.
@@ -628,38 +628,58 @@ impl Instance {
         )
     }
 
-    /// Whether a start would find the session's container or may build one, for a caller that
-    /// only asks.
-    pub fn ensure_local_sandbox_endpoint(&self) -> Result<()> {
-        self.check_sandbox_endpoint(&crate::session::storage::local_launch_configuration(
-            &self.effective_profile(),
-            self.repo_config_path(),
-        ))
-        .map(drop)
-    }
-
-    /// Decides it before anything is removed, renamed or built, and saves the decision, so no
-    /// later step of this launch can be refused for what an earlier one took away.
+    /// Decides it before anything is removed, renamed or built, and saves the decision, so every
+    /// later step of this launch uses the same endpoint.
     pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<()> {
-        let config = store.launch_configuration(self.repo_config_path())?;
-        let moved = match self.check_sandbox_endpoint(&config)? {
-            containers::PinMove::Keep => return Ok(()),
-            containers::PinMove::Forget => None,
-            containers::PinMove::Repoint(runtime) => (self.sandbox_pin.clone()).map(|mut pin| {
-                pin.runtime = *runtime;
-                pin
-            }),
+        use containers::PinMove::{Forget, Keep, Leave, Repoint};
+        // One left behind counts until a new container is built: its endpoint may answer again.
+        let left = self.left_sandbox_pin.as_ref();
+        let Some(mut pin) = self.sandbox_pin.as_ref().or(left).cloned() else {
+            return Ok(());
         };
-        let before = std::mem::replace(&mut self.sandbox_pin, moved.clone());
+        let config = store.launch_configuration(self.repo_config_path())?;
+        let older = left.filter(|_| self.sandbox_pin.is_some()).cloned();
+        let (pin, left) = match self.check_sandbox_endpoint(&config, &pin) {
+            Keep => (Some(pin), older),
+            Forget => (None, older),
+            Repoint(runtime) => {
+                pin.runtime = *runtime;
+                (Some(pin), older)
+            }
+            Leave => (None, Some(pin)),
+        };
+        if (&pin, &left) == (&self.sandbox_pin, &self.left_sandbox_pin) {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut self.sandbox_pin, pin.clone());
+        self.left_sandbox_pin.clone_from(&left);
         store.update(|rows, _| {
             if let Some(row) = rows
                 .iter_mut()
                 .find(|row| row.id == self.id && row.sandbox_pin == before)
             {
-                row.sandbox_pin.clone_from(&moved);
+                row.sandbox_pin.clone_from(&pin);
+                row.left_sandbox_pin.clone_from(&left);
             }
             Ok(())
         })
+    }
+
+    /// What to tell the user once a start built a new container because the endpoint of the old
+    /// one gave no answer.
+    pub fn left_container_warning(&self) -> Option<String> {
+        let (left, now) = (self.left_sandbox_pin.as_ref()?, self.sandbox_pin.as_ref()?);
+        let place = left.runtime.place();
+        if place == now.runtime.place() {
+            return None;
+        }
+        Some(format!(
+            "This session runs in a new sandbox container, because AoE could not reach {place}, \
+             where its old one was built. The old container {} may still be running there, and \
+             holds any files saved outside the mounted folders. To go back to it, set AoE to use \
+             {place} again, then choose Recreate container, which removes the new one.",
+            DockerContainer::generate_name(&self.id),
+        ))
     }
 
     /// `agent_launch` starts the agent, so a running container that does not hold its
@@ -1222,7 +1242,15 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         );
-        self.check_sandbox_endpoint(&config)?;
+        // The launch leaves that container where it is, so it replaces none.
+        if (self.sandbox_pin.as_ref()).is_some_and(|pin| {
+            matches!(
+                self.check_sandbox_endpoint(&config, pin),
+                containers::PinMove::Leave
+            )
+        }) {
+            return Ok(());
+        }
         if !config.profile.host_hooks.before_start.is_empty() || self.sandbox_store_move_pending() {
             return Ok(());
         }

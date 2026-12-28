@@ -105,10 +105,9 @@ async function kindRequest<Ok>(
 async function okWithMessage(
   url: string,
   init: RequestInit,
-  through: (send: () => Promise<Response>) => Promise<Response> = (send) => send(),
 ): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    const res = await through(() => fetch(url, init));
+    const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
     return {
@@ -467,15 +466,10 @@ export interface EnsureSessionResult {
 
 export async function ensureSession(id: string, signal?: AbortSignal): Promise<EnsureSessionResult> {
   try {
-    const res = await sendAskingToLeaveContainer(
-      id,
-      () =>
-        fetch(`/api/sessions/${id}/ensure`, {
-          method: "POST",
-          signal,
-        }),
+    const res = await fetch(`/api/sessions/${id}/ensure`, {
+      method: "POST",
       signal,
-    );
+    });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -517,15 +511,10 @@ export async function ensureTerminal(
     let result: EnsureSessionResult;
     let launching: boolean;
     try {
-      const res = await sendAskingToLeaveContainer(
-        id,
-        () =>
-          fetch(`/api/sessions/${id}/${path}?index=${index}`, {
-            method: "POST",
-            signal,
-          }),
+      const res = await fetch(`/api/sessions/${id}/${path}?index=${index}`, {
+        method: "POST",
         signal,
-      );
+      });
       if (res.ok) return { ok: true };
       const body = await res.json().catch(() => ({}));
       if (signal?.aborted) return { ok: false, error: "aborted" };
@@ -2385,24 +2374,13 @@ export async function switchAcpProvider(sessionId: string, provider: string): Pr
   return postSwitch<SwitchProviderResponse>(sessionId, "switch-provider", { provider });
 }
 
-/** The `message` of a JSON answer; undefined for any other text. */
-function messageIn(body: string): string | undefined {
-  try {
-    return stringField(JSON.parse(body) as Payload, "message");
-  } catch {
-    return undefined;
-  }
-}
-
 /** Throws with the server's reason rather than collapsing to null: what became of the
  *  session and what to do next exist only in the body. */
 async function postSwitch<T>(sessionId: string, action: string, payload: unknown): Promise<T> {
   let res: Response;
   let body: string;
   try {
-    res = await sendAskingToLeaveContainer(sessionId, () =>
-      fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload)),
-    );
+    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
     body = await res.text();
   } catch {
     throw new Error(
@@ -2411,7 +2389,12 @@ async function postSwitch<T>(sessionId: string, action: string, payload: unknown
     );
   }
   if (!res.ok) {
-    const message = messageIn(body);
+    let message: string | undefined;
+    try {
+      message = stringField(JSON.parse(body) as Payload, "message");
+    } catch {
+      message = undefined;
+    }
     // Without one the answer is not a switch handler's, such as a proxy's error page.
     throw new Error(
       message ||
@@ -2486,20 +2469,16 @@ export async function acpDisable(
   expected?: Pick<TerminalCheck, "context" | "reason">,
 ): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
   try {
-    const response = await sendAskingToLeaveContainer(sessionId, () =>
-      fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
-        method: "POST",
-        ...((conversation || expected) && {
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversation, expected }),
-        }),
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
+      method: "POST",
+      ...((conversation || expected) && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation, expected }),
       }),
-    );
+    });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
-    const text = (await response.text()).trim();
+    const message = (await response.text()).trim();
     const code = response.headers.get("AoE-Error-Code") ?? undefined;
-    // A refusal about the sandbox container is JSON, the switch's own are plain text.
-    const message = messageIn(text) ?? text;
     return { ok: false, ...(message && { message }), ...(code && { code }) };
   } catch {
     return { ok: false };
@@ -3628,36 +3607,6 @@ async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Resp
   }
 }
 
-const CONTAINER_NOT_LEFT = "The session was not started. Its container stays where it is.";
-
-/** The open question for each Session: the starts it holds up share one answer. */
-const leaveQuestions = new Map<string, Promise<boolean>>();
-
-function askToLeaveContainer(id: string, reason: string): Promise<boolean> {
-  const open = leaveQuestions.get(id) ?? confirmContainerRemoval(reason, true).finally(() => leaveQuestions.delete(id));
-  leaveQuestions.set(id, open);
-  return open;
-}
-
-/** Sends a start of Session `id`. When the address its container was built on does not answer, asks whether to leave
- *  the container there, and with the person's consent starts on a new one. An aborted `signal` leaves nothing. */
-export async function sendAskingToLeaveContainer(
-  id: string,
-  send: () => Promise<Response>,
-  signal?: AbortSignal,
-): Promise<Response> {
-  const response = await send();
-  if (response.status !== 409 || response.headers.get("AoE-Error-Code") !== "container_leave_required") return response;
-  const question = (await response.json().catch(() => null)) as Payload | null;
-  const agreed = await askToLeaveContainer(id, stringField(question, "message") ?? "");
-  signal?.throwIfAborted();
-  if (!agreed) {
-    return Response.json({ error: "container_kept", message: CONTAINER_NOT_LEFT }, { status: 409 });
-  }
-  const left = await fetch(`/api/sessions/${encodeURIComponent(id)}/leave-container`, { method: "POST" });
-  return left.ok ? send() : left;
-}
-
 /**
  * Rename a session's title. When the session is a tied aoe-managed worktree
  * (session.tie_workdir_to_name), the server also moves the worktree directory
@@ -3724,9 +3673,7 @@ export async function summarizeSession(id: string): Promise<{ ok: boolean; messa
 
 /** Restarts a sandboxed session on a new container from the current local image. */
 export async function recreateSessionContainer(id: string): Promise<{ ok: boolean; message?: string }> {
-  return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" }, (send) =>
-    sendAskingToLeaveContainer(id, send),
-  );
+  return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
 }
 
 /** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
@@ -3739,7 +3686,6 @@ export async function restartSession(
     return await okWithMessage(
       `/api/sessions/${encodeURIComponent(id)}/restart`,
       opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
-      (send) => sendAskingToLeaveContainer(id, send),
     );
   } catch {
     return { ok: false };
@@ -3764,7 +3710,6 @@ export async function switchSessionAccount(id: string, tool: string): Promise<{ 
   return okWithMessage(
     `/api/sessions/${encodeURIComponent(id)}/restart`,
     jsonInit("POST", { tool, require_account_carry: true }),
-    (send) => sendAskingToLeaveContainer(id, send),
   );
 }
 
@@ -4180,13 +4125,12 @@ export type StartSessionResult =
  */
 export async function startSession(id: string): Promise<StartSessionResult> {
   try {
-    const res = await sendAskingToLeaveContainer(id, () => fetch(`/api/sessions/${id}/start`, { method: "POST" }));
+    const res = await fetch(`/api/sessions/${id}/start`, { method: "POST" });
     if (res.ok) return { ok: true, session: (await res.json()) as SessionResponse };
     const body = await res.json().catch(() => ({}));
     return {
       ok: false,
-      refused:
-        body.error === "container_kept" || isStartRefusal(typeof body.error === "string" ? body.error : undefined),
+      refused: isStartRefusal(typeof body.error === "string" ? body.error : undefined),
       message: typeof body.message === "string" ? body.message : undefined,
     };
   } catch (e) {

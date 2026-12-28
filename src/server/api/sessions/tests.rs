@@ -4722,43 +4722,6 @@ async fn consent_to_leave_a_pinned_container_never_deletes_it() -> anyhow::Resul
     Ok(())
 }
 
-/// Leaving a container forgets it only while its address does not answer.
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn a_start_can_leave_only_an_unreachable_container() -> anyhow::Result<()> {
-    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
-    let _home = crate::session::test_support::isolate_app_dir();
-    let root = tempfile::tempdir()?;
-    let (_path, containers) = container_files_runtime(root.path(), ":");
-    let mut row = Instance::new("row", "/tmp");
-    row.source_profile = "default".into();
-    let name = crate::containers::DockerContainer::generate_name(&row.id);
-    std::fs::write(containers.join(&name), "false")?;
-    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
-        "enabled": true, "image": "fixture", "container_name": name,
-    }))?);
-    let down = "Cannot connect to the Docker daemon";
-    let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 1, down);
-    let silent = pin.runtime.program.clone();
-    for (program, left) in [
-        (root.path().join("runtime-bin/docker"), false),
-        (silent, true),
-    ] {
-        pin.runtime.program = program;
-        row.sandbox_pin = Some(pin.clone());
-        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let response = leave_container(State(state), Path(row.id.clone())).await;
-        assert_eq!(response.status(), StatusCode::OK, "{left}");
-        let body = start_response_json(response).await;
-        assert_eq!(body["message"].is_string(), left, "{body}");
-        assert_eq!(storage.load()?[0].sandbox_pin.is_none(), left, "{body}");
-        assert!(containers.join(&name).exists(), "{body}");
-    }
-    Ok(())
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> anyhow::Result<()> {

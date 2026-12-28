@@ -3221,84 +3221,6 @@ pub async fn recreate_container(
     .await
 }
 
-/// `POST /api/sessions/{id}/leave-container`: the user's consent to leave the session's container
-/// on an address that does not answer, so the next start builds a new one. Changes nothing when
-/// the address answers again.
-pub async fn leave_container(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> axum::response::Response {
-    if let Some(response) = crate::server::api::read_only_block(&state)
-        .or_else(|| crate::server::api::cityhall_block(&state))
-    {
-        return response;
-    }
-    let Some(mut row) = crate::server::api::find_instance(&state, &id).await else {
-        return crate::server::api::session_not_found();
-    };
-    let pin = row.sandbox_pin.clone();
-    // Asked before the locks: an address that does not answer can take a minute to say so.
-    // Refused when the container is there after all: the start then uses it.
-    let left = tokio::task::spawn_blocking(move || {
-        let left = crate::session::worktree_edit::leave_unreachable_pin(&mut row);
-        (row, left.ok().flatten())
-    })
-    .await;
-    let (row, message) = match left {
-        Ok((row, Some(message))) => (row, message),
-        Ok((_, None)) => {
-            return Json(crate::daemon::LeftContainer { message: None }).into_response()
-        }
-        Err(error) => return leave_container_failed(&id, &error.into()),
-    };
-    let _namespace = state.profile_namespace.read().await;
-    let lock = state.instance_lock(&id).await;
-    let _guard = lock.lock().await;
-    let worker_state = state.clone();
-    let forgotten = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let store = crate::server::session_store::NativeSessionStore::open(
-            worker_state,
-            &row.source_profile,
-            Some(row.id.clone()),
-        )?;
-        let store: &dyn crate::session::SessionStore = &store;
-        let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&row.id)?;
-        store.update(|rows, _| {
-            let saved = rows
-                .iter_mut()
-                .find(|saved| saved.id == row.id)
-                .ok_or(LifecycleTargetError::Missing)?;
-            // A start or a second consent moved it meanwhile.
-            if saved.sandbox_pin != pin {
-                return Err(LifecycleTargetError::Busy.into());
-            }
-            saved.forget_sandbox_pin();
-            Ok(())
-        })
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|result| result);
-    match forgotten {
-        Ok(()) => Json(crate::daemon::LeftContainer {
-            message: Some(message),
-        })
-        .into_response(),
-        Err(error) => lifecycle_rejection(&state, &error)
-            .unwrap_or_else(|| leave_container_failed(&id, &error)),
-    }
-}
-
-fn leave_container_failed(id: &str, error: &anyhow::Error) -> axum::response::Response {
-    tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"),
-        "could not leave the sandbox container behind");
-    api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "leave_container_failed",
-        "AoE could not record that the container stays behind. Nothing has changed. Try again.",
-    )
-}
-
 /// `GET /api/sessions/{id}/account-targets`: the configured tool names this session can swap to
 /// without losing its conversation. Names only; `agent_config_dir` paths never leave the host.
 pub async fn session_account_targets(
@@ -3949,8 +3871,6 @@ async fn admit_restart_sandbox_login(
             Some(target) => open(target)?,
             None => source,
         };
-        // Here, not under the locks: it may wait on an address that does not answer.
-        row.ensure_local_sandbox_endpoint()?;
         row.resolve_before_start_for_restart(&launch_store, false)?;
         row.ensure_sandbox_launchable_strict(&launch_store)
     })
@@ -5040,20 +4960,6 @@ async fn prepare_agent_session_inner(
             admit_restart_sandbox_login(&state, &id, body, batch_generation).await
         {
             return response;
-        }
-    }
-    // A failover stops the parked worker too, so it asks before any lock as well.
-    if matches!(restart_origin, RestartOrigin::Failover { .. }) {
-        let rows = state.instances.read().await;
-        let row = rows.iter().find(|row| row.id == id).cloned();
-        drop(rows);
-        if let Some(row) = row {
-            let checked =
-                tokio::task::spawn_blocking(move || row.ensure_local_sandbox_endpoint()).await;
-            if let Ok(Err(error)) = checked {
-                return launch_rejection(&state, &error, false)
-                    .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
         }
     }
     #[cfg(test)]

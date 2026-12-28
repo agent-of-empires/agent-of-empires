@@ -544,7 +544,25 @@
       "extra_args": "string",
       "failed_purge": {
         "forced": "boolean",
-        "lifecycle_generation": "number",
+        "left_sandbox_pin": {
+        "container_id": "string",
+        "runtime": {
+          "cwd": "string",
+          "endpoint": "string",
+          "global_arguments": [
+            "string"
+          ],
+          "kind": "string",
+          "local_mounts": "boolean",
+          "program": "string",
+          "routing": [
+            [
+              "string"
+            ]
+          ]
+        }
+      },
+      "lifecycle_generation": "number",
         "trash_lifecycle_id": "string",
         "trashed_at": "string"
       },

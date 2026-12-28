@@ -735,9 +735,6 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
 /// The refusal for a sandbox container that did not come up before a switch to Terminal view
 /// reserved anything. Errors with their own coded response keep it.
 fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
-    if let Some(response) = crate::server::api::container_kept_response(error) {
-        return response;
-    }
     use crate::session::{
         BeforeStartHookError, LifecycleReservationError, NativeStoreUnavailable,
         SandboxLoginRequired, SandboxLoginUnsupported, SessionGone,

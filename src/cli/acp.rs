@@ -115,10 +115,6 @@ pub enum AcpCommands {
     Restart {
         /// Session id whose worker to restart.
         session: String,
-        /// When the address the session's sandbox container was built on does not answer, leave
-        /// the container there and build a new one. The old one may still be running.
-        #[arg(long)]
-        leave_container: bool,
     },
     /// Print the persisted transcript for an agent session.
     ///
@@ -231,10 +227,6 @@ pub enum AcpCommands {
         /// Optional model override forwarded to the new agent.
         #[arg(long)]
         model: Option<String>,
-        /// When the address the session's sandbox container was built on does not answer, leave
-        /// the container there and build a new one. The old one may still be running.
-        #[arg(long)]
-        leave_container: bool,
     },
     /// Switch a structured session to another account of the same agent,
     /// keeping the conversation. Accounts are tool names with their own
@@ -249,10 +241,6 @@ pub enum AcpCommands {
         /// Tool name of the target account, as declared in
         /// `[session.agent_config_dir]` (e.g. `claude-b`).
         tool: String,
-        /// When the address the session's sandbox container was built on does not answer, leave
-        /// the container there and build a new one. The old one may still be running.
-        #[arg(long)]
-        leave_container: bool,
     },
     /// Re-route a session to another LLM provider its agent declares, such
     /// as Claude's api, bedrock or vertex, keeping the transcript. Refused
@@ -269,10 +257,6 @@ pub enum AcpCommands {
         session: String,
         /// Provider id to route through; the daemon checks it against the agent.
         provider: String,
-        /// When the address the session's sandbox container was built on does not answer, leave
-        /// the container there and build a new one. The old one may still be running.
-        #[arg(long)]
-        leave_container: bool,
     },
 }
 
@@ -308,10 +292,7 @@ pub async fn run(command: AcpCommands) -> Result<()> {
         } => recover(&session, confirm_prime_stopped, confirm_worker_stopped),
         AcpCommands::Kill { session } => shut_down_worker(&session, WorkerShutdown::Kill).await,
         AcpCommands::Logs { session, follow } => logs(session, follow),
-        AcpCommands::Restart {
-            session,
-            leave_container,
-        } => restart(&session, leave_container).await,
+        AcpCommands::Restart { session } => restart(&session).await,
         AcpCommands::History {
             session,
             since,
@@ -343,18 +324,11 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             session,
             target,
             model,
-            leave_container,
-        } => switch_agent(&session, &target, model.as_deref(), leave_container).await,
-        AcpCommands::SwitchAccount {
-            session,
-            tool,
-            leave_container,
-        } => switch_account(&session, &tool, leave_container).await,
-        AcpCommands::SwitchProvider {
-            session,
-            provider,
-            leave_container,
-        } => switch_provider(&session, &provider, leave_container).await,
+        } => switch_agent(&session, &target, model.as_deref()).await,
+        AcpCommands::SwitchAccount { session, tool } => switch_account(&session, &tool).await,
+        AcpCommands::SwitchProvider { session, provider } => {
+            switch_provider(&session, &provider).await
+        }
     }
 }
 
@@ -1124,15 +1098,12 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
     Ok(())
 }
 
-async fn restart(session: &str, leave_container: bool) -> Result<()> {
+async fn restart(session: &str) -> Result<()> {
     if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
         let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
         anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
     }
     let client = HttpClient::new(require_daemon().await?)?;
-    if leave_container {
-        super::session::leave_container(&client.daemon_client().await?, session).await?;
-    }
     eprintln!("Restarting agent worker for {session}…");
     use crate::daemon::DaemonClientError;
     match client.restart_acp(session).await {
@@ -1146,15 +1117,10 @@ async fn restart(session: &str, leave_container: bool) -> Result<()> {
         ) => {
             return Err(err).with_context(|| format!("could not confirm ACP restart for {session}"))
         }
-        Err(HttpError::Daemon(
-            error @ DaemonClientError::Status {
-                code: Some(crate::daemon::ApiErrorCode::ContainerLeaveRequired),
-                ..
-            },
-        )) => return Err(super::session::container_leave_required(&error)),
         result => result?,
     }
     println!("Agent worker for {session} is running.");
+    super::session::warn_left_containers(None, Some(session)).await;
     Ok(())
 }
 
@@ -1336,32 +1302,25 @@ the worker is restarted automatically and the transcript is preserved. If the se
     )
 }
 
-async fn switch_agent(
-    session: &str,
-    target: &str,
-    model: Option<&str>,
-    leave_container: bool,
-) -> Result<()> {
+async fn switch_agent(session: &str, target: &str, model: Option<&str>) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    if leave_container {
-        super::session::leave_container(&client.daemon_client().await?, session).await?;
-    }
     let resp = client
         .switch_agent(session, target, model, Some("manual"))
         .await
         .map_err(map_http)?;
     println!("switched agent for {session} -> {}", resp.agent);
+    super::session::warn_left_containers(None, Some(session)).await;
     Ok(())
 }
 
-async fn switch_account(session: &str, tool: &str, leave_container: bool) -> Result<()> {
+async fn switch_account(session: &str, tool: &str) -> Result<()> {
     let body = crate::daemon::RestartSessionBody {
         tool: Some(tool.to_owned()),
         require_account_carry: true,
         ..Default::default()
     };
-    let row = super::session::restart_through_daemon(None, session, body, leave_container, |row| {
+    let row = super::session::restart_through_daemon(None, session, body, |row| {
         anyhow::ensure!(
             row.view == crate::session::View::Structured,
             "'{}' is not a structured session; use `aoe session restart --tool {tool}`",
@@ -1383,15 +1342,13 @@ async fn switch_account(session: &str, tool: &str, leave_container: bool) -> Res
     } else {
         println!("switched account for {} -> {account}", row.title);
     }
+    super::session::warn_left_containers(None, Some(&row.id)).await;
     Ok(())
 }
 
-async fn switch_provider(session: &str, provider: &str, leave_container: bool) -> Result<()> {
+async fn switch_provider(session: &str, provider: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    if leave_container {
-        super::session::leave_container(&client.daemon_client().await?, session).await?;
-    }
     let resp = client
         .switch_provider(session, provider)
         .await
@@ -1406,6 +1363,7 @@ async fn switch_provider(session: &str, provider: &str, leave_container: bool) -
             resp.provider
         );
     }
+    super::session::warn_left_containers(None, Some(session)).await;
     Ok(())
 }
 

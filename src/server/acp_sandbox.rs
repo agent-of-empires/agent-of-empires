@@ -902,13 +902,13 @@ mod tests {
         .unwrap()
     }
 
-    /// #8313: a start uses the pinned container where it was built, and asks when that address
-    /// does not answer, instead of building a second one.
+    /// #8313: a start uses the pinned container where it was built. Only when that address does not
+    /// answer does it build a new one, with a warning that says how to go back.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
-    async fn a_start_away_from_the_pinned_endpoint_builds_no_second_container() {
+    async fn a_start_leaves_the_pinned_container_only_when_its_endpoint_is_silent() {
         use crate::session::test_support::{fake_sandbox_pin, EnvGuard};
         const PINNED: &str = "fake://pinned";
         const HERE: &str = "fake://launch";
@@ -921,7 +921,9 @@ mod tests {
         #[rustfmt::skip]
         let cases = [
             ("present", Some(PINNED), true, true, Some(HERE), false, Keep, "reused"),
-            ("unreachable", Some(PINNED), true, false, Some(HERE), false, Keep, "refused"),
+            ("unreachable", Some(PINNED), true, false, Some(HERE), false, Keep, "built"),
+            ("answers after a failed start", Some(PINNED), true, true, Some(HERE), false, Keep, "reused"),
+            ("recreate, back on the left one", Some(PINNED), true, true, Some(HERE), false, Discard, "reused"),
             ("gone", Some(PINNED), false, true, Some(HERE), false, Keep, "built"),
             ("same endpoint", Some(HERE), false, true, Some(HERE), false, Keep, "built"),
             ("other address", Some(PINNED), true, true, Some(HERE), true, Keep, "reused"),
@@ -931,6 +933,7 @@ mod tests {
             ("no pin", None, false, true, Some(HERE), false, Keep, "built"),
         ];
         for (case, pinned, present, answers, configured, same_id, old, expected) in cases {
+            let warns = case == "unreachable";
             for structured in [false, true] {
                 let case = format!("{case}, structured={structured}");
                 let _app = crate::session::test_support::isolate_app_dir();
@@ -965,7 +968,17 @@ mod tests {
                     if present {
                         seed_running_resource(other.path(), "old", &sandbox.container_name);
                     }
-                    instance.sandbox_pin = Some(pin);
+                    if case.starts_with("answers after") {
+                        instance.left_sandbox_pin = Some(pin);
+                    } else {
+                        instance.sandbox_pin = Some(pin);
+                    }
+                    if case.starts_with("recreate, back") {
+                        seed_running_resource(runtime.path(), "left", &sandbox.container_name);
+                        let mut left = instance.sandbox_pin.clone().unwrap();
+                        left.runtime.endpoint = HERE.into();
+                        instance.left_sandbox_pin = Some(left);
+                    }
                     if same_id {
                         seed_running_resource(runtime.path(), "old", &sandbox.container_name);
                     }
@@ -1025,25 +1038,15 @@ mod tests {
                     .unwrap_or_default()
                     .lines()
                     .any(|l| l.starts_with("run "));
-                let refused = expected == "refused";
                 assert_eq!(built, expected == "built", "{case}: {error:?}");
-                assert_eq!(error.is_some(), refused, "{case}: {error:?}");
-                if let Some(error) = error {
-                    let question = crate::server::api::container_kept_response(&error).unwrap();
-                    assert_eq!(
-                        question.headers()["AoE-Error-Code"],
-                        "container_leave_required",
-                        "{case}"
-                    );
-                    let row =
-                        crate::server::test_support::load_instances_from_disk_for_test("default")
-                            .remove(0);
-                    assert_eq!(row.sandbox_pin, before, "{case}");
-                    assert_eq!(
-                        row.sandbox_info.unwrap().container_id.as_deref(),
-                        Some("old"),
-                        "{case}"
-                    );
+                assert!(error.is_none(), "{case}: {error:?}");
+                let row = crate::server::test_support::load_instances_from_disk_for_test("default")
+                    .remove(0);
+                let warned = row.left_container_warning();
+                assert_eq!(warned.is_some(), warns, "{case}: {warned:?}");
+                if warns {
+                    assert_eq!(row.left_sandbox_pin, before, "{case}");
+                    assert!(warned.unwrap().contains(PINNED), "{case}");
                 }
             }
         }

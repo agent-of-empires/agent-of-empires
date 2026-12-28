@@ -10,6 +10,8 @@ pub(crate) enum PinMove {
     Keep,
     /// The container is gone there, so nothing is left to track.
     Forget,
+    /// This endpoint gave no answer, so the start leaves its container there and builds a new one.
+    Leave,
     /// The configured endpoint is the same engine, under this address or with these settings.
     Repoint(Box<RuntimeExecutionSnapshot>),
 }
@@ -187,16 +189,14 @@ impl RuntimeExecutionSnapshot {
     }
 
     /// Where a start finds `name`, built as `id`: still here, on the configured endpoint, or
-    /// nowhere. Refused when this endpoint cannot be asked, since a container built elsewhere
-    /// would be a second one.
+    /// nowhere.
     pub(crate) fn settle_start(
         &self,
         configured: &ContainerRuntime,
         inherit: &[(String, String)],
         name: &str,
         id: &str,
-    ) -> super::error::Result<PinMove> {
-        use super::error::DockerError;
+    ) -> PinMove {
         let now = Self::capture_with(configured, inherit).ok();
         if let Some(now) = &now {
             // Asked before this endpoint: it needs nothing from an address that may be gone.
@@ -205,34 +205,19 @@ impl RuntimeExecutionSnapshot {
                     .inspect_container_id_with_command(name, &mut now.command(&[]))
                     .is_ok_and(|found| found == id)
             {
-                return Ok(if now == self {
+                return if now == self {
                     PinMove::Keep
                 } else {
                     PinMove::Repoint(Box::new(now.clone()))
-                });
+                };
             }
         }
-        let place = self.place();
-        let runtime = self.runtime().display_name();
         match self.exists_under_any_name(name) {
-            Ok(true) => Ok(PinMove::Keep),
-            Ok(false) => Ok(PinMove::Forget),
+            Ok(true) => PinMove::Keep,
+            Ok(false) => PinMove::Forget,
             // Perhaps the configured endpoint itself, down: the start says so.
-            Err(_) if now.is_none() => Ok(PinMove::Keep),
-            Err(DockerError::PinnedUnreachable(_)) => Err(DockerError::PinnedUnreachable(format!(
-                "AoE did not start this session. It could not reach {place}, where the \
-                     session's sandbox container was built. The container stays there with its \
-                     files and may still be running on the session's folder. Nothing has changed. \
-                     To use it again, check that {runtime} is running there, then start the \
-                     session again. If you go on instead, AoE leaves it there and builds a new \
-                     container."
-            ))),
-            Err(DockerError::PinnedRefused(_)) => Err(DockerError::PinnedRefused(format!(
-                "AoE did not start this session. Its sandbox container was built on {place}, \
-                 which did not say whether the container is still there. Nothing has changed. \
-                 Check that you can use {runtime} there, then start the session again."
-            ))),
-            Err(error) => Err(error),
+            Err(_) if now.is_none() => PinMove::Keep,
+            Err(_) => PinMove::Leave,
         }
     }
 

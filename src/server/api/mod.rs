@@ -104,8 +104,8 @@ pub use sessions::{
     cancel_creation, create_session, create_session_entry, create_session_progress,
     creation_outcome, delete_session, delete_session_entry, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
-    get_recent_projects, kill_terminal, launch_session_import, leave_container, list_session_dir,
-    list_sessions, move_session_entry, paste_image, plan_session_import, plan_worktree_cleanup,
+    get_recent_projects, kill_terminal, launch_session_import, list_session_dir, list_sessions,
+    move_session_entry, paste_image, plan_session_import, plan_worktree_cleanup,
     preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
     remove_session_link, rename_session, resolve_access_request, resolve_plugin_prompt,
     restart_all_sessions, restart_session, restore_session, review_creation_trust,
@@ -356,14 +356,7 @@ pub(crate) fn api_error(
 pub(crate) fn container_kept_response(error: &anyhow::Error) -> Option<axum::response::Response> {
     use crate::containers::error::DockerError::*;
     match error.downcast_ref()? {
-        PinnedUnreachable(question) => {
-            let code = crate::daemon::ApiErrorCode::ContainerLeaveRequired;
-            Some(api_error_with_code_header(code, question))
-        }
-        cause @ (ContainerKept(_)
-        | CannotReplace(_)
-        | ProviderInputUnknown { .. }
-        | PinnedRefused(_)) => {
+        cause @ (ContainerKept(_) | CannotReplace(_) | ProviderInputUnknown { .. }) => {
             let code = crate::daemon::ApiErrorCode::StartFailed;
             Some(api_error_with_code_header(code, cause.to_string()))
         }
@@ -390,9 +383,7 @@ pub(crate) fn switch_undone_text(id: &str, what: &str, error: &anyhow::Error) ->
             text.replace("try again", "switch again")
                 .replace("Try again", "Switch again"),
         ),
-        Some(cause @ (NotInstalled | PermissionDenied | PinnedRefused(_))) => {
-            Some(cause.to_string())
-        }
+        Some(cause @ (NotInstalled | PermissionDenied)) => Some(cause.to_string()),
         Some(cause @ (DaemonNotRunning | ProviderInputUnknown { .. })) => {
             Some(format!("{cause}. Then switch again"))
         }
@@ -729,7 +720,6 @@ mod tests {
             include_str!("sessions/lifecycle.rs"),
             &[
                 "force_smart_rename",
-                "leave_container",
                 "recreate_container",
                 "restart_session",
                 "restore_session",

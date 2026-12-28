@@ -415,6 +415,8 @@ impl HomeView {
             prompt_failures_announced: std::collections::HashSet::new(),
             prompt_failures_seeded: false,
             prompt_failure_queue: Vec::new(),
+            left_containers: HashMap::new(),
+            left_container_queue: Vec::new(),
             container_removal_queue: Vec::new(),
             pending_container_removal: None,
             suggested_sessions_tip_armed: false,

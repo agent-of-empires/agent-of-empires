@@ -506,6 +506,36 @@ impl HomeView {
         self.prompt_failure_queue.push((row.id.clone(), message));
     }
 
+    /// Queues the warning of a start that left the old sandbox container behind, once per
+    /// container. The tick path opens it.
+    pub(super) fn announce_left_container(&mut self, row: &crate::daemon::SessionResponse) {
+        let Some(warning) = &row.left_container else {
+            self.left_containers.remove(&row.id);
+            return;
+        };
+        let seen = self.left_containers.insert(row.id.clone(), warning.clone());
+        if seen.as_ref() != Some(warning) && self.prompt_failures_seeded {
+            self.left_container_queue
+                .push(format!("{}: {warning}", row.title));
+        }
+    }
+
+    /// Opens the oldest queued container warning when no other dialog is open. True when one
+    /// opened.
+    pub(super) fn promote_left_container(&mut self) -> bool {
+        if self.left_container_queue.is_empty()
+            || self.live_send.is_some()
+            || self.info_dialog.is_some()
+            || self.confirm_dialog.is_some()
+            || self.has_non_live_send_overlay()
+        {
+            return false;
+        }
+        let warning = self.left_container_queue.remove(0);
+        self.info_dialog = Some(InfoDialog::sized_to_fit("New Sandbox Container", &warning));
+        true
+    }
+
     /// Opens the oldest queued prompt failure when no other dialog is open,
     /// offering to copy the retained prompt. True when one opened.
     pub(super) fn promote_prompt_failure(&mut self) -> bool {

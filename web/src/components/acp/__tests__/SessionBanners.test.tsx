@@ -304,7 +304,6 @@ describe("StartupWaitLine", () => {
     const spawn = vi.fn().mockResolvedValue({
       ok: status === 200,
       status,
-      headers: new Headers(),
       text: () => Promise.resolve(status === 200 ? "" : "worker_not_stopped"),
     });
     vi.stubGlobal("fetch", spawn);

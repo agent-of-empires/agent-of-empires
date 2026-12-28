@@ -449,13 +449,6 @@ pub struct CliRenameOutcome {
     pub new_branch: Option<String>,
 }
 
-/// What leaving a Session's container behind did.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LeftContainer {
-    /// Where the container stays; absent when there was none to leave.
-    pub message: Option<String>,
-}
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RestoreSessionBody {
     /// See [`RenameSessionBody::leave_container`].
@@ -1279,7 +1272,7 @@ pub struct TerminalSize {
     pub rows: std::num::NonZeroU16,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct StartSessionBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<TerminalSize>,
@@ -2505,6 +2498,10 @@ pub struct SessionResponse {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_evidence: Option<crate::OperationErrorEvidence>,
+    /// Set while the session runs in a new sandbox container because the address of its old one
+    /// gave no answer: where the old one is and how to go back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_container: Option<String>,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,

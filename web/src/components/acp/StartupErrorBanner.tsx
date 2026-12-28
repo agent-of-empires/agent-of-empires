@@ -282,11 +282,6 @@ export function StartupErrorBanner({
       unavailableRemediation(cause.adapter, cause.reason, cause.repair)
     ) : cause?.kind === "sandbox_config_unreadable" ? (
       unreadableConfigRemediation(cause.path, cause.repair)
-    ) : cause?.kind === "container_unreachable" ? (
-      <>
-        AoE couldn't reach the address this Session's Sandbox container was built on. The container stays there with its
-        files. Retry once it answers, or Retry now and choose to leave it there and build a new one.
-      </>
     ) : null;
   const specific = loginCase
     ? null

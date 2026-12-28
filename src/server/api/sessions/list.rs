@@ -1548,6 +1548,7 @@ mod workspace_ordering_tests {
             lifecycle_generation: 0,
             dormant: false,
             idle_dormant_since: None,
+            left_container: None,
             initial_prompt_error: None,
             initial_prompt_error_code: None,
             pane_dead_observed: false,

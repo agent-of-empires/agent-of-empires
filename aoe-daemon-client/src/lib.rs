@@ -1078,15 +1078,6 @@ impl DaemonClient {
         })
     }
 
-    /// The user's consent to leave a Session's container on an address that does not answer.
-    pub async fn leave_container(
-        &self,
-        session_id: &str,
-    ) -> Result<LeftContainer, DaemonClientError> {
-        self.request_json(self.preparation_request(session_id, "leave-container", &())?)
-            .await
-    }
-
     pub async fn rename_session(
         &self,
         session_id: &str,

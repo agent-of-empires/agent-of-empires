@@ -339,10 +339,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::recreate_container).layer(read_only.clone()),
         )
         .route(
-            "/api/sessions/{id}/leave-container",
-            post(api::leave_container).layer(read_only.clone()),
-        )
-        .route(
             "/api/sessions/{id}/terminal",
             post(api::ensure_terminal)
                 .delete(api::kill_terminal)

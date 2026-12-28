@@ -523,15 +523,11 @@ Manage session lifecycle (start, stop, attach, etc.)
 
 Start a session's tmux process
 
-**Usage:** `aoe session start [OPTIONS] <IDENTIFIER>`
+**Usage:** `aoe session start <IDENTIFIER>`
 
 ###### **Arguments:**
 
 * `<IDENTIFIER>` — Session ID or title
-
-###### **Options:**
-
-* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -565,7 +561,6 @@ Restart session (or all sessions with `--all`)
   Default value: `3`
 * `--tool <TOOL>` — Restart as this tool, through the Daemon. Swapping between tools that run the same agent under different `[session.agent_config_dir]` accounts keeps the conversation (Claude). Any other swap starts a fresh conversation. Use `aoe acp switch-account` to refuse instead
 * `--to-profile <TO_PROFILE>` — Move the session to this existing profile while restarting, through the Daemon
-* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2303,15 +2298,11 @@ Tail the runner's log file for an agent session
 
 Restart a worker, or start a stopped one through `aoe serve`
 
-**Usage:** `aoe acp restart [OPTIONS] <SESSION>`
+**Usage:** `aoe acp restart <SESSION>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Session id whose worker to restart
-
-###### **Options:**
-
-* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2468,7 +2459,6 @@ Switch an agent session to a different ACP agent, keeping the transcript. Valid 
 ###### **Options:**
 
 * `--model <MODEL>` — Optional model override forwarded to the new agent
-* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2476,16 +2466,12 @@ Switch an agent session to a different ACP agent, keeping the transcript. Valid 
 
 Switch a structured session to another account of the same agent, keeping the conversation. Accounts are tool names with their own `[session.agent_config_dir]`; the transcript is copied into the new account's store and the worker resumes it. A session parked on a rate limit continues with the interrupted prompt. Refuses, changing nothing, where the swap would start a fresh conversation (not Claude, no recorded conversation, other agent)
 
-**Usage:** `aoe acp switch-account [OPTIONS] <SESSION> <TOOL>`
+**Usage:** `aoe acp switch-account <SESSION> <TOOL>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
 * `<TOOL>` — Tool name of the target account, as declared in `[session.agent_config_dir]` (e.g. `claude-b`)
-
-###### **Options:**
-
-* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 
@@ -2493,16 +2479,12 @@ Switch a structured session to another account of the same agent, keeping the co
 
 Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it starts a new one because its adapter cannot load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
 
-**Usage:** `aoe acp switch-provider [OPTIONS] <SESSION> <PROVIDER>`
+**Usage:** `aoe acp switch-provider <SESSION> <PROVIDER>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
 * `<PROVIDER>` — Provider id to route through; the daemon checks it against the agent
-
-###### **Options:**
-
-* `--leave-container` — When the address the session's sandbox container was built on does not answer, leave the container there and build a new one. The old one may still be running
 
 
 

@@ -1028,6 +1028,7 @@ impl HomeView {
                                 for row in &snapshot.contents.sessions {
                                     self.apply_daemon_status_update(row);
                                     self.announce_prompt_failure(row);
+                                    self.announce_left_container(row);
                                     if !row.unread
                                         && self.manual_unread_hold.as_deref() == Some(&row.id)
                                     {
@@ -1140,7 +1141,9 @@ impl HomeView {
         }
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
             | (promote_dialogs
-                && (self.promote_prompt_failure() || self.promote_container_removal()));
+                && (self.promote_prompt_failure()
+                    || self.promote_container_removal()
+                    || self.promote_left_container()));
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated

@@ -81,6 +81,8 @@ export interface SessionResponse {
   last_idle_at?: string | null;
   last_error: string | null;
   last_error_evidence?: OperationErrorEvidence | null;
+  /** Set while the session runs in a new sandbox container: where the old one is and how to go back to it. */
+  left_container?: string | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
