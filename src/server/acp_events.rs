@@ -766,9 +766,6 @@ async fn listen_to_acp_events(
             _ => true,
         };
 
-        let switching = matches!(acp_change, Some(AcpSessionChange::Reset(_)))
-            .then(|| state.acp_supervisor.current_lease(&frame.session_id))
-            .flatten();
         let mut canonical_changed = false;
         // Acquire `instances` once for both branches. Releases before
         // the (potentially blocking) sessions.json save.
@@ -836,7 +833,10 @@ async fn listen_to_acp_events(
                 should_mark_acp_unread(inst, old_status, crate::session::unread_enabled())
                     .then(|| inst.source_profile.clone());
             // A switch that is not saved must not cost the session the conversation it had.
-            let unsaved = switching.is_some_and(|lease| lease.switch_is_unsaved(inst));
+            let unsaved = acp_change.is_some()
+                && state
+                    .acp_supervisor
+                    .switch_is_unsaved(frame.worker_generation, inst);
             let profile_to_save = apply_acp_session_change(
                 inst,
                 &frame.session_id,
@@ -1206,10 +1206,7 @@ async fn persist_assigned_observation(
                     });
                 }
                 // The row still names what the session had: the switch saves its conversation.
-                let unsaved = owner
-                    .acp_supervisor
-                    .current_lease(&id)
-                    .is_some_and(|lease| lease.switch_is_unsaved(row));
+                let unsaved = owner.acp_supervisor.switch_is_unsaved(issuing_epoch, row);
                 if !unsaved {
                     apply_acp_session_change(row, &id, Some(&change), correlated, true);
                 }
@@ -2882,7 +2879,12 @@ mod tests {
     #[serial_test::serial]
     async fn an_unsaved_switch_keeps_the_conversation_the_session_had() {
         use crate::acp::Event;
-        for (saved, kept) in [(false, "acp-old"), (true, "acp-new")] {
+        // `ended`: the launch is over before its queued events are read.
+        for (saved, ended, kept) in [
+            (false, false, "acp-old"),
+            (false, true, "acp-old"),
+            (true, false, "acp-new"),
+        ] {
             let _app = crate::session::test_support::isolate_app_dir();
             let mut row = Instance::new("switched", "/tmp/acp");
             row.source_profile = "default".into();
@@ -2898,7 +2900,7 @@ mod tests {
                 row.agent_name = Some("codex".into());
             }
             let lease = state.acp_supervisor.current_lease(&id).unwrap();
-            let _started = lease.note_switch(&row);
+            let _started = state.acp_supervisor.note_switch(&lease, &row);
 
             let gate = pause_assignment_listener_for_test(&id, 2);
             let listener = tokio::spawn(acp_event_listener(state.clone()));
@@ -2924,12 +2926,17 @@ mod tests {
             let limit = std::time::Duration::from_secs(5);
             let arrived = tokio::time::timeout(limit, gate.arrived).await;
             arrived.unwrap().unwrap();
+            if ended {
+                state.acp_supervisor.test_remove_worker(&id).await;
+                assert!(state.acp_supervisor.current_lease(&id).is_none());
+            }
             gate.release.send(()).unwrap();
             let applied = tokio::time::timeout(limit, gate.applied).await;
             applied.unwrap().unwrap();
             listener.abort();
             let stored = test_support::load_instances_from_disk_for_test("default").remove(0);
-            assert_eq!(stored.acp_session_id.as_deref(), Some(kept), "{saved}");
+            let id = stored.acp_session_id.as_deref();
+            assert_eq!(id, Some(kept), "saved={saved}, ended={ended}");
         }
     }
 

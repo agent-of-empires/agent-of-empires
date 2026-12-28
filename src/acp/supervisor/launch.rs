@@ -343,9 +343,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         match setup {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
-                publish_rejection(&error, |event| {
-                    self.publish_next(session_id, &event);
-                });
+                self.publish_launch_rejection(&lease, &error);
                 return Err(SupervisorError::Acp(error));
             }
             AdapterSetup::Cancelled => {
@@ -502,15 +500,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if blames_adapter_binary(&err) {
                     self.mark_incompatible_binary(session_id, &config.spec.command);
                 }
-                let deferred =
-                    matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
-                if !deferred {
-                    publish_rejection(&err, |event| {
-                        self.publish_next(session_id, &event);
-                    });
-                }
+                let published = self.publish_launch_rejection(&lease, &err);
                 self.reap_failed_launch(&lease).await;
-                if matches!(err, AcpError::RateLimited(_)) && !deferred {
+                if matches!(err, AcpError::RateLimited(_)) && published {
                     self.rate_limit_wake.notify_one();
                 }
                 return Err(SupervisorError::Acp(err));
@@ -636,13 +628,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return SupervisorError::spawn_cancelled_at(session_id, site);
             }
             if let SupervisorError::Acp(err) = &error {
-                publish_rejection(err, |event| {
-                    self.publish_next(session_id, &event);
-                });
+                self.publish_launch_rejection(lease, err);
             }
             self.reap_failed_launch(lease).await;
             error
         }
+    }
+
+    /// Publishes why a launch was rejected, unless its caller reports that itself: a switch goes
+    /// back to an agent that does not have this error. Whether something was published.
+    fn publish_launch_rejection(&self, lease: &Lease, err: &AcpError) -> bool {
+        let deferred = lease.switch_awaits_start()
+            || matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
+        !deferred
+            && publish_rejection(err, |event| {
+                self.publish_next(lease.session_id(), &event);
+            })
     }
 
     /// Serializes an agent's spawns until its first one finishes.

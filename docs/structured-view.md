@@ -92,7 +92,7 @@ Two further effects are worth knowing before you switch:
 
 A switch to another agent treats the container the same way. When its new container cannot be started, in Structured or Terminal view, the session stays on its current agent and keeps the old container. The error, or the Daemon log it points to, has the cause.
 
-If the container is fine but the agent itself cannot start, for example because it is not installed or not signed in, the session stays on its current agent and provider in its old container, and AoE starts that agent again if it was running. Fix what the error or the Daemon log names, then switch again. A session that was stopped stays stopped. When the sandbox has no sign-in for the new agent or provider at all, AoE refuses the switch before it stops the agent. An agent that reports a missing sign-in only at its first prompt, as Claude can, is switched to all the same, and that prompt fails.
+If the container is fine but the agent itself cannot start, for example because it is not installed or not signed in, or because it opens no conversation within 10 minutes, the session stays on its current agent and provider in its old container, and AoE starts that agent again if it was running. Fix what the error or the Daemon log names, then switch again. A session that was stopped stays stopped. When the sandbox has no sign-in for the new agent or provider at all, AoE refuses the switch before it stops the agent. An agent that reports a missing sign-in only at its first prompt, as Claude can, is switched to all the same, and that prompt fails.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
 

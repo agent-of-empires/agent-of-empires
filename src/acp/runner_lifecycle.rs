@@ -745,18 +745,15 @@ impl Lease {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Marks this launch as a switch of `row`, which is saved only once the agent runs: when the
-    /// receiver gets its conversation.
-    pub fn note_switch(
+    fn note_switch(
         &self,
-        row: &crate::session::Instance,
+        from: crate::process::worker_registry::SwitchedFrom,
     ) -> tokio::sync::oneshot::Receiver<SwitchStart> {
         *self
             .construction
             .switched_from
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) =
-            Some(crate::process::worker_registry::SwitchedFrom::of(row));
+            .unwrap_or_else(|error| error.into_inner()) = Some(from);
         let (sender, started) = tokio::sync::oneshot::channel();
         *self
             .construction
@@ -786,11 +783,6 @@ impl Lease {
         if let Some(waiting) = waiting {
             let _ = waiting.send(start);
         }
-    }
-
-    /// Whether this launch is a switch that `row` does not name yet.
-    pub fn switch_is_unsaved(&self, row: &crate::session::Instance) -> bool {
-        self.switched_from() == Some(crate::process::worker_registry::SwitchedFrom::of(row))
     }
 
     pub fn switched_from(&self) -> Option<crate::process::worker_registry::SwitchedFrom> {
@@ -1179,6 +1171,9 @@ pub struct LifecycleTable {
     /// consumed by the next `admit` so the reconciler cannot spawn over
     /// the user's stop.
     stale_cancels: HashMap<String, String>,
+    /// What the row named before the switch that launched an epoch. Kept once the lease is gone,
+    /// because events of that launch can still be queued.
+    switches: HashMap<u64, crate::process::worker_registry::SwitchedFrom>,
 }
 
 impl LifecycleTable {
@@ -1188,6 +1183,7 @@ impl LifecycleTable {
             next_epoch: seed_epoch.max(1),
             last_generation: HashMap::new(),
             stale_cancels: HashMap::new(),
+            switches: HashMap::new(),
         }
     }
 
@@ -1219,6 +1215,23 @@ impl LifecycleTable {
                 }
         })
     }
+    /// Marks a launch as a switch of `row`, which is saved only once the agent runs: when the
+    /// receiver gets its conversation.
+    pub fn note_switch(
+        &mut self,
+        lease: &Lease,
+        row: &crate::session::Instance,
+    ) -> tokio::sync::oneshot::Receiver<SwitchStart> {
+        let from = crate::process::worker_registry::SwitchedFrom::of(row);
+        self.switches.insert(lease.epoch, from.clone());
+        lease.note_switch(from)
+    }
+
+    /// Whether the launch at `epoch` is, or was, a switch that `row` does not name.
+    pub fn switch_is_unsaved(&self, epoch: u64, row: &crate::session::Instance) -> bool {
+        self.switches.get(&epoch) == Some(&crate::process::worker_registry::SwitchedFrom::of(row))
+    }
+
     pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         self.entries
             .get(session_id)
@@ -1680,6 +1693,9 @@ impl LifecycleTable {
         let switched_from = lease.switched_from();
         let switch_start = Arc::clone(&lease.construction.switch_start);
         let epoch = self.mint(&session_id, true);
+        if let Some(from) = &switched_from {
+            self.switches.insert(epoch, from.clone());
+        }
         let entry = self
             .entries
             .get_mut(&session_id)
@@ -2830,11 +2846,13 @@ mod tests {
         let first = table.admit(ID, ResumeKind::Spawn).unwrap();
         table.install(&first, Some(identity(1, 10))).unwrap();
 
-        let mut started = first.note_switch(&crate::session::Instance::new("switched", "/tmp"));
+        let row = crate::session::Instance::new("switched", "/tmp");
+        let mut started = table.note_switch(&first, &row);
         let (respawn, previous) = table.begin_respawn(&first).unwrap();
         // Its switch may still be unsaved.
         assert!(respawn.switched_from().is_some());
         assert_eq!(respawn.switched_from(), first.switched_from());
+        assert!(table.switch_is_unsaved(respawn.epoch(), &row));
         respawn.answer_switch(Ok("acp-1".into()));
         assert!(matches!(started.try_recv(), Ok(Ok(id)) if id == "acp-1"));
         assert_eq!(respawn.epoch(), 11);
