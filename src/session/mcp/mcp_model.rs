@@ -750,19 +750,12 @@ pub(crate) fn try_store_key(path: &Path) -> std::io::Result<String> {
 // One key per file: a symlinked config directory must not get a second snapshot.
 fn resolve_config_path(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
     // Ask the OS about the path as written: following and the fallback below
-    // drop a trailing `/` or `.` and climb past errors. A lenient caller keys a
-    // refused path as written.
-    match path.metadata() {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        // `NotFound` hides that requirement, and it must not block a migration.
-        Err(error) if links_to_a_directory(path) => {
-            return if strict {
-                Ok(path.to_path_buf())
-            } else {
-                Err(error)
-            };
+    // drop a trailing `/` or `.` and climb past errors. `NotFound` alone can hide
+    // that requirement.
+    if let Err(error) = path.metadata() {
+        if error.kind() != std::io::ErrorKind::NotFound || links_to_a_directory(path) {
+            return Err(error);
         }
-        _ => {}
     }
     let followed = follow_links(path, strict)?;
     Ok(crate::session::capture::canonicalize_allowing_missing_leaf(&followed).unwrap_or(followed))

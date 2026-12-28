@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use tracing::{info, warn};
 
-use crate::session::mcp::mcp_model::{native_config_path, store_key, try_store_key};
+use crate::session::mcp::mcp_model::{native_config_path, try_store_key};
 use crate::session::mcp::project_mcp::ProjectMcpServer;
 use crate::session::LockedDataFile;
 
@@ -86,19 +86,19 @@ fn run_in(app_dir: &Path, home: &Path) -> Result<()> {
         let Some(file) = native_config_path(&agent, home, None) else {
             continue;
         };
+        // An empty snapshot records nothing, so it needs no key.
+        if snapshot.is_empty() {
+            continue;
+        }
         // A guessed key would lose pending items once the path works again, so
         // fail before anything is written.
-        let key = if snapshot.is_empty() {
-            store_key(&file)
-        } else {
-            try_store_key(&file).with_context(|| {
-                format!(
-                    "AoE could not look up {}. Nothing was changed. \
-                     Fix that path or the link it points through, then start AoE again.",
-                    file.display()
-                )
-            })?
-        };
+        let key = try_store_key(&file).with_context(|| {
+            format!(
+                "AoE could not look up {}. Nothing was changed. \
+                 Fix that path or the link it points through, then start AoE again.",
+                file.display()
+            )
+        })?;
         stores
             .entry(agent)
             .or_default()
@@ -164,7 +164,7 @@ mod tests {
             ("e", Some("../file/"), None),
             ("f", Some("../file/."), None),
             ("d", Some("../away/x"), Some("away/x")),
-            ("g", Some("../away/x/"), Some("g/.claude.json")),
+            ("g", Some("../away/x/"), None),
             ("missing", None, Some("missing/.claude.json")),
         ]
         .into_iter()
