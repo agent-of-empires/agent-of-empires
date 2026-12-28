@@ -32,7 +32,7 @@ import {
 } from "../lib/api";
 import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/themeWrites";
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
-import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
+import { loadSettings, saveField, trackSave, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
 import { SchemaSection } from "./settings/SchemaSection";
 import { SettingsFolds, SettingsFoldsOutlet } from "./settings/SettingsFolds";
@@ -988,7 +988,7 @@ export function SettingsView({
               description="What sends a push notification, for every browser."
               section="web"
               values={web}
-              hideFields={[...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")]}
+              onlyFields={fieldsOnTab(schema, "web", "notifications")}
               loaded={!!settings}
             />
             <SchemaSection
@@ -1020,7 +1020,26 @@ export function SettingsView({
           </div>
         );
       case "security":
-        return <SecuritySettings />;
+        return (
+          <>
+            <SecuritySettings />
+            <SchemaSection
+              {...common}
+              title="Servers"
+              description="Other computers where you run AoE."
+              section="web"
+              values={web}
+              onlyFields={fieldsOnTab(schema, "web", "security")}
+              // Drawn by the servers row, so a jump to it goes there.
+              hideFields={["server_name"]}
+              focusRequest={
+                focusRequest?.field === "server_name" ? { ...focusRequest, field: "servers" } : focusRequest
+              }
+              loaded={!!settings}
+              guard={schemaGuard()}
+            />
+          </>
+        );
       case "devices":
         return (
           <>
@@ -1242,7 +1261,14 @@ export function SettingsView({
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
-              <SettingsPageContext.Provider value={{ profilePage: showProfilePicker, allWeb }}>
+              <SettingsPageContext.Provider
+                value={{
+                  profilePage: showProfilePicker,
+                  allWeb,
+                  readOnly,
+                  trackSave: (save) => trackSave(selectedProfile, save),
+                }}
+              >
                 <SettingsFolds>{renderTabContent()}</SettingsFolds>
               </SettingsPageContext.Provider>
             </fieldset>
