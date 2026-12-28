@@ -2359,7 +2359,27 @@ mod tests {
         let wait = std::time::Duration::from_secs(10);
         agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
         let id = state.instances.read().await[0].id.clone();
-        state.acp_supervisor.wait_until_ready(&id).await.unwrap();
+        assert!(matches!(
+            state.acp_supervisor.wait_until_ready(&id).await,
+            Err(crate::acp::supervisor::SupervisorError::Establishment(
+                crate::acp::establishment::EstablishmentRefusal::Unresolved
+            ))
+        ));
+        // The hook fixture does not speak ACP. Seed the durable selection that a
+        // successful handshake would have left before exercising ordinary Restart.
+        let mut rows = support::load_instances_from_disk_for_test("test");
+        let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+        let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }) =
+            &row.acp_establishment
+        else {
+            panic!("creation should retain its pending establishment");
+        };
+        row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Applied {
+            attempt_id: attempt.id,
+        });
+        row.acp_session_id = Some(format!("acp-{id}"));
+        support::seed_instances_on_disk_for_test("test", rows);
+        support::accept_runtime_read_cache_for_test(&state).await;
 
         let restarted = restart_session(State(state), Path(id), Default::default(), Ok(None))
             .await
