@@ -460,18 +460,28 @@ impl EmbeddedView {
         );
         let http =
             crate::acp::client::HttpClient::new(endpoint.clone()).expect("fake endpoint client");
+        Self::over(StructuredViewState::new(
+            session_id.into(),
+            endpoint,
+            http,
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn over(state: StructuredViewState) -> Self {
         Self {
-            state: crate::tui::structured_view::StructuredViewState::new(
-                session_id.into(),
-                endpoint,
-                http,
-                None,
-            ),
+            state,
             toast_deadline: None,
             plugin_rx: tokio::sync::mpsc::channel(1).1,
             session_info_rx: tokio::sync::mpsc::channel(1).1,
             active: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &StructuredViewState {
+        &self.state
     }
 
     /// Toast the view is showing, for the paste handoff's submit assertion.

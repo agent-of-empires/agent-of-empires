@@ -2567,6 +2567,7 @@ async fn wait_for_dismiss(event_stream: &mut EventStream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::embedded::{EmbeddedEvent, EmbeddedView};
     use super::*;
     use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::daemon::Source;
@@ -2581,6 +2582,19 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    async fn served_state(app: axum::Router) -> (StructuredViewState, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        (state, server)
     }
 
     #[tokio::test]
@@ -2669,14 +2683,6 @@ mod tests {
         use axum::{body::Body, http::StatusCode, routing, Json, Router};
         use crossterm::event::{KeyCode, KeyEvent};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            Source::Env,
-        );
-        let http = HttpClient::new(endpoint.clone()).unwrap();
-        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
         let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let post = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
@@ -2708,7 +2714,7 @@ mod tests {
                 "/api/sessions/s-1/queue",
                 routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
             );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut state, server) = served_state(app).await;
         let mut deadline = None;
         let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let enter = key(KeyCode::Enter);
@@ -2764,6 +2770,46 @@ mod tests {
         let edited = observed.try_recv().unwrap();
         assert_eq!(edited.text, "retry this");
         assert_ne!(edited.prompt_id.unwrap(), fresh);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_sent_while_disconnected_can_be_cancelled_and_does_not_block_the_next() {
+        use axum::{routing, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let cancels = requests.clone();
+        let prompt = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+            requests.send(req.text).unwrap();
+            async { Json(serde_json::json!({ "disposition": "sent" })) }
+        };
+        let cancel = move || {
+            cancels.send("<cancel>".into()).unwrap();
+            async { Json(serde_json::json!({})) }
+        };
+        let app = Router::new()
+            .route("/api/sessions/s-1/acp/prompt", routing::post(prompt))
+            .route("/api/sessions/s-1/acp/cancel", routing::post(cancel));
+        let (mut state, server) = served_state(app).await;
+        let mut deadline = None;
+        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        state.set_composer_text("first");
+        for input in [KeyCode::Enter, KeyCode::Esc] {
+            handle_terminal_event(&mut state, key(input), &mut deadline)
+                .await
+                .unwrap();
+        }
+        assert_eq!(observed.try_recv().unwrap(), "first");
+        assert_eq!(observed.try_recv().unwrap(), "<cancel>");
+
+        for input in "second".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            handle_terminal_event(&mut state, key(input), &mut deadline)
+                .await
+                .unwrap();
+        }
+        assert_eq!(observed.try_recv().ok().as_deref(), Some("second"));
         server.abort();
     }
 
@@ -3775,19 +3821,62 @@ mod tests {
         }
         apply_ws_message(&mut state, &mut None, control).await;
         apply_ws_message(&mut state, &mut None, Err(WsError::Transport)).await;
-        let snapshot = state
-            .ws
-            .as_mut()
-            .expect("reconnected")
-            .recv()
-            .await
-            .unwrap();
-        apply_ws_message(&mut state, &mut None, snapshot).await;
+        assert!(state.ws.is_none(), "the drop waited for the reconnect");
+        state.in_flight = true;
+        let mut view = EmbeddedView::over(state);
+        turn_until(&mut view, |state| {
+            state.transcript.rows()[0].prompt_seq == Some(3)
+        })
+        .await;
 
-        assert_eq!(row_ids(&state), ["p1"]);
+        let state = view.state();
+        assert!(state.ws.is_some());
+        assert!(!state.in_flight);
+        assert_eq!(row_ids(state), ["p1"]);
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
         server.abort();
+    }
+
+    async fn turn_until(view: &mut EmbeddedView, done: impl Fn(&StructuredViewState) -> bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !done(view.state()) {
+                let event = view.next_event().await;
+                view.apply_event(event).await;
+            }
+        })
+        .await
+        .expect("the view never got there");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_the_daemon_never_answers_gives_up_after_three_five_second_attempts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = test_state();
+        state.endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let mut view = EmbeddedView::over(state);
+
+        let dropped = Instant::now();
+        view.apply_event(EmbeddedEvent::Ws(Some(Err(WsError::Transport))))
+            .await;
+        turn_until(&mut view, |state| {
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.starts_with("ws reconnect failed"))
+        })
+        .await;
+
+        let elapsed = dropped.elapsed();
+        assert!(view.state().ws.is_none());
+        assert!(
+            (Duration::from_secs(16)..Duration::from_secs(20)).contains(&elapsed),
+            "gave up after {elapsed:?}"
+        );
     }
 
     #[tokio::test]
