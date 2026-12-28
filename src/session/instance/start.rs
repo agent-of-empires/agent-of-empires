@@ -3019,6 +3019,10 @@ mod tests {
             }
             carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
+        if state == "capped required" {
+            let incoming = directory.path().join("other-account").join(&transcript);
+            assert!(!incoming.exists(), "{state}: copied from a capped scan");
+        }
         if state.starts_with("unattested") {
             row.command = "claude".into();
         }

@@ -947,6 +947,11 @@ impl ConversationCarry {
     /// binding needs the opposite contract: the caller must know whether the
     /// transcript the binding names is actually present at the destination.
     pub fn execute(&self) -> Result<HashSet<String>> {
+        self.execute_scan(false)
+    }
+
+    /// [`Self::execute`]; `whole` also refuses a capped scan before copying anything.
+    fn execute_scan(&self, whole: bool) -> Result<HashSet<String>> {
         let source = AnchoredDir::open(&self.source_root)
             .with_context(|| format!("opening {}", self.source_root.display()))?;
         std::fs::create_dir_all(&self.target_root)
@@ -956,6 +961,11 @@ impl ConversationCarry {
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
             let (found, capped) = transcripts_by_id(self.layout, &source, session_id)?;
+            // A later segment may lie beyond the cap, even with one found.
+            anyhow::ensure!(
+                !(whole && capped),
+                "the transcripts of {session_id} may exceed the scan"
+            );
             let (relatives, mut unknown) = regular_transcripts(found);
             if self.required {
                 if let Some(error) = unknown.take() {
@@ -1123,11 +1133,8 @@ impl ConversationCarry {
                 recorded.session_ids = vec![sid.clone()];
                 if self.required {
                     let copied = (|| {
-                        // A later segment may lie beyond the cap, even with one found.
-                        let source = AnchoredDir::open(&recorded.source_root)?;
-                        let (_, capped) = transcripts_by_id(self.layout, &source, sid)?;
-                        anyhow::ensure!(!capped, "the transcripts of {sid} may exceed the scan");
-                        anyhow::ensure!(recorded.execute()?.contains(sid), "{sid} was not copied");
+                        let confirmed = recorded.execute_scan(true)?;
+                        anyhow::ensure!(confirmed.contains(sid), "{sid} was not copied");
                         Ok(())
                     })();
                     if let Err(error) = copied {
