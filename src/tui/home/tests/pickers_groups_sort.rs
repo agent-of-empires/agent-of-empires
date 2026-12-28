@@ -168,7 +168,9 @@ pub(super) async fn settle_row_command(
                 serde_json::to_value(body).unwrap(),
             ),
             SessionRequest::Purge(body) => ("DELETE", base, serde_json::to_value(body).unwrap()),
-            SessionRequest::Restore => ("POST", format!("{base}/restore"), serde_json::json!({})),
+            SessionRequest::Restore { .. } => {
+                ("POST", format!("{base}/restore"), serde_json::json!({}))
+            }
             SessionRequest::SetWorktreeName(body) => (
                 "PATCH",
                 format!("{base}/worktree-name"),
@@ -232,7 +234,7 @@ pub(super) async fn settle_row_command(
             cursor,
             outcome: serde_json::from_value(value).unwrap(),
         }),
-        SessionRequest::Restore => SessionCommandOutcome::Restored(MutationReceipt {
+        SessionRequest::Restore { .. } => SessionCommandOutcome::Restored(MutationReceipt {
             cursor,
             outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),
         }),
@@ -531,7 +533,9 @@ pub(super) async fn settle_restore(
         state,
         view,
         id,
-        crate::tui::session_feed::SessionRequest::Restore,
+        crate::tui::session_feed::SessionRequest::Restore {
+            remove_container: false,
+        },
         HomeView::toggle_archive_at_cursor,
     )
     .await

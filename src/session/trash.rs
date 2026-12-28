@@ -330,22 +330,18 @@ fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original
 }
 
 /// Whether a registered worktree is still the session's checkout: on its branch, or the directory
-/// its sandbox container was built on, whatever branch is checked out there now.
+/// recorded when it was trashed, whatever branch is checked out there now.
 fn is_session_checkout(inst: &Instance, entry: &crate::git::WorktreeEntry) -> bool {
     let on_branch = inst
         .worktree_info
         .as_ref()
         .is_some_and(|info| entry.branch.as_deref() == Some(info.branch.as_str()));
     on_branch
-        || inst
-            .sandbox_info
-            .as_ref()
-            .and_then(|sandbox| sandbox.workspace_root_identity)
-            .is_some_and(|recorded| {
-                crate::session::AnchoredDir::open_traversal(&entry.path)
-                    .and_then(|directory| directory.directory_identity())
-                    .is_ok_and(|actual| actual == recorded)
-            })
+        || inst.checkout_identity.is_some_and(|recorded| {
+            crate::session::AnchoredDir::open_traversal(&entry.path)
+                .and_then(|directory| directory.directory_identity())
+                .is_ok_and(|actual| actual == recorded)
+        })
 }
 
 pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
@@ -889,7 +885,11 @@ fn reconcile_trashed_batch(
                 Instance::LIFECYCLE_RESERVATION_TTL,
                 now,
             ) {
-                Ok(generation) => reserved.push((generation, stored.clone())),
+                Ok(generation) => {
+                    // Saved by this write, ahead of the move.
+                    stored.record_checkout_identity();
+                    reserved.push((generation, stored.clone()))
+                }
                 Err(error) => tracing::debug!(
                     target: "session.trash",
                     session = %snapshot.id,
@@ -1724,13 +1724,9 @@ mod tests {
 
     fn sandboxed_trashed_instance() -> (tempfile::TempDir, Instance) {
         let (tmp, mut inst) = real_worktree_instance();
-        let identity = crate::session::AnchoredDir::open_traversal(Path::new(&inst.project_path))
-            .and_then(|directory| directory.directory_identity())
-            .unwrap();
         inst.sandbox_info = Some(
             serde_json::from_value(serde_json::json!({
                 "enabled": true, "image": "fixture", "container_name": "fixture",
-                "workspace_root_identity": identity,
             }))
             .unwrap(),
         );
@@ -1809,8 +1805,11 @@ mod tests {
             return;
         }
         let _tmux = no_tmux_server();
-        for moved in [false, true] {
+        for (moved, sandboxed) in [(false, true), (true, true), (false, false), (true, false)] {
             let (tmp, mut inst) = sandboxed_trashed_instance();
+            if !sandboxed {
+                inst.sandbox_info = None;
+            }
             let (_path, _containers) =
                 crate::session::test_support::container_files_runtime(tmp.path(), ":");
             let original = PathBuf::from(&inst.project_path);

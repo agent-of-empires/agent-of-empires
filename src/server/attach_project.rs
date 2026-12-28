@@ -34,7 +34,6 @@ pub(crate) enum AttachError {
     SandboxPolicy(anyhow::Error),
     /// The attach costs the session its container, which it did not agree to; says why.
     ContainerRemovalRequired(String),
-    SandboxUnreachable(String),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -44,8 +43,7 @@ impl std::fmt::Display for AttachError {
         match self {
             AttachError::NotFound => write!(f, "session not found"),
             AttachError::Refused(code) => f.write_str(code.as_str()),
-            AttachError::ContainerRemovalRequired(reason)
-            | AttachError::SandboxUnreachable(reason) => f.write_str(reason),
+            AttachError::ContainerRemovalRequired(reason) => f.write_str(reason),
             AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
@@ -108,9 +106,9 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (instance, plan, restarts, original_identity, remove_container) =
+    let (instance, plan, restarts, original_identity, remove_container, left_behind) =
         run_blocking(state, &profile, id, move |storage| {
-            let instance = storage
+            let mut instance = storage
                 .load()?
                 .into_iter()
                 .find(|row| row.id == plan_id)
@@ -127,6 +125,9 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            let left_behind = (remove_container && restarts)
+                .then(|| crate::session::worktree_edit::leave_unreachable_pin(&mut instance))
+                .flatten();
             // Before anything is stopped.
             let remove_container = restarts
                 && instance.is_sandboxed()
@@ -149,6 +150,7 @@ pub(crate) async fn attach_project(
                 restarts,
                 original_identity,
                 remove_container,
+                left_behind,
             ))
         })
         .await
@@ -158,12 +160,10 @@ pub(crate) async fn attach_project(
                 return AttachError::NotFound;
             }
             match error.downcast_ref() {
-                Some(DockerError::ContainerRemovalRequired(reason)) => {
-                    AttachError::ContainerRemovalRequired(reason.clone())
-                }
-                Some(DockerError::PinnedUnreachable(reason)) => {
-                    AttachError::SandboxUnreachable(reason.clone())
-                }
+                Some(
+                    DockerError::ContainerRemovalRequired(reason)
+                    | DockerError::PinnedUnreachable(reason),
+                ) => AttachError::ContainerRemovalRequired(reason.clone()),
                 _ => AttachError::Rejected(error),
             }
         })?;
@@ -320,6 +320,20 @@ pub(crate) async fn attach_project(
     };
     // Every write above has already adopted a complete canonical profile.
     // There is no hand-patched cache row and no second unlocked disk read.
+    if let Some(note) = left_behind {
+        let pin_id = id.to_owned();
+        // Before the restart below builds the new container and pins it.
+        let forgotten = run_blocking(state, &profile, id, move |storage| {
+            crate::session::worktree_edit::forget_saved_pin(storage, &pin_id);
+            Ok(())
+        })
+        .await;
+        if let Err(error) = forgotten {
+            tracing::warn!(target: "session.attach", session = %id, %error,
+                "could not forget the sandbox pin that was left behind");
+        }
+        outcome.warnings.push(note);
+    }
     if !restarts {
         return Ok((outcome, WorkerOutcome::NotRunning));
     }

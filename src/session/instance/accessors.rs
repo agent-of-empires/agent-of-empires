@@ -95,6 +95,7 @@ impl Instance {
             failed_purge: None,
             trash_lifecycle_id: None,
             pre_trash_project_path: None,
+            checkout_identity: None,
             lifecycle_reservation: None,
             terminal_handoff: None,
             pending_attach_move: None,

@@ -553,11 +553,11 @@ impl HomeView {
             .map_or(removal.id.as_str(), |row| row.title.as_str());
         self.confirm_dialog = Some(
             ConfirmDialog::new(
-                "Remove Sandbox Container",
+                "Continue Without This Container?",
                 &format!("{title}: {}", removal.message),
                 "remove_container",
             )
-            .buttons("Remove", "Keep"),
+            .buttons("Continue", "Cancel"),
         );
         self.pending_container_removal = Some(removal);
         true

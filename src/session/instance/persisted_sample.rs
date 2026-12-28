@@ -158,6 +158,8 @@ pub(crate) fn instance() -> Value {
         "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
+    // Apart, as one more key exceeds the `json!` recursion limit.
+    row["checkout_identity"] = json!({"dev": 1, "ino": 2});
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
         "account_pinned": true,

@@ -916,6 +916,9 @@ async fn edit_session(
                 check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
             }
         }
+        let left_behind = (remove_container && moves_workspace)
+            .then(|| worktree_edit::leave_unreachable_pin(&mut before))
+            .flatten();
         // Before its worker is stopped.
         let removes_container = if recovered.is_some() {
             if moves_workspace && (before.is_structured() || cli_rename) {
@@ -944,6 +947,7 @@ async fn edit_session(
             moves_workspace,
             moves_directory,
             removes_container,
+            left_behind,
             recovered,
             identity,
             title_lock,
@@ -963,6 +967,7 @@ async fn edit_session(
         moves_workspace,
         moves_directory,
         removes_container,
+        left_behind,
         recovered,
         identity,
         title_lock,
@@ -1154,11 +1159,11 @@ async fn edit_session(
                 }
             }
         };
-        if let Some(target) = target {
+        if let Some(target) = &target {
             let group_move =
                 crate::session::GroupMovePlan::single(&before.group_path, &after.group_path);
             native.move_instances_to_with_effect(
-                &target,
+                target,
                 &changes,
                 crate::session::ProfileMovePlan {
                     group_move: &group_move,
@@ -1221,11 +1226,17 @@ async fn edit_session(
                 return Err(error);
             }
         }
-        Ok((identity, title_lock, lifecycle))
+        if left_behind.is_some() {
+            let store = target.as_ref().unwrap_or(&native);
+            worktree_edit::forget_saved_pin(store, &changes[0].0.id);
+        }
+        Ok((identity, title_lock, lifecycle, left_behind))
     })
     .await;
-    let locks = match committed {
-        Ok(Ok(locks)) => locks,
+    let (locks, left_behind) = match committed {
+        Ok(Ok((identity, title_lock, lifecycle, left_behind))) => {
+            ((identity, title_lock, lifecycle), left_behind)
+        }
         Ok(Err(error)) => {
             let partial = effect_applied.load(std::sync::atomic::Ordering::SeqCst);
             if partial {
@@ -1267,6 +1278,7 @@ async fn edit_session(
         .expect("worktree outcome slot")
         .take();
     warnings.extend(worktree.as_mut().and_then(|effect| effect.warning.take()));
+    warnings.extend(left_behind);
     if old_title != new_title && !structured {
         let rekey_id = id.to_owned();
         match tokio::task::spawn_blocking(move || rekey_tmux(&rekey_id, &old_title, &new_title))
@@ -1370,14 +1382,12 @@ fn session_edit_error(
                 ApiErrorCode::SessionRunning
             }
             RenameRefusal::ContainerRemovalRequired(_) => ApiErrorCode::ContainerRemovalRequired,
-            RenameRefusal::SandboxUnreachable(_) => ApiErrorCode::SandboxUnreachable,
+            // The same question, with the same consent.
+            RenameRefusal::SandboxUnreachable(_) => ApiErrorCode::ContainerRemovalRequired,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
         // Clients read the message only under a code they know.
-        let carries_message = matches!(
-            code,
-            ApiErrorCode::ContainerRemovalRequired | ApiErrorCode::SandboxUnreachable
-        );
+        let carries_message = matches!(code, ApiErrorCode::ContainerRemovalRequired);
         return if typed_worktree_errors || carries_message {
             api_error_with_code_header(code, refusal.to_string())
         } else {
@@ -1624,9 +1634,6 @@ pub async fn attach_session_project(
                     ApiErrorCode::ContainerRemovalRequired,
                     reason.clone(),
                 ),
-                AttachError::SandboxUnreachable(reason) => {
-                    api_error_with_code_header(ApiErrorCode::SandboxUnreachable, reason.clone())
-                }
                 AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)

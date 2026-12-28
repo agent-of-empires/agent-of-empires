@@ -1114,7 +1114,7 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
         assert_eq!(stored.status, Status::Error);
         assert!(stored.lifecycle_reservation.is_none());
         if restore_first {
-            let response = restore_session(State(state.clone()), Path(id.clone()))
+            let response = restore_session(State(state.clone()), Path(id.clone()), None)
                 .await
                 .into_response();
             assert_eq!(response.status(), StatusCode::OK);
@@ -1435,7 +1435,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         for (restore, force_delete) in [(true, false), (false, false), (false, true)] {
             let before = std::fs::read(storage.sessions_path())?;
             let response = if restore {
-                restore_session(State(state.clone()), Path(id.clone()))
+                restore_session(State(state.clone()), Path(id.clone()), None)
                     .await
                     .into_response()
             } else {
@@ -1484,7 +1484,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             assert_eq!(body["outcome"]["relocation"]["status"], "failed");
             assert_eq!(std::fs::read(holding.join("unrelated"))?, b"keep holding");
             assert_eq!(std::fs::read(worktree.join("payload"))?, b"retained");
-            let response = restore_session(State(state.clone()), Path(id.clone()))
+            let response = restore_session(State(state.clone()), Path(id.clone()), None)
                 .await
                 .into_response();
             assert_eq!(response.status(), StatusCode::OK);
@@ -1503,6 +1503,14 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             holding_repo
                 .find_branch("interrupted-trash", git2::BranchType::Local)?
                 .rename("unconfirmed-trash-location", false)?;
+            // A row trashed before `checkout_identity` has only its branch to be known by.
+            storage.update(|rows, _| {
+                rows.iter_mut()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .checkout_identity = None;
+                Ok(())
+            })?;
             for _ in 0..2 {
                 let response = trash_session(State(state.clone()), Path(id.clone()), None)
                     .await
@@ -1520,7 +1528,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 assert!(!pending.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()));
                 assert_eq!(pending.lifecycle_generation, generation + 1);
                 generation = pending.lifecycle_generation;
-                let response = restore_session(State(state.clone()), Path(id.clone()))
+                let response = restore_session(State(state.clone()), Path(id.clone()), None)
                     .await
                     .into_response();
                 assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1584,7 +1592,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
         if recreated {
-            let response = restore_session(State(state.clone()), Path(id.clone()))
+            let response = restore_session(State(state.clone()), Path(id.clone()), None)
                 .await
                 .into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1604,7 +1612,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             std::fs::remove_file(worktree.join("unrelated"))?;
             std::fs::remove_dir(&worktree)?;
         }
-        let response = restore_session(State(state), Path(id))
+        let response = restore_session(State(state), Path(id), None)
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1685,7 +1693,7 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
             )
             .await
             .into_response(),
-            "restore" => restore_session(State(state.clone()), Path(id.clone()))
+            "restore" => restore_session(State(state.clone()), Path(id.clone()), None)
                 .await
                 .into_response(),
             _ => unreachable!(),
@@ -3798,7 +3806,7 @@ async fn trash_restore_receipts_publish_complete_peer_bundles() -> anyhow::Resul
                 .await
                 .into_response()
             } else {
-                restore_session(State(worker_state), Path(worker_id))
+                restore_session(State(worker_state), Path(worker_id), None)
                     .await
                     .into_response()
             }
@@ -4087,7 +4095,7 @@ async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() ->
     assert_eq!(body["busy"][0]["id"], id.as_str());
     assert_eq!(storage.load()?.len(), 1);
 
-    let restore = restore_session(State(state.clone()), Path(id.clone()))
+    let restore = restore_session(State(state.clone()), Path(id.clone()), None)
         .await
         .into_response();
     assert_eq!(restore.status(), StatusCode::CONFLICT);
@@ -9547,7 +9555,7 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
                     let reason = relocation["reason"].as_str().unwrap();
                     assert!(reason.contains("stays where it is"), "{case}: {body}");
                     assert!(storage.load()?[0].is_trashed(), "{case}");
-                    restore_session(state, id).await.into_response()
+                    restore_session(state, id, None).await.into_response()
                 }
             };
             let status = response.status();

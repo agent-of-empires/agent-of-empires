@@ -3089,7 +3089,7 @@ async fn keyboard_palette_recovery_executes_captured_commands_and_preserves_file
         let captured = capture().expect("palette recovery submitted");
         assert_eq!(captured.id, id);
         let (suffix, body, request_epoch) = match &captured.request {
-            SessionRequest::Restore => ("restore", serde_json::json!({}), epoch.as_str()),
+            SessionRequest::Restore { .. } => ("restore", serde_json::json!({}), epoch.as_str()),
             SessionRequest::Trash {
                 body,
                 expected_epoch,
@@ -3131,7 +3131,7 @@ async fn keyboard_palette_recovery_executes_captured_commands_and_preserves_file
         assert_eq!(cursor.epoch, epoch);
         assert!(cursor.revision > 0);
         match &captured.request {
-            SessionRequest::Restore => captured.finish(Ok(SessionCommandOutcome::Restored(
+            SessionRequest::Restore { .. } => captured.finish(Ok(SessionCommandOutcome::Restored(
                 crate::daemon::MutationReceipt {
                     cursor,
                     outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),

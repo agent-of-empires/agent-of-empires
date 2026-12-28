@@ -89,6 +89,8 @@ A launch replaces the session's container when it was built for another agent, f
 
 Renaming a session's worktree and attaching a project change the folders the container mounts, so it cannot run again afterwards. Files the session wrote outside its mounted folders are lost with it. AoE therefore asks first, whatever the runtime: the web dashboard and the TUI show a question, and the CLI refuses until you run the command again with `--remove-container`. If you keep the container, nothing changes.
 
+If the runtime the container was built on does not answer, for example another `DOCKER_HOST` that is down, a rename, a worktree name, an attach or a restore that moves the folder asks a different question. AoE cannot stop or remove that container: it stays there with its files and may still be running on the folder. If you go on (`--remove-container` in the CLI), AoE leaves it there, forgets it and tells you its name, so you can remove it yourself. To have AoE remove it, start that runtime and try again. A runtime that answers still refuses a container that runs.
+
 When the change goes on:
 
 - **Docker and Podman:** AoE renames the stopped container to `moved-<name>` and removes it once a later start sees a new one running. If the rename or attach fails and the folder is still where it was, AoE gives the container its name back. An engine in a VM on this machine, such as Docker Desktop, can keep hold of a stopped container's folder. There, AoE removes the container before the change.

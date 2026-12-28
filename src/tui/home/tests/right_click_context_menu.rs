@@ -126,7 +126,9 @@ async fn right_click_trashed_row_offers_restore() {
         &state,
         &mut env.view,
         &id,
-        crate::tui::session_feed::SessionRequest::Restore,
+        crate::tui::session_feed::SessionRequest::Restore {
+            remove_container: false,
+        },
         |view| {
             view.handle_key(key(KeyCode::Enter), None);
             assert!(view.context_menu.is_none());

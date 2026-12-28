@@ -898,6 +898,10 @@ pub struct Instance {
     /// `sessions.json` rows, so no migration is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_trash_project_path: Option<String>,
+    /// Identity of the worktree directory, saved before Trash moves it, so that an interrupted
+    /// move is still recognised after another branch is checked out there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_identity: Option<DirectoryIdentity>,
 
     /// Current-generation lifecycle owner. Only that generation may perform
     /// irreversible effects, commit, or release this reservation. A pending

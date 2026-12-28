@@ -104,7 +104,7 @@ pub enum SessionCommands {
 
     /// Restore a trashed session, returning it to its prior bucket with its
     /// transcript and metadata intact. See #2489.
-    Restore(SessionIdArgs),
+    Restore(RestoreArgs),
 
     /// Import existing Claude Code sessions from disk. Scans the given
     /// path(s) (default: current directory) for Claude Code conversations
@@ -214,6 +214,16 @@ pub struct WaitArgs {
 pub struct SessionIdArgs {
     /// Session ID or title
     identifier: String,
+}
+
+#[derive(Args)]
+pub struct RestoreArgs {
+    /// Session ID or title
+    identifier: String,
+    /// Restore even though the runtime the session's sandbox container was built on does not
+    /// answer. The container is left there and may still be running.
+    #[arg(long)]
+    remove_container: bool,
 }
 
 #[derive(Args)]
@@ -551,11 +561,17 @@ async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()>
     Ok(())
 }
 
-async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
+async fn restore_session(profile: &str, args: RestoreArgs) -> Result<()> {
     let (daemon, info, row) =
         daemon_row(Some(profile), |rows| pick_trashed(rows, &args.identifier)).await?;
     let receipt = daemon
-        .restore_session(&row.id, &info.epoch)
+        .restore_session(
+            &row.id,
+            &crate::daemon::RestoreSessionBody {
+                remove_container: args.remove_container,
+            },
+            &info.epoch,
+        )
         .await
         .map_err(restore_refusal)?;
     println!("Restored: {}", super::terminal_text(&row.title));
@@ -731,6 +747,13 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
 
 /// Names the worktree reason the Daemon's refusal body carries, when it is readable.
 fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
+    if let DaemonClientError::Status {
+        code: Some(ApiErrorCode::ContainerRemovalRequired),
+        ..
+    } = &error
+    {
+        return container_removal_required(&error);
+    }
     if let DaemonClientError::Status {
         code: Some(ApiErrorCode::WorktreeRestoreFailed),
         body,
@@ -2268,8 +2291,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
             ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
             ApiErrorCode::AttachBranchExists
-            | ApiErrorCode::AttachProjectRefused
-            | ApiErrorCode::SandboxUnreachable => {
+            | ApiErrorCode::AttachProjectRefused => {
                 let mut message = error.to_string();
                 message.retain(|ch| ch == '\n' || !ch.is_control());
                 return anyhow::anyhow!(message);

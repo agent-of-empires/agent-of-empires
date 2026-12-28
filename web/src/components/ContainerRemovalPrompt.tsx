@@ -6,7 +6,7 @@ type Waiting = { reason: string; id: number; answer: (remove: boolean) => void }
 
 let nextId = 0;
 
-/** Asks before a rename or an attached project costs a Session its container. */
+/** Asks before a change goes on without a Session's container, removed or left behind. */
 export function ContainerRemovalPrompt() {
   const [waiting, setWaiting] = useState<Waiting[]>([]);
 
@@ -28,10 +28,10 @@ export function ContainerRemovalPrompt() {
     <ConfirmCreateDialog
       key={current.id}
       id="container-removal"
-      title="Remove the container?"
-      confirmLabel="Remove container"
-      cancelLabel="Keep container"
-      busyLabel="Removing…"
+      title="Continue without this container?"
+      confirmLabel="Continue"
+      cancelLabel="Cancel"
+      busyLabel="Working…"
       deliberate
       tone="danger"
       // Over the sidebar's dialogs, which wait for the answer.

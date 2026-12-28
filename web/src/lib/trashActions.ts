@@ -232,9 +232,12 @@ export async function restoreSessions(
   deps: { applySessionMutation: (mutation: SessionMutation) => void; notify: Notifier | null },
 ): Promise<boolean> {
   let anyFailed = false;
+  let anyKept = false;
   for (const id of ids) {
     const res = await restoreSession(id);
-    if (res) {
+    if (res === "kept") {
+      anyKept = true;
+    } else if (res) {
       deps.applySessionMutation(res);
       res.session.warnings?.forEach((warning) => deps.notify?.info?.(warning));
     } else {
@@ -243,8 +246,8 @@ export async function restoreSessions(
   }
   if (anyFailed) {
     deps.notify?.error?.("Failed to restore session");
-  } else {
+  } else if (!anyKept) {
     deps.notify?.info?.("Session restored");
   }
-  return !anyFailed;
+  return !anyFailed && !anyKept;
 }

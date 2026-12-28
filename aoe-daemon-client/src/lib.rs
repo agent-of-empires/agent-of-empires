@@ -262,10 +262,6 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
              That deletes the files the session wrote outside its mounted folders."
                 .into()
         }),
-        Some(ApiErrorCode::SandboxUnreachable) => rejection_message(body).unwrap_or_else(|| {
-            "AoE could not reach the sandbox runtime this session uses, so nothing changed. Start it, then try again."
-                .into()
-        }),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
         Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
@@ -1054,6 +1050,7 @@ impl DaemonClient {
     pub async fn restore_session(
         &self,
         session_id: &str,
+        body: &RestoreSessionBody,
         epoch: &str,
     ) -> Result<MutationReceipt<RestoreOutcome>, DaemonClientError> {
         let url = format!(
@@ -1066,7 +1063,7 @@ impl DaemonClient {
             outcome: RestoreOutcome,
         }
         let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(self.http.post(url), epoch)
+            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
             .await?;
         Ok(MutationReceipt {
             cursor: receipt.cursor,
@@ -1591,7 +1588,6 @@ impl DaemonClient {
                             | ApiErrorCode::AgentExtensionRefused
                             | ApiErrorCode::PluginTerminalFailed
                             | ApiErrorCode::ContainerRemovalRequired
-                            | ApiErrorCode::SandboxUnreachable
                             | ApiErrorCode::ResumeTargetRefused
                             | ApiErrorCode::ImportRefused
                             | ApiErrorCode::StaleTarget

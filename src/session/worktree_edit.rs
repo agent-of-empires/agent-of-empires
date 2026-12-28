@@ -230,6 +230,52 @@ pub(crate) fn purge_pinned_sandbox_container(
     }
 }
 
+/// A pinned endpoint that does not answer, which the user may agree to leave behind.
+pub struct UnreachablePin {
+    pub question: String,
+    /// What to tell the user once the change went through without the container.
+    pub left_behind: String,
+}
+
+/// An endpoint that answers, whatever it says, is not unreachable.
+pub fn unreachable_pin(row: &super::Instance) -> Option<UnreachablePin> {
+    let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
+    let name = DockerContainer::generate_name(&row.id);
+    match pin.runtime.exists_under_any_name(&name) {
+        Err(DockerError::PinnedUnreachable(question)) => Some(UnreachablePin {
+            question,
+            left_behind: format!(
+                "AoE left this session's sandbox container on {}, which it could not reach. It \
+                 may still be running on the session's folder. Remove the container {name} there.",
+                pin.runtime.place()
+            ),
+        }),
+        _ => None,
+    }
+}
+
+/// With the user's consent, drops an unreachable pin from `row` so the change does not consult
+/// it, and returns what to tell them. The saved row still has to forget it.
+pub fn leave_unreachable_pin(row: &mut super::Instance) -> Option<String> {
+    let unreachable = unreachable_pin(row)?;
+    row.forget_sandbox_pin();
+    Some(unreachable.left_behind)
+}
+
+/// [`super::Instance::forget_sandbox_pin`] on the saved row, once the change went through.
+pub fn forget_saved_pin(store: &dyn super::SessionStore, session_id: &str) {
+    let saved = store.update(|rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| row.id == session_id) {
+            row.forget_sandbox_pin();
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+            "could not forget the sandbox pin that was left behind");
+    }
+}
+
 /// The pin, when the configured runtime does not reach its endpoint. A session whose container
 /// was built there can only be asked about it through the pin.
 pub(crate) fn pinned_elsewhere(pin: Option<&SandboxPin>) -> Option<&SandboxPin> {
@@ -798,6 +844,20 @@ mod tests {
             row.sandbox_pin = Some(pin);
             let message = purge_pinned_sandbox_container(&row, true).unwrap();
             assert_eq!(message == "Container removed", reachable, "{message}");
+
+            // Only an endpoint that does not answer can be left behind.
+            assert_eq!(unreachable_pin(&row).is_some(), !reachable);
+            if !reachable {
+                let asked =
+                    agree_to_container_loss(id, true, row.sandbox_pin.as_ref(), false, false);
+                assert!(matches!(asked, Err(RenameRefusal::SandboxUnreachable(_))));
+                assert_eq!(container_file_names(&containers), [name.as_str()]);
+
+                assert!(leave_unreachable_pin(&mut row).is_some());
+                assert!(row.sandbox_pin.is_none());
+                let remove = agree_to_container_loss(id, true, None, false, true).unwrap();
+                assert!(release_sandbox_container(id, true, None, root.path(), remove).is_ok());
+            }
             assert_eq!(container_file_names(&pinned).is_empty(), reachable);
         }
     }

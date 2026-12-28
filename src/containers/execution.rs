@@ -115,8 +115,11 @@ impl RuntimeExecutionSnapshot {
                 tracing::warn!(target: "containers.runtime", endpoint = %self.endpoint, %error,
                     "could not reach the pinned sandbox runtime");
                 DockerError::PinnedUnreachable(format!(
-                    "AoE could not reach {}, where this session's sandbox container was built. \
-                     Nothing has changed. Check that {} is running there and that you can use it, then try again.",
+                    "AoE could not reach {}, where this session's sandbox container was built, so \
+                     it cannot stop or remove it. The container stays there with its files and may \
+                     still be running on the session's folder. Nothing has changed. To have AoE \
+                     remove it, check that {} is running there and that you can use it, then try \
+                     again. If you go on instead, AoE leaves it there.",
                     self.place(),
                     self.runtime().display_name(),
                 ))

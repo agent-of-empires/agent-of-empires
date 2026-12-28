@@ -1098,7 +1098,9 @@ pub async fn trash_session(
 pub async fn restore_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: Option<Json<crate::daemon::RestoreSessionBody>>,
 ) -> impl IntoResponse {
+    let remove_container = body.is_some_and(|Json(body)| body.remove_container);
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
     }
@@ -1128,6 +1130,9 @@ pub async fn restore_session(
     #[derive(Debug, thiserror::Error)]
     #[error("{0}")]
     struct WorktreeFailure(String);
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct ConsentNeeded(String);
 
     let worker_state = state.clone();
     let worker_id = id.clone();
@@ -1185,8 +1190,7 @@ pub async fn restore_session(
             };
             instance.source_profile = profile;
             instance.file_watch = Some(worker_state.file_watch.clone());
-            let warning = match crate::session::trash::restore_worktree_location(&mut instance) {
-                crate::session::trash::RestoreOutcome::Failed { reason } => {
+            let release_claim = || {
                 store.update(|rows, _| {
                     let row = rows
                         .iter_mut()
@@ -1199,8 +1203,29 @@ pub async fn restore_session(
                         return Err(LifecycleTargetError::Busy.into());
                     }
                     Ok(())
-                })?;
-                return Err(WorktreeFailure(reason).into());
+                })
+            };
+            // Only a worktree that has to move asks about its container.
+            let moves = instance
+                .pre_trash_project_path
+                .as_ref()
+                .is_some_and(|original| original != &instance.project_path);
+            let mut left_behind = None;
+            if moves {
+                if remove_container {
+                    left_behind =
+                        crate::session::worktree_edit::leave_unreachable_pin(&mut instance);
+                } else if let Some(unreachable) =
+                    crate::session::worktree_edit::unreachable_pin(&instance)
+                {
+                    release_claim()?;
+                    return Err(ConsentNeeded(unreachable.question).into());
+                }
+            }
+            let warning = match crate::session::trash::restore_worktree_location(&mut instance) {
+                crate::session::trash::RestoreOutcome::Failed { reason } => {
+                    release_claim()?;
+                    return Err(WorktreeFailure(reason).into());
                 }
                 crate::session::trash::RestoreOutcome::Restored { warning, .. } => warning,
                 crate::session::trash::RestoreOutcome::NoChange => None,
@@ -1225,6 +1250,11 @@ pub async fn restore_session(
             if let Some(warning) = &warning {
                 tracing::warn!(target: "http.api.sessions", session = %worker_id, %warning, "restored worktree is degraded");
             }
+            if left_behind.is_some() {
+                crate::session::worktree_edit::forget_saved_pin(store, &worker_id);
+            }
+            let warnings: Vec<String> = warning.into_iter().chain(left_behind).collect();
+            let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             Ok(crate::daemon::RestoreOutcome::Restored { warning })
         })
         .await
@@ -1235,6 +1265,12 @@ pub async fn restore_session(
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
+            }
+            if let Some(ConsentNeeded(question)) = error.downcast_ref::<ConsentNeeded>() {
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::ContainerRemovalRequired,
+                    question.clone(),
+                );
             }
             if let Some(WorktreeFailure(reason)) = error.downcast_ref::<WorktreeFailure>() {
                 tracing::warn!(target: "session.restore", session = %id, %reason, "restore rejected: worktree conflict");

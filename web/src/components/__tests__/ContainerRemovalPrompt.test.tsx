@@ -51,15 +51,15 @@ it.each([
   const refusal = () => reply({ message: REASON }, 409, { "AoE-Error-Code": "container_removal_required" });
   fetchSpy.mockResolvedValueOnce(refusal());
   const kept = send();
-  await answer("Keep container");
-  expect(await kept).toMatchObject({ ok: false, message: "Container kept, so nothing changed." });
+  await answer("Cancel");
+  expect(await kept).toMatchObject({ ok: false, message: "Nothing changed." });
   expect(bodies()).toHaveLength(1);
   expect(bodies()[0]).not.toHaveProperty("remove_container");
 
   vi.restoreAllMocks();
   fetchSpy.mockResolvedValueOnce(refusal()).mockResolvedValueOnce(reply({ ...makeSession({ id: "s1" }), outcome }));
   const removed = send();
-  await answer("Remove container");
+  await answer("Continue");
   expect((await removed).ok).toBe(true);
   expect(bodies()[2]).toEqual({ ...bodies()[1], remove_container: true });
 });

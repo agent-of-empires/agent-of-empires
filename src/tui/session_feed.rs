@@ -158,7 +158,9 @@ pub(crate) enum SessionRequest {
         expected_epoch: String,
     },
     Purge(crate::daemon::DeleteSessionBody),
-    Restore,
+    Restore {
+        remove_container: bool,
+    },
     Rename(crate::daemon::RenameSessionBody),
     SetWorktreeName(crate::daemon::SetWorktreeNameBody),
     AttachProject(crate::daemon::AttachProjectBody),
@@ -194,6 +196,9 @@ impl SessionRequest {
                     ..body.clone()
                 }))
             }
+            Self::Restore { .. } => Some(Self::Restore {
+                remove_container: true,
+            }),
             Self::AttachProject(body) => {
                 Some(Self::AttachProject(crate::daemon::AttachProjectBody {
                     remove_container: true,
@@ -961,8 +966,12 @@ async fn run_queued_command(
                     .purge_session(&id, &body, epoch)
                     .await
                     .map(CommandReply::Purge),
-                SessionRequest::Restore => client
-                    .restore_session(&id, epoch)
+                SessionRequest::Restore { remove_container } => client
+                    .restore_session(
+                        &id,
+                        &crate::daemon::RestoreSessionBody { remove_container },
+                        epoch,
+                    )
                     .await
                     .map(CommandReply::Restore),
                 SessionRequest::Rename(body) => client
@@ -3466,7 +3475,9 @@ mod tests {
                 },
                 expected_epoch: "test".into(),
             },
-            || SessionRequest::Restore,
+            || SessionRequest::Restore {
+                remove_container: false,
+            },
             || SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
             || {
                 SessionRequest::Mutation(SessionMutation::Archive(

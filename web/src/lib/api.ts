@@ -3587,7 +3587,7 @@ export async function logout(): Promise<void> {
   }
 }
 
-const CONTAINER_KEPT = "Container kept, so nothing changed.";
+const CONTAINER_KEPT = "Nothing changed.";
 
 /** Sends an edit that may move the Session's folder. When that costs the Session its container, asks, and with
  *  the person's consent sends the edit again. */
@@ -4065,9 +4065,21 @@ export async function retryTrashSession(
 
 /** Restore a trashed session (#2489): clears `trashed_at`, returning it to
  *  its prior bucket with its transcript and metadata intact. */
-export async function restoreSession(id: string): Promise<SessionMutation | null> {
+export async function restoreSession(id: string): Promise<SessionMutation | "kept" | null> {
   try {
-    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/restore`, jsonInit("POST"));
+    const response = await sendAskingAboutContainer((consent) =>
+      fetch(`/api/sessions/${encodeURIComponent(id)}/restore`, jsonInit("POST", consent)),
+    );
+    if (
+      response.status === 409 &&
+      (
+        await response
+          .clone()
+          .json()
+          .catch(() => null)
+      )?.kept
+    )
+      return "kept";
     const mutation = await sessionMutation(response);
     if (!mutation) return null;
     return {
