@@ -56,6 +56,7 @@ pub(crate) async fn project_sessions(
         // CityHall cannot expose terminal sessions.
         .filter(|inst| !state.cityhall_mode || inst.is_structured())
         .collect();
+    let pinned = crate::session::pinned_workspaces(instances.iter());
     let mut resume_configs: std::collections::HashMap<String, crate::session::ResumeProfileConfig> =
         std::collections::HashMap::new();
     let acp_registry = crate::acp::AgentRegistry::with_defaults();
@@ -103,6 +104,8 @@ pub(crate) async fn project_sessions(
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            let unused_since = state.unused.since(inst, &pinned);
+            session.unused_since = unused_since.map(|at| at.to_rfc3339());
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
@@ -1635,6 +1638,7 @@ mod workspace_ordering_tests {
             hidden: false,
             hidden_group: None,
             snoozed_until: None,
+            unused_since: None,
             unread: false,
         }
     }

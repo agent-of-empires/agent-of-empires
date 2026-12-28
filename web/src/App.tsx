@@ -77,7 +77,7 @@ import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { useResolvedTheme } from "./hooks/useResolvedTheme";
+import { dispatchThemePickerChanged, useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
@@ -505,6 +505,12 @@ export default function App() {
   // only when the Daemon said so, not after a failed request.
   if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
 
+  // The Daemon refuses both before a sign-in.
+  const readSettingsAndTheme = () => {
+    void refreshAppSettings();
+    dispatchThemePickerChanged();
+  };
+
   const handleTokenSuccess = () => {
     clearErrors();
     setTokenExpired(false);
@@ -512,9 +518,7 @@ export default function App() {
     loginStatus().then(({ required, authenticated }) => {
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
-      if (!required || authenticated) {
-        void refreshAppSettings();
-      }
+      if (!required || authenticated) readSettingsAndTheme();
     });
   };
 
@@ -524,8 +528,7 @@ export default function App() {
     setLoginAuthenticated(true);
     // Before the first read of the new login, so that its own rejection counts.
     noteSignIn();
-    // First point at which settings are readable on a login-walled server.
-    void refreshAppSettings();
+    readSettingsAndTheme();
   };
 
   const handleDeviceSignIn = () => {
@@ -2679,6 +2682,11 @@ function AppContent({
             setShowSessionWizard(false);
             return;
           }
+          if (showAbout || tips.isOpen || showHelp) {
+            // A dialog drawn over these three, such as the snooze picker, takes Escape itself.
+            const top = shownModals().at(-1);
+            if (top && !/^(about|tips|help)-/.test(top.getAttribute("data-testid") ?? "")) return;
+          }
           if (showAbout) {
             setShowAbout(false);
             return;
@@ -3831,7 +3839,7 @@ function AppContent({
                       );
                       setShowSessionWizard(true);
                     }}
-                    onGroupCreated={refreshSessions}
+                    onRefresh={refreshSessions}
                     onCreateSession={handleCreateSession}
                     onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}

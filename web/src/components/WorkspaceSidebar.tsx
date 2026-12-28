@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { usePluginAttention, usePluginUiEntries } from "../lib/pluginUiContext";
 import { pluginSortSpecs } from "../lib/pluginUi";
 import type { ProjectInfo, RepoGroup, Workspace } from "../lib/types";
@@ -53,6 +54,7 @@ import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
+import { UnusedLine } from "./sidebar/UnusedLine";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
 import { useSidebarWidth } from "./sidebar/useSidebarWidth";
@@ -97,8 +99,8 @@ interface Props {
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
   onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
-  /** Reloads the list once New group has moved its Sessions. */
-  onGroupCreated?: () => void;
+  /** Reads the list now, after New group or the unused line has changed several Sessions. */
+  onRefresh?: () => void;
   /** Opens the command palette from the sidebar's Search row. */
   onOpenPalette?: () => void;
   /** Phone: the list is a drawer from the left, opened and closed through `open`. */
@@ -296,6 +298,12 @@ export function WorkspaceSidebar(props: Props) {
     onSelect: props.onSelect,
   });
   const { onBulkArchive } = selection;
+  const unusedIds = useMemo(() => {
+    const unused = rows.flatMap((v) => v.workspace.sessions).filter((s) => s.unused_since);
+    return [...new Set(unused.map((s) => s.id))];
+  }, [rows]);
+  // CityHall, which decides the view, also refuses archiving them in one go.
+  const showUnused = unusedIds.length > 0 && !compact && !hasFilter && !readOnly && props.canArrangeView !== false;
 
   // Archiving a whole group is a bigger hammer than one row, so it confirms first, like the TUI.
   const onArchiveGroup = useCallback(
@@ -437,7 +445,7 @@ export function WorkspaceSidebar(props: Props) {
   // it has slid back. It runs the full height on a solid colour, which iOS 26 extends under its bars. Only hiding is
   // delayed: a visibility transition starts hidden, so an opening one would refuse focus for its first frame.
   const phoneClass = props.drawer
-    ? `max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-0 max-md:!w-[var(--aoe-drawer-w)] max-md:pt-[env(safe-area-inset-top)] max-md:bg-surface-950 ${
+    ? `max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-0 max-md:!w-[var(--aoe-drawer-w)] max-md:pt-(--page-top) max-md:bg-surface-950 ${
         open ? "" : `max-md:invisible max-md:transition-[visibility] ${DRAWER_MOTION}`
       }`
     : "max-md:hidden";
@@ -577,6 +585,7 @@ export function WorkspaceSidebar(props: Props) {
             )}
           </div>
           <div className={`pt-1 ${compact ? "px-[4px]" : "px-2"}`}>
+            {showUnused && <UnusedLine ids={unusedIds} offline={offline} onRefresh={props.onRefresh} />}
             {isNested ? (
               <NestedGroupList
                 ctx={ctx}
@@ -768,18 +777,20 @@ export function WorkspaceSidebar(props: Props) {
           )}
         </div>
       </div>
-      {newGroupOpen && (
-        <NewGroupDialog
-          sessions={[...new Map(rows.flatMap((v) => v.workspace.sessions).map((s) => [s.id, s])).values()]}
-          selectedId={activeSessionId}
-          structuredOnly={props.canArrangeView === false}
-          onCancel={() => setNewGroupOpen(false)}
-          onCreated={() => {
-            setNewGroupOpen(false);
-            props.onGroupCreated?.();
-          }}
-        />
-      )}
+      {newGroupOpen &&
+        createPortal(
+          <NewGroupDialog
+            sessions={[...new Map(rows.flatMap((v) => v.workspace.sessions).map((s) => [s.id, s])).values()]}
+            selectedId={activeSessionId}
+            structuredOnly={props.canArrangeView === false}
+            onCancel={() => setNewGroupOpen(false)}
+            onCreated={() => {
+              setNewGroupOpen(false);
+              props.onRefresh?.();
+            }}
+          />,
+          document.body,
+        )}
       {/* Hidden with the panel so no dead drag bar lingers when the sidebar is closed. On a touch screen the
          pseudo-element widens the hit area outward, clear of the rows, and touch-action lets it drag instead of scroll. */}
       <div
