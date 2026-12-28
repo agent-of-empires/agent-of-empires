@@ -1607,6 +1607,7 @@ pub(crate) async fn start_server(
                 "server.token_rotation",
                 remote_rotation_loop(
                     state.token_manager.clone(),
+                    state.login_manager.clone(),
                     state.push.clone(),
                     state.shutdown.clone(),
                     remote_serve_url,
@@ -1875,6 +1876,7 @@ fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
 /// outlive the window `validate` accepts it in.
 async fn remote_rotation_loop(
     token_manager: Arc<TokenManager>,
+    login_manager: Arc<login::LoginManager>,
     push: Option<Arc<PushState>>,
     shutdown: CancellationToken,
     serve_url: Option<Arc<RemoteServeUrl>>,
@@ -1886,8 +1888,6 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
 
-        // Capture the hashes of the current and (about-to-be) previous tokens BEFORE
-        // rotating, so we know which owner-hashes are still valid in the store.
         let pre_rotate_current = token_manager.current_token().await;
         let grace_expires = token_manager.rotate().await;
         let post_rotate_current = token_manager.current_token().await;
@@ -1899,30 +1899,10 @@ async fn remote_rotation_loop(
         }
 
         if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = &post_rotate_current {
-                valid_hashes.push(push::sha256_token(t));
-            }
-            if let Some(t) = &pre_rotate_current {
-                // The old token is still inside the grace window, so devices
-                // that have not picked up the new one keep receiving pushes.
-                valid_hashes.push(push::sha256_token(t));
-            }
-            // In no-auth mode the token is None and we use a zero hash;
-            // preserve that so zero-hash subs survive.
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            match push.store.retain_owners(&valid_hashes).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(target: "http.middleware",
-                    removed = n,
-                    "push: dropped subscriptions whose owner-hash is no longer valid after rotation"
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed")
-                }
-            }
+            // The old token is still inside the grace window, so devices that have not picked up
+            // the new one keep receiving pushes.
+            let accepted = [post_rotate_current, pre_rotate_current];
+            push::drop_unowned_subscriptions(push, &login_manager, &accepted).await;
         }
 
         tokio::select! {
@@ -1934,16 +1914,8 @@ async fn remote_rotation_loop(
         token_manager.clear_previous().await;
 
         if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = token_manager.current_token().await {
-                valid_hashes.push(push::sha256_token(&t));
-            }
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            if let Err(e) = push.store.retain_owners(&valid_hashes).await {
-                tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed");
-            }
+            let accepted = [token_manager.current_token().await];
+            push::drop_unowned_subscriptions(push, &login_manager, &accepted).await;
         }
     }
 }
@@ -2833,6 +2805,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let rotation = tokio::spawn(remote_rotation_loop(
             manager.clone(),
+            Arc::new(login::LoginManager::new(None)),
             Some(push.clone()),
             shutdown.clone(),
             None,

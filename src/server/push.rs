@@ -7,9 +7,7 @@
 //! transition-detection logic is decoupled from tmux polling and can be
 //! unit-tested by feeding events directly.
 //!
-//! Wire format for subscriptions and the security model (per-token hash
-//! ownership, rotate-invalidation) are documented in
-//! `docs/plans/web-push-notifications.md`.
+//! Who a subscription belongs to is decided in [`Subscription::belongs_to`].
 
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::session::Status;
@@ -320,9 +318,7 @@ pub struct Subscription {
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
-    /// SHA-256 of the bearer token at the time of subscribe. Pushes and
-    /// mutations only fire for subscriptions whose hash matches the
-    /// current (or grace-period) token.
+    /// SHA-256 of the bearer token at the time of subscribe.
     pub owner_token_hash: [u8; 32],
     pub user_agent: String,
     pub created_at: Timestamp,
@@ -353,6 +349,18 @@ pub struct Subscription {
     /// `None` on subscriptions stored before device tracking.
     #[serde(default)]
     pub client: Option<[u8; 32]>,
+}
+
+impl Subscription {
+    /// Whether this is the caller's own subscription. One made by a passphrase login belongs to
+    /// that login, however often the access token changes; any other belongs to its token.
+    /// `login` is the caller's login id, `None` without a passphrase.
+    fn belongs_to(&self, token: &[u8; 32], login: Option<&str>) -> bool {
+        match (self.login.as_deref(), login) {
+            (Some(bound), Some(login)) => login_binding(login) == bound,
+            _ => &self.owner_token_hash == token,
+        }
+    }
 }
 
 pub struct SubscriptionStore {
@@ -624,28 +632,19 @@ impl SubscriptionStore {
         Ok(dropped.len())
     }
 
-    pub async fn for_owner(&self, owner: &[u8; 32]) -> Vec<Subscription> {
-        self.subs
-            .read()
-            .await
-            .values()
-            .filter(|s| &s.owner_token_hash == owner)
-            .cloned()
-            .collect()
-    }
-
     /// Record the device behind a subscription when the dashboard that owns it
     /// asks for its status, binding subscriptions stored before device tracking.
     pub async fn bind_client(
         &self,
         endpoint: &str,
-        owner: &[u8; 32],
+        token: &[u8; 32],
+        login: Option<&str>,
         client: [u8; 32],
     ) -> anyhow::Result<bool> {
         let changed = {
             let mut guard = self.subs.write().await;
             match guard.get_mut(endpoint) {
-                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
+                Some(s) if s.belongs_to(token, login) && s.client != Some(client) => {
                     s.client = Some(client);
                     true
                 }
@@ -689,11 +688,16 @@ impl SubscriptionStore {
         Ok(generation)
     }
 
-    pub async fn remove_if_owner(&self, endpoint: &str, owner: &[u8; 32]) -> anyhow::Result<bool> {
+    pub async fn remove_if_owner(
+        &self,
+        endpoint: &str,
+        token: &[u8; 32],
+        login: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let removed = {
             let mut guard = self.subs.write().await;
             match guard.get(endpoint) {
-                Some(s) if &s.owner_token_hash == owner => {
+                Some(s) if s.belongs_to(token, login) => {
                     guard.remove(endpoint);
                     true
                 }
@@ -730,9 +734,7 @@ impl SubscriptionStore {
     }
 
     /// Drop any subscriptions whose owner hash is not in `valid`.
-    /// Called on token rotation once we know which hashes are
-    /// current-or-grace-period.
-    pub async fn retain_owners(&self, valid: &[[u8; 32]]) -> anyhow::Result<usize> {
+    async fn retain_owners(&self, valid: &[[u8; 32]]) -> anyhow::Result<usize> {
         let removed = {
             let mut guard = self.subs.write().await;
             let dropped: Vec<String> = guard
@@ -1784,12 +1786,45 @@ pub(crate) async fn live_subscriptions(
         if is_live {
             live.push(sub);
         } else if stale {
-            if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
-                tracing::warn!(target: "push", error = %error, "prune stale subscription");
+            match push.store.gc_stale(&sub.endpoint, sub.generation).await {
+                Ok(true) => {
+                    tracing::info!(target: "push", "dropped a subscription without a live login")
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(target: "push", error = %error, "prune stale subscription")
+                }
             }
         }
     }
     live
+}
+
+/// Drop the subscriptions a changed access token leaves without an owner; `tokens` are the ones
+/// still accepted. On a passphrase daemon the logins decide instead, as they do for a send.
+pub(crate) async fn drop_unowned_subscriptions(
+    push: &PushState,
+    login: &super::login::LoginManager,
+    tokens: &[Option<String>],
+) {
+    if login.is_enabled() {
+        live_subscriptions(push, login, push.store.snapshot().await).await;
+        return;
+    }
+    let mut valid: Vec<[u8; 32]> = tokens.iter().flatten().map(|t| sha256_token(t)).collect();
+    // Without a token gate every row carries the zero hash.
+    if valid.is_empty() {
+        valid.push([0u8; 32]);
+    }
+    match push.store.retain_owners(&valid).await {
+        Ok(0) => {}
+        Ok(removed) => {
+            tracing::info!(target: "push", removed, "dropped subscriptions of a retired token")
+        }
+        Err(error) => {
+            tracing::warn!(target: "push", error = %error, "drop subscriptions of a retired token")
+        }
+    }
 }
 
 /// Whether the recipient observed before a queue wait is still the stored row and, on a
@@ -2013,13 +2048,17 @@ pub async fn get_status(
         return Json(serde_json::json!({ "enabled": state.push_enabled }));
     };
     let owner = auth.map(|a| a.0 .0);
+    let login = login_id(&session);
     let client = device.map(|Extension(device)| device.0);
     if let (Some(endpoint), Some(owner), Some(client)) = (
         query.endpoint.as_deref().filter(|e| !e.is_empty()),
         owner.filter(|_| !state.read_only),
         client,
     ) {
-        let _ = push.store.bind_client(endpoint, &owner, client).await;
+        let _ = push
+            .store
+            .bind_client(endpoint, &owner, login, client)
+            .await;
     }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
@@ -2029,18 +2068,17 @@ pub async fn get_status(
         "login_required": state.login_manager.is_enabled(),
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
-        body["subscription"] = subscription_status(
-            push,
-            &endpoint,
-            owner,
-            session
-                .as_ref()
-                .map(|Extension(session)| session.0.as_str()),
-            &state.login_manager,
-        )
-        .await;
+        body["subscription"] =
+            subscription_status(push, &endpoint, owner, login, &state.login_manager).await;
     }
     Json(body)
+}
+
+/// The caller's login id, `None` without a passphrase.
+fn login_id(session: &Option<Extension<super::auth::AuthenticatedBrowserSession>>) -> Option<&str> {
+    session
+        .as_ref()
+        .map(|Extension(session)| session.0.as_str())
 }
 
 async fn subscription_status(
@@ -2068,7 +2106,7 @@ async fn subscription_status(
     serde_json::json!({
         "registered": sub.is_some(),
         "session_bound": session_bound,
-        "owned": sub.is_some_and(|s| Some(s.owner_token_hash) == owner),
+        "owned": sub.is_some_and(|s| owner.is_some_and(|token| s.belongs_to(&token, current_login))),
         "last_success_at": delivery.last_success_at,
         "last_failure_at": delivery.last_failure_at,
         "last_failure": delivery.last_failure,
@@ -2206,12 +2244,13 @@ pub fn extract_request_origin(headers: &HeaderMap, externally_secure: bool) -> O
 }
 
 /// POST /api/push/unsubscribe
-/// Removes a subscription by endpoint. Requires owner match: cross-token
+/// Removes a subscription by endpoint. Requires owner match: a stranger's
 /// attempts return 403 (intentionally visible: helps debug "why isn't
 /// my disable working" without leaking whether the endpoint exists).
 pub async fn unsubscribe(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    session: Option<Extension<super::auth::AuthenticatedBrowserSession>>,
     body: Result<Json<EndpointBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, axum::response::Response> {
     use axum::response::IntoResponse;
@@ -2233,9 +2272,10 @@ pub async fn unsubscribe(
     if body.endpoint.is_empty() {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
+    let login = login_id(&session);
     let removed = push
         .store
-        .remove_if_owner(&body.endpoint, &auth.0)
+        .remove_if_owner(&body.endpoint, &auth.0, login)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     tracing::info!(target: "push", removed, "push subscription removed");
@@ -2256,6 +2296,7 @@ pub async fn unsubscribe(
 pub async fn test(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    session: Option<Extension<super::auth::AuthenticatedBrowserSession>>,
     body: Result<Json<EndpointBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<TestResult>, axum::response::Response> {
     use axum::response::IntoResponse;
@@ -2279,13 +2320,9 @@ pub async fn test(
     }
 
     // Confirm ownership before doing anything.
-    let owned = push
-        .store
-        .for_owner(&auth.0)
-        .await
-        .into_iter()
-        .find(|s| s.endpoint == body.endpoint);
-    let Some(subscription) = owned else {
+    let login = login_id(&session);
+    let row = push.store.get(&body.endpoint).await;
+    let Some(subscription) = row.filter(|s| s.belongs_to(&auth.0, login)) else {
         return Err(StatusCode::FORBIDDEN.into_response());
     };
 
@@ -2403,7 +2440,15 @@ pub async fn action(
     if payload.registration() != bound_registration {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let owner_is_authorized = if state.token_manager.is_no_auth().await {
+    // A passphrase daemon accepts a button only from a device bound to a live login, whatever the
+    // access token is by now. A row stored before that binding existed is unbound, not exempt,
+    // until it re-registers. Without a passphrase the token must still be accepted.
+    let may_act = if state.login_manager.is_enabled() {
+        match subscription.login.as_deref() {
+            Some(bound) => state.login_manager.binding_live(bound).await,
+            None => false,
+        }
+    } else if state.token_manager.is_no_auth().await {
         subscription.owner_token_hash == [0u8; 32]
     } else {
         state
@@ -2413,17 +2458,6 @@ pub async fn action(
             .iter()
             .any(|token| sha256_token(token) == subscription.owner_token_hash)
     };
-    if !owner_is_authorized {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    // A passphrase daemon accepts a button only from a device bound to a live login. A row
-    // stored before that binding existed is unbound, not exempt, until it re-registers.
-    // Without a passphrase a row an earlier run left bound still works: nothing gates it.
-    let may_act = !state.login_manager.is_enabled()
-        || match subscription.login.as_deref() {
-            Some(bound) => state.login_manager.binding_live(bound).await,
-            None => false,
-        };
     if !may_act {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -2910,7 +2944,7 @@ mod tests {
         // though the token itself still verifies.
         assert!(push
             .store
-            .remove_if_owner("https://p/a", &[0u8; 32])
+            .remove_if_owner("https://p/a", &[0u8; 32], None)
             .await
             .unwrap());
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
@@ -3026,7 +3060,7 @@ mod tests {
             .unwrap();
         assert!(push
             .store
-            .remove_if_owner("https://p/a", &[0u8; 32])
+            .remove_if_owner("https://p/a", &[0u8; 32], None)
             .await
             .unwrap());
 
@@ -3084,6 +3118,49 @@ mod tests {
         );
         state.token_manager.clear_previous().await;
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_login_keeps_its_device_after_the_token_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let login = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        let day = std::time::Duration::from_secs(86_400);
+        let tokens = crate::server::token::TokenManager::new(Some("new-token".into()), day);
+        let state = action_state(dir.path(), |state| {
+            state.login_manager = login.clone();
+            state.token_manager = Arc::new(tokens);
+        });
+        let own = login.create_session(&[1; 32], "203.0.113.7", "own").await;
+        let other = login.create_session(&[2; 32], "203.0.113.8", "other").await;
+        let push = state.push.clone().unwrap();
+        // The payload and the row carry the zero hash, which is not the current token's.
+        let endpoint = "https://p/a";
+        let row = subscription(endpoint, Some(&own));
+        push.store.upsert(row).await.unwrap();
+        let button = payload_minted_for(approval_payload(&device_id(endpoint)), Some(&own));
+        let button = push.sign_action(&button).unwrap();
+        let status = post_action(state.clone(), &button).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "reaches the supervisor");
+
+        let hash = sha256_token("new-token");
+        for (session, owned, off) in [
+            (&other, false, StatusCode::FORBIDDEN),
+            (&own, true, StatusCode::NO_CONTENT),
+        ] {
+            let status = subscription_status(&push, endpoint, Some(hash), Some(session), &login);
+            assert_eq!(status.await["owned"], owned);
+            let caller = super::super::auth::AuthenticatedBrowserSession(session.clone());
+            let body = EndpointBody {
+                endpoint: endpoint.into(),
+            };
+            let auth = Some(Extension(AuthenticatedTokenHash(hash)));
+            let caller = Some(Extension(caller));
+            let result = unsubscribe(State(state.clone()), auth, caller, Ok(Json(body))).await;
+            assert_eq!(result.unwrap_or_else(|refused| refused.status()), off);
+        }
     }
 
     #[tokio::test]
@@ -3728,6 +3805,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_token_change_leaves_the_devices_of_live_logins_alone() {
+        let passphrase = crate::server::login::LoginManager::new(Some("pass"));
+        let live = passphrase.create_session(&[1; 32], "203.0.113.7", "UA");
+        let live = live.await;
+        let open = crate::server::login::LoginManager::new(None);
+        let cases = [
+            (&passphrase, vec!["https://p/live"]),
+            (&open, vec!["https://p/current"]),
+        ];
+        for (login, left) in cases {
+            let (_dir, push) = push_state();
+            for (endpoint, bound, token) in [
+                ("https://p/live", Some(live.as_str()), "old"),
+                ("https://p/ended", Some("ended"), "old"),
+                ("https://p/current", None, "new"),
+            ] {
+                let mut row = subscription(endpoint, bound);
+                row.owner_token_hash = sha256_token(token);
+                push.store.upsert(row).await.unwrap();
+            }
+            drop_unowned_subscriptions(&push, login, &[Some("new".into())]).await;
+            let rows = push.store.snapshot().await;
+            let rows: Vec<_> = rows.iter().map(|row| row.endpoint.as_str()).collect();
+            assert_eq!(rows, left);
+        }
+    }
+
+    #[tokio::test]
     async fn delivery_records_drop_with_removed_subscriptions_but_outlive_gc() {
         use crate::server::push_send::SendOutcome;
         let tmp = tempfile::tempdir().unwrap();
@@ -3757,7 +3862,7 @@ mod tests {
 
         let dead_generation = store.get("https://p/dead").await.unwrap().generation;
         assert!(store
-            .remove_if_owner("https://p/unsub", &[1u8; 32])
+            .remove_if_owner("https://p/unsub", &[1u8; 32], None)
             .await
             .unwrap());
         assert_eq!(store.retain_owners(&[[1u8; 32]]).await.unwrap(), 1);
@@ -3800,7 +3905,7 @@ mod tests {
 
         // Different owner must not succeed.
         let removed = store
-            .remove_if_owner("https://push.example/abc", &[2u8; 32])
+            .remove_if_owner("https://push.example/abc", &[2u8; 32], None)
             .await
             .unwrap();
         assert!(!removed);
@@ -3808,7 +3913,7 @@ mod tests {
 
         // Correct owner succeeds.
         let removed = store
-            .remove_if_owner("https://push.example/abc", &[1u8; 32])
+            .remove_if_owner("https://push.example/abc", &[1u8; 32], None)
             .await
             .unwrap();
         assert!(removed);
@@ -4164,7 +4269,7 @@ mod tests {
                 endpoint: endpoint.into(),
             }))
         };
-        let tested = test(State(state.clone()), stranger(), body()).await;
+        let tested = test(State(state.clone()), stranger(), None, body()).await;
         assert_eq!(tested.err().unwrap().status(), StatusCode::FORBIDDEN);
         let push = state.push.as_ref().unwrap();
         assert!(push.store.get(endpoint).await.is_some());
@@ -4196,6 +4301,7 @@ mod tests {
         let Ok(Json(result)) = test(
             State(state.clone()),
             Some(Extension(AuthenticatedTokenHash([0; 32]))),
+            None,
             body(),
         )
         .await
@@ -4273,7 +4379,7 @@ mod tests {
 
         // Retire the row, as an unsubscribe does.
         assert!(store
-            .remove_if_owner("https://p/a", &[0u8; 32])
+            .remove_if_owner("https://p/a", &[0u8; 32], None)
             .await
             .unwrap());
 
