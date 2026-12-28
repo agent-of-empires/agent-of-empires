@@ -419,6 +419,27 @@ impl Instance {
         true
     }
 
+    /// [`Self::restore_refused_restart_fields`] for a failed account copy, keeping the launch's
+    /// status. The launch may have captured a newer id of the old account, which holds that
+    /// group back, so the account fields then return without the ids.
+    pub fn restore_failed_carry_fields(&mut self, before: &Instance, admitted: &Instance) -> bool {
+        if !self.restore_refused_restart_fields(before, admitted, Status::Starting) {
+            return false;
+        }
+        if self.tool == admitted.tool && self.agent_name == admitted.agent_name {
+            self.tool.clone_from(&before.tool);
+            self.detect_as.clone_from(&before.detect_as);
+            self.agent_name.clone_from(&before.agent_name);
+            self.account_pinned = before.account_pinned;
+            self.prior_tool_session_ids
+                .clone_from(&before.prior_tool_session_ids);
+            self.resume_probe_failed_sid
+                .clone_from(&before.resume_probe_failed_sid);
+            self.acp_load_session_capable = before.acp_load_session_capable;
+        }
+        true
+    }
+
     pub(super) fn apply_indeterminate_launch(
         &self,
         row: &mut Instance,
@@ -929,7 +950,12 @@ impl Instance {
         let scope_failure = cleanup.and_then(|probe| self.clean_failed_launch_runtime(probe).err());
         self.last_error_evidence = None;
         self.last_error.set(
-            if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
+            if let Some(failure) =
+                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "account copy failed");
+                failure.to_string()
+            } else if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
                 tracing::warn!(
                     target: "session.store",
                     session = %self.id,
@@ -1000,6 +1026,15 @@ mod tests {
         assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
+
+        // A failed copy gets its account back although a capture holds the group.
+        let mut admitted = admitted;
+        admitted.tool = "b".into();
+        let mut row = admitted.clone();
+        row.agent_session_id = Some("captured".into());
+        assert!(row.restore_failed_carry_fields(&before, &admitted));
+        assert_eq!(row.tool, before.tool);
+        assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
     }
 
     #[test]
