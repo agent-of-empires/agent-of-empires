@@ -241,11 +241,7 @@ impl DockerContainer {
     /// structured agent switch was cut off before it was saved, and the container in its place
     /// ran only that agent. The caller knows that no worker runs.
     pub fn undo_unsaved(&self, recorded: Option<&str>) -> Result<()> {
-        let old = Aside::Replaced.name(&self.name);
-        if recorded.is_none()
-            || !self.asides()?.contains(&old)
-            || recorded != Some(self.runtime.inspect_container_id(&old)?.as_str())
-        {
+        if !self.replaced_is(recorded)? {
             return Ok(());
         }
         if self.exists()? {
@@ -254,7 +250,25 @@ impl DockerContainer {
         self.take_back(&Aside::Replaced)
     }
 
-    /// Whether a container is still set aside, as this launch last saw it.
+    /// Whether `recorded`, the container id the session's row holds, is the replaced one.
+    pub fn replaced_is(&self, recorded: Option<&str>) -> Result<bool> {
+        let old = Aside::Replaced.name(&self.name);
+        Ok(recorded.is_some()
+            && self.asides()?.contains(&old)
+            && recorded == Some(self.runtime.inspect_container_id(&old)?.as_str()))
+    }
+
+    /// Leaves the replaced container alone when the row still names it (`recorded`): whoever
+    /// built the one in its place has yet to record that one, so this launch may only use it.
+    pub(crate) fn leave_unsaved(&mut self, recorded: Option<&str>) -> Result<bool> {
+        let unsaved = self.aside && self.replaced_is(recorded)?;
+        if unsaved {
+            self.aside = false;
+        }
+        Ok(unsaved)
+    }
+
+    /// Whether this launch has a container that is set aside to settle.
     pub fn has_aside(&self) -> bool {
         self.aside
     }

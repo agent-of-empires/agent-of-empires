@@ -222,19 +222,21 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
 ) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
-    ensure_container_holding_exclusion(store, instance, exclusion, launch_agent, request_env)
+    let launch = (launch_agent, request_env);
+    ensure_container_holding_exclusion(store, instance, exclusion, launch, false)
         .await
         .map_err(|(error, _)| error)
 }
 
 /// [`ensure_container_for_session_with_request_env`], whose failure keeps the exclusion so the
 /// caller can publish it before another launch starts. `None` when the task panicked.
+/// `owns_switch` is set by the provider switch under way, whose own launch this is.
 pub(crate) async fn ensure_container_holding_exclusion(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
     mut exclusion: LaunchExclusion,
-    launch_agent: Option<String>,
-    request_env: Vec<(String, String)>,
+    (launch_agent, request_env): (Option<String>, Vec<(String, String)>),
+    owns_switch: bool,
 ) -> std::result::Result<
     (Option<crate::session::SandboxInfo>, LaunchExclusion),
     (anyhow::Error, Option<LaunchExclusion>),
@@ -246,6 +248,7 @@ pub(crate) async fn ensure_container_holding_exclusion(
             &mut exclusion,
             launch_agent.as_deref(),
             &request_env,
+            owns_switch,
             None,
         );
         (ensured, exclusion)
@@ -279,6 +282,7 @@ pub(crate) async fn ensure_container_for_agent_switch(
             &mut exclusion,
             Some(&target),
             &[],
+            true,
             Some(&mut unsaved),
         )?;
         Ok((sandbox, unsaved, exclusion))
@@ -367,6 +371,7 @@ fn ensure_container_blocking(
     exclusion: &mut LaunchExclusion,
     launch_agent: Option<&str>,
     request_env: &[(String, String)],
+    owns_switch: bool,
     agent_switch: Option<&mut Option<UnsavedContainer>>,
 ) -> Result<Option<crate::session::SandboxInfo>> {
     validate_launch(&**store, instance)?;
@@ -389,6 +394,22 @@ fn ensure_container_blocking(
     if worker_up && !instance.terminal_destination_preflight {
         return Ok(instance.sandbox_info.clone());
     }
+    let recorded = instance.sandbox_info.as_ref();
+    let recorded = recorded.and_then(|sandbox| sandbox.container_id.clone());
+    let current = crate::containers::DockerContainer::from_session_id(&instance.id);
+    // The target of a switch under way may be starting in the container it would remove.
+    let undoes =
+        !worker_up && (owns_switch || !exclusion.state.acp_supervisor.is_switching(&instance.id));
+    // The Terminal launch that follows would record the container of an unsaved switch.
+    if instance.terminal_destination_preflight
+        && !undoes
+        && current.replaced_is(recorded.as_deref())?
+    {
+        anyhow::bail!(
+            "An agent switch of this session is not finished, so the session stays in the \
+             structured view. Wait for the switch to end or stop the session, then try again"
+        );
+    }
     let provider_swap = instance
         .sandbox_info
         .as_ref()
@@ -398,12 +419,9 @@ fn ensure_container_blocking(
     }
     instance.ensure_workspace_mount_is_project(&**store, false)?;
     record_provider_pick(instance, &**store)?;
-    // The target of a switch under way may be starting in the container it would remove.
-    let switching = exclusion.state.acp_supervisor.is_switching(&instance.id);
-    if !worker_up && (agent_switch.is_some() || !switching) {
-        let recorded = (instance.sandbox_info.as_ref()).and_then(|s| s.container_id.as_deref());
-        crate::containers::DockerContainer::from_session_id(&instance.id)
-            .undo_unsaved(recorded)
+    if undoes {
+        current
+            .undo_unsaved(recorded.as_deref())
             .context("ensuring sandbox container")?;
     }
     // The one place that decides whether the container is kept. A hook run gives the
@@ -2076,9 +2094,17 @@ mod tests {
             "saved",
             "no start",
             "no start, stopped",
+            "no start, terminal",
             "unsaved",
             "cut off",
+            "cut off, terminal",
+            "cut off, container stopped, terminal",
+            "cut off, provider",
+            "cut off, restart",
         ] {
+            if end.ends_with("terminal") && !crate::tmux::is_tmux_available() {
+                continue;
+            }
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -2112,7 +2138,9 @@ mod tests {
 
             let failure = Arc::new(std::sync::Mutex::new(None));
             let launching = Arc::new(tokio::sync::Notify::new());
+            let opened = Arc::new(tokio::sync::Notify::new());
             let (held, started) = (failure.clone(), launching.clone());
+            let go_on = opened.clone();
             let start = support::succeeding_launcher();
             let old = resource("built-original");
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, session| {
@@ -2124,7 +2152,15 @@ mod tests {
                         *held.lock().unwrap() = Some(fails);
                         start(config, session)
                     }
-                    "cut off" => {
+                    "no start, terminal" => {
+                        let go_on = go_on.clone();
+                        started.notify_one();
+                        Box::pin(async move {
+                            go_on.notified().await;
+                            Err(crate::acp::acp_client::AcpError::Spawn("no adapter".into()))
+                        })
+                    }
+                    cut if cut.starts_with("cut off") => {
                         started.notify_one();
                         Box::pin(std::future::pending())
                     }
@@ -2161,23 +2197,80 @@ mod tests {
                 let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
                 String::from_utf8_lossy(&body).into_owned()
             };
-            let answer = tokio::select! {
-                answer = switch => answer,
+            let open_terminal = || async {
+                std::fs::write(resource("built-target").join("shared"), shared).unwrap();
+                let terminal = crate::server::pane::ensure_native_container_terminal(
+                    &state, &id, 0, None, false, None,
+                );
+                // The row is written by then. The shell ends at once: the fake runtime fails `exec`.
+                if let Err(error) = terminal.await {
+                    let ended = error.to_string() == "Auxiliary target is unavailable";
+                    assert!(ended, "{end}: {error:#}");
+                }
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                let _ = row.kill_container_terminal();
+                assert_eq!(recorded(), "built-original", "{end}: terminal");
+                assert!(resource("built-original").exists(), "{end}: terminal");
+            };
+            let mut switch = Box::pin(switch);
+            let mut answer = tokio::select! {
+                answer = &mut switch => answer,
                 () = launching.notified() => String::new(),
             };
+            if end == "no start, terminal" {
+                open_terminal().await;
+                let mut row = support::load_instances_from_disk_for_test("default").remove(0);
+                row.terminal_destination_preflight = true;
+                let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
+                let store =
+                    NativeSessionStore::open_for_launch(state.clone(), &row, exclusion.unwrap());
+                let (store, exclusion) = store.await.unwrap();
+                let handoff = ensure_container_for_session(store, row, exclusion).await;
+                let refusal = handoff.err().expect("a handoff waits for the switch");
+                assert!(refusal.to_string().contains("not finished"), "{refusal:#}");
+                opened.notify_one();
+                answer = switch.await;
+            } else {
+                drop(switch);
+            }
             drop(failure.lock().unwrap().take());
             let succeeded = answer.contains("switch_seq");
             assert_eq!(succeeded, end == "saved", "{end}: {answer}");
-            if end == "cut off" {
+            if end.starts_with("cut off") {
                 assert!(resource("built-target").exists(), "precondition");
                 assert_eq!(recorded(), "built-original", "{end}");
-                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                if end.contains("container stopped") {
+                    std::fs::write(resource("built-target").join("running"), "false").unwrap();
+                }
+                if end.ends_with("terminal") {
+                    open_terminal().await;
+                }
+                // A provider switch holds this over its own launch.
+                let switching = (end.ends_with("provider"))
+                    .then(|| state.acp_supervisor.begin_switch_request(&id).unwrap());
+                let mut row = support::load_instances_from_disk_for_test("default").remove(0);
                 let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
                 let opened =
                     NativeSessionStore::open_for_launch(state.clone(), &row, exclusion.unwrap());
                 let (store, exclusion) = opened.await.unwrap();
-                let ensured = ensure_container_for_session(store, row, exclusion).await;
-                ensured.map(|_| ()).unwrap();
+                if end.ends_with("restart") {
+                    // Into another tool, which sets the old container aside in its turn.
+                    row.tool = "codex".into();
+                    let old = crate::session::OldContainer::Replace { built_for: None };
+                    let restart = move || {
+                        let generation = row.lifecycle_generation;
+                        row.clear_reserved_restart_container(&*store, generation, old)
+                    };
+                    let set_aside = tokio::task::spawn_blocking(restart).await.unwrap();
+                    assert!(set_aside.unwrap(), "{end}");
+                    assert!(resource("built-original").exists(), "{end}");
+                    assert!(!resource("built-target").exists(), "{end}");
+                    continue;
+                }
+                let (launch, owns) = ((None, Vec::new()), switching.is_some());
+                let ensured =
+                    ensure_container_holding_exclusion(store, row, exclusion, launch, owns).await;
+                assert!(ensured.is_ok(), "{end}");
             }
             let (kept, gone) = match end {
                 "saved" => ("built-target", "built-original"),

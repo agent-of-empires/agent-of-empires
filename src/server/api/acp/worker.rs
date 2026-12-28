@@ -201,8 +201,8 @@ pub async fn spawn_acp(
                 native.clone(),
                 instance.clone(),
                 exclusion,
-                Some(agent.clone()),
-                request_env,
+                (Some(agent.clone()), request_env),
+                false,
             )
             .await
         }
@@ -692,8 +692,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 native.clone(),
                 instance.clone(),
                 exclusion,
-                Some(agent.clone()),
-                Vec::new(),
+                (Some(agent.clone()), Vec::new()),
+                false,
             )
             .await
         }
@@ -2128,8 +2128,8 @@ async fn switch_provider_checked(
             native.clone(),
             updated.clone(),
             exclusion,
-            Some(agent.clone()),
-            Vec::new(),
+            (Some(agent.clone()), Vec::new()),
+            true,
         )
         .await
         {

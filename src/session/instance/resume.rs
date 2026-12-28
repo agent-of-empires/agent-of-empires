@@ -1562,6 +1562,10 @@ impl Instance {
                 .sandbox_info
                 .as_ref()
                 .and_then(|sandbox| sandbox.container_id.as_deref());
+            if self.is_structured() {
+                // The restart stopped the worker.
+                container.undo_unsaved(recorded)?;
+            }
             container.recover_aside(recorded)?;
             // One already built for this agent stays: an earlier switch away from it failed.
             if !container.yields_to_agent(&self.container_agent_identity()?)? {
