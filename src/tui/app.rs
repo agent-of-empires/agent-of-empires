@@ -473,7 +473,9 @@ impl App {
         if !self.startup_dialogs_pending || self.home.has_dialog() {
             return false;
         }
-        if !detection_finished {
+        // "No agent" is not final while another probe is running.
+        let rechecking = self.available_tools_rx.is_some();
+        if !detection_finished || rechecking && !self.home.available_tools.any_in_profiles() {
             return false;
         }
         self.startup_dialogs_pending = false;
@@ -6428,6 +6430,12 @@ mod tests {
         app.startup_dialogs_pending = true;
         app.poll_tool_detection();
         assert!(!app.startup_dialogs_pending, "a re-check is running");
+
+        app.home
+            .set_available_tools(AvailableTools::with_tools(&[]));
+        app.startup_dialogs_pending = true;
+        app.poll_tool_detection();
+        assert!(app.startup_dialogs_pending, "no agent yet: wait for it");
     }
 
     fn start_app_with_claude() -> App {
