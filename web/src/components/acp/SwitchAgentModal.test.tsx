@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 
 import { SwitchAgentModal } from "./SwitchAgentModal";
+import { reportError } from "../../lib/toastBus";
+
+vi.mock("../../lib/toastBus", () => ({ reportError: vi.fn() }));
 
 vi.mock("../../lib/api", () => ({
   // The server's display names, which the modal's copy uses.
@@ -70,6 +73,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 function mount(props?: Partial<React.ComponentProps<typeof SwitchAgentModal>>) {
@@ -79,6 +83,7 @@ function mount(props?: Partial<React.ComponentProps<typeof SwitchAgentModal>>) {
     <SwitchAgentModal
       open
       sessionId="s-1"
+      sessionTitle="Login test"
       currentAgent="claude"
       onClose={onClose}
       onPrefill={onPrefill}
@@ -115,15 +120,95 @@ describe("SwitchAgentModal (rate_limit)", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a handoff exclusive across remounts but not across Sessions", async () => {
+    const held = Promise.withResolvers<NonNullable<Awaited<ReturnType<typeof fetchContextPrimer>>>>();
+    mockPrimer.mockReturnValueOnce(held.promise);
+    const original = mount({ trigger: "manual" });
+    fireEvent.click(await original.findByRole("button", { name: "Switch to Codex" }));
+    await waitFor(() => expect(mockPrimer).toHaveBeenCalledOnce());
+    original.unmount();
+
+    const replacement = mount({ trigger: "manual", currentAgent: "codex" });
+    try {
+      const confirm = (await replacement.findByRole("button", {
+        name: /Loading recap\.\.\.|Switch to Claude Code/,
+      })) as HTMLButtonElement;
+      fireEvent.click(confirm);
+      expect(confirm.disabled).toBe(true);
+      expect(mockSwitch).toHaveBeenCalledOnce();
+
+      // A separate Session remains independent while the first recap is pending.
+      replacement.unmount();
+      const other = mount({ sessionId: "s-2" });
+      fireEvent.click(await other.findByRole("button", { name: "Continue in Codex" }));
+      await waitFor(() => expect(other.onPrefill).toHaveBeenCalledOnce());
+      expect(mockSwitch).toHaveBeenCalledTimes(2);
+      other.unmount();
+    } finally {
+      held.resolve({
+        primer: "first recap",
+        included_event_count: 1,
+        included_turn_count: 1,
+        max_chars: 4000,
+        truncated: false,
+        unprocessed_prompt: null,
+      });
+      await waitFor(() => expect(original.onPrefill).toHaveBeenCalledOnce());
+    }
+
+    // Once the first handoff settles a deliberate second switch can be confirmed.
+    const next = mount({ trigger: "manual", currentAgent: "codex" });
+    fireEvent.click(await next.findByRole("button", { name: "Switch to Claude Code" }));
+    await waitFor(() => expect(next.onPrefill).toHaveBeenCalledOnce());
+    expect(mockSwitch).toHaveBeenCalledTimes(3);
+  });
+
+  it("closes after switching and releases the handoff after a stalled primer", async () => {
+    const held = Promise.withResolvers<Awaited<ReturnType<typeof fetchContextPrimer>>>();
+    const started = Promise.withResolvers<AbortSignal>();
+    mockPrimer.mockImplementationOnce((_session, _seq, signal) => {
+      started.resolve(signal!);
+      signal!.addEventListener("abort", () => held.resolve(null), { once: true });
+      return held.promise;
+    });
+    const original = mount({ trigger: "manual" });
+    const confirm = await original.findByRole("button", { name: "Switch to Codex" });
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(confirm));
+    const signal = await started.promise;
+    expect(original.onClose).toHaveBeenCalledOnce();
+    original.unmount();
+    const replacement = mount({ trigger: "manual", currentAgent: "codex", sessionTitle: "Renamed" });
+    try {
+      expect((replacement.getByRole("button", { name: "Loading recap..." }) as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(signal.aborted).toBe(true);
+      expect(reportError).toHaveBeenCalledWith(
+        "Login test now runs Codex, but its recap didn’t load. Its handoff note is missing the recap. Add what the Agent needs to the message box before you send.",
+      );
+      expect(original.onClose).toHaveBeenCalledOnce();
+      expect(original.onPrefill).toHaveBeenCalledOnce();
+      expect(replacement.onClose).not.toHaveBeenCalled();
+      expect(original.onPrefill.mock.calls[0]?.[0]).toContain("CONTEXT HANDOFF");
+      expect(mockSwitch).toHaveBeenCalledOnce();
+      expect((replacement.getByRole("button", { name: "Switch to Claude Code" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    } finally {
+      await act(async () => held.resolve(null));
+    }
+  });
+
   it.each([
     ["a rejection", () => mockSwitch.mockRejectedValue(new Error("boom")), /boom/],
     // The api helper returns null on 4xx/5xx without throwing.
     ["a null response", () => mockSwitch.mockResolvedValue(null), /server returned no response/i],
   ])("surfaces a switch failure (%s) and keeps the modal open", async (_label, arrange, message) => {
     arrange();
-    const { findByText, onPrefill, onClose } = mount();
+    const { findByText, findByRole, onPrefill, onClose } = mount();
     fireEvent.click(await findByText(/Continue in Codex/));
     await findByText(message);
+    expect(((await findByRole("button", { name: "Continue in Codex" })) as HTMLButtonElement).disabled).toBe(false);
     expect(mockPrimer).not.toHaveBeenCalled();
     expect(onPrefill).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();

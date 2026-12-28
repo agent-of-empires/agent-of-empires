@@ -65,8 +65,18 @@ pub(crate) struct NativeSessionStore {
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
     launch_conversation: Option<super::acp_events::ReadConversation>,
-    /// Refused only by a load failure naming this profile, not by a broken neighbour.
-    own_profile_only: bool,
+    health_scope: HealthScope,
+}
+
+/// Which load failures refuse a store's writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HealthScope {
+    AllProfiles,
+    /// A failure in another profile does not.
+    OwnProfile,
+    /// A local peer's resume target repair: tolerates another profile's data failure when this
+    /// profile's data files are its own and load.
+    LocalResumeRepair,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,7 +141,7 @@ impl NativeSessionStore {
     }
 
     fn check_source(&self) -> Result<()> {
-        self.ensure_healthy()?;
+        self.check_write_health()?;
         if let Some((id, _, _, _)) = &self.launch_identity {
             let rows = self.state.instances.blocking_read();
             self.validate_launch_identity(&rows)?;
@@ -148,13 +158,6 @@ impl NativeSessionStore {
         })
     }
 
-    fn ensure_healthy(&self) -> Result<()> {
-        ensure_healthy_for(
-            &self.state,
-            self.own_profile_only.then(|| self.storage.profile()),
-        )
-    }
-
     fn mark_failure(
         &self,
         error: &anyhow::Error,
@@ -163,7 +166,7 @@ impl NativeSessionStore {
         mark_failure_for(
             &self.state,
             self.storage.profile(),
-            self.own_profile_only,
+            self.health_scope,
             error,
             publication,
         );
@@ -174,34 +177,63 @@ impl NativeSessionStore {
         profile: &str,
         status_id: Option<String>,
     ) -> Result<Self> {
-        Self::open_scoped(state, profile, status_id, false)
+        Self::open_scoped(state, profile, status_id, HealthScope::AllProfiles)
     }
 
     /// [`Self::open`] for a write to one row that a load failure in another profile must not
     /// hold back. A failure in this profile still refuses it.
     pub(crate) fn open_own_profile(state: Arc<AppState>, profile: &str) -> Result<Self> {
-        Self::open_scoped(state, profile, None, true)
+        Self::open_scoped(state, profile, None, HealthScope::OwnProfile)
+    }
+
+    pub(crate) fn open_for_resume_target(
+        state: Arc<AppState>,
+        profile: &str,
+        local_peer: bool,
+    ) -> Result<Self> {
+        let scope = if local_peer {
+            HealthScope::LocalResumeRepair
+        } else {
+            HealthScope::AllProfiles
+        };
+        Self::open_scoped(state, profile, None, scope)
     }
 
     fn open_scoped(
         state: Arc<AppState>,
         profile: &str,
         status_id: Option<String>,
-        own_profile_only: bool,
+        health_scope: HealthScope,
     ) -> Result<Self> {
-        ensure_healthy_for(&state, own_profile_only.then_some(profile))?;
+        match health_scope {
+            HealthScope::AllProfiles => ensure_healthy(&state)?,
+            HealthScope::OwnProfile => ensure_own_profile_healthy(&state, profile)?,
+            HealthScope::LocalResumeRepair => ensure_profile_health(&state, Some(profile))?,
+        }
         let storage = match Storage::open(profile, state.file_watch.clone()) {
             Ok(storage) => storage,
             Err(error) => {
                 let publication = state.publication.blocking_write();
-                mark_failure_for(&state, profile, own_profile_only, &error, &publication);
+                mark_failure_for(&state, profile, health_scope, &error, &publication);
                 return Err(error);
             }
         };
-        Ok(Self {
-            own_profile_only,
-            ..Self::with_storage(state, storage, status_id)
-        })
+        let mut store = Self::with_storage(state, storage, status_id);
+        store.health_scope = health_scope;
+        store.check_write_health()?;
+        Ok(store)
+    }
+
+    fn check_write_health(&self) -> Result<()> {
+        match self.health_scope {
+            HealthScope::OwnProfile => {
+                ensure_own_profile_healthy(&self.state, self.storage.profile())
+            }
+            HealthScope::LocalResumeRepair if !self.storage.has_data_file_aliases() => {
+                ensure_profile_health(&self.state, Some(self.storage.profile()))
+            }
+            _ => ensure_healthy(&self.state),
+        }
     }
 
     pub(crate) fn from_bound_storage(
@@ -221,7 +253,7 @@ impl NativeSessionStore {
             status_id,
             launch_identity: None,
             launch_conversation: None,
-            own_profile_only: false,
+            health_scope: HealthScope::AllProfiles,
         }
     }
 
@@ -486,7 +518,7 @@ impl NativeSessionStore {
             .block_on(self.state.session_service.disk_reload_guard());
         let transition = self.storage.acquire_write_transition();
         let publication = self.state.publication.blocking_write();
-        self.ensure_healthy()?;
+        self.check_write_health()?;
         let transition = match transition {
             Ok(transition) => transition,
             Err(error) => {
@@ -494,6 +526,15 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
+        if self.health_scope == HealthScope::LocalResumeRepair
+            && *self.state.canonical_health.blocking_read() != crate::daemon::RuntimeHealth::Healthy
+        {
+            self.storage
+                .verify_exclusive_profile_data()
+                .context(NativeStoreUnavailable)?;
+            super::reload::load_profile_details(self.storage.profile())
+                .context(NativeStoreUnavailable)?;
+        }
         let mut rejected = false;
         let mut staged = false;
         let mut commit = || {
@@ -549,7 +590,7 @@ impl NativeSessionStore {
                 &publication,
             ))
         {
-            if !self.own_profile_only
+            if self.health_scope != HealthScope::OwnProfile
                 || *self.state.canonical_health.blocking_read()
                     == crate::daemon::RuntimeHealth::Healthy
             {
@@ -1059,19 +1100,42 @@ impl SessionStore for NativeSessionStore {
 }
 
 fn ensure_healthy(state: &AppState) -> Result<()> {
-    ensure_healthy_for(state, None)
+    ensure_profile_health(state, None)
 }
 
-/// With `profile`, only a failure that names it refuses: that write reads the profile complete
-/// under its write transition, so it proves its own store rather than trusting the record.
-fn ensure_healthy_for(state: &AppState, profile: Option<&str>) -> Result<()> {
-    use crate::daemon::RuntimeHealth;
-    let healthy = match (&*state.canonical_health.blocking_read(), profile) {
-        (RuntimeHealth::Healthy, _) => true,
-        (RuntimeHealth::Degraded { profiles, .. }, Some(profile)) => {
-            !profiles.iter().any(|name| name == profile)
+fn ensure_profile_health(state: &AppState, repair: Option<&str>) -> Result<()> {
+    use crate::daemon::{ReloadFailureCode, RuntimeHealth};
+
+    match &*state.canonical_health.blocking_read() {
+        RuntimeHealth::Healthy => Ok(()),
+        RuntimeHealth::Degraded {
+            code: ReloadFailureCode::ProfileData,
+            profiles,
+        } if !profiles.is_empty()
+            && repair.is_some_and(|profile| !profiles.iter().any(|failed| failed == profile)) =>
+        {
+            anyhow::ensure!(
+                state
+                    .canonical_metadata
+                    .blocking_read()
+                    .profiles
+                    .iter()
+                    .any(|entry| Some(entry.name.as_str()) == repair),
+                NativeStoreUnavailable
+            );
+            Ok(())
         }
-        _ => false,
+        _ => Err(NativeStoreUnavailable.into()),
+    }
+}
+
+/// Only a failure that names `profile` refuses: that write reads the profile complete under its
+/// write transition, so it proves its own store rather than trusting the record.
+fn ensure_own_profile_healthy(state: &AppState, profile: &str) -> Result<()> {
+    use crate::daemon::RuntimeHealth;
+    let healthy = match &*state.canonical_health.blocking_read() {
+        RuntimeHealth::Healthy => true,
+        RuntimeHealth::Degraded { profiles, .. } => !profiles.iter().any(|name| name == profile),
     };
     anyhow::ensure!(healthy, NativeStoreUnavailable);
     Ok(())
@@ -1081,11 +1145,11 @@ fn ensure_healthy_for(state: &AppState, profile: Option<&str>) -> Result<()> {
 fn mark_failure_for(
     state: &AppState,
     profile: &str,
-    own_profile_only: bool,
+    health_scope: HealthScope,
     error: &anyhow::Error,
     publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
-    if !own_profile_only
+    if health_scope != HealthScope::OwnProfile
         || *state.canonical_health.blocking_read() == crate::daemon::RuntimeHealth::Healthy
     {
         mark_profile_failure(state, profile, error, publication);

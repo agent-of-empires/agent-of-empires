@@ -307,7 +307,8 @@ pub fn split_pane(session: &str, script: &str) -> String {
         .expect("tmux split-window");
     assert!(
         output.status.success(),
-        "{}",
+        "tmux split-window: {}, {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout)

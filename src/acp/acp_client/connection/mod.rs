@@ -188,6 +188,10 @@ impl PromptTestSession {
         }
     }
 
+    pub(super) fn drop_kept_captures(&self) {
+        self.session.as_ref().unwrap().shared.drop_kept_captures();
+    }
+
     pub(super) fn commands(&self) -> mpsc::Sender<ClientCmd> {
         self.commands.clone()
     }
@@ -398,16 +402,18 @@ pub(super) async fn run_connection_task<W, R>(
                             }
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
-                                    if let Some(outcome) =
-                                        control.deliver_prompt_completion(marker, |pending| {
+                                    if let Some(outcome) = control.deliver_prompt_completion(
+                                        marker,
+                                        |pending| {
                                             shared
                                                 .runner_completion_pending
                                                 .store(pending, Ordering::Release);
                                             if !pending {
                                                 shared.local_prompt_settled.notify_waiters();
                                             }
-                                        })
-                                    {
+                                        },
+                                        || shared.drop_kept_captures(),
+                                    ) {
                                         shared.adopted_completion_tx.send_replace(Some(outcome));
                                     }
                                 }
