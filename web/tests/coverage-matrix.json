@@ -4954,6 +4954,7 @@
         "src/components/acp/UsageLimitBanner.test.tsx",
         "src/components/acp/SwitchAgentModal.test.tsx",
         "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
         "tests/acp-usage-limit.spec.ts"
       ],
       "components": [
@@ -5062,7 +5063,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and marks the socket open only after a hello with a matching version; a mismatch closes the socket and applies nothing. Reconnect tests separately cover ordinary socket drops, backoff, the retry limit and manual reconnect. The dashboard update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
@@ -7785,6 +7786,23 @@
       "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
       "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
       "notes": "A push with `toast: false` shows a system notification even in a focused window. The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+    },
+    {
+      "id": "servers.switcher",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/settings/__tests__/ServersWidget.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx",
+        "src/components/__tests__/SettingsView.servers.test.tsx",
+        "tests/server-switcher.spec.ts"
+      ],
+      "components": [
+        "web/src/components/ServerSwitcher.tsx",
+        "web/src/components/AddServerDialog.tsx",
+        "web/src/components/settings/ServersWidget.tsx"
+      ],
+      "notes": "A pasted access link is saved without its token, and a second port of a known host name is refused. The switcher opens the chosen server's own dashboard."
     }
   ]
 }

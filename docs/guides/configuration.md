@@ -113,6 +113,7 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 | `row_tag` | `"branch"` | Controls the compact metadata shown next to each TUI session title: `none` shows nothing; `auto` shows the profile tag only in all-profiles view; `profile` always shows the profile tag; `sandbox` shows `sb` on sandboxed sessions; `branch` shows a compact worktree or workspace branch tag. The profile tag comes before the title and stays when the title is cut. It is one letter when every profile starts with a different letter, and a short code otherwise. The other tags come after the title. |
 | `show_activity_age` | `true` | Show the age column at the right edge of each TUI session row: time since the agent stopped on `Idle` rows, time since last access on `Unknown` rows, and remaining snooze time on snoozed rows. |
 | `show_structured_badge` | `true` | Show the `[structured]` badge on Structured view rows in the TUI session list. Hiding it returns the width to the title and plugin row badges; the row still opens the Structured view. TUI only; the web session list never shows the badge. |
+| `show_terminal_row` | `false` | List the [home terminal](web/terminal.md#home-terminal) as the last row of the TUI session list, above the system-health strip. The command palette opens it either way. TUI only. |
 | `hide_snoozed_with_stopped` | `false` | Count snoozed sessions among the rows the TUI's `y` filter hides, so a group's header counts them in its `shown/total` figure. Only applies while stopped sessions are hidden. Under Groups grouping a session outside every Group stays visible, as stopped ones do; Repository grouping places every session in a group. TUI only. |
 | `sidebar_position` | `"left"` | Places the TUI session list on the left or right. Narrower than `narrow_breakpoint` columns the layout follows `narrow_layout` instead. Global only. |
 | `narrow_layout` | `"stacked"` | How the TUI lays out the session list and preview once the terminal is too narrow for them side by side (narrower than `narrow_breakpoint`). `stacked` puts the list above the preview; `one_pane` shows only one pane at a time, the list normally and the preview while it is the pane being worked in (live mode relaying keys, an interactive structured transcript, a retained trashed transcript, or System Health), then Esc or Ctrl+Q returns to the list; `big_preview` keeps the stack but squeezes the list to its minimum while the preview is that active pane, giving the preview most of the height. Global only, under Settings > Global > Defaults. |
@@ -315,7 +316,7 @@ Give the agent an ACP launch command; it must speak the [Agent Client Protocol](
 
 The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence.
 
-A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`) and the session isn't sandboxed. The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
+A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`). The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
 
 A wrapper around a supported agent needs no `agent_acp_cmd` at all: map it with `agent_detect_as` and it inherits the base agent's ACP adapter, which also lights up **Switch to structured view** on an existing terminal session. **The wrapper binary is never executed** in that case, so anything it does outside the CLI (selecting an account, gateway, or profile by setting env) does not apply. Inheritance works for bases with a built-in adapter (`claude`, `codex`, `opencode`, `gemini`, `vibe`, `pi`, `omp`, `kimi`, `prime-agent`) and for ACP agents an approved plugin provides, which keep their proxy, declared compatibility and failure policy.
 
@@ -583,8 +584,11 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 
 ## Serve
 
+Background `aoe serve` with `--remote`, `--host`, `--port`, or `--auth` updates a running managed Daemon and saves its Web exposure for future CLI and TUI autostarts. Turn off **Web dashboard on autostart** in global Settings to remove that opt-in. Turning the switch off clears the saved Web launch policy. It does not affect a running Daemon or disable MCP's separate TCP opt-in. See [Web dashboard recovery](web-dashboard.md#private-api-and-recovery) for failed replacements and credential requirements.
+
 ```toml
 [serve]
+enabled = false           # start the dashboard automatically with saved settings
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
 remote = false            # open a public tunnel when AoE autostarts the Daemon
@@ -597,7 +601,9 @@ no_tailscale = false      # use Cloudflare even when Tailscale is installed
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
 
-`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. A change applies the next time AoE autostarts the Daemon; `aoe serve --restart` replays the recorded launch and keeps the running exposure. `config.toml` never holds the passphrase: autostart reads it from `AOE_SERVE_PASSPHRASE`, a running Daemon keeps a plaintext copy in the app directory, and an autostart with `remote` on fails without a passphrase of at least 8 characters. Global only; saving them from the web dashboard needs the passphrase step-up.
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` configure Tunnel replay on CLI and TUI autostart. The Tunnel opens only if Web TCP serving is enabled, `remote` is on, and either MCP is enabled or the Tunnel was explicitly enabled through the Daemon. To enable replay through the Daemon, run `aoe serve --remote` against a running Daemon or save `serve.remote = true` through its settings API. Promoting a private Daemon with only `--port` does not enable a dormant Tunnel.
+
+An explicit fresh `aoe serve` uses its own flags. `aoe serve --restart` replays the recorded launch and keeps its exposure. Tunnel autostart requires `AOE_SERVE_PASSPHRASE` with at least 8 characters. `config.toml` never holds that passphrase, but a running Daemon keeps a plaintext copy in the app directory. These settings are global. Saving them from the web dashboard requires passphrase step-up.
 
 ## Tools
 

@@ -5,6 +5,7 @@ import { useCallback, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTranscriptScroll } from "./useTranscriptScroll";
+import { clearAcpCache } from "../../hooks/acpSession/stateCache";
 import { loadScrollState, saveScrollState } from "../../lib/acpScrollState";
 
 class FakeResizeObserver {
@@ -188,11 +189,37 @@ it("keeps the reader's place while an open file or a maximized dock hides the vi
   view.rerender(harness(true));
   act(() => observer.fire());
   act(() => window.dispatchEvent(new Event("pagehide")));
-  expect(loadScrollState(sessionId)).toEqual({ stuck: false, top: 240 });
+  expect(loadScrollState(sessionId)).toMatchObject({ stuck: false, top: 240 });
 
   Object.assign(metrics, reading);
   act(() => observer.fire());
   expect(viewport.scrollTop).toBe(240);
+});
+
+it.each([
+  ["a sign-out", undefined],
+  ["its deletion", "cleared"],
+])("doesn't store the place again when the view closes after %s, but does in a view opened later", (_, cleared) => {
+  const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 1100, cardPageTop: 1150 };
+  const readAt = (top: number) => {
+    const view = render(
+      <Harness metrics={metrics} sessionId="cleared" folded={false} closed={false} streamed={false} />,
+    );
+    const viewport = view.getByTestId("viewport");
+    act(() => {
+      viewport.scrollTop = top;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+    return view;
+  };
+  const open = readAt(600);
+  expect(loadScrollState("cleared")).toMatchObject({ stuck: false });
+  clearAcpCache(cleared);
+  open.unmount();
+  expect(loadScrollState("cleared")).toBeNull();
+
+  readAt(300).unmount();
+  expect(loadScrollState("cleared")).toMatchObject({ stuck: false, top: 300 });
 });
 
 it("keeps a phone's reader at a message they went to that is close to the end", () => {

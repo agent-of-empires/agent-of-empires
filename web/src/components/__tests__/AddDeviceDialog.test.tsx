@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AddDeviceDialog } from "../AddDeviceDialog";
 import { ELEVATION_CONFIRMED_EVENT } from "../../lib/fetchInterceptor";
+import { READ_RETRY_PAUSE_MS } from "../../lib/readRetry";
 import { allowDevice, closeDeviceCode, createDeviceCode, fetchDeviceCodeStatus } from "../../lib/api";
 
 vi.mock("../../lib/api", () => ({
@@ -25,6 +26,8 @@ const NEEDS_PASSPHRASE = {
   code: "elevation_required",
   error: "",
 };
+const NO_ANSWER = { ok: false as const, code: null, error: "Network error" };
+const ENDED = { ok: false as const, code: "device_code_ended", error: "That code has ended" };
 const CLAIMED = {
   state: "claimed" as const,
   number: 47,
@@ -32,6 +35,9 @@ const CLAIMED = {
   ip: "203.0.113.7",
   expires_in_secs: 120,
 };
+const CLAIMED_NOW = { ok: true as const, value: CLAIMED };
+const ALLOWED = { ok: true as const, value: { state: "allowed" as const } };
+const OK = { ok: true as const, value: {} };
 
 const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
 const confirmPassphrase = async () => {
@@ -156,4 +162,56 @@ it("offers a new code when one has ended, and says when wrong codes ended it", a
   vi.mocked(fetchDeviceCodeStatus).mockResolvedValue({ ok: true, value: { state: "too_many_guesses" } });
   await tick(1000);
   screen.getByText(/Too many wrong codes/);
+});
+
+const slowAllowed = () => {
+  vi.setSystemTime(Date.now() + READ_RETRY_PAUSE_MS);
+  return ALLOWED;
+};
+it.each([
+  ["it ends right after it was allowed", [OK], [ALLOWED], 0, false],
+  ["an answer was missed after Allow", [OK], [ALLOWED, NO_ANSWER], 0, true],
+  ["the next answer comes late, as after a retry or sleep", [OK], [ALLOWED], READ_RETRY_PAUSE_MS, true],
+  ['"allowed" itself was slow to arrive', [OK], [slowAllowed], 0, true],
+  ["Allow is still on its way", [new Promise<never>(() => {})], [NO_ANSWER], 0, true],
+  ["Allow had no answer, and the code runs out later", [NO_ANSWER], [CLAIMED_NOW], 0, false],
+  ["Allow and the next poll had no answer", [NO_ANSWER], [NO_ANSWER], 0, true],
+  ["a second Allow finds it gone after a lost one", [NO_ANSWER, ENDED], [], 0, true],
+])("tells a code that ended from a device that may be signed in: %s", async (_, allows, polls, late, maybe) => {
+  render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  await tick(1000);
+  for (const answer of allows) {
+    vi.mocked(allowDevice).mockImplementationOnce(async () => answer);
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await tick();
+  }
+  expect(allowDevice).toHaveBeenCalledTimes(allows.length);
+  for (const answer of polls) {
+    vi.mocked(fetchDeviceCodeStatus).mockImplementationOnce(async () =>
+      typeof answer === "function" ? answer() : answer,
+    );
+    await tick(1000);
+  }
+  vi.setSystemTime(Date.now() + late);
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue(ENDED);
+  await tick(1000);
+  screen.getByText(maybe ? /may be signed in\. Look in Settings/ : "This code has ended.");
+  screen.getByRole("button", { name: "Get a new code" });
+});
+
+it("goes by the answer to a first Allow that came too late, also when a poll saw the end first", async () => {
+  let answer = (_: Awaited<ReturnType<typeof allowDevice>>) => {};
+  vi.mocked(allowDevice).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  await tick(1000);
+  vi.setSystemTime(Date.now() + 150_000);
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue(ENDED);
+  await tick(1000);
+  screen.getByText(/may be signed in/);
+  answer(ENDED);
+  await tick();
+  screen.getByText("This code has ended.");
 });
