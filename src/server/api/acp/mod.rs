@@ -215,15 +215,6 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
     (status, body).into_response()
 }
 
-/// Whether a launch error is a failed storage write rather than one of the
-/// typed refusals `launch_error_response` maps.
-fn is_store_write_failure(error: &anyhow::Error) -> bool {
-    !(error.is::<crate::session::StartBlocked>()
-        || error.is::<crate::session::SessionGone>()
-        || error.is::<crate::session::LifecycleReservationError>()
-        || error.is::<crate::session::NativeStoreUnavailable>())
-}
-
 /// A durable write failed after the worker had taken the change. Stop the worker
 /// and have it respawn from the stored row; writing the old value back could
 /// overwrite a newer edit.

@@ -172,6 +172,8 @@ pub struct DestinationContainerDeferred;
 #[derive(Clone)]
 pub struct LaunchAdmission {
     agent: Option<String>,
+    /// The provider of a switch the row does not name yet.
+    provider: Option<String>,
     request_env: Vec<(String, String)>,
 }
 
@@ -179,6 +181,7 @@ impl std::fmt::Debug for LaunchAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchAdmission")
             .field("agent", &self.agent)
+            .field("provider", &self.provider)
             .field(
                 "request_env",
                 &format_args!("<{} redacted>", self.request_env.len()),
@@ -1121,6 +1124,7 @@ impl Instance {
         let mut switched = self.clone();
         switched.launch_admission = Some(LaunchAdmission {
             agent: Some(agent.to_owned()),
+            provider: None,
             request_env: Vec::new(),
         });
         if let Some(provider) = provider {
@@ -1282,6 +1286,7 @@ impl Instance {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
+            provider: None,
             request_env: request_env.to_vec(),
         });
         let gate = self.resolve_before_start_if_refused(
@@ -1932,10 +1937,34 @@ impl Instance {
         )
     }
 
-    /// Forgets an admission for a switch to `target` that the row never adopted, so a container
-    /// built later follows the stored agent again. Another launch's admission is kept.
+    /// Plans the admitted launch for `provider`, which a switch saves only once its agent runs.
+    pub fn plan_switch_provider(&mut self, provider: &str) {
+        if let Some(admission) = &mut self.launch_admission {
+            admission.provider = Some(provider.to_owned());
+        }
+        self.apply_switch_provider();
+    }
+
+    /// Again after each reload of the row, which still names the old provider.
+    pub(super) fn apply_switch_provider(&mut self) {
+        let planned = self.launch_admission.as_ref();
+        let planned = planned.and_then(|admission| admission.provider.clone());
+        if let (Some(provider), Some(sandbox)) = (planned, &mut self.sandbox_info) {
+            sandbox.provider = Some(provider);
+        }
+    }
+
+    /// Forgets an admission of `target` for a switch the row never adopted, so a container
+    /// built later follows the stored agent and provider again. Another launch's is kept.
     pub fn forget_switch_admission(&mut self, target: &str) {
-        if self.admitted_agent() == Some(target) && self.agent_name.as_deref() != Some(target) {
+        let Some(admission) = &self.launch_admission else {
+            return;
+        };
+        let switches_provider =
+            admission.provider.is_some() && admission.provider != self.agent_provider;
+        if admission.agent.as_deref() == Some(target)
+            && (self.agent_name.as_deref() != Some(target) || switches_provider)
+        {
             self.launch_admission = None;
         }
     }
@@ -2418,6 +2447,7 @@ mod tests {
         let mut switching = stored.clone();
         switching.launch_admission = Some(LaunchAdmission {
             agent: Some("claude".to_string()),
+            provider: None,
             request_env: Vec::new(),
         });
         // A reload replaces the row with the stored one, still naming the outgoing agent.
@@ -2427,6 +2457,14 @@ mod tests {
         // #7726: a failed switch gives the container back to the stored agent.
         stored.forget_switch_admission("claude");
         assert!(!granted(&stored));
+        // The same for a failed provider switch, which admits the stored agent.
+        stored.launch_admission = Some(LaunchAdmission {
+            agent: Some("codex".to_string()),
+            provider: Some("bedrock".to_string()),
+            request_env: Vec::new(),
+        });
+        stored.forget_switch_admission("codex");
+        assert!(stored.launch_admission.is_none());
     }
 
     /// #7723: a switch's container gets the providers of the agent it was admitted for.
@@ -2449,6 +2487,7 @@ mod tests {
             inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
             inst.launch_admission = Some(LaunchAdmission {
                 agent: Some(target.to_string()),
+                provider: None,
                 request_env: Vec::new(),
             });
             let config = inst.build_container_config_for_test().unwrap();
@@ -2486,6 +2525,7 @@ mod tests {
             let built = inst.build_container_config_for_test().unwrap();
             inst.launch_admission = Some(LaunchAdmission {
                 agent: Some(target.to_string()),
+                provider: None,
                 request_env: Vec::new(),
             });
             set_flag(flag);
@@ -2613,6 +2653,7 @@ mod tests {
         assert!(!mounted(&inst), "create");
         inst.launch_admission = Some(LaunchAdmission {
             agent: Some(agent.clone()),
+            provider: None,
             request_env: Vec::new(),
         });
         assert!(!mounted(&inst), "resume");
