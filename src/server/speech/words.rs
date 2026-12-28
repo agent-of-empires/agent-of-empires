@@ -343,7 +343,8 @@ impl MyWords {
             }
             known.saves.push(save);
         }
-        if known.saves.len() > MAX_SAVES {
+        // One more, for what the older ones add up to.
+        if known.saves.len() > MAX_SAVES + 1 {
             let mut first = known.clone();
             first.saves.truncate(2);
             first.replay();
@@ -417,6 +418,13 @@ impl MyWords {
             first.word = first.word.take().or(name);
         }
         word.replay();
+        // Another Client can have changed only its capitals, which is not in a save.
+        for text in &mut word.heard {
+            let now = &self.words[index].heard;
+            if let Some(now) = now.iter().find(|now| same(now, text)) {
+                text.clone_from(now);
+            }
+        }
         if word.heard.is_empty() && !word.saves.iter().any(|save| save.keeps) {
             self.words.remove(index);
             return Ok(());
@@ -591,7 +599,7 @@ mod tests {
         }
         use Step::*;
         type Texts = &'static [&'static str];
-        let cases: [(Option<Texts>, &[Step], Option<Texts>); 15] = [
+        let cases: [(Option<Texts>, &[Step], Option<Texts>); 16] = [
             (None, &[Save(&["a"]), Undo(0)], None),
             // The older text goes elsewhere. The word was there before, or only as long as its saves.
             (
@@ -648,6 +656,11 @@ mod tests {
                 None,
                 &[Save(&["a"]), Delete, Save(&["a"]), Undo(0)],
                 Some(&["a"]),
+            ),
+            (
+                Some(&["a"]),
+                &[Save(&["a", "b"]), Save(&["A", "b"]), Undo(0)],
+                Some(&["A"]),
             ),
             // Two browsers typed "b".
             (
@@ -725,18 +738,26 @@ mod tests {
     }
 
     #[test]
-    fn a_word_keeps_its_texts_when_its_oldest_saves_are_no_longer_kept() {
+    fn the_last_20_saves_of_a_word_can_be_undone_and_older_ones_stay() {
         let mut list = list(&[("Ratatui", &["0"])]);
-        let mut last = None;
+        let mut ids = Vec::new();
         for text in 1..MAX_SAVES + 5 {
             let request = json!({ "word": "Ratatui", "heard": [text.to_string(), "kept"], "replaces": "Ratatui" });
-            last = list.set(serde_json::from_value(request).unwrap()).unwrap();
+            let saved = list.set(serde_json::from_value(request).unwrap());
+            ids.push(saved.unwrap().unwrap().id);
         }
-        assert_eq!(list.words[0].saves.len(), MAX_SAVES);
-        list.undo(last.unwrap().id).unwrap();
+        // Each save put its number in the place of the one before.
+        let first = ids.len() - MAX_SAVES;
+        for save in [first - 1, first, ids.len() - 1] {
+            list.undo(ids[save]).unwrap();
+        }
         assert_eq!(
             list.words[0].heard,
-            ["kept".to_string(), (MAX_SAVES + 3).to_string()]
+            [
+                "kept".to_string(),
+                first.to_string(),
+                (MAX_SAVES + 3).to_string()
+            ]
         );
     }
 

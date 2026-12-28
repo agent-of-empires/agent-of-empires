@@ -153,8 +153,11 @@ pub fn change(change: Change) -> anyhow::Result<Shown> {
     let (fix, dismissed) = match change {
         Change::On(on) => {
             let path = config_path()?;
+            // A report under way is saved before the switch, and what it noted once is forgotten below.
+            let store = STORE.lock();
             update_config(|config| config.speech.suggest_words = on)
                 .map_err(|e| e.context(LoadSource(path)))?;
+            drop(store);
             return shown();
         }
         Change::Dismiss(fix) => (fix, true),
