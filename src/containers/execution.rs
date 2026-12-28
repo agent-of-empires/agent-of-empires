@@ -116,7 +116,7 @@ impl RuntimeExecutionSnapshot {
                     "could not reach the pinned sandbox runtime");
                 DockerError::PinnedUnreachable(format!(
                     "AoE could not reach {}, where this session's sandbox container was built. \
-                     Nothing has changed. Start {} there, then try again.",
+                     Nothing has changed. Check that {} is running there and that you can use it, then try again.",
                     self.place(),
                     self.runtime().display_name(),
                 ))
