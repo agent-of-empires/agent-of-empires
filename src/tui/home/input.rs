@@ -4911,6 +4911,21 @@ impl HomeView {
             entries.retain(|entry| entry.id != login);
         }
 
+        if self.home_terminal().is_some() {
+            let command = PaletteCommand {
+                id: "home-terminal",
+                title: "Terminal: a shell on this computer".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["shell", "home", "host"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenHomeTerminal,
+            };
+            // Equal matches keep this order, so "terminal" finds it before the paired one.
+            let paired = bindings::palette_id(ActionId::AttachTerminal);
+            let at = entries.iter().position(|entry| entry.id == paired);
+            entries.insert(at.unwrap_or(entries.len()), command);
+        }
+
         // Dynamic session/group entries, one per flat_items row, so the user can
         // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
         // clear that Stop/Delete will be a no-op for them.
@@ -4983,16 +4998,6 @@ impl HomeView {
                             profile: profile.clone(),
                             group_by: self.group_by,
                         },
-                    });
-                }
-                Item::PluginPage { page, .. } if page.is_home_terminal() => {
-                    entries.push(PaletteCommand {
-                        id: "home-terminal",
-                        title: "Terminal: a shell on this computer".to_string(),
-                        group: PaletteGroup::Actions,
-                        keywords: vec!["shell", "home", "host"],
-                        hotkey: String::new(),
-                        payload: PaletteAction::OpenHomeTerminal,
                     });
                 }
                 Item::Suggested { .. } | Item::PluginPage { .. } => {}
@@ -5367,6 +5372,7 @@ impl HomeView {
         if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
+        self.sync_home_terminal_kept();
     }
 
     /// Put the cursor back on `selected_session` after a `flat_items` rebuild. Mode flips
@@ -8189,7 +8195,7 @@ impl HomeView {
             return;
         }
 
-        if let Some(agent) = inst.declared_agent() {
+        if let Some(agent) = inst.reply_declaration() {
             if let Some(dialog) = agent
                 .with_definition(|definition| {
                     definition.permission_response.map(|response| {
@@ -8210,13 +8216,18 @@ impl HomeView {
                 return;
             }
         }
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                super::send::UNREADABLE_REPLY_CONFIG,
+            ));
+            return;
+        }
         // A declared pane never takes the native keys of the agent it replaced.
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&tool)
-        } else {
-            crate::agents::execution_definition(&tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),

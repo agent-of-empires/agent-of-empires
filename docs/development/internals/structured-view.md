@@ -437,11 +437,13 @@ prefix for the composer's handshake state. Scrolling to the top prepends older
 history with the scroll position frozen. Each page fetches both frames and rows;
 failure on either leg abandons the page without advancing its cursor.
 
-The TUI loads only the newest page of rows (`before` past the head, 1,000
-events) on open and after a lag, and pages older rows in front of them when the
-reader scrolls to the top, keeping the row at the top of the pane in place. A
-`transcript_snapshot` whose `base_seq` is below the rows held puts its older
-rows in front of them. One with `has_more_history` merges when the rows held
+The TUI loads the newest page of rows (`before` past the head, 1,000 events) on
+open and after a lag. On open, up to five older pages follow within two seconds
+until one holds a prompt, so that a long answer comes with its own. The TUI pages
+older rows in front of them when the reader scrolls to the top, keeping the row
+at the top of the pane in place. A `transcript_snapshot` whose `base_seq` is
+below the rows held puts its older rows in front of them. One with
+`has_more_history` merges when the rows held
 reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
@@ -478,7 +480,7 @@ Client busy indicators include tasks without changing the main-turn rules for se
 
 ## Rate-limit handling
 
-A backend reporting an account-level limit (`errorKind` `rate_limit` or `billing_error`, or a `_meta.aoe` `turn_error` of kind `rate_limit` or `billing`) is a clean terminal state, not a crash. A proxy whose hello `handles` the `rate_limit` and `turn_error` primitives replaces core's reading of Claude's meta and text; see [the primitive contract](acp-primitive-contract.md#limits-and-turn-errors). The quota window (`five_hour`, `seven_day`) is not an `errorKind`: it becomes `RateLimitInfo.kind` from the rejected window the agent reported or from the status text. The daemon emits `RateLimit` plus `Stopped { reason: "rate_limited" }`, drops the worker handle, and does not respawn into the same limit. The park is durable (the latest `RateLimit` with no prompt, agent switch, or unrelated stop after it) and survives a daemon restart, so a failed resume neither clears the banner nor disarms auto-resume. `RateLimitInfo.resets_at` is filled from a reset the agent attributed to the window it rejected, or from a reset the status text names (parsed in the stated time zone); it stays `None` when neither exists, so no guessed time reaches the UI. An agent-initiated turn reports a limit with no error. When it ran no tool, the connection's idle tick parks it on a captured rejected window or on a lone usage-limit sentence. Terminal-repair sees only the transcript, so it parks a missed turn only when that sentence is its sole text, instead of closing it as `inferred_prompt_complete`.
+A backend reporting an account-level limit (`errorKind` `rate_limit` or `billing_error`, or a `_meta.aoe` `turn_error` of kind `rate_limit` or `billing`) is a clean terminal state, not a crash. A proxy whose hello `handles` the `rate_limit` and `turn_error` primitives replaces core's reading of Claude's meta and text; see [the primitive contract](acp-primitive-contract.md#limits-and-turn-errors). The quota window (`five_hour`, `seven_day`) is not an `errorKind`: it becomes `RateLimitInfo.kind` from the rejected window the agent reported or from the status text. The daemon emits `RateLimit` plus `Stopped { reason: "rate_limited" }`, drops the worker handle, and does not respawn into the same limit. The park is durable (the latest `RateLimit` with no prompt, agent switch, or unrelated stop after it) and survives a daemon restart, so a failed resume neither clears the banner nor disarms auto-resume. `RateLimitInfo.resets_at` is filled from a reset the agent attributed to the window it rejected, or from a reset the status text names (parsed in the stated time zone); it stays `None` when neither exists, so no guessed time reaches the UI. An agent-initiated turn reports a limit with no error. When it ran no tool, the connection's idle tick parks it on a captured rejected window or on a lone usage-limit sentence. Terminal-repair sees only the transcript, so it parks a missed turn only when that sentence is its sole text, instead of closing it as `inferred_prompt_complete`. It does not when the live proxy claims `rate_limit`.
 
 With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once `resets_at` plus a 15s grace passes, or, with no reset from either source, an hour after the park with the wait doubling per redelivery (1h, 2h, 4h, 8h, 16h). Each resume re-delivers the interrupted prompt once, capped at 5 per streak, after which the session parks on `Stopped { reason: "rate_limit_exhausted_retries" }`. The streak is counted from persisted `RateLimitAutoResumed` breadcrumbs since the last organic turn end or agent switch, kept in a per-session row outside the pruned transcript. Nothing un-parks a session on a timer otherwise: dispatch treats the park like idle dormancy, which is what makes "send a new prompt" true.
 

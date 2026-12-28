@@ -290,7 +290,9 @@ impl RecoveredWorktree {
                     &id,
                     &observed.path,
                     moves_directory,
-                )? {
+                )?
+                .is_some()
+                {
                     return Ok(true);
                 }
                 observed.recheck_checkout()?;
@@ -625,6 +627,7 @@ async fn edit_session(
     let mut deadline = None;
     let mut contention_deadline =
         || *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+    state.session_service.wait_for_receipt_save(id).await;
     let mut namespace = state.profile_namespace.clone().write_owned().await;
     let (namespace, submission, guard) = loop {
         // Wait on a contended gate alone, then retry namespace -> submission -> instance.
@@ -1591,7 +1594,7 @@ pub async fn attach_session_project(
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
-                AttachError::Rejected(cause) if strict => {
+                AttachError::Rejected(cause) if strict || (local && !save_failed(cause)) => {
                     use crate::session::attach_project::{AttachBranchExists, AttachResumeBound};
                     let code = if cause.is::<AttachBranchExists>() {
                         ApiErrorCode::AttachBranchExists
@@ -1602,21 +1605,21 @@ pub async fn attach_session_project(
                     };
                     attach_project_diagnostic(&id, code, local, format!("{cause:#}"))
                 }
-                AttachError::Rejected(cause)
-                    if cause.is::<crate::session::attach_project::AttachPersistFailed>() =>
-                {
-                    api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "persist_failed",
-                        error.to_string(),
-                    )
-                }
+                AttachError::Rejected(cause) if save_failed(cause) => api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persist_failed",
+                    error.to_string(),
+                ),
                 AttachError::Rejected(_) => {
                     api_error(StatusCode::BAD_REQUEST, "attach_failed", error.to_string())
                 }
             }
         }
     }
+}
+
+fn save_failed(cause: &anyhow::Error) -> bool {
+    cause.is::<crate::session::attach_project::AttachPersistFailed>()
 }
 
 fn attach_project_diagnostic(

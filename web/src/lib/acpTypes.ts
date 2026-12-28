@@ -315,6 +315,7 @@ export type IncompatibleAgentDetail =
   | {
       kind: "missing_agent_info";
       expected_package: string;
+      required?: string;
       install_command: string;
       auto_install: boolean;
     }

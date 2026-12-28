@@ -134,6 +134,38 @@ describe("usePairedTerminalReveal", () => {
     raf.mockRestore();
   });
 
+  it.each([true, false])("blocks paired shell reveal while disabled (single pane: %s)", (singlePane) => {
+    const openTab = vi.fn();
+    const activateTab = vi.fn();
+    const showMobileShell = vi.fn();
+    const prepare = vi.fn(() => false);
+    const { result, rerender } = renderHook(
+      ({ enabled }) =>
+        usePairedTerminalReveal({
+          enabled,
+          singlePane,
+          activeSessionId: "active",
+          layout: layout([]),
+          openTab,
+          activateTab,
+          showMobileShell,
+        }),
+      { initialProps: { enabled: true } },
+    );
+    const beforeCreate = result.current;
+    rerender({ enabled: false });
+    expect(beforeCreate.revealActive(prepare)).toBeNull();
+    expect(beforeCreate.revealShell({ sessionId: "home", index: 0 }, prepare)).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(openTab).not.toHaveBeenCalled();
+    expect(activateTab).not.toHaveBeenCalled();
+    expect(showMobileShell).not.toHaveBeenCalled();
+    expect(focus.setPendingTerminalFocus).not.toHaveBeenCalled();
+    rerender({ enabled: true });
+    expect(result.current.revealActive(prepare)).toBe(0);
+    expect(prepare).toHaveBeenCalledWith(0);
+  });
+
   it("one pane: keeping an unsaved main-view edit leaves the view and mode untouched", () => {
     const key = fileDraftKey("s1", "notes.txt");
     const original = { content: "", version: "v1", is_binary: false, truncated: false };

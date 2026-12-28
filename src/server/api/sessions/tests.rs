@@ -2865,7 +2865,7 @@ mod restored_shell_recovery {
         fixture.observe().await?;
 
         let peer = TmuxTestSession::new("restore-sharing-peer");
-        tmux(&["new-session", "-d", "-s", peer.name(), "-t", name])?;
+        crate::tmux::test_helpers::create_grouped_session(peer.name(), name);
         assert!(captured
             .move_aside(name, &destination)
             .unwrap_err()

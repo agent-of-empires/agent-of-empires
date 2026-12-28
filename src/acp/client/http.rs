@@ -171,6 +171,16 @@ pub enum HttpError {
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
+    #[error(
+        "The command did not run: its plugin is not running. Open Manage plugins to check it."
+    )]
+    PluginWorkerNotRunning,
+    #[error("The command did not run: its plugin no longer offers it.")]
+    PluginCommandNotFound,
+    #[error("The command did not run: the session no longer exists.")]
+    PluginCommandSessionNotFound,
+    #[error("The command did not run: plugins are not running on the daemon.")]
+    PluginHostNotRunning,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
     #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
@@ -1923,6 +1933,10 @@ fn classify_code(
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
+        (_, Some(ApiErrorCode::NoWorker)) => HttpError::PluginWorkerNotRunning,
+        (_, Some(ApiErrorCode::UnknownCommand)) => HttpError::PluginCommandNotFound,
+        (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
+        (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
@@ -2123,6 +2137,47 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn plugin_command_refusals_explain_why_the_command_did_not_run() {
+        use crate::daemon::ApiErrorCode;
+        use axum::{routing::post, Router};
+
+        for (code, message) in [
+            (
+                ApiErrorCode::NoWorker,
+                "The command did not run: its plugin is not running. Open Manage plugins to check it.",
+            ),
+            (
+                ApiErrorCode::UnknownCommand,
+                "The command did not run: its plugin no longer offers it.",
+            ),
+            (
+                ApiErrorCode::UnknownSession,
+                "The command did not run: the session no longer exists.",
+            ),
+            (
+                ApiErrorCode::NoHost,
+                "The command did not run: plugins are not running on the daemon.",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/api/plugins/commands/{fqid}/invoke",
+                post(move || async move { (code.status(), code.header()) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client
+                .invoke_plugin_command("plugin.acme.gate.status", "s1")
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(error.to_string(), message, "{code:?}");
+        }
     }
 
     #[tokio::test]
