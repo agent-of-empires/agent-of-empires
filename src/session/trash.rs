@@ -1678,11 +1678,12 @@ mod tests {
                 inst.project_path = inst.pre_trash_project_path.take().unwrap();
                 assert!(!trashed_worktree_location_is_verified(&inst));
                 // What a retried Trash runs.
-                let retried = relocate_worktree_to_trash(&mut inst.clone());
-                assert!(
-                    matches!(retried, RelocateOutcome::Failed { .. }),
-                    "{retried:?}"
-                );
+                let RelocateOutcome::Failed { reason } =
+                    relocate_worktree_to_trash(&mut inst.clone())
+                else {
+                    panic!("Trash took over another checkout");
+                };
+                assert!(reason.contains("worktree repair"), "{reason}");
             }
             assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
             let RestoreOutcome::Failed { reason } = restore_worktree_location(&mut inst.clone())
