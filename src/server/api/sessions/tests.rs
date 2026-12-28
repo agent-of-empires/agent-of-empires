@@ -5178,19 +5178,18 @@ async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() 
     let state =
         crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    for (field, source, path, want) in [
-        ("fork_from", acp_id, &elsewhere, StatusCode::BAD_REQUEST),
-        (
-            "fork_session_id",
-            "parent",
-            &elsewhere,
-            StatusCode::CONFLICT,
-        ),
-        ("fork_from", acp_id, &project, StatusCode::CREATED),
-        ("fork_session_id", "parent", &project, StatusCode::CREATED),
+    let (from, id) = (("fork_from", acp_id), ("fork_session_id", "parent"));
+    for ((field, source), path, branch, want) in [
+        (from, &elsewhere, None, StatusCode::BAD_REQUEST),
+        (id, &elsewhere, None, StatusCode::CONFLICT),
+        (from, &project, Some("feature"), StatusCode::BAD_REQUEST),
+        (id, &project, Some("feature"), StatusCode::CONFLICT),
+        (from, &project, None, StatusCode::CREATED),
+        (id, &project, None, StatusCode::CREATED),
     ] {
         let mut request = serde_json::json!({
             "path": path.path(), "tool": "claude", "view": "structured",
+            "worktree_branch": branch,
         });
         request[field] = source.into();
         let (status, _, body) = post_create_raw(&state, request).await;

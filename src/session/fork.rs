@@ -258,6 +258,9 @@ impl ForkPlacement<'_> {
             Self::Worktree(repo) => std::iter::once(repo.to_path_buf())
                 .chain(GitWorktree::find_main_repo(repo).ok())
                 .chain(GitWorktree::linked_worktree_main_repo(repo))
+                .map(crate::session::path_identity::canonicalize_or_raw)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect(),
             Self::Scratch => vec![Default::default()],
         }
@@ -323,17 +326,19 @@ pub fn structured_fork_profile_compatible(
         ForkPlacement::InPlace(path) => Some(path),
         ForkPlacement::Worktree(_) | ForkPlacement::Scratch => None,
     };
+    if parent_dir.is_none() {
+        return false;
+    }
     let expected = Some((parent_row, parent_dir));
-    expected.as_ref().is_some_and(|(_, dir)| dir.is_some())
-        && child.placement.config_paths(parent).iter().all(|project| {
-            launch(
-                &child_profile,
-                project,
-                child_cwd,
-                child.tool,
-                child.agent_name,
-            ) == expected
-        })
+    child.placement.config_paths(parent).iter().all(|project| {
+        launch(
+            &child_profile,
+            project,
+            child_cwd,
+            child.tool,
+            child.agent_name,
+        ) == expected
+    })
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -798,6 +803,10 @@ mod tests {
         parent
     }
 
+    fn claude_dir_env(dir: &str) -> String {
+        format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]")
+    }
+
     fn side<'a>(profile: &'a str, tool: &'a str, agent_name: Option<&'a str>) -> ForkTarget<'a> {
         ForkTarget {
             profile,
@@ -838,13 +847,29 @@ mod tests {
             ("symlinked default", &linked, "", b, true),
             ("wrapper folder", "", wrapper, acct, false),
             ("hook may set a folder", "", hook, b, false),
+            ("hook in both", hook, hook, b, false),
             ("declared over a hook", &x, &format!("{hook}\n{x}"), b, true),
+            (
+                "hook may move home",
+                &dir("~/x"),
+                &format!("{hook}\n{}", dir("~/x")),
+                b,
+                false,
+            ),
         ]);
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
         let default = env(&format!("CLAUDE_CONFIG_DIR={home}/.claude"));
+        let hooked_default = format!("{hook}\n{tilde}\n{default}");
         assert_forks_from_profile_a(&[
             ("daemon folder", &default, "", b, false),
             ("daemon folder declared", &x, "", b, true),
+            (
+                "hook over the named default",
+                &default,
+                &hooked_default,
+                b,
+                false,
+            ),
         ]);
     }
 
@@ -937,61 +962,79 @@ mod tests {
     fn a_structured_fork_is_refused_when_its_checkout_leaves_the_folder_open() {
         use ForkPlacement::{InPlace, Scratch, Worktree};
         let _home = crate::session::test_support::isolate_app_dir();
-        let temp = tempfile::tempdir().unwrap();
-        let (repo, admin) = (temp.path().join("repo"), temp.path().join("admin"));
-        let init = std::process::Command::new("git")
-            .args(["init", "-q", "--separate-git-dir"])
-            .args([&admin, &repo])
-            .status();
-        assert!(init.unwrap().success());
-        let env = |dir: &str| format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
-        let (inside, relative) = (env(&format!("{}/store", repo.display())), env("store"));
+        let project = std::path::Path::new("/project");
+        let (inside, relative) = (claude_dir_env("/project/store"), claude_dir_env("store"));
         let at = |placement| ForkTarget {
             placement,
             ..side("b", "claude", None)
         };
+        let elsewhere = at(InPlace(std::path::Path::new("/elsewhere")));
         assert_forks_from_profile_a(&[
-            ("in place", &inside, &relative, at(InPlace(&repo)), true),
-            (
-                "elsewhere",
-                &inside,
-                &relative,
-                at(InPlace(temp.path())),
-                false,
-            ),
+            ("in place", &inside, &relative, at(InPlace(project)), true),
             (
                 "both relative",
                 &relative,
                 &relative,
-                at(InPlace(&repo)),
+                at(InPlace(project)),
+                true,
+            ),
+            ("elsewhere", &inside, &relative, elsewhere, false),
+            (
+                "both relative elsewhere",
+                &relative,
+                &relative,
+                elsewhere,
                 false,
             ),
-            ("worktree", &inside, &relative, at(Worktree(&repo)), false),
+            ("worktree", &inside, &relative, at(Worktree(project)), false),
             ("scratch", &inside, &relative, at(Scratch), false),
             (
                 "absolute worktree",
                 &inside,
                 &inside,
-                at(Worktree(&repo)),
+                at(Worktree(project)),
                 true,
             ),
         ]);
+    }
 
-        // A linked worktree of this repository reads its config from the admin directory.
-        let mapping = "session.agent_detect_as.claude-acct = \"claude\"";
-        let acct = |placement| ForkTarget {
-            placement,
-            ..side("b", "claude-acct", Some("claude"))
-        };
-        let b = "session.agent_config_dir.claude-acct = \"/x\"";
+    /// A linked worktree of such a repository reads its config from the git directory.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_fork_reads_the_config_a_linked_worktree_would() {
+        let _home = crate::session::test_support::isolate_app_dir();
         let a = "session.agent_config_dir.claude = \"/x\"";
-        for (dir, worktree) in [(&repo, false), (&admin, true)] {
+        let b = "session.agent_config_dir.claude-acct = \"/x\"";
+        let map = |dir: &std::path::Path| {
             std::fs::create_dir_all(dir.join(".agent-of-empires")).unwrap();
+            let mapping = "session.agent_detect_as.claude-acct = \"claude\"";
             std::fs::write(dir.join(".agent-of-empires/config.toml"), mapping).unwrap();
+        };
+        for symlinked in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (repo, admin) = (temp.path().join("repo"), temp.path().join("admin"));
+            let init = ["init", "-q", "--separate-git-dir", "admin", "repo"];
+            crate::git::test_support::run_git(temp.path(), &init);
+            if symlinked {
+                std::fs::remove_file(repo.join(".git")).unwrap();
+                std::os::unix::fs::symlink(&admin, repo.join(".git")).unwrap();
+            }
+            let acct = |placement| ForkTarget {
+                placement,
+                ..side("b", "claude-acct", Some("claude"))
+            };
+            let (in_place, worktree) = (
+                acct(ForkPlacement::InPlace(&repo)),
+                acct(ForkPlacement::Worktree(&repo)),
+            );
+            map(&repo);
             assert_forks_from_profile_a(&[
-                ("mapped in place", a, b, acct(InPlace(&repo)), true),
-                ("mapped worktree", a, b, acct(Worktree(&repo)), worktree),
+                ("mapped in place", a, b, in_place, true),
+                ("unmapped worktree", a, b, worktree, false),
             ]);
+            map(&admin);
+            assert_forks_from_profile_a(&[("mapped worktree", a, b, worktree, true)]);
         }
     }
 
@@ -1013,7 +1056,7 @@ mod tests {
         ]);
         // The plugin's allowlist leaves `CLAUDE_CONFIG_DIR` out.
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
-        let env = |dir: &str| format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
+        let env = claude_dir_env;
         let default = env(&format!("{}/.claude", home.path().display()));
         let inherit = "session.inherit_host_environment = true";
         assert_forks_from_profile_a(&[

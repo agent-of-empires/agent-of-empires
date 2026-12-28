@@ -227,7 +227,8 @@ impl GitWorktree {
     /// What [`Self::find_main_repo`] returns for any linked worktree of the repo at `path`.
     pub fn linked_worktree_main_repo(path: &Path) -> Option<PathBuf> {
         let repo = open_repo_at(path).ok()?;
-        Self::find_main_repo_from_worktree_gitdir(&repo.commondir().join("worktrees/linked"))
+        let common = repo.commondir().canonicalize().ok()?;
+        Self::find_main_repo_from_worktree_gitdir(&common.join("worktrees/linked"))
     }
 
     /// Prune stale worktree entries whose directories no longer exist on disk.
