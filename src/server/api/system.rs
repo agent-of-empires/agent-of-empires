@@ -3513,6 +3513,9 @@ pub async fn get_session_agent_default_model(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let Some(instance) = super::find_instance(&state, &id).await else {
         return super::session_not_found();
     };

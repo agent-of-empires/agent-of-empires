@@ -1950,7 +1950,7 @@ impl RetryStartingGuard {
         if agent_failed {
             self.failure = Some(RetryFailure {
                 message: format!("Failed to start structured view agent {agent:?}: {error}"),
-                cause: None,
+                cause: error.startup_cause(),
                 exclusion: None,
             });
         }
@@ -3058,6 +3058,7 @@ mod tests {
         let incompatible = || Event::IncompatibleAgent {
             detail: crate::acp::state::StartupErrorDetail::MissingAgentInfo {
                 expected_package: "pkg".into(),
+                required: Some("1.0.0".into()),
                 install_command: "install".into(),
                 auto_install: false,
             },

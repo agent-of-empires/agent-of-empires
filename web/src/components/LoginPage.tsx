@@ -6,9 +6,10 @@ import { LOCK_INPUT, LockScreen } from "./LockScreen";
 
 interface Props {
   onSuccess: () => void;
+  onUseCode: () => void;
 }
 
-export function LoginPage({ onSuccess }: Props) {
+export function LoginPage({ onSuccess, onUseCode }: Props) {
   const [passphrase, setPassphrase] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -118,6 +119,14 @@ export function LoginPage({ onSuccess }: Props) {
           Sign in with passkey
         </button>
       )}
+      <button
+        type="button"
+        onClick={onUseCode}
+        disabled={loading}
+        className="mt-3 w-full min-h-8 pointer-coarse:min-h-11 phone-landscape:order-2 text-text-secondary hover:text-text-primary text-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        Use a code from another device
+      </button>
     </LockScreen>
   );
 }

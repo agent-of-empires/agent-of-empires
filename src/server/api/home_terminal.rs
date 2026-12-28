@@ -59,8 +59,17 @@ pub async fn list_home_terminals(State(state): State<Arc<AppState>>) -> Response
     if let Some(response) = refusal(&state, 0) {
         return response;
     }
-    match tokio::task::spawn_blocking(home_terminal::running).await {
-        Ok(Ok(running)) => Json(HomeTerminals { running }).into_response(),
+    let list = || {
+        let running = home_terminal::running()?;
+        let first = running.contains(&0);
+        let tmux_session = first.then(|| home_terminal::session_name(0)).transpose()?;
+        anyhow::Ok(HomeTerminals {
+            running,
+            tmux_session,
+        })
+    };
+    match tokio::task::spawn_blocking(list).await {
+        Ok(Ok(shells)) => Json(shells).into_response(),
         Ok(Err(error)) => {
             tracing::warn!(target: "http.api.sessions", "home terminals not listed: {error:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
