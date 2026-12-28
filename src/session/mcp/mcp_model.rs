@@ -749,15 +749,16 @@ pub(crate) fn try_store_key(path: &Path) -> std::io::Result<String> {
 
 // One key per file: a symlinked config directory must not get a second snapshot.
 fn resolve_config_path(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
-    let followed = follow_links(path, strict)?;
     if strict {
-        // The fallback below climbs past any error, not only a missing file.
-        if let Err(error) = followed.canonicalize() {
+        // Ask the OS about the path as written: following and the fallback below
+        // drop a trailing `/` or `.` and climb past errors.
+        if let Err(error) = path.metadata() {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(error);
             }
         }
     }
+    let followed = follow_links(path, strict)?;
     Ok(crate::session::capture::canonicalize_allowing_missing_leaf(&followed).unwrap_or(followed))
 }
 

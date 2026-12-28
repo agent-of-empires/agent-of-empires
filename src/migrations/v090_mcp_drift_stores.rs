@@ -161,6 +161,8 @@ mod tests {
             ("b", Some("../missing/../x"), None),
             ("c", Some(".claude.json"), None),
             ("file", None, None),
+            ("e", Some("../file/"), None),
+            ("f", Some("../file/."), None),
             ("d", Some("../away/x"), Some("away/x")),
             ("missing", None, Some("missing/.claude.json")),
         ]
