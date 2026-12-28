@@ -180,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -1271,6 +1276,7 @@ pub(crate) async fn start_server(
             listener.as_ref().map(|_| local_port),
             behind_proxy,
         ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
         push_login_gate: tokio::sync::Mutex::new(()),

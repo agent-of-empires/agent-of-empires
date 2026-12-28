@@ -1,12 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import { filterFlat, makeRowFilter, menuTests, renderedOrder, sunkViews, type MenuSelection } from "./filterGroups";
+import {
+  filterFlat,
+  makeRowFilter,
+  menuOptionCounts,
+  menuTests,
+  renderedOrder,
+  sunkViews,
+  type MenuSelection,
+} from "./filterGroups";
 
 type SessionStub = {
   id: string;
   status?: string;
   tool?: string;
+  unread?: boolean;
   archived_at?: string;
   hidden?: boolean;
   hidden_group?: string;
@@ -112,7 +121,7 @@ describe("the Filter menu", () => {
     ]),
   ];
   const shown = (sel: MenuSelection, extra: ((s: Workspace["sessions"][number]) => boolean)[] = []) => {
-    const t = menuTests(sel);
+    const t = menuTests(sel, true);
     const keep = makeRowFilter("", t.path, [...(t.session ? [t.session] : []), ...extra]);
     return filterFlat(groups, keep).flatMap((g) => g.workspaces.map((v) => v.key));
   };
@@ -126,5 +135,31 @@ describe("the Filter menu", () => {
     const onM2 = (s: Workspace["sessions"][number]) => s.id === "m2";
     expect(shown(pick({}), [onM1, onM2])).toEqual([]);
     expect(shown(pick({}), [onM1])).toEqual(["mixed"]);
+  });
+
+  it("counts a Session with the unread dot under Unread and not under Idle, while the indicator is on", () => {
+    const rows = [
+      group("g", [
+        view("w", "/r/aoe", [
+          { id: "dot", status: "Idle", unread: true },
+          { id: "seen", status: "Idle" },
+          // A live status outranks the dot.
+          { id: "working", status: "Running", unread: true },
+        ]),
+      ]),
+    ];
+    const passing = (status: string, unreadOn: boolean) => {
+      const keep = menuTests(pick({ status: [status] }), unreadOn).session!;
+      return rows[0]!.workspaces[0]!.workspace.sessions.filter(keep).map((s) => s.id);
+    };
+    expect([...menuOptionCounts(rows, true).status]).toEqual([
+      ["Unread", 1],
+      ["Idle", 1],
+      ["Running", 1],
+    ]);
+    expect(passing("Unread", true)).toEqual(["dot"]);
+    expect(passing("Idle", true)).toEqual(["seen"]);
+    expect(passing("Idle", false)).toEqual(["dot", "seen"]);
+    expect(menuTests(pick({ status: ["Unread"] }), false).session).toBeNull();
   });
 });

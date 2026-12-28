@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, State};
@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use super::device_code::{Collect, DeviceCodes, NewCode};
 use super::secure_store::{check_path_security, write_private};
 use super::AppState;
 pub(crate) use crate::util::binding_secret::decode_binding_secret;
@@ -119,6 +120,24 @@ impl SocketStop {
     }
 }
 
+impl LoginSession {
+    fn new(binding_secret_bytes: &[u8], created_ip: &str, user_agent: &str) -> Self {
+        let expires_at = Instant::now() + SESSION_LIFETIME;
+        Self {
+            expires_at,
+            binding_hash: hash_binding_secret(binding_secret_bytes),
+            elevated_until: None,
+            elevation_failures: 0,
+            elevation_locked_until: None,
+            created_at: SystemTime::now(),
+            created_ip: created_ip.to_string(),
+            user_agent: user_agent.to_string(),
+            last_persisted_expires_at: expires_at,
+            sockets: OpenSockets::default(),
+        }
+    }
+}
+
 /// A frame load cannot send the device-binding header or the token, so a signed-in request
 /// mints this to stand in for it on one plugin page route.
 struct PageTicket {
@@ -136,12 +155,13 @@ const ELEVATION_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 /// Manages passphrase verification and login session lifecycle.
 pub struct LoginManager {
     passphrase_hash: Option<String>,
-    sessions: RwLock<HashMap<String, LoginSession>>,
+    sessions: Arc<RwLock<HashMap<String, LoginSession>>>,
     /// Keyed by the SHA-256 of the ticket value; never persisted.
     page_tickets: RwLock<HashMap<[u8; 32], PageTicket>>,
+    pub(super) device_codes: DeviceCodes,
     /// Path to the on-disk session store, when persistence is enabled and an app dir is
     /// available.
-    sessions_path: Option<PathBuf>,
+    sessions_path: Option<Arc<Mutex<PathBuf>>>,
 }
 
 /// Argon2 hash of a passphrase with a fresh random salt.
@@ -168,8 +188,9 @@ impl LoginManager {
     pub fn new(passphrase: Option<&str>) -> Self {
         Self {
             passphrase_hash: passphrase.map(hash_passphrase),
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::default(),
             page_tickets: RwLock::new(HashMap::new()),
+            device_codes: DeviceCodes::default(),
             sessions_path: None,
         }
     }
@@ -204,9 +225,10 @@ impl LoginManager {
 
         Self {
             passphrase_hash,
-            sessions: RwLock::new(sessions),
+            sessions: Arc::new(RwLock::new(sessions)),
             page_tickets: RwLock::new(HashMap::new()),
-            sessions_path: Some(sessions_path),
+            device_codes: DeviceCodes::default(),
+            sessions_path: Some(Arc::new(Mutex::new(sessions_path))),
         }
     }
 
@@ -231,39 +253,62 @@ impl LoginManager {
         user_agent: &str,
     ) -> String {
         let session_id = super::generate_token();
-        let now = Instant::now();
-        let session = LoginSession {
-            expires_at: now + SESSION_LIFETIME,
-            binding_hash: hash_binding_secret(binding_secret_bytes),
-            elevated_until: None,
-            elevation_failures: 0,
-            elevation_locked_until: None,
-            created_at: SystemTime::now(),
-            created_ip: created_ip.to_string(),
-            user_agent: user_agent.to_string(),
-            last_persisted_expires_at: now + SESSION_LIFETIME,
-            sockets: OpenSockets::default(),
-        };
-
+        let session = LoginSession::new(binding_secret_bytes, created_ip, user_agent);
         {
             let mut sessions = self.sessions.write().await;
-
-            // Evict oldest if at capacity
-            if sessions.len() >= MAX_SESSIONS {
-                if let Some(oldest_id) = sessions
-                    .iter()
-                    .min_by_key(|(_, s)| s.expires_at)
-                    .map(|(id, _)| id.clone())
-                {
-                    sessions.remove(&oldest_id);
-                }
-            }
-
-            sessions.insert(session_id.clone(), session);
+            self.add_session(&mut sessions, &session_id, session);
         }
-
         self.persist().await;
         session_id
+    }
+
+    /// Adds a session; at capacity, the oldest makes room and its one-time codes end.
+    fn add_session(
+        &self,
+        sessions: &mut HashMap<String, LoginSession>,
+        id: &str,
+        session: LoginSession,
+    ) {
+        if sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest_id) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(id, _)| id.clone())
+            {
+                sessions.remove(&oldest_id);
+                self.device_codes.close_for_session(&oldest_id);
+            }
+        }
+        sessions.insert(id.to_string(), session);
+    }
+
+    /// Makes a one-time code, unless `owner` has signed out since its request was let in.
+    pub(super) async fn start_device_code(&self, owner: Option<&str>) -> Option<NewCode> {
+        // Signing out ends a session's codes under this lock, so none can slip in after it.
+        let sessions = self.sessions.read().await;
+        let signed_out = owner.is_some_and(|id| !sessions.contains_key(id));
+        (!signed_out).then(|| self.device_codes.start(owner, Instant::now()))
+    }
+
+    /// Signs in the browser that claimed `code`, once it is allowed. The code and the session change
+    /// under one lock, so neither knows of a login that the other does not. The caller announces a
+    /// first one and persists; nothing here awaits after the change, so a dropped request can't skip it.
+    pub(super) async fn sign_in_device(
+        &self,
+        code: &str,
+        binding_secret_bytes: &[u8],
+        ip: std::net::IpAddr,
+        user_agent: &str,
+    ) -> Collect {
+        let mut sessions = self.sessions.write().await;
+        let answer = self
+            .device_codes
+            .collect(code, binding_secret_bytes, Instant::now());
+        if let Collect::SignedIn { login, first: true } = &answer {
+            let session = LoginSession::new(binding_secret_bytes, &ip.to_string(), user_agent);
+            self.add_session(&mut sessions, login, session);
+        }
+        answer
     }
 
     /// Validate a session.
@@ -506,15 +551,16 @@ impl LoginManager {
 
     /// Invalidate a session (logout).
     pub async fn invalidate_session(&self, session_id: &str) {
-        let removed = self.sessions.write().await.remove(session_id).is_some();
-        if removed {
-            self.persist().await;
-        }
+        self.revoke_session(session_id).await;
     }
 
     /// Revoke a single session by id from the connected-devices view.
     pub async fn revoke_session(&self, session_id: &str) -> bool {
-        let removed = self.sessions.write().await.remove(session_id).is_some();
+        let removed = {
+            let mut sessions = self.sessions.write().await;
+            self.device_codes.close_for_session(session_id);
+            sessions.remove(session_id).is_some()
+        };
         if removed {
             self.persist().await;
         }
@@ -525,6 +571,7 @@ impl LoginManager {
     pub async fn logout_all(&self) -> Vec<String> {
         let cleared = {
             let mut sessions = self.sessions.write().await;
+            self.device_codes.close_all();
             let cleared: Vec<String> = sessions.keys().cloned().collect();
             sessions.clear();
             cleared
@@ -581,17 +628,22 @@ impl LoginManager {
     }
 
     /// Persist the current sessions to disk when persistence is enabled.
-    async fn persist(&self) -> bool {
+    pub(super) async fn persist(&self) -> bool {
         let Some(path) = self.sessions_path.clone() else {
             return true;
         };
-        let snapshot = {
-            let sessions = self.sessions.read().await;
-            build_persisted(&self.passphrase_hash, &sessions)
-        };
-        tokio::task::spawn_blocking(move || write_sessions(&path, &snapshot))
-            .await
-            .unwrap_or(false)
+        let (passphrase_hash, sessions) = (self.passphrase_hash.clone(), self.sessions.clone());
+        tokio::task::spawn_blocking(move || {
+            // Before the sessions are read, so an older list never lands on a newer one.
+            let path = path.lock().unwrap_or_else(PoisonError::into_inner);
+            let snapshot = {
+                let sessions = sessions.blocking_read();
+                build_persisted(&passphrase_hash, &sessions)
+            };
+            write_sessions(&path, &snapshot)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Spawn periodic cleanup.
@@ -843,32 +895,41 @@ pub struct LoginRequest {
 }
 
 /// Create a device-bound login session and build the success response (cookie and
-/// new-login push). Shared by passphrase and passkey login.
+/// new-login push). Shared by the passphrase and passkeys.
 pub(super) async fn issue_session(
     state: &Arc<AppState>,
     binding_bytes: &[u8],
     client_ip: std::net::IpAddr,
     headers: &axum::http::HeaderMap,
 ) -> axum::response::Response {
-    // Display-only, for the connected-devices label and the new-login push.
-    let user_agent = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-
+    let user_agent = user_agent(headers);
     let session_id = state
         .login_manager
-        .create_session(binding_bytes, &client_ip.to_string(), &user_agent)
+        .create_session(binding_bytes, &client_ip.to_string(), user_agent)
         .await;
+    announce_login(state, user_agent);
+    login_response(state, &session_id)
+}
 
-    // Fire-and-forget push to every existing subscriber.
-    let state_for_push = state.clone();
+/// Display-only, for the connected-devices label and the new-login push.
+pub(super) fn user_agent(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+}
+
+/// Fire-and-forget push to every existing subscriber.
+pub(super) fn announce_login(state: &Arc<AppState>, user_agent: &str) {
+    let (state, user_agent) = (state.clone(), user_agent.to_string());
     tokio::spawn(async move {
-        trigger_new_login_push(&state_for_push, &user_agent).await;
+        trigger_new_login_push(&state, &user_agent).await;
     });
+}
 
-    let cookie = build_login_cookie(&session_id, state.behind_tunnel);
+/// The answer that signs a browser in as `session_id`.
+pub(super) fn login_response(state: &AppState, session_id: &str) -> axum::response::Response {
+    let cookie = build_login_cookie(session_id, state.behind_tunnel);
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -1520,6 +1581,7 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
+    use futures_util::FutureExt as _;
     use std::net::IpAddr;
 
     fn binding(byte: u8) -> Vec<u8> {
@@ -1528,6 +1590,36 @@ mod tests {
 
     async fn session(mgr: &LoginManager, secret: &[u8]) -> String {
         mgr.create_session(secret, "127.0.0.1", "test-agent").await
+    }
+
+    #[tokio::test]
+    async fn a_repeated_answer_evicts_nobody_and_an_evicted_owner_has_no_codes() {
+        let mgr = LoginManager::new(Some("example passphrase"));
+        let owner = session(&mgr, &binding(1)).await;
+        let new = mgr.start_device_code(Some(&owner)).await.unwrap();
+        let (phone, ip, now) = (binding(2), "203.0.113.7".parse().unwrap(), Instant::now());
+        mgr.device_codes
+            .claim(&new.code, &phone, "phone", ip, now)
+            .unwrap();
+        assert!(mgr.device_codes.allow(&new.id, Some(&owner), now));
+        for _ in 0..MAX_SESSIONS - 2 {
+            session(&mgr, &binding(3)).await;
+        }
+        for _ in 0..2 {
+            let answer = mgr.sign_in_device(&new.code, &phone, ip, "phone").await;
+            let Collect::SignedIn { login, .. } = answer else {
+                panic!("allowed");
+            };
+            assert!(mgr.session_live(&login).await);
+            assert!(mgr.session_live(&owner).await, "the oldest");
+        }
+
+        let open = mgr.start_device_code(Some(&owner)).await.unwrap();
+        session(&mgr, &binding(4)).await;
+        assert!(!mgr.session_live(&owner).await);
+        let claimed = mgr.device_codes.claim(&open.code, &phone, "", ip, now);
+        assert_eq!(claimed, None);
+        assert!(mgr.start_device_code(Some(&owner)).await.is_none());
     }
 
     #[test]
@@ -2066,6 +2158,22 @@ mod tests {
         assert!(build_login_cookie("abc123", true).contains("Secure"));
     }
 
+    #[tokio::test]
+    async fn a_write_that_waited_saves_the_sessions_as_they_are_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = LoginManager::with_persistence(Some("example passphrase"), dir.path());
+        let id = session(&mgr, &binding(1)).await;
+        let mut write = Box::pin(mgr.elevate_session(&id));
+        {
+            let _file = mgr.sessions_path.as_ref().unwrap().lock().unwrap();
+            assert!(write.as_mut().now_or_never().is_none(), "waits its turn");
+            mgr.sessions.try_write().unwrap().remove(&id);
+        }
+        assert!(write.await);
+        let restarted = LoginManager::with_persistence(Some("example passphrase"), dir.path());
+        assert!(!restarted.session_live(&id).await);
+    }
+
     /// #1235: a session survives a restart, but only while the passphrase that minted
     /// it does. Elevation is a recency claim, so a restart breaks it; an armed lockout
     /// is an attacker's budget, so a restart must not reset it.
@@ -2142,8 +2250,16 @@ mod tests {
         let id = {
             let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
             let id = session(&mgr, &secret).await;
+            let (codes, phone, now) = (&mgr.device_codes, binding(0xE6), Instant::now());
+            let ip = IpAddr::from([203, 0, 113, 7]);
+            let new = mgr.start_device_code(Some(&id)).await.unwrap();
+            codes.claim(&new.code, &phone, "", ip, now).unwrap();
+            assert!(codes.allow(&new.id, Some(&id), now));
+
             assert_eq!(mgr.logout_all().await, vec![id.clone()]);
             assert!(!mgr.validate_session(&id, &secret).await);
+            let late = mgr.sign_in_device(&new.code, &phone, ip, "").await;
+            assert_eq!(late, Collect::Ended, "an allowed code signs nobody in");
             id
         };
 

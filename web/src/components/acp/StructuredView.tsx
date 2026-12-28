@@ -118,6 +118,8 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
+  /** A durable Session stop from the list row. */
+  sessionStopped?: boolean;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -402,6 +404,7 @@ function AcpChrome({
           tool={view.tool}
           state={state}
           acpWorkerState={acpWorkerState}
+          sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}
@@ -905,6 +908,7 @@ function ComposerDock({
           pendingAttachments={ctx.pendingAttachments}
           composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
+          clearSentAttachments={ctx.clearSentAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}

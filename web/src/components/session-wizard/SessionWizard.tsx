@@ -98,7 +98,13 @@ import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from ".
 import { profileDefaults, type ProfileDefaults } from "./profileDefaults";
 import { useSandboxImageRowStatus } from "./useSandboxImageRowStatus";
 import { useLatestRef } from "../../hooks/useLatestRef";
-import { PULL_GATED_HINT, PULL_LATEST_HINT, pullLatestChecked, pullLatestOffer } from "./pullLatestImage";
+import {
+  PULL_GATED_HINT,
+  PULL_LATEST_HINT,
+  pullChoiceRef,
+  pullLatestChecked,
+  pullLatestOffer,
+} from "./pullLatestImage";
 import { WaitForUpdateChoice } from "./WaitForUpdateChoice";
 import { CopyCommand } from "../SandboxImageBanner";
 import { notifySandboxImagePulled, notifySandboxImagePullStarted } from "../../lib/sandboxImageEvents";
@@ -2095,6 +2101,7 @@ export function SessionWizard({
           <div ref={pullLatestRef} className="flex flex-col gap-1" data-testid="wizard-pull-latest">
             <label className={`flex items-center gap-2 ${pullOffer.command ? "" : "cursor-pointer"}`}>
               <input
+                ref={pullChoiceRef}
                 type="checkbox"
                 className="accent-brand-600"
                 checked={pullLatestChecked(pullOffer, d.pullLatestImage)}

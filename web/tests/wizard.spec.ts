@@ -515,6 +515,102 @@ test.describe("View row", () => {
   });
 });
 
+test.describe("pull choice focus (#6112)", () => {
+  const WAIT = "Wait for the update";
+  const NOW = "Start now on the current image";
+
+  async function openPullRow(page: Page, width: number, height: number) {
+    let image: object = {};
+    await page.route("**/api/sandbox/image-status**", (r) =>
+      r.fulfill({ json: { dismissed: false, pull_blocked: null, pull_command: "", ...image } }),
+    );
+    const now = async (state: "available" | "current", downloading = false) => {
+      image = {
+        state,
+        pull: downloading
+          ? { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 }
+          : { state: "idle" },
+      };
+      // Past the wizard's 10 s between checks.
+      await page.clock.runFor(10_000);
+    };
+    await page.clock.install();
+    await startWizard(page, { docker: true, settings: { sandbox: { enabled_by_default: true } } });
+    await page.setViewportSize({ width, height });
+    await showMoreOptions(page);
+    await now("available");
+    const box = wizard(page).getByRole("checkbox", { name: "Pull latest image first" });
+    return { now, box, choice: (name: string) => wizard(page).getByRole("radio", { name }) };
+  }
+
+  for (const width of [1280, 375]) {
+    test(`at ${width}px focus follows the box and the choice as they swap, then goes to the Sandbox row`, async ({
+      page,
+    }) => {
+      const { now, box, choice } = await openPullRow(page, width, 812);
+      await box.focus();
+      await now("available", true);
+      await expect(choice(WAIT)).toBeFocused();
+      // A screen reader's press checks a choice without moving the focus to it.
+      await choice(NOW).evaluate((e: HTMLElement) => e.click());
+      await expect(choice(NOW)).toBeChecked();
+      await expect(choice(WAIT)).toBeFocused();
+      await now("available");
+      await expect(box).toBeFocused();
+      await now("available", true);
+      await expect(choice(NOW)).toBeFocused();
+      await now("current");
+      await expect(wizard(page).getByRole("button", { name: "Configure sandbox" })).toBeFocused();
+
+      // With focus elsewhere, neither swap moves it.
+      const title = wizard(page).locator("#wizard-title");
+      await title.focus();
+      await now("available", true);
+      await expect(choice(NOW)).toBeVisible();
+      await now("available");
+      await expect(box).toBeVisible();
+      await expect(title).toBeFocused();
+      await now("available", true);
+      await expect(choice(NOW)).toBeVisible();
+      await expect(title).toBeFocused();
+    });
+  }
+
+  test("a swap keeps the focus in view, but does not scroll back to a box scrolled away", async ({ page }) => {
+    const { now, box, choice } = await openPullRow(page, 375, 500);
+    await box.uncheck();
+    // Leaves the box at the bottom edge, so the choice below it opens out of view.
+    const top = wizard(page).getByTestId("wizard-project-row");
+    await top.scrollIntoViewIfNeeded();
+    await box.evaluate((e) => e.scrollIntoView({ block: "end" }));
+    await now("available", true);
+    await expect(choice(NOW)).toBeFocused();
+    await expect(choice(NOW)).toBeInViewport();
+
+    await top.scrollIntoViewIfNeeded();
+    await expect(choice(NOW)).not.toBeInViewport();
+    await now("available");
+    await expect(box).toBeFocused();
+    await expect(box).not.toBeInViewport();
+  });
+
+  test("a finished download does not scroll back to the box when the first choice was scrolled away", async ({
+    page,
+  }) => {
+    // 1280x800 at 400% zoom: only a window this low can scroll the first choice away and keep the second.
+    const { now, box, choice } = await openPullRow(page, 320, 200);
+    await box.focus();
+    await now("available", true);
+    await expect(choice(WAIT)).toBeFocused();
+    await choice(NOW).evaluate((e) => e.closest("label")!.scrollIntoView({ block: "start" }));
+    await expect(choice(WAIT)).not.toBeInViewport();
+    await expect(choice(NOW)).toBeInViewport();
+    await now("available");
+    await expect(box).toBeFocused();
+    await expect(box).not.toBeInViewport();
+  });
+});
+
 test.describe("create failure", () => {
   for (const width of [1280, 375]) {
     test(`a refused create shows its step, reference and a relaunch without Sandbox at ${width}px`, async ({

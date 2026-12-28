@@ -199,7 +199,12 @@ import {
   replaceDocument,
   requestNavigate,
 } from "./lib/sessionRoute";
-import { dispatchFocusTerminal, requestSessionInputFocus, setPendingTerminalFocus } from "./lib/terminalFocus";
+import {
+  dispatchFocusTerminal,
+  focusSidebarFallback,
+  requestSessionInputFocus,
+  setPendingTerminalFocus,
+} from "./lib/terminalFocus";
 import { cycleModeItem } from "./lib/cycleMode";
 import { useCycleModeTap } from "./hooks/useCycleModeTap";
 import {
@@ -280,6 +285,30 @@ const HelpOverlay = withOpener(
     ),
   ),
 );
+const AddDeviceDialog = withOpener(
+  lazyView(
+    () => import("./components/AddDeviceDialog").then((m) => m.AddDeviceDialog),
+    (p) => (
+      <DialogLoading
+        id="add-device-loading"
+        title="Add a device"
+        noun="add device dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="add-device-loading"
+        title="Add a device"
+        noun="add device dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
+);
 const AboutModal = withOpener(
   lazyView(
     () => import("./components/AboutModal").then((m) => m.AboutModal),
@@ -334,7 +363,8 @@ import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
-import { appMenuItems } from "./lib/appMenu";
+import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
+import { scannedDeviceCode } from "./lib/deviceCode";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
 import { SidebarLegend } from "./components/sidebar/SidebarLegend";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
@@ -377,6 +407,7 @@ import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/t
 import { Dashboard } from "./components/Dashboard";
 import { ClockStrip } from "./components/ClockStrip";
 import { clearErrors } from "./lib/errorLog";
+import { DeviceSignIn } from "./components/DeviceSignIn";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, noteSignIn, resetTokenExpired } from "./lib/fetchInterceptor";
@@ -409,6 +440,10 @@ export default function App() {
   const [loginRequired, setLoginRequired] = useState<boolean | null>(null);
   const [loginAuthenticated, setLoginAuthenticated] = useState(true);
   const [tokenExpired, setTokenExpired] = useState(false);
+  /** Signing in with a one-time code; a null `code` asks for one. */
+  const [deviceSignIn, setDeviceSignIn] = useState<{ code: string | null } | null>(
+    scannedDeviceCode ? { code: scannedDeviceCode } : null,
+  );
   const [idleDecayWindowMs, setIdleDecayWindowMs] = useState(IDLE_DECAY_WINDOW_MS);
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
@@ -472,6 +507,11 @@ export default function App() {
     });
   }, [refreshAppSettings]);
 
+  const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
+  // only when the Daemon said so, not after a failed request.
+  if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
+
   const handleTokenSuccess = () => {
     clearErrors();
     setTokenExpired(false);
@@ -495,6 +535,14 @@ export default function App() {
     void refreshAppSettings();
   };
 
+  const handleDeviceSignIn = () => {
+    setDeviceSignIn(null);
+    // The new login needs no token.
+    setTokenExpired(false);
+    setLoginRequired(true);
+    handleLoginSuccess();
+  };
+
   const handleLogout = async () => {
     await logout();
     clearAcpCache();
@@ -505,12 +553,18 @@ export default function App() {
   // Only hydrate once the user is past every auth gate, so the request runs as
   // the authenticated user (and never against the login/token screens).
   // Token auth is the first factor; show token entry before anything else
+  if (signedOut && deviceSignIn) {
+    return (
+      <DeviceSignIn code={deviceSignIn.code} onSuccess={handleDeviceSignIn} onCancel={() => setDeviceSignIn(null)} />
+    );
+  }
+
   if (tokenExpired) {
-    return <TokenEntryPage onSuccess={handleTokenSuccess} />;
+    return <TokenEntryPage onSuccess={handleTokenSuccess} onCode={(code) => setDeviceSignIn({ code })} />;
   }
 
   if (loginRequired && !loginAuthenticated) {
-    return <LoginPage onSuccess={handleLoginSuccess} />;
+    return <LoginPage onSuccess={handleLoginSuccess} onUseCode={() => setDeviceSignIn({ code: null })} />;
   }
 
   if (loginRequired === null) {
@@ -1033,7 +1087,9 @@ function AppContent({
   const homeTerminal = useHomeTerminal({
     enabled: homeTerminalOffered,
     onPage: isMdUp && !activeSessionId && terminalMatch === null,
-    tabAvailable,
+    listed: sessionsLoaded && !error && !sessionsIncomplete,
+    sessions: sessionById,
+    observedById,
   });
   const closePaneAny = useCallback(
     (id: string) => {
@@ -1110,7 +1166,50 @@ function AppContent({
   // drives the shared SnoozeModal. Null when no snooze is in flight.
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
+  const [showAddDevice, setShowAddDevice] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const lastSidebarFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const remember = (event: FocusEvent) => {
+      const target = event.target;
+      lastSidebarFocus.current =
+        target instanceof HTMLElement &&
+        target.closest('[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"]')
+          ? target
+          : null;
+    };
+    const forgetVisible = (event: FocusEvent) => {
+      const target = lastSidebarFocus.current;
+      // Hiding a focused control can blur it without a replacement. Keep that
+      // record, but forget an ordinary blur while it was still visible.
+      if (
+        target !== null &&
+        target === event.target &&
+        !event.relatedTarget &&
+        target.getClientRects().length > 0 &&
+        getComputedStyle(target).visibility !== "hidden"
+      )
+        lastSidebarFocus.current = null;
+    };
+    document.addEventListener("focusin", remember);
+    document.addEventListener("focusout", forgetVisible);
+    return () => {
+      document.removeEventListener("focusin", remember);
+      document.removeEventListener("focusout", forgetVisible);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const target = lastSidebarFocus.current;
+    if (!target || (sidebarOpen && target.getClientRects().length && getComputedStyle(target).visibility !== "hidden"))
+      return;
+    if (document.activeElement !== target && document.activeElement !== document.body) return;
+    // A Plugin page's own handoff or a newly opened dialog wins.
+    const toggle = [...document.querySelectorAll<HTMLButtonElement>("[data-sidebar-toggle]")].find(
+      (button) => !button.hidden && button.getClientRects().length > 0,
+    );
+    if (toggle) focusSidebarFallback(toggle);
+  }, [sidebarOpen, isMdUp]);
+
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
   const [keyboardProxy, setKeyboardProxy] = useState<HTMLTextAreaElement | null>(null);
   const setKeyboardProxyRef = useCallback((element: HTMLTextAreaElement | null) => {
@@ -2374,6 +2473,13 @@ function AppContent({
     setShowAbout(true);
   }, []);
 
+  const handleAddDevice = useCallback(() => setShowAddDevice(true), []);
+  const closeAddDevice = useCallback(() => setShowAddDevice(false), []);
+  useEffect(() => {
+    window.addEventListener(OPEN_ADD_DEVICE_EVENT, handleAddDevice);
+    return () => window.removeEventListener(OPEN_ADD_DEVICE_EVENT, handleAddDevice);
+  }, [handleAddDevice]);
+
   const handleToggleSidebar = useCallback(() => {
     setSidebarOpen((o) => !o);
     setPickerOpen(false);
@@ -3055,6 +3161,7 @@ function AppContent({
                           tool={session.tool}
                           acpAgent={session.acp_agent ?? null}
                           startedBefore={hasStartedBefore(session)}
+                          sessionStopped={session.status === "Stopped"}
                           acpProvider={session.acp_provider ?? null}
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
@@ -3500,6 +3607,7 @@ function AppContent({
     !showSessionWizard &&
     !showHelp &&
     !showAbout &&
+    !showAddDevice &&
     !showPalette &&
     !projectForm &&
     !scratchSettingsOpen &&
@@ -3544,10 +3652,11 @@ function AppContent({
         onOpenLegend: openLegend,
         onOpenTips: tips.open,
         onOpenAbout: handleOpenAbout,
+        onAddDevice: caps.cityhall || caps.readOnly ? undefined : handleAddDevice,
         onLogout,
         loginRequired,
       }),
-    [handleOpenHelp, openLegend, tips.open, handleOpenAbout, onLogout, loginRequired],
+    [handleOpenHelp, openLegend, tips.open, handleOpenAbout, caps, handleAddDevice, onLogout, loginRequired],
   );
 
   // Auto-pop the tip-of-the-day once per load, like GIMP/DBeaver: only on a
@@ -3778,6 +3887,14 @@ function AppContent({
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
                     projects={projects}
+                    listsLoaded={
+                      sessionsLoaded &&
+                      !error &&
+                      !sessionsIncomplete &&
+                      projectsReady &&
+                      // CityHall gets no plugin entries.
+                      (caps.cityhall || pluginPages !== null)
+                    }
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
@@ -3981,6 +4098,7 @@ function AppContent({
               )}
 
               {showAbout && <AboutModal onClose={() => setShowAbout(false)} sessionId={activeSessionId} />}
+              {showAddDevice && <AddDeviceDialog onClose={closeAddDevice} />}
 
               {deletingSession && deletingCleanupDefaults && (
                 <DeleteSessionDialog

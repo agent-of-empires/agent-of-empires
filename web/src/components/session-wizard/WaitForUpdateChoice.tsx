@@ -1,5 +1,6 @@
 import { useId } from "react";
 import { layerCount, type SandboxPullProgress } from "../../hooks/useSandboxImageBanner";
+import { pullChoiceRef } from "./pullLatestImage";
 
 /** Replaces "Pull latest image first" while the image is downloading: wait for that download, or start on
  *  the image already here. */
@@ -36,6 +37,7 @@ export function WaitForUpdateChoice({
       {options.map((option) => (
         <label key={String(option.value)} className="flex items-start gap-2 cursor-pointer">
           <input
+            ref={pullChoiceRef}
             type="radio"
             name={name}
             className="mt-0.5 accent-brand-600"

@@ -1,8 +1,9 @@
-// Import order matters: logging, then token capture, then legacy URL redirect.
+// Import order matters: logging, then token and code capture, then legacy URL redirect.
 import "./logging-init";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./lib/token";
+import "./lib/deviceCode";
 import "./lib/legacySessionRedirect";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App";

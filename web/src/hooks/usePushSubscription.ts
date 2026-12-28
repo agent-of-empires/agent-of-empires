@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { onDaemonChanged } from "../lib/connectionState";
-import { isIOS, isSecureOrigin, isStandalone, supportsPush } from "../lib/platform";
+import { isIOS, isNativeApp, isSecureOrigin, isStandalone, supportsPush } from "../lib/platform";
 import {
   classifyPushHealth,
   hasFreshGoneFailure,
@@ -21,7 +21,7 @@ export type PushState =
   | { kind: "denied" }
   | {
       kind: "unsupported";
-      reason: "no-api" | "ios-not-standalone" | "insecure-origin";
+      reason: "native-app" | "no-api" | "ios-not-standalone" | "insecure-origin";
     }
   | { kind: "disabled-by-server" }
   | { kind: "error"; message: string };
@@ -30,6 +30,7 @@ const iosTab = () => isIOS() && !isStandalone();
 
 /** Null when push can be used; otherwise the reason it can't. */
 function unsupportedState(): PushState | null {
+  if (isNativeApp()) return { kind: "unsupported", reason: "native-app" };
   if (!isSecureOrigin()) return { kind: "unsupported", reason: "insecure-origin" };
   if (supportsPush()) return null;
   return { kind: "unsupported", reason: iosTab() ? "ios-not-standalone" : "no-api" };
