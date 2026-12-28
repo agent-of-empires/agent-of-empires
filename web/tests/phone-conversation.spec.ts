@@ -205,6 +205,8 @@ for (const left of ["the end", "the middle"])
   });
 
 test("a turn keeps the list item being read, and goes to a summary that is folded again", async ({ page }) => {
+  // Safari before 17.4 has no such check.
+  await page.addInitScript(() => Reflect.deleteProperty(Element.prototype, "checkVisibility"));
   // Long items wrap less at the new width and short ones do not, so a share of the whole list is another item.
   const list = items(1, 14, LINE.repeat(4)) + items(15, 26, "Water.");
   await openConversation(

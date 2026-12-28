@@ -47,7 +47,7 @@ export function readingPlaceDelta(viewport: HTMLElement, place: ReadingPlace): n
   if (!el) return null;
   const { top } = viewport.getBoundingClientRect();
   // In a summary that is folded again the block has no place of its own, so the summary stands in for it.
-  if (el.checkVisibility?.() === false) return message.getBoundingClientRect().top - top;
+  if (el.closest("details:not([open])")) return message.getBoundingClientRect().top - top;
   const rect = el.getBoundingClientRect();
   const into = viewport.clientWidth === place.width ? place.offset : place.ratio * rect.height;
   return rect.top + into - top;
