@@ -3327,18 +3327,13 @@ contains = "plugin-says-busy"
         );
     }
 
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn owns_status_skips_below_floor_omp_without_a_report() {
-        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let app = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(app.path());
-        let omp = |version: &str| super::super::LoadedPlugin {
-            manifest: toml::from_str(&format!(
+    fn below_floor_omp_plugin() -> super::super::LoadedPlugin {
+        super::super::LoadedPlugin {
+            manifest: toml::from_str(
                 r#"
 id = "agent-of-empires.omp"
 name = "OMP"
-version = "{version}"
+version = "0.9.0"
 api_version = 46
 capabilities = ["session.integration"]
 [[agent_integrations]]
@@ -3351,8 +3346,8 @@ mode = "native_or_pane"
 [[agent_integrations.detection.pane]]
 status = "running"
 contains = "plugin-says-busy"
-"#
-            ))
+"#,
+            )
             .unwrap(),
             enabled: true,
             trust: aoe_plugin_api::TrustLevel::Community,
@@ -3361,41 +3356,89 @@ contains = "plugin-says-busy"
             dir: None,
             manifest_hash: String::new(),
             granted: true,
-        };
-        let _registry = super::super::install_test_registry(vec![omp("0.9.0")]);
-        let project = tempfile::tempdir().unwrap();
-        let mut instance =
-            crate::session::Instance::new("host-test", project.path().to_str().unwrap());
-        instance.id = "host-test".into();
-        instance.tool = "omp".into();
-        instance.status = crate::session::Status::Idle;
-        // No report: a below-floor plugin must not count as detected.
-        assert!(!crate::plugin::agent_integration::owns_status(
-            &instance,
-            "omp",
-            instance.status,
-        ));
-        // A fresh report makes the session owned again.
-        let dir = crate::hooks::dir_guard::open_instance_dir("host-test").unwrap();
-        let leaf = "integration-agent-of-empires.omp.json";
-        let report = aoe_plugin_api::agent_integration::AgentIntegrationSnapshot {
+        }
+    }
+
+    fn write_integration_report(instance_id: &str, status: AgentIntegrationStatus) {
+        let dir = crate::hooks::dir_guard::open_instance_dir(instance_id).unwrap();
+        let report = AgentIntegrationSnapshot {
             schema_version: 1,
-            instance_id: "host-test".into(),
+            instance_id: instance_id.into(),
             provider_version: "18.11.1".into(),
             provider_session_id: "provider-session".into(),
             writer_pid: std::process::id(),
             launch_id: None,
             revision: 1,
-            status: aoe_plugin_api::agent_integration::AgentIntegrationStatus::Idle,
+            status,
             reply_keys: vec![],
             prompt: None,
         };
         crate::hooks::dir_guard::write_atomic(
             dir.as_fd(),
-            leaf,
+            "integration-agent-of-empires.omp.json",
             &serde_json::to_vec(&report).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn owns_status_skips_below_floor_omp_without_a_report() {
+        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let app = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(app.path());
+        let _registry = super::super::install_test_registry(vec![below_floor_omp_plugin()]);
+        let project = tempfile::tempdir().unwrap();
+        let instance = |id: &str, tool: &str, detect_as: &str| {
+            let mut instance = crate::session::Instance::new(id, project.path().to_str().unwrap());
+            instance.id = id.into();
+            instance.tool = tool.into();
+            instance.detect_as = detect_as.into();
+            instance.status = crate::session::Status::Idle;
+            instance
+        };
+        // Direct OMP and an `agent_detect_as = omp` wrapper have no rules below
+        // the floor, so without a report neither counts as detected.
+        for (instance, alias) in [
+            (instance("host-test", "omp", ""), "omp"),
+            (instance("alias-test", "my-omp", "omp"), "omp"),
+        ] {
+            assert!(
+                !crate::plugin::agent_integration::owns_status(&instance, alias, instance.status),
+                "{}",
+                instance.tool
+            );
+            // A fresh report makes the session owned again.
+            write_integration_report(&instance.id, AgentIntegrationStatus::Idle);
+            assert!(
+                crate::plugin::agent_integration::owns_status(&instance, alias, instance.status),
+                "{}",
+                instance.tool
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn owns_status_keeps_own_provider_over_below_floor_omp_alias() {
+        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let app = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(app.path());
+        let mut plugins = vec![below_floor_omp_plugin()];
+        plugins.extend(takeover_plugin(
+            "acme.own-provider",
+            "own-agent",
+            true,
+            false,
+        ));
+        let _registry = super::super::install_test_registry(plugins);
+        let project = tempfile::tempdir().unwrap();
+        let mut instance =
+            crate::session::Instance::new("own-host", project.path().to_str().unwrap());
+        instance.id = "own-host".into();
+        instance.tool = "own-agent".into();
+        instance.detect_as = "omp".into();
+        instance.status = crate::session::Status::Idle;
         assert!(crate::plugin::agent_integration::owns_status(
             &instance,
             "omp",

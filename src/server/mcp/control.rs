@@ -1219,8 +1219,9 @@ fn readiness_without_detector(
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
         }
-        // A configured Idle match is not proof of the composer: only a prompt-box rule counts.
-        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::NotYet,
+        // A configured Idle match is not proof of the composer. Nothing here has a
+        // prompt-box rule, so answer at once instead of waiting for a timeout.
+        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::NoPromptRule,
         crate::tmux::NoDetectorVerdict::NotYet => PaneReadiness::NotYet,
         crate::tmux::NoDetectorVerdict::NoRule => PaneReadiness::NoPromptRule,
     }
@@ -2007,6 +2008,48 @@ blocked_markers = ["reached the concurrent session limit"]
                 "{detected:?} {input_line:?}"
             );
             assert_eq!(refuses_send(want), refused, "{want:?}");
+        }
+    }
+
+    #[test]
+    fn readiness_without_detector_maps_configured_rules_to_their_own_readiness() {
+        use crate::tmux::InputLine::Empty;
+        const PROFILE: &str = "mcp-no-detector-readiness-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule =
+            |status: crate::agents::HookStatus, text: &str| crate::session::config::StatusRule {
+                status,
+                contains: Some(text.to_string()),
+                regex: None,
+            };
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("custom-agent".to_string())
+            .or_default()
+            .status_rules = vec![
+            rule(crate::agents::HookStatus::Idle, "composer ready"),
+            rule(crate::agents::HookStatus::Waiting, "confirm?"),
+            rule(crate::agents::HookStatus::Running, "working"),
+        ];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut instance = Instance::new("mcp-ready-map", "/tmp/aoe-mcp-ready-map");
+        instance.source_profile = PROFILE.into();
+        instance.tool = "custom-agent".into();
+        // (screen, readiness)
+        let cases = [
+            ("composer ready", PaneReadiness::NoPromptRule),
+            ("confirm?", PaneReadiness::Waiting),
+            ("working", PaneReadiness::NotYet),
+            ("plain output", PaneReadiness::NoPromptRule),
+        ];
+        for (screen, want) in cases {
+            assert_eq!(
+                readiness_without_detector(&instance, Some(screen), Empty, false),
+                want,
+                "{screen}"
+            );
         }
     }
 
