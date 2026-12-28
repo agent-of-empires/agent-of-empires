@@ -58,9 +58,10 @@ for (const screen of SCREENS) {
         await page.evaluate(() => window.dispatchEvent(new CustomEvent("aoe:elevation-required")));
       }
 
-      const box = page.getByRole("textbox", { name: /Token or URL|Passphrase/ });
+      const box = page.getByRole("textbox", { name: /Code, token or URL|Passphrase/ });
       const button = page.getByRole("button", { name: screen.submit, exact: true });
-      await box.fill("sample");
+      // As long as a token: anything shorter counts as a mistyped code.
+      await box.fill("sample00".repeat(8));
       await button.click();
       const error = page.getByText(screen.error);
       await expect(error).toBeVisible();

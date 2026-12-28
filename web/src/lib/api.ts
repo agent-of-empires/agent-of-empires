@@ -3186,7 +3186,13 @@ export async function decideAgentExtension(
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.
-const CREATE_STAGES: readonly CreateStage[] = ["preparing", "starting_container", "running_hooks", "starting"];
+const CREATE_STAGES: readonly CreateStage[] = [
+  "preparing",
+  "pulling_image",
+  "starting_container",
+  "running_hooks",
+  "starting",
+];
 
 export async function createSession(body: CreateSessionRequest): Promise<{
   ok: boolean;
@@ -3414,6 +3420,97 @@ export function fetchPasskeys(): Promise<PasskeyInfo[] | null> {
 /** Elevation-gated; resolves false when the interceptor pops the passphrase prompt. */
 export function removePasskey(credentialId: string): Promise<boolean> {
   return fetchOk(`/api/passkeys/${encodeURIComponent(credentialId)}`, { method: "DELETE" });
+}
+
+export interface NewDeviceCode {
+  id: string;
+  code: string;
+  address: string;
+  /** Null from a Daemon built without the dashboard. */
+  qr_svg: string | null;
+  expires_in_secs: number;
+}
+
+export type DeviceCodeStatus =
+  | { state: "open"; expires_in_secs: number }
+  | {
+      state: "claimed";
+      number: number;
+      user_agent: string;
+      ip: string;
+      expires_in_secs: number;
+    }
+  | { state: "allowed" }
+  | { state: "signed_in" }
+  | { state: "too_many_guesses" };
+
+type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
+
+/** For a question whose answer the screen cannot go on without: one that hangs is given up. */
+const withDeadline = (init: RequestInit): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
+
+async function deviceCodeCall<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+  try {
+    const res = await fetch(path, withDeadline(init));
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    if (res.ok && payload) return { ok: true, value: payload as T };
+    return {
+      ok: false,
+      code: res.headers.get("AoE-Error-Code") ?? stringField(payload, "error") ?? null,
+      error: rawMessage(payload) ?? `The Daemon answered ${res.status}`,
+    };
+  } catch {
+    return { ok: false, code: null, error: "Network error" };
+  }
+}
+
+/** Make a one-time code for a new device. Elevation-gated; a 403 pops the passphrase prompt (fetch interceptor). */
+export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", jsonInit("POST"));
+
+export const fetchDeviceCodeStatus = (id: string) =>
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`);
+
+/** Sign in the device that used the code. Elevation-gated, like making the code. */
+export const allowDevice = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, jsonInit("POST"));
+
+export const closeDeviceCode = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, jsonInit("DELETE"));
+
+/** Use a code on the new device. The number shows on both devices, for the person to compare. */
+export function claimDeviceCode(code: string): Promise<{ ok: true; number: number } | { ok: false; error: string }> {
+  return withBindingSecret("Could not create device binding for this browser", async (secret) => {
+    const claimed = await deviceCodeCall<{ number: number }>(
+      "/api/login/device/claim",
+      jsonInit("POST", { code, device_binding_secret: secret }),
+    );
+    return claimed.ok
+      ? { ok: true as const, number: claimed.value.number }
+      : { ok: false as const, error: claimed.error };
+  });
+}
+
+/** Ask, on the new device, whether the code it used was allowed. Only with `finish` does an ok answer sign in, and then
+ *  every tab of this browser. A failure to reach the Daemon, as when a phone sleeps, keeps it waiting: only the Daemon's
+ *  own refusal ends the wait. */
+export function collectDeviceSignIn(
+  code: string,
+  finish: boolean,
+): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+  return withBindingSecret("Could not access device binding for this browser", async (secret) => {
+    const reply = await send(
+      "/api/login/device/collect",
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret, finish })),
+    ).catch(() => null);
+    if (!reply) return { ok: false, waiting: true };
+    const { ok, status, payload } = reply;
+    if (status === 202) return { ok: false, waiting: true };
+    if (ok) return { ok: true };
+    return { ok: false, waiting: status >= 500, error: rawMessage(payload) ?? "The sign-in ended" };
+  });
 }
 
 /**

@@ -35,6 +35,31 @@ stream with one absolute budget, including explicit longer operation timeouts.
 Read-only mode (`aoe serve --read-only`) blocks every write endpoint
 with `403 read_only`. Read endpoints work normally.
 
+## Device sign-in
+
+A new device signs in with a one-time code that a signed-in browser or the TUI shows; see
+[Adding a device](guides/web-dashboard.md#authentication). It calls these two routes without any
+credentials. `device_binding_secret` is 32 random bytes in base64url that the device makes and keeps:
+the code, and then the login, work only with it.
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /api/login/device/claim` | Body `{"code", "device_binding_secret"}`. Ties the code to this device: `{"number"}`, which the person compares on both devices. The same device may claim again until Allow and gets the same number; no other device can. |
+| `POST /api/login/device/collect` | Body `{"code", "device_binding_secret", "finish"?}`. `202` `{"ok": false}` while the code waits for Allow, then `200` `{"ok": true}`. Only `"finish": true` signs the device in and sets the login cookie; without it the answer just says whether it may. |
+
+Each step has its own time limit:
+
+| Step | Limit |
+| --- | --- |
+| Claim | 2 minutes after the code was made |
+| Allow | 2 minutes after the first claim |
+| Collect | What is left of those 2 minutes after Allow, at least 30 seconds |
+| Collect again, when the answer was lost | 30 seconds after the sign-in, for the same login |
+
+Errors: `404` `device_code_ended`, as `AoE-Error-Code` too, for a code that is wrong, used by another
+device, closed or past its limit; `400` `bad_request`; and `429` `rate_limited` with `Retry-After` after 5
+wrong codes from one address. The Unix socket answers `409` `conflict`, and CityHall mode `403` `cityhall_mode`.
+
 ## MCP server
 
 Set `[mcp] enabled = true` in global `config.toml`, then restart the
@@ -466,7 +491,7 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 `GET /api/sessions/status/ws` sends `{"kind":"ready"}`, then a `{"kind":"status", id, status, last_idle_at, epoch, revision}` frame after a status move. The frame carries the row as published in the snapshot its cursor names, `last_idle_at` null when never Idle, so a `GET /api/sessions` after it is never older; moves that land before one publication show only the latest status, and a removed row sends none. It also sends `{"kind":"sound_due", id, event}` once a Waiting, Idle or Error status has held for its dwell, and `{"kind":"resync"}` when moves were dropped. Nothing from before `ready` is replayed: read the list after `ready` and after `resync`.
 
-Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard cannot open the socket while the protocols differ. After a close, it retries up to seven times and then stops retrying automatically. It does not reload itself; the dashboard update banner offers a reload.
 
 Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the worker failed) unless the client asks for it, because older clients of the same protocol version can't decode it. Add `handoffs=1` to `GET /api/sessions/{id}/acp/replay` for raw frames, or to `/sessions/{id}/acp/ws`, where it also works with `frames=0`. The event names the prompt's `row_id` and, in `failure`, the `outcome` (`refused` or `unknown`), the `reason` and the `attempt`: the `seq` of the `UserPromptSent` that failed. A later `UserPromptSent` with the same id is a new attempt, so ignore a failure whose `attempt` is not the prompt's latest `seq`. Transcript rows need no opt-in: they carry the same data as `prompt_seq` and `handoff_failure`.
 
@@ -477,7 +502,8 @@ The option changes which events are sent, not the cursors. A failure keeps its o
 Shells on the Daemon's host that belong to no session: they start in the home folder, run outside any
 sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the one every client shows first.
 
-- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2]}`.
+- `GET /api/home-terminal` lists the running shells: `{"running": [0, 2], "tmux_session": "…"}`. `tmux_session` is
+  shell 0's on the Daemon's tmux server, and is missing while that shell doesn't run.
 - `POST /api/home-terminal?index=N` starts shell N, or finds the running one. The optional body is
   `{"size": {"cols": 120, "rows": 40}, "only_if_running": false}`; the answer is
   `{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"`. `input_pane` names this
@@ -1719,7 +1745,7 @@ the approval.
 | --- | --- | --- |
 | `200` | the document above | Session found |
 | `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
-| `404` | `{"error": "not_found", "message": "Session not found"}` | Outside CityHall mode, and no session has that id |
+| `404` | `{"error": "not_found", "message": "Session not found"}` with `AoE-Error-Code: session_not_found` | Outside CityHall mode, and no session has that id |
 
 `surfaces` does not require write access, so it works under `--read-only`.
 
@@ -1946,7 +1972,8 @@ Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitt
 
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
-between attempts. If the Session stays busy, it returns `409` with
+between attempts. If the Session is only saving a prompt's receipt, the edit
+waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
@@ -2149,10 +2176,10 @@ with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 
-Once the worker accepts the prompt, the Daemon returns `202` even if saving
-the receipt fails. It retries the write in the background. A retry with the
+Once the worker accepts the prompt, the Daemon returns `202` and saves the
+receipt in the background, retrying if the write fails. A retry with the
 same ID can still report `delivered` while the write is pending. If the Daemon
-restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+stops unexpectedly before the write succeeds, the ID stays reserved as `delivery_unknown`.
 If a handoff write returns `500`, retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:

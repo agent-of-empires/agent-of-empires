@@ -68,6 +68,8 @@ pub enum ApiErrorCode {
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    ResumeTargetRefused,
+    ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
@@ -95,6 +97,7 @@ pub enum ApiErrorCode {
     PinNamespaceBusy,
     OutcomeUnconfirmed,
     CleanupInventoryUnavailable,
+    MaintenanceUnavailable,
     CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
@@ -179,6 +182,8 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
+    SurfaceUnavailable,
     ProjectNotFound,
     ProfileNotFound,
     InvalidMcpToggleKey,
@@ -208,6 +213,12 @@ pub enum ApiErrorCode {
     /// The connection was replaced or forgotten while a new one was being tested.
     SpeechChanged,
     SpeechBusy,
+    /// Adding a device needs a passphrase, so each one has its own sign-in.
+    DeviceCodeNeedsPassphrase,
+    /// No address another device can open.
+    DeviceCodeUnreachable,
+    /// The code is wrong, used, closed or too old; which one is not said.
+    DeviceCodeEnded,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -254,6 +265,8 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::ResumeTargetRefused => "resume_target_refused",
+            Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
@@ -273,6 +286,7 @@ impl ApiErrorCode {
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::MaintenanceUnavailable => "maintenance_unavailable",
             Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
@@ -336,6 +350,7 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
@@ -362,6 +377,9 @@ impl ApiErrorCode {
             Self::SpeechFailed => "speech_failed",
             Self::SpeechChanged => "speech_changed",
             Self::SpeechBusy => "speech_busy",
+            Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
+            Self::DeviceCodeUnreachable => "device_code_unreachable",
+            Self::DeviceCodeEnded => "device_code_ended",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -427,6 +445,8 @@ impl ApiErrorCode {
             | Self::ReportChanged
             | Self::DaemonRestartUnavailable
             | Self::SpeechNotConfigured
+            | Self::DeviceCodeNeedsPassphrase
+            | Self::DeviceCodeUnreachable
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
@@ -455,6 +475,8 @@ impl ApiErrorCode {
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
+            | Self::ResumeTargetRefused
+            | Self::ImportRefused
             | Self::WorkingDirMissing
             | Self::BranchNotFound
             | Self::AttachProjectRefused
@@ -475,12 +497,14 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
-            | Self::SpeechAddressRefused => StatusCode::BAD_REQUEST,
+            | Self::SpeechAddressRefused
+            | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
             | Self::McpLoginNotFound
+            | Self::DeviceCodeEnded
             | Self::PluginTerminalNotFound
             | Self::NoWorker
             | Self::UnknownCommand
@@ -514,6 +538,7 @@ impl ApiErrorCode {
             }
             Self::OutcomeUnconfirmed
             | Self::CleanupInventoryUnavailable
+            | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
             | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
@@ -591,12 +616,15 @@ impl ApiErrorCode {
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"maintenance_unavailable" => Self::MaintenanceUnavailable,
             b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"resume_target_refused" => Self::ResumeTargetRefused,
+            b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
@@ -673,6 +701,7 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
@@ -699,6 +728,9 @@ impl ApiErrorCode {
             b"speech_failed" => Self::SpeechFailed,
             b"speech_changed" => Self::SpeechChanged,
             b"speech_busy" => Self::SpeechBusy,
+            b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
+            b"device_code_unreachable" => Self::DeviceCodeUnreachable,
+            b"device_code_ended" => Self::DeviceCodeEnded,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -1147,6 +1179,8 @@ mod tests {
             ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
+            ResumeTargetRefused,
+            ImportRefused,
             WorkerNotReady,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
@@ -1162,6 +1196,7 @@ mod tests {
             OutcomeUnconfirmed,
             AcpWorkerRetirementPending,
             CleanupInventoryUnavailable,
+            MaintenanceUnavailable,
             CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,
@@ -1227,6 +1262,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,
             InvalidMcpToggleKey,
@@ -1253,6 +1289,9 @@ mod tests {
             SpeechFailed,
             SpeechChanged,
             SpeechBusy,
+            DeviceCodeNeedsPassphrase,
+            DeviceCodeUnreachable,
+            DeviceCodeEnded,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

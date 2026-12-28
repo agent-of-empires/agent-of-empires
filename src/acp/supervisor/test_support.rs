@@ -168,6 +168,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .epoch()
     }
 
+    /// Make an installed fake worker's proxy claim `rate_limit`.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn test_claim_rate_limit(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .test_claim_rate_limit();
+    }
+
     /// The turn tracker of an installed fake worker.
     pub async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
         let client = self

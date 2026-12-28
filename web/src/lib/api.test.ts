@@ -1547,6 +1547,26 @@ describe("createSession errors", () => {
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
+  it("preserves the failed image-pull stage from the Daemon", async () => {
+    const message = "Couldn't download the sandbox image: no network connection.";
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "sandbox_image_update_failed",
+          message,
+          stage: "pulling_image",
+          reference: "creation-ref",
+        }),
+        { status: 400 },
+      ),
+    );
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: message,
+      failure: { code: "sandbox_image_update_failed", message, stage: "pulling_image", reference: "creation-ref" },
+    });
+  });
+
   it("maps plain JSON, text, and network errors", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: "create_failed", message: "nope", stage: "__proto__" }), { status: 400 }),
@@ -1892,6 +1912,34 @@ describe("plugin results", () => {
     fetchSpy.mockResolvedValueOnce(json(noUpdate));
     expect(await api.previewPluginUpdate("p")).toEqual({ kind: "ok", preview: noUpdate });
   });
+});
+
+it("a device code's end is told by its header when the body can't be read", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response("cut off", { status: 404, headers: { "AoE-Error-Code": "device_code_ended" } }),
+  );
+  expect(await api.fetchDeviceCodeStatus("one")).toMatchObject({ ok: false, code: "device_code_ended" });
+});
+
+it.each([
+  ["making a device code", () => api.createDeviceCode()],
+  ["allowing a device", () => api.allowDevice("one")],
+  ["using a device code", () => api.claimDeviceCode("BCDFGHJK")],
+])("%s is given up when it hangs, so the screen can go on", { timeout: 1000 }, async (_, ask) => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = ask();
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false, error: "Network error" });
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
