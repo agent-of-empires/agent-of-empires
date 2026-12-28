@@ -27,11 +27,11 @@
 //!   consuming it, and forwards that fresh resolution rather than an older row cache.
 //! - A come-up that has to mint again gates again, with the admission's agent and request
 //!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
-//! - A restart resolves the hook first, before the title and lifecycle locks and before it
-//!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
-//!   locks it re-checks strictly and runs no hook. A restart that replaces the container
-//!   always resolves it there: the come-up needs it, and the replacement's whole
-//!   configuration is checked on it before anything stops.
+//! - A relaunch that stops a running agent is decided before the stop
+//!   ([`Instance::preflight_relaunch`]), which refuses only what the launch would certainly
+//!   refuse and runs no hook. When its answer waits for the hook, a caller that can release
+//!   its locks runs it ([`Instance::resolve_due_before_start`]) and asks again; any other
+//!   leaves the answer to the launch. Both want [`RESTART_RESOLUTION_MARGIN`] of life left.
 //! - The secret lives in memory only. Deleting, trashing or archiving the session, or
 //!   removing the hook, scrubs the slot ([`forget_before_start_resolution`]), and a
 //!   resolver that finds the tombstone drops its result. Copies the launch makes are dropped
@@ -1227,31 +1227,28 @@ impl Instance {
             request_env: request_env.to_vec(),
         });
         let gate = self.resolve_before_start_if_refused(
-            Some(store),
+            store,
             &config,
             launch_agent,
             request_env,
-            std::time::Duration::ZERO,
             run_hook,
         )?;
         self.admission_result(gate)
     }
 
     /// The gate decision for this launch, resolving the `before_start` environment first when
-    /// the cheap decision refuses and a configured hook has no resolution with `margin` of
-    /// life left (see the module doc). The row is reconciled from `reconcile_from` first, so
-    /// the hook sees the row the launch will run (`None` when the row already is that row, as
-    /// a restart's with its settings applied), and the decision is taken on the environment
-    /// just resolved.
+    /// the cheap decision refuses and a configured hook has no fresh resolution (see the module
+    /// doc). The row is reconciled from `store` first, so the hook sees the row the launch will
+    /// run, and the decision is taken on the environment just resolved.
     fn resolve_before_start_if_refused(
         &mut self,
-        reconcile_from: Option<&dyn SessionStore>,
+        store: &dyn SessionStore,
         config: &crate::session::LaunchConfig,
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
-        margin: std::time::Duration,
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<Option<(container_config::LoginGate, container_config::LoginTarget)>> {
+        let margin = std::time::Duration::ZERO;
         let refused = |gate: &Option<(container_config::LoginGate, _)>| {
             matches!(
                 gate,
@@ -1272,9 +1269,7 @@ impl Instance {
         if refused(&gate) && self.before_start_hook_pending(config, margin) {
             // The hook's environment is built from the reconciled row, and the reconciled
             // row may decide differently before any hook is needed.
-            if let Some(Err(error)) =
-                reconcile_from.map(|store| self.try_reconcile_from_store(store))
-            {
+            if let Err(error) = self.try_reconcile_from_store(store) {
                 tracing::warn!(
                     target: "session.store",
                     session = %self.id,
@@ -1301,10 +1296,9 @@ impl Instance {
     /// The admission's decision on what the session holds right now, running no hook and
     /// deferring nothing: a launch the cheap decision refuses is refused, whether its hook
     /// was never resolved, its resolution expired, would expire within a restart's safety
-    /// margin, or a concurrent come-up consumed it. A restart re-checks with this under the
-    /// lifecycle locks, immediately before it stops or discards anything (hooks may call
-    /// `aoe` on the session, so none runs there).
-    pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
+    /// margin, or a concurrent come-up consumed it. [`Self::preflight_relaunch`] tells those
+    /// apart.
+    fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
         let config = self.admission_config(store)?;
         let gate = self.sandbox_login_gate_with(
             &config,
@@ -1316,56 +1310,65 @@ impl Instance {
         self.admission_result(gate)
     }
 
-    /// The restart's early resolution, before any lock is taken: like the admission, but a
-    /// resolution that would expire within the restart's safety margin counts as unresolved.
-    /// `reconcile` reloads the row from `store` first; a caller that has applied the restart's
-    /// settings to a row it reconciled itself passes `false`, so the reload cannot undo them.
-    /// When the restart `replaces` the container, the hook always runs here rather than at the
-    /// come-up, which takes this result: [`Self::ensure_launch_resolves`] decides on it while
-    /// the agent still runs.
-    pub fn resolve_before_start_for_restart(
-        &mut self,
-        store: &dyn SessionStore,
-        reconcile: bool,
-        replaces: bool,
-    ) -> anyhow::Result<()> {
-        self.resolve_before_start_for_restart_with(
-            store,
-            reconcile,
-            replaces,
-            &mut Self::mint_before_start_env,
-        )
+    /// Refuse what the launch after a stop would certainly refuse, while the agent it stops
+    /// still runs. `replaces` says its container goes too. `Ok(true)`: a `before_start` hook
+    /// decides the rest and has not run; none runs here, so locks may be held.
+    pub fn preflight_relaunch(&self, store: &dyn SessionStore, replaces: bool) -> Result<bool> {
+        if !self.is_sandboxed() {
+            return self.ensure_launch_resolves(store, false).map(|()| false);
+        }
+        let config = self.admission_config(store)?;
+        let replaces = replaces
+            || self.is_structured()
+                && self
+                    .sandbox_info
+                    .as_ref()
+                    .is_some_and(|sandbox| sandbox.provider != self.agent_provider);
+        let hook_due = self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN);
+        if let Err(error) = self.ensure_sandbox_launchable_strict(store) {
+            if !hook_due {
+                return Err(error);
+            }
+            self.ensure_launch_resolves(store, false)?;
+            return Ok(true);
+        }
+        let comes_up = replaces || self.container_must_come_up(&config);
+        self.ensure_launch_resolves(store, comes_up)?;
+        if replaces {
+            self.check_store_can_move(store, &config)
+                .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))?;
+        }
+        Ok(comes_up && hook_due)
     }
 
-    /// [`Self::resolve_before_start_for_restart`] for a caller that gives up locks of its own
-    /// around the hook.
-    pub fn resolve_before_start_for_restart_with(
+    /// Whether the next launch creates or starts the container rather than attaching to it.
+    /// A runtime that does not answer is left to the launch.
+    fn container_must_come_up(&self, config: &crate::session::LaunchConfig) -> bool {
+        let Some(sandbox) = &self.sandbox_info else {
+            return false;
+        };
+        let container = DockerContainer::new(
+            &self.id,
+            &sandbox.image,
+            config.global.sandbox.container_runtime.into(),
+        );
+        match container.is_running() {
+            Ok(true) => self.must_replace(&container).unwrap_or(false),
+            Ok(false) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Run the hook [`Self::preflight_relaunch`] waits for, once per session: the launch that
+    /// follows consumes the result. `run_hook` gives up the locks its caller holds.
+    pub fn resolve_due_before_start(
         &mut self,
         store: &dyn SessionStore,
-        reconcile: bool,
-        replaces: bool,
         run_hook: &mut impl BeforeStartHook,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         let config = self.admission_config(store)?;
-        if replaces && self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN) {
-            if reconcile {
-                self.try_reconcile_from_store(store)?;
-            }
-            // What no hook can change is refused without running one.
-            self.ensure_launch_resolves(store, false)?;
-            return self
-                .resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)
-                .map(|_| ());
-        }
-        self.resolve_before_start_if_refused(
-            reconcile.then_some(store),
-            &config,
-            None,
-            &[],
-            RESTART_RESOLUTION_MARGIN,
-            run_hook,
-        )
-        .map(|_| ())
+        self.resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)
+            .map(|_| ())
     }
 
     /// The refusal a gate decision stands for, as the admission reports it.
@@ -2018,15 +2021,16 @@ impl Instance {
         )
     }
 
-    /// Refuse what this launch's settings would refuse later, while the agent it
-    /// stops still runs. `replaces` says its container goes too.
+    /// Refuse what this launch's settings would refuse later. `comes_up` says it creates or
+    /// starts its container, whose whole config is then checked unless a `before_start` hook
+    /// has yet to run.
     /// Its error is a [`LaunchSettingsRefused`](super::LaunchSettingsRefused).
-    pub fn ensure_launch_resolves(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
-        self.check_launch_settings(store, replaces)
+    pub fn ensure_launch_resolves(&self, store: &dyn SessionStore, comes_up: bool) -> Result<()> {
+        self.check_launch_settings(store, comes_up)
             .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
     }
 
-    fn check_launch_settings(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
+    fn check_launch_settings(&self, store: &dyn SessionStore, comes_up: bool) -> Result<()> {
         let (sandboxed, structured) = (self.is_sandboxed(), self.is_structured());
         if structured && !sandboxed {
             return Ok(());
@@ -2043,17 +2047,16 @@ impl Instance {
             return Ok(());
         }
         let config = store.launch_configuration(self.repo_config_path())?;
-        if !replaces {
+        let margin = RESTART_RESOLUTION_MARGIN;
+        if !comes_up || self.before_start_hook_pending(&config, margin) {
             return self.check_planned_seeds(&plan.declaration, &config.profile.session);
         }
         // The come-up's environment, which can supply another login route.
         let mut launched = self.clone();
         if let Some(sandbox) = launched.sandbox_info.as_mut() {
-            sandbox.before_start_env =
-                self.trusted_before_start_env(&config, std::time::Duration::ZERO);
+            sandbox.before_start_env = self.trusted_before_start_env(&config, margin);
         }
-        launched.check_container_config(&config, &plan.declaration)?;
-        self.check_store_can_move(store, &config, plan.declaration.tool())
+        launched.check_container_config(&config, &plan.declaration)
     }
 
     /// Refuse a replacement whose store move would be deferred. The move is planned from the
@@ -2062,7 +2065,6 @@ impl Instance {
         &self,
         store: &dyn SessionStore,
         config: &crate::session::LaunchConfig,
-        tool: &str,
     ) -> Result<()> {
         if !self.sandbox_store_move_pending()
             || !store
@@ -2076,7 +2078,7 @@ impl Instance {
             &self.id,
             store,
             &config.global.sandbox.container_runtime.into(),
-            tool,
+            super::LaunchPlan::for_instance(self)?.declaration.tool(),
             true,
         )
     }

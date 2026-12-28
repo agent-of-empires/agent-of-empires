@@ -14083,15 +14083,13 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
                  Delete that file, then";
     let unchanged = "The session was not restarted, and nothing changed. ";
     let not_started = "The session was not started. ";
-    // A `before_start` hook could have brought another login, so this one refuses late.
-    let stopped = "The session was not restarted. ";
     for (structured, action, cause, outcome, reason, next) in [
         (true, "restart", "root", unchanged, &*root, "restart"),
         (true, "restart", "login", unchanged, login, "restart"),
         (true, "spawn", "root", not_started, &*root, "start"),
         (false, "restart", "file", unchanged, &*file, "restart"),
         (false, "restart", "root", unchanged, &*root, "restart"),
-        (false, "restart", "hook login", stopped, login, "restart"),
+        (false, "restart", "hook login", unchanged, login, "restart"),
         (false, "restart all", "file", "", "", ""),
         (false, "start", "file", not_started, &*file, "start"),
         (false, "ensure", "root", not_started, &*root, "start"),
@@ -14177,12 +14175,7 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
             assert!(outcome.to_string().contains(refused), "{case}: {body}");
             continue;
         }
-        let (expected, refused) = if outcome == stopped {
-            (StatusCode::INTERNAL_SERVER_ERROR, "start_failed")
-        } else {
-            (StatusCode::CONFLICT, refused)
-        };
-        assert_eq!(status, expected, "{case}: {body}");
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
         assert_eq!(code.as_deref(), Some(refused), "{case}");
         assert_eq!(body["error"], refused, "{case}");
         let message = body["message"].as_str().unwrap();
@@ -16126,6 +16119,11 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(bin.path());
+    let marker = project.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
+    })
+    .unwrap();
     let mut row = Instance::new("host-only-locked", project.path().to_str().unwrap());
     row.source_profile = "default".into();
     row.tool = "claude".into();
@@ -16180,6 +16178,7 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], "host_only_agent_in_sandbox");
+    assert!(!marker.exists(), "the before_start hook ran");
     assert_eq!(state.instances.read().await[0].tool, "claude");
     let stored = crate::session::Storage::open_unwatched("default")
         .unwrap()
@@ -16221,6 +16220,11 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(bin.path());
+    let marker = project.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
+    })
+    .unwrap();
     let mut row = Instance::new("host-only-structured", project.path().to_str().unwrap());
     row.source_profile = "default".into();
     row.tool = "claude".into();
@@ -16282,6 +16286,7 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
         crate::daemon::AcpWorkerState::Running,
         "the worker was stopped before the refusal"
     );
+    assert!(!marker.exists(), "the before_start hook ran");
     assert_eq!(state.instances.read().await[0].tool, "claude");
     let stored = crate::session::Storage::open_unwatched("default")
         .unwrap()

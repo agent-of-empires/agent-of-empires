@@ -586,18 +586,6 @@ impl Instance {
             return Ok(StartOutcome::Fresh);
         }
         storage.check_available()?;
-        if options.restart && self.is_sandboxed() {
-            // A `before_start` hook the sandbox login admission needs runs here, before the
-            // title lock and lifecycle flock are taken (hooks may call `aoe` on this session)
-            // and before anything is stopped or discarded: the checks below then decide on
-            // its real environment, and a hook failure is its own error with nothing touched.
-            self.resolve_before_start_for_restart(
-                storage,
-                true,
-                options.discard_sandbox_container,
-            )?;
-        }
-
         let title_lock = crate::session::storage::acquire_session_title_lock(&self.id)
             .context("failed to acquire instance start title lock")?;
         let lifecycle_lock = storage
@@ -618,7 +606,6 @@ impl Instance {
                 };
             }
         };
-        let mut promoted_restart = false;
         if !options.restart {
             use crate::tmux::utils::PaneProbe;
             match revival.as_ref().map(|target| target.state) {
@@ -640,7 +627,6 @@ impl Instance {
                 }
                 Some(PaneProbe::Dead) => {
                     options.restart = true;
-                    promoted_restart = true;
                 }
                 Some(PaneProbe::Missing) | None => {}
             }
@@ -658,26 +644,24 @@ impl Instance {
             LifecycleOperation::Launch,
             Some(Status::Starting),
         )?;
-        let (title_lock, lifecycle_lock) = if promoted_restart && self.is_sandboxed() {
-            // Refresh admission without replacing the captured physical restart target.
-            drop(lifecycle_lock);
-            drop(title_lock);
-            let preparation = self.resolve_before_start_for_restart(
-                storage,
-                false,
-                options.discard_sandbox_container,
-            );
-            self.reacquire_launch_locks_after_hooks(storage, generation, preparation)?
-        } else {
-            (title_lock, lifecycle_lock)
-        };
+        let mut locks = (title_lock, lifecycle_lock);
         if options.restart && self.is_sandboxed() {
-            // Strict admission runs after hook preparation, before poller or container teardown.
-            if let Err(error) = self.ensure_sandbox_launchable_strict(storage) {
+            // Before poller or container teardown.
+            let discard = options.discard_sandbox_container;
+            let mut admitted = self.preflight_relaunch(storage, discard);
+            if matches!(admitted, Ok(true)) {
+                // The hook may call `aoe` on this session: keep the reservation, not the flocks.
+                drop(locks);
+                let hook = self.resolve_due_before_start(storage, &mut Self::mint_before_start_env);
+                locks = self.reacquire_launch_locks_after_hooks(storage, generation, hook)?;
+                admitted = self.preflight_relaunch(storage, discard);
+            }
+            if let Err(error) = admitted {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
                 return Err(error);
             }
         }
+        let (title_lock, lifecycle_lock) = locks;
         self.resume_reserved_launch(
             storage,
             size,

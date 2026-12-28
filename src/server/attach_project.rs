@@ -127,17 +127,9 @@ pub(crate) async fn attach_project(
             };
             let running = || was_running || instance.tmux_session().is_ok_and(|s| s.exists());
             if restarts && running() {
-                // The conversion replaces the container.
-                let check = |row: &crate::session::Instance| {
-                    row.ensure_sandbox_launchable_strict(storage)?;
-                    row.ensure_launch_resolves(storage, true)
-                };
-                if check(&instance).is_err() {
-                    // Only now: the restart runs the hook again, for the moved project.
-                    let mut resolved = instance.clone();
-                    resolved.resolve_before_start_for_restart(storage, false, true)?;
-                    check(&resolved)?;
-                }
+                // The conversion replaces the container. A hook runs for the moved project,
+                // so what waits for one is left to the restart.
+                instance.preflight_relaunch(storage, true)?;
             }
             Ok((instance, plan, restarts, original_identity))
         })
@@ -581,6 +573,40 @@ mod tests {
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    /// A login only the hook brings is left to the restart, which runs it for the moved project.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attachment_runs_no_before_start_hook_for_the_project_it_leaves() {
+        use crate::session::test_support;
+        let home = test_support::isolate_app_dir();
+        let _auth = test_support::unset_claude_auth_routes();
+        let (_runtime, _) = test_support::removable_container_runtime(home.path(), "claude");
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Hooked", main.path().to_str().unwrap());
+        test_support::sandbox_needing_login(home.path(), &mut row);
+        row.view = crate::session::View::Structured;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        let runs = home.path().join("runs");
+        crate::session::update_config(|config| {
+            let path = runs.display();
+            let hook = format!("echo $AOE_PROJECT_PATH >> '{path}'; echo ANTHROPIC_API_KEY=key");
+            config.host_hooks.before_start = vec![hook];
+        })
+        .unwrap();
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        assert!(result.is_ok(), "{result:?}");
+        let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+        let left = main.path().display().to_string();
+        assert!(!runs.lines().any(|path| path == left), "{runs}");
     }
 
     #[tokio::test]

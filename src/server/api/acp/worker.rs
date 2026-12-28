@@ -480,13 +480,15 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         return response;
     }
-    let refused = refuse_unlaunchable(
+    let admitted = refuse_unlaunchable(
         &state,
+        Some(&preflight_instance),
         preflight_instance.clone(),
+        None,
         "The session was not restarted, and nothing changed.",
         "restart the session",
     );
-    if let Some(refused) = refused.await {
+    if let Err(refused) = admitted.await {
         return refused;
     }
 
@@ -1438,15 +1440,19 @@ pub async fn switch_acp_agent(
     };
     let mut switched = instance.clone();
     switched.agent_name = Some(target.clone());
-    let refused = refuse_unlaunchable(
+    // Decided on the allowlist of `target`, the agent the launch below runs.
+    let admitted = refuse_unlaunchable(
         &state,
+        Some(&instance),
         switched,
+        Some(exclusion),
         "The agent was not switched, and nothing changed.",
         "switch the agent again",
     );
-    if let Some(refused) = refused.await {
-        return refused;
-    }
+    let exclusion = match admitted.await {
+        Ok(exclusion) => exclusion.expect("the exclusion comes back"),
+        Err(refused) => return refused,
+    };
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -1455,23 +1461,6 @@ pub async fn switch_acp_agent(
     let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
         Ok(store) => store,
         Err(response) => return response,
-    };
-    // Sandbox login admission of the launch below, which runs `target`: refused here, a
-    // switch leaves the running worker alone. The container ensure after the stop checks
-    // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
-    // see, once per session (the resolution is the session's, not this copy's), so the
-    // launch below reuses it.
-    let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
-        native.clone(),
-        instance.clone(),
-        exclusion,
-        Some(target.clone()),
-        Vec::new(),
-    )
-    .await
-    {
-        Ok(exclusion) => exclusion,
-        Err(e) => return launch_error_response("sandbox login admission", &e),
     };
     let before_seq = state.acp_event_store.highest_seq(&id);
     // `sandbox.required` may have turned on while this waited: keep the running worker.
@@ -1761,29 +1750,22 @@ pub async fn switch_acp_provider(
     if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
         return refused;
     }
-    let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
-        Ok(store) => store,
-        Err(response) => return response,
-    };
-    let resolved =
-        crate::server::acp_sandbox::resolve_replacement_hook(native, instance.clone(), exclusion);
-    let exclusion = match resolved.await {
-        Ok(exclusion) => exclusion,
-        Err(error) => return launch_error_response("before_start hook", &error),
-    };
-    // Again: the locks were released while the hook ran.
-    if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
-        return refused;
-    }
     let mut switched = instance.clone();
     switched.agent_provider = Some(provider.clone());
-    let refused = refuse_unlaunchable(
+    let admitted = refuse_unlaunchable(
         &state,
+        Some(&instance),
         switched,
+        Some(exclusion),
         "The provider was not switched, and nothing changed.",
         "switch the provider again",
     );
-    if let Some(refused) = refused.await {
+    let exclusion = match admitted.await {
+        Ok(exclusion) => exclusion.expect("the exclusion comes back"),
+        Err(refused) => return refused,
+    };
+    // Again: the locks were released if a hook ran.
+    if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
         return refused;
     }
     let instance =
@@ -4295,8 +4277,7 @@ mod tests {
         );
     }
 
-    /// A launch the settings rule out is refused while the agent still runs. Only a relaunch
-    /// that keeps a container found stopped meets an unusable login after the stop.
+    /// A launch the settings rule out is refused while the agent still runs.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -4330,11 +4311,15 @@ mod tests {
                 false,
                 "The view was not switched, and nothing changed.",
             ),
-            ("restart", true, "The session was not restarted. "),
+            (
+                "restart",
+                true,
+                "The session was not restarted, and nothing changed.",
+            ),
             (
                 "agent",
                 true,
-                "The agent was not switched, and the session was stopped.",
+                "The agent was not switched, and nothing changed.",
             ),
             (
                 "provider",
@@ -4343,7 +4328,6 @@ mod tests {
             ),
         ] {
             let case = format!("{action} login={login}");
-            let late = login && action != "provider";
             std::fs::write(&calls, "")?;
             let mut row = crate::session::Instance::new("refused", project.to_str().unwrap());
             row.tool = "claude".into();
@@ -4401,11 +4385,7 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), 8192).await?;
             let body: serde_json::Value = serde_json::from_slice(&body)
                 .unwrap_or_else(|_| String::from_utf8_lossy(&body).into());
-            let expected = if late {
-                (StatusCode::INTERNAL_SERVER_ERROR, "start_failed")
-            } else {
-                (StatusCode::CONFLICT, "launch_settings_refused")
-            };
+            let expected = (StatusCode::CONFLICT, "launch_settings_refused");
             assert_eq!(
                 (status, body["error"].as_str().unwrap_or("")),
                 expected,
@@ -4413,15 +4393,74 @@ mod tests {
             );
             let message = body["message"].as_str().unwrap();
             assert!(message.starts_with(outcome), "{case}: {message}");
-            assert_eq!(
-                state.acp_supervisor.is_running(&row.id).await,
-                !late,
-                "{case}"
-            );
+            assert!(state.acp_supervisor.is_running(&row.id).await, "{case}");
             let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
             assert_eq!(stored[0].agent_provider, None, "{case}");
             assert_eq!(stored[0].agent_name, row.agent_name, "{case}");
             assert_eq!(stored[0].view, row.view, "{case}");
+        }
+        Ok(())
+    }
+
+    /// A login only the `before_start` hook brings is no reason to refuse a relaunch before the
+    /// hook ran, here for a container still built for the provider of a failed switch.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_relaunch_whose_login_its_hook_brings_is_not_refused() -> anyhow::Result<()> {
+        use crate::session::test_support;
+        let home = test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)?;
+        let _auth = test_support::unset_claude_auth_routes();
+        let (_runtime, calls) = test_support::removable_container_runtime(home.path(), "claude");
+        let project = home.path().join("project");
+        std::fs::create_dir(&project)?;
+        for action in ["restart", "agent", "view", "held view"] {
+            std::fs::write(&calls, "")?;
+            let mut row = crate::session::Instance::new("hook-login", project.to_str().unwrap());
+            test_support::sandbox_needing_login(home.path(), &mut row);
+            row.sandbox_info.as_mut().unwrap().provider = Some("bedrock".into());
+            row.agent_name = Some(if action == "agent" { "codex" } else { "claude" }.into());
+            if !action.ends_with("view") {
+                row.view = crate::session::View::Structured;
+            }
+            let runs = home.path().join(format!("{action}-runs"));
+            let hook = format!(
+                "echo run >> '{}'; echo ANTHROPIC_API_KEY=key",
+                runs.display()
+            );
+            // Without a hook the switched session waits for the login.
+            let hooks = (action != "held view").then_some(hook);
+            crate::session::config::update_config(|c| {
+                c.host_hooks.before_start = hooks.into_iter().collect();
+            })?;
+            let state = seeded_state(row.clone()).await;
+            let workers = &state.acp_supervisor;
+            workers.test_insert_worker_cmd_recording(&row.id).await;
+            let (app, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = match action {
+                "restart" => {
+                    let body = serde_json::from_str("{}")?;
+                    restart_acp_inner(state.clone(), row.id.clone(), body).await
+                }
+                "agent" => {
+                    let body = serde_json::from_value(serde_json::json!({"target": "claude"}))?;
+                    let response = switch_acp_agent(app, id, Ok(Json(body))).await;
+                    response.into_response()
+                }
+                _ => acp_enable(app, id).await.into_response(),
+            };
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            let body = String::from_utf8_lossy(&body);
+            assert_ne!(status, StatusCode::CONFLICT, "{action}: {body}");
+            if action.ends_with("view") {
+                assert_eq!(status, StatusCode::OK, "{action}: {body}");
+                continue;
+            }
+            // The fake runtime fails the create, after the stop.
+            assert!(!workers.is_running(&row.id).await, "{action}: {body}");
+            assert_eq!(std::fs::read_to_string(&runs)?, "run\n", "{action}");
         }
         Ok(())
     }

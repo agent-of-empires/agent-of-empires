@@ -330,42 +330,54 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
-/// Refuse a change that stops the running agent for a launch its settings rule out, before it
-/// stops anything. `instance` is the row as that launch would read it.
+/// Refuse a change that stops the running agent for a launch that cannot follow, before it
+/// stops anything. `launched` is the row as that launch would read it. A caller whose locks
+/// must stay passes `None` for `current`: no hook runs, and what waits for one is left to the
+/// launch.
 async fn refuse_unlaunchable(
     state: &Arc<AppState>,
-    instance: crate::session::Instance,
+    current: Option<&crate::session::Instance>,
+    launched: crate::session::Instance,
+    mut exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
     outcome: &str,
     next: &str,
-) -> Option<Response> {
+) -> Result<Option<crate::server::acp_sandbox::LaunchExclusion>, Response> {
     let state = state.clone();
+    let current = current.cloned();
     let checked = tokio::task::spawn_blocking(move || {
         let store = crate::server::session_store::NativeSessionStore::open(
             state,
-            &instance.source_profile,
-            Some(instance.id.clone()),
+            &launched.source_profile,
+            Some(launched.id.clone()),
         )?;
-        let replaces = instance
-            .sandbox_info
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        if replaces {
-            instance.ensure_sandbox_launchable_strict(&store)?;
+        match current {
+            Some(mut current) => crate::server::acp_sandbox::admit_relaunch(
+                &store,
+                &mut current,
+                &launched,
+                exclusion.as_mut(),
+            )?,
+            None => match launched.preflight_relaunch(&store, false) {
+                // The launch is held and starts after the login.
+                Err(error) if error.is::<crate::session::SandboxLoginRequired>() => {}
+                checked => {
+                    checked?;
+                }
+            },
         }
-        instance.ensure_launch_resolves(&store, replaces)
+        Ok(exclusion)
     })
     .await
     .unwrap_or_else(|error| Err(error.into()));
-    let error = checked.err()?;
-    Some(
+    checked.map_err(|error: anyhow::Error| {
         match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
             Some(refused) => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::LaunchSettingsRefused,
                 refused.explain(outcome, next),
             ),
-            None => launch_error_response("launch settings check", &error),
-        },
-    )
+            None => launch_error_response("launch admission", &error),
+        }
+    })
 }
 
 /// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed.

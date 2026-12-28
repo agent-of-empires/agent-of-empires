@@ -150,72 +150,28 @@ pub(crate) fn launch_failure_text(step: &str, error: &anyhow::Error) -> String {
     }
 }
 
-/// The sandbox login admission of a launch, without bringing anything up: a refusal leaves
-/// the session's worker and container as they are. It resolves a `before_start` hook the
-/// cheap decision cannot see, once per session, so the launch that follows finds the
-/// resolution. The hook runs with the launch locks released, as the come-up's does.
-pub(crate) async fn admit_sandbox_launch(
-    store: Arc<NativeSessionStore>,
-    mut instance: Instance,
-    mut exclusion: LaunchExclusion,
-    launch_agent: Option<String>,
-    request_env: Vec<(String, String)>,
-) -> Result<LaunchExclusion> {
-    tokio::task::spawn_blocking(move || {
-        admit_sandbox_launch_blocking(
-            &store,
-            &mut instance,
-            &mut exclusion,
-            launch_agent.as_deref(),
-            &request_env,
-        )?;
-        Ok(exclusion)
-    })
-    .await
-    .context("sandbox login admission task failed to join")?
-}
-
-fn admit_sandbox_launch_blocking(
-    store: &Arc<NativeSessionStore>,
-    instance: &mut Instance,
-    exclusion: &mut LaunchExclusion,
-    launch_agent: Option<&str>,
-    request_env: &[(String, String)],
+/// Admits a launch that stops the running agent first: a refusal leaves the worker and
+/// container as they are. `launched` is the row as that launch reads it, `current` the stored
+/// one. A `before_start` hook the answer waits for runs after every other check, with
+/// `exclusion` released; the launch that follows takes its result.
+pub(crate) fn admit_relaunch(
+    store: &NativeSessionStore,
+    current: &mut Instance,
+    launched: &Instance,
+    exclusion: Option<&mut LaunchExclusion>,
 ) -> Result<()> {
-    validate_launch(&**store, instance)?;
-    if instance.is_sandboxed() {
-        instance.ensure_sandbox_launchable_for(
-            &**store,
-            launch_agent,
-            request_env,
-            &mut exclusion.before_start_hook(store),
-        )?;
+    if !launched.preflight_relaunch(store, false)? {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// Resolves the `before_start` hook of a launch that replaces the container, as a restart
-/// does, with the launch locks released while it runs. The checks made before the worker
-/// stops, and the launch that follows, find the result.
-pub(crate) async fn resolve_replacement_hook(
-    store: Arc<NativeSessionStore>,
-    mut instance: Instance,
-    mut exclusion: LaunchExclusion,
-) -> Result<LaunchExclusion> {
-    tokio::task::spawn_blocking(move || {
-        validate_launch(&*store, &instance)?;
-        if instance.is_sandboxed() {
-            instance.resolve_before_start_for_restart_with(
-                &*store,
-                false,
-                true,
-                &mut exclusion.before_start_hook(&store),
-            )?;
+    validate_launch(store, current)?;
+    match exclusion {
+        Some(exclusion) => {
+            current.resolve_due_before_start(store, &mut exclusion.before_start_hook(store))?
         }
-        Ok(exclusion)
-    })
-    .await
-    .context("before_start resolution task failed to join")?
+        None => current.resolve_due_before_start(store, &mut Instance::mint_before_start_env)?,
+    }
+    // Still waiting when another launch took the result: this launch then runs the hook again.
+    launched.preflight_relaunch(store, false).map(|_| ())
 }
 
 pub(crate) async fn ensure_container_for_session(
@@ -1597,7 +1553,8 @@ mod tests {
                 let _deadline =
                     crate::session::HookTimeoutScope::new(std::time::Duration::from_secs(10));
                 let mut exclusion = exclusion;
-                admit_sandbox_launch_blocking(&store, &mut instance, &mut exclusion, None, &[])
+                let launched = instance.clone();
+                admit_relaunch(&store, &mut instance, &launched, Some(&mut exclusion))
                     .map(|()| exclusion)
             })
         };
