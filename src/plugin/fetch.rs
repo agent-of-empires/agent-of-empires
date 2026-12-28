@@ -338,6 +338,22 @@ async fn await_asset_download(
 #[error("{0}")]
 pub(super) struct Rejected(String);
 
+/// A read that failed says nothing about the content.
+fn is_read_failure(error: &anyhow::Error) -> bool {
+    use nix::errno::Errno;
+    use std::io::ErrorKind::{InvalidData, NotFound};
+    // The excluded errors do describe it: a missing manifest, a symlink or a
+    // non-UTF-8 file.
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| !matches!(io.kind(), NotFound | InvalidData))
+            || cause.downcast_ref::<Errno>().is_some_and(|errno| {
+                !matches!(errno, Errno::ENOENT | Errno::ELOOP | Errno::ENOTDIR)
+            })
+    })
+}
+
 #[cfg(any(test, debug_assertions))]
 fn stage(
     source: PluginSource,
@@ -434,17 +450,7 @@ fn stage_with_limits(
             Ok((manifest, manifest_bytes, tree_hash, publication_hash))
         };
         let (manifest, manifest_bytes, tree_hash, publication_hash) = inspect().map_err(|e| {
-            // A read that failed, short of a missing file, says nothing
-            // about the content.
-            let unread = e.chain().any(|cause| {
-                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                    // These two describe the content: a missing
-                    // manifest, a symlink or a non-UTF-8 file.
-                    use std::io::ErrorKind::{InvalidData, NotFound};
-                    !matches!(io.kind(), NotFound | InvalidData)
-                })
-            });
-            if unread {
+            if is_read_failure(&e) {
                 e
             } else {
                 Rejected(format!("{e:#}")).into()
@@ -1335,7 +1341,7 @@ fn sha256_file(path: &Path) -> Result<String> {
     }
 }
 
-fn sha256_label(digest: &[u8]) -> String {
+pub(super) fn sha256_label(digest: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
@@ -1876,6 +1882,14 @@ mod tests {
         };
         assert!(rejected(&source));
         assert!(!rejected(&fixture.path().join("unreachable")));
+    }
+
+    #[test]
+    fn an_anchored_read_error_is_not_a_content_refusal() {
+        use nix::errno::Errno;
+        let failed = |errno: Errno| anyhow::Error::new(errno).context("opening anchored file");
+        assert!(is_read_failure(&failed(Errno::EIO)));
+        assert!(!is_read_failure(&failed(Errno::ELOOP)));
     }
 
     #[test]

@@ -425,6 +425,36 @@ async fn status_of(id: &str) -> agent_of_empires::plugin::update_check::UpdateSt
         .unwrap_or_else(|| panic!("{id} is present"))
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn an_outdated_check_that_cannot_write_the_cache_says_so() {
+    use agent_of_empires::plugin::update_check;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _home = isolate();
+    let src = tempfile::tempdir().unwrap();
+    let manifest = "id = \"acme.local\"\nname = \"Local\"\nversion = \"0.1.0\"\napi_version = 2\n";
+    let dir = write_plugin_dir(src.path(), manifest);
+    install::install(dir.to_str().unwrap(), true, false)
+        .await
+        .unwrap();
+    assert!(update_check::outdated_saving().await.1);
+
+    std::fs::write(dir.join("changed"), "new").unwrap();
+    let app = agent_of_empires::session::get_app_dir().unwrap();
+    let mode = |bits| std::fs::set_permissions(&app, std::fs::Permissions::from_mode(bits));
+    mode(0o500).unwrap();
+    let (fresh, saved) = update_check::outdated_saving().await;
+    mode(0o700).unwrap();
+
+    assert!(fresh[0].needs_update && !saved, "{fresh:?} saved={saved}");
+    assert!(
+        !update_check::cached()[0].needs_update,
+        "the old entry stays"
+    );
+}
+
 /// Only a release this build pins by version and tree hash counts as an
 /// update. A newer upstream release with no pin is not advertised, while the
 /// pinned control still previews and installs through the update path.

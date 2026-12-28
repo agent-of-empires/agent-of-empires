@@ -821,13 +821,13 @@ pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Re
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let updates = if state.read_only {
-        plugin::update_check::outdated_unsaved().await
+    let (updates, saved) = if state.read_only {
+        (plugin::update_check::outdated_unsaved().await, false)
     } else {
-        plugin::update_check::outdated().await
+        plugin::update_check::outdated_saving().await
     };
     // `saved`: the cache now holds this check, or a newer one.
-    Json(json!({ "updates": updates, "saved": !state.read_only })).into_response()
+    Json(json!({ "updates": updates, "saved": saved })).into_response()
 }
 
 /// `GET /api/plugins/updates/cached`: the Daemon's last check, with no network,

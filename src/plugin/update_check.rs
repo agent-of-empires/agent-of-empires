@@ -33,7 +33,7 @@ pub struct PendingUpdate {
 /// The last judged check of each plugin, shared by the Daemon and every Client.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Cache {
-    aoe_version: String,
+    build: String,
     entries: BTreeMap<String, Entry>,
 }
 
@@ -55,13 +55,18 @@ struct Target {
 /// Checks every installed external plugin now and saves the result. Daemon only:
 /// a Client asks the Daemon, or uses [`outdated_unsaved`].
 pub async fn outdated() -> Vec<UpdateStatus> {
+    outdated_saving().await.0
+}
+
+/// [`outdated`], also telling whether the shared cache took the result.
+pub async fn outdated_saving() -> (Vec<UpdateStatus>, bool) {
     check_all(true, true).await
 }
 
 /// [`outdated`] that leaves the shared cache alone, for a read-only Daemon and
 /// a standalone CLI check.
 pub async fn outdated_unsaved() -> Vec<UpdateStatus> {
-    check_all(true, false).await
+    check_all(true, false).await.0
 }
 
 /// The periodic check: probes only the plugins whose cached result is older than
@@ -86,7 +91,7 @@ fn targets() -> Vec<Target> {
 }
 
 /// `force` judges every plugin now, release assets included.
-async fn check_all(force: bool, save: bool) -> Vec<UpdateStatus> {
+async fn check_all(force: bool, save: bool) -> (Vec<UpdateStatus>, bool) {
     let targets = targets();
     let lock = Lockfile::load();
     let mut cache = load_cache();
@@ -123,16 +128,14 @@ async fn check_all(force: bool, save: bool) -> Vec<UpdateStatus> {
         out.push(status);
     }
     // With no lockfile nothing can be matched, so keep what is stored.
-    if save && lock.is_ok() {
-        merge_and_save(entries);
-    }
+    let saved = save && lock.is_ok() && merge_and_save(entries);
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+    (out, saved)
 }
 
 /// Saves this run's entries without overwriting a newer one another process
 /// saved meanwhile.
-fn merge_and_save(mut entries: BTreeMap<String, Entry>) {
+fn merge_and_save(mut entries: BTreeMap<String, Entry>) -> bool {
     // Held from the read to the write; released when dropped.
     let _lock = cache_path()
         .and_then(|path| {
@@ -153,9 +156,9 @@ fn merge_and_save(mut entries: BTreeMap<String, Entry>) {
         }
     }
     save_cache(&Cache {
-        aoe_version: env!("CARGO_PKG_VERSION").to_string(),
+        build: build_key(),
         entries,
-    });
+    })
 }
 
 /// What a check leaves in the cache. A candidate that was judged, even as a
@@ -318,22 +321,30 @@ fn cache_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::session::get_app_dir()?.join("plugin_update_cache.json"))
 }
 
+/// The version and the featured pins: a source build can change one without the other.
+fn build_key() -> String {
+    use sha2::Digest;
+    let pins = super::fetch::sha256_label(&sha2::Sha256::digest(super::featured::EMBEDDED));
+    format!("{} {pins}", env!("CARGO_PKG_VERSION"))
+}
+
 /// A cache from another AoE build is void: its featured index pins other releases.
 fn load_cache() -> Cache {
     cache_path()
         .ok()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|content| serde_json::from_str::<Cache>(&content).ok())
-        .filter(|cache| cache.aoe_version == env!("CARGO_PKG_VERSION"))
+        .filter(|cache| cache.build == build_key())
         .unwrap_or_default()
 }
 
-fn save_cache(cache: &Cache) {
+fn save_cache(cache: &Cache) -> bool {
     let saved = cache_path()
         .and_then(|path| crate::session::atomic_write(&path, &serde_json::to_vec_pretty(cache)?));
-    if let Err(e) = saved {
+    if let Err(e) = &saved {
         tracing::warn!(target: "plugin.install", "failed to save the plugin update cache: {e:#}");
     }
+    saved.is_ok()
 }
 
 async fn check_one(
