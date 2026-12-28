@@ -28,7 +28,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeSetItem } from "../../lib/safeStorage";
+import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -280,12 +280,12 @@ const writtenPendingText = new Map<string, Map<string, string>>();
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
+  // The spaces keep room for the mark of its removal, without which a reload would send a dropped prompt.
+  const grows = body.length > (safeGetItem(key)?.length ?? 0);
+  const room = grows ? " ".repeat(doneMark(sessionId, row.id).join("").length) : "";
   // In full storage also in place of this Session's own transcript: with an entry, no tab that evicts one can take the
-  // row along. The spaces keep room for the mark of its removal, without which a reload would send a dropped prompt.
-  const room = " ".repeat(doneMark(sessionId, row.id).join("").length);
-  const ok =
-    safeSetItem(key, body) ||
-    (evictOldestPersistedAcpState(key) && storeWithEviction(key, body + room) && safeSetItem(key, body));
+  // row along.
+  const ok = storeWithEviction(key, body + room) && safeSetItem(key, body);
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);

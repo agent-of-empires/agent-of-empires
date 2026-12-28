@@ -375,11 +375,21 @@ describe("pending queued rows", () => {
     const edit = (text: string) => row("a", { text, pendingEdit: true });
     const entry = `${PENDING_KEY_PREFIX}pr-full:a${JSON.stringify({ savedAt: Date.now(), row: edit("") })}`;
     leaveRoom(0);
-    cacheSet("pr-full", withRows(edit("x".repeat(freed - entry.length - left))));
+    const long = edit("x".repeat(freed - entry.length - left));
+    cacheSet("pr-full", withRows(long));
     expect(localStorage.getItem(key("pr-full"))).toBeNull();
+    // Nor does the retry on the next change take that room.
+    cacheSet("pr-full", withRows(long));
     expect(pendingKeys("pr-full")).toEqual(stored);
     cacheSet("pr-full", withRows());
     expect(pendingKeys("pr-full")).toEqual([]);
+  });
+
+  it("stores an edit that is no longer than the stored text, however full storage is", () => {
+    cacheSet("pr-same", withRows(row("a", { text: "short, but longer than the edit with its flag" })));
+    leaveRoom(0);
+    cacheSet("pr-same", withRows(row("a", { text: "edited", pendingEdit: true })));
+    expect(loadedPending("pr-same")).toEqual([{ id: "a", text: "edited" }]);
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
