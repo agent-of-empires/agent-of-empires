@@ -173,7 +173,8 @@ async fn config_option(
 /// Whether the session has no worker, not even one starting, and its next one
 /// starts with the stored picks. A runner that a previous Daemon left is
 /// attached as it is, an unfinished create overwrites the row, and a requested
-/// launch may have read the picks before a hook of its own.
+/// launch may have read the picks before a hook of its own. A worker record
+/// that can't be read may belong to such a runner.
 async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
     super::super::find_instance(state, id)
         .await
@@ -181,6 +182,14 @@ async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
         && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
         && !state.acp_supervisor.has_unstopped_worker(id)
         && !state.acp_supervisor.launch_requested(id)
+        && worker_record_readable(id).await
+}
+
+async fn worker_record_readable(id: &str) -> bool {
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || crate::process::worker_registry::load_strict(&id).is_ok())
+        .await
+        .unwrap_or(false)
 }
 
 /// The refusal for a model that the next worker would replace with the pinned one.
@@ -193,7 +202,7 @@ async fn pinned_model_refusal(state: &Arc<AppState>, id: &str, model: &str) -> O
     .ok()?;
     let pinned = config.acp.pinned_model_for(&agent)?;
     (pinned != model).then(|| {
-        super::super::api_error_with_code_header(
+        super::super::text_error_with_code_header(
             crate::daemon::ApiErrorCode::ModelPinned,
             format!("The model is pinned to {pinned} in Agent defaults; change it there."),
         )
@@ -323,14 +332,17 @@ pub async fn acp_set_config_option(
     if let Some(selector) = selector {
         if let Err(e) = persist_selector(&state, &id, selector, &req.value).await {
             if stopped.is_some() {
-                return super::super::api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "persist_failed",
-                    format!(
-                        "Couldn't save your choice, so the Session keeps the one it had. \
-                         Try again. ({e:#})"
-                    ),
+                tracing::error!(
+                    target: "http.api.acp",
+                    session = %id,
+                    "failed to save the {} picked while stopped: {e:#}",
+                    selector.field()
                 );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Couldn't save your choice. This Session keeps the one it had. Try again.",
+                )
+                    .into_response();
             }
             return persist_failure_response(
                 &state,
@@ -349,11 +361,11 @@ pub async fn acp_set_config_option(
     }
     if let Some(_guard) = stopped {
         if !show_pick(&state, &id, &req.config_id, &req.value).await {
-            return super::super::api_error(
+            return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "publish_failed",
                 "Your next message uses this choice, but AoE couldn't show it here yet.",
-            );
+            )
+                .into_response();
         }
     }
     if is_model_config {
@@ -614,15 +626,21 @@ mod tests {
     }
 
     async fn pick(state: &Arc<AppState>, config_id: &str, value: &str) -> StatusCode {
+        answer(state, config_id, value).await.0
+    }
+
+    async fn answer(state: &Arc<AppState>, config_id: &str, value: &str) -> (StatusCode, String) {
         let id = state.instances.read().await[0].id.clone();
         let req = SetConfigOptionRequest {
             config_id: config_id.to_string(),
             value: value.to_string(),
         };
-        acp_set_config_option(State(state.clone()), Path(id), Ok(Json(req)))
+        let response = acp_set_config_option(State(state.clone()), Path(id), Ok(Json(req)))
             .await
-            .into_response()
-            .status()
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await;
+        (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
     }
 
     /// With no worker, a known effort, or any value with no known choices, is
@@ -665,8 +683,8 @@ mod tests {
         }
     }
 
-    /// A pick that the next worker would not use is an error, also while a
-    /// requested launch may have read the old one. A failed save starts none.
+    /// A pick that the next worker may not use is an error in plain text, as
+    /// the dashboard shows it. A failed save starts no worker.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_stopped_session_refuses_a_pinned_model_and_reports_a_failed_save() {
@@ -674,20 +692,27 @@ mod tests {
         let state = stopped_session("claude", Vec::new()).await;
         {
             let _failure = support::fail_session_writes_for_test("default");
-            let failed = pick(&state, "model", "other").await;
-            assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+            let (status, text) = answer(&state, "model", "other").await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(text.starts_with("Couldn't save your choice."), "{text}");
             assert!(state.acp_supervisor.take_respawn_requests().is_empty());
         }
         let path = crate::session::get_app_dir().unwrap().join("config.toml");
         let config = "[acp.acp_defaults.claude]\nmodel = \"pinned\"\npin_model = true\n";
         std::fs::write(path, config).unwrap();
-        assert_eq!(pick(&state, "model", "other").await, StatusCode::CONFLICT);
+        let (status, text) = answer(&state, "model", "other").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(text.starts_with("The model is pinned"), "{text}");
         assert_eq!(state.instances.read().await[0].agent_model, None);
 
         let id = state.instances.read().await[0].id.clone();
         let launch = state.acp_supervisor.begin_spawn_request(&id);
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
         drop(launch);
+        let record = crate::process::worker_registry::record_path(&id).unwrap();
+        std::fs::write(&record, "{").unwrap();
+        assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
+        std::fs::remove_file(record).unwrap();
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::ACCEPTED);
     }
 

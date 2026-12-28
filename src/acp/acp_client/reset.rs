@@ -69,6 +69,7 @@ mod tests {
         hold_prompt: bool,
         hold_reset_new: bool,
         hold_reset_config: bool,
+        refuse_config: bool,
         /// Emitted right after the first `session/new`.
         initial_update: Option<serde_json::Value>,
         claude_home: Option<PathBuf>,
@@ -93,6 +94,11 @@ mod tests {
                     format!("if [ \"$count\" -eq 1 ]; then printf '%s\\n' {quoted}; fi")
                 })
                 .unwrap_or_else(|| ":".into());
+            let config_answer = if self.refuse_config {
+                r#""error":{"code":-32602,"message":"not offered"}"#
+            } else {
+                r#""result":{"configOptions":[]}"#
+            };
             let script = r#"#!/bin/sh
 CAPTURE=__CAPTURE__
 HOLD=__HOLD__
@@ -112,7 +118,7 @@ while IFS= read -r line; do
       if [ "$count" -eq 2 ] && [ "$RESET_NEW_HOLD" = true ]; then
         while [ -d "__DIR__" ] && [ ! -f "$CAPTURE.new-release" ]; do sleep 0.01; done
       fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%d","configOptions":[{"id":"effort","name":"Reasoning Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]}]}}\n' "$id" "$count"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%d","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"old","options":[{"value":"old","name":"Old"}]},{"id":"reasoning_effort","name":"Reasoning Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]}]}}\n' "$id" "$count"
       __INITIAL_NOTIFICATION__
       ;;
     *'"method":"session/set_config_option"'*)
@@ -120,7 +126,7 @@ while IFS= read -r line; do
       if [ "$config_count" -eq 2 ] && [ "$RESET_CONFIG_HOLD" = true ]; then
         while [ -d "__DIR__" ] && [ ! -f "$CAPTURE.config-release" ]; do sleep 0.01; done
       fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,__CONFIG_ANSWER__}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-%d","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}\n' "$count"
@@ -137,7 +143,8 @@ done
             .replace("__HOLD__", &self.hold_prompt.to_string())
             .replace("__RESET_NEW_HOLD__", &self.hold_reset_new.to_string())
             .replace("__RESET_CONFIG_HOLD__", &self.hold_reset_config.to_string())
-            .replace("__INITIAL_NOTIFICATION__", &initial_notification);
+            .replace("__INITIAL_NOTIFICATION__", &initial_notification)
+            .replace("__CONFIG_ANSWER__", config_answer);
             std::fs::write(&script_path, script).unwrap();
             (script_path, capture)
         }
@@ -1191,6 +1198,49 @@ done
         assert_eq!(requests(&capture, "session/set_config_option"), 2, "{wire}");
         assert_eq!(wire.matches("\"value\":\"high\"").count(), 2, "{wire}");
         let _ = client.shutdown().await;
+    }
+
+    /// An effort picked while the agent was stopped can be one the agent
+    /// refuses, or its new model may have none. A default stays quiet.
+    #[tokio::test]
+    async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        // The fake agent has no options left after it accepts a change.
+        for (refuse_config, model, picked, expected) in [
+            (true, None, true, Some("not offered")),
+            (true, Some("new"), true, Some("could not switch to new")),
+            (false, Some("new"), true, Some("no effort setting")),
+            (false, None, true, None),
+            (true, None, false, None),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let agent = FakeAgent {
+                refuse_config,
+                ..Default::default()
+            };
+            let mut config = reset_fake_spawn_config(&agent.write(tmp.path()).0, tmp.path());
+            config.default_model = model.map(Into::into);
+            config.default_effort = Some("high".into());
+            config.default_effort_explicit = picked;
+            let id = AcpSessionId("picked-effort".into());
+            let mut client = AcpClient::spawn(config, id).await.unwrap();
+            client.send_prompt("hello", &[]).await.unwrap();
+            let events = events_until(&mut client, |e| matches!(e, Event::Stopped { .. })).await;
+            let shown = events.iter().rev().find_map(|event| match event {
+                Event::ConfigOptionSwitchFailed {
+                    config_id, reason, ..
+                } => Some((config_id.as_str(), reason)),
+                _ => None,
+            });
+            let as_expected = match (shown, expected) {
+                (Some((id, reason)), Some(text)) => {
+                    id == "reasoning_effort" && reason.contains(text)
+                }
+                (shown, expected) => shown.is_none() && expected.is_none(),
+            };
+            assert!(as_expected, "expected {expected:?}, got {shown:?}");
+            let _ = client.shutdown().await;
+        }
     }
 
     /// #2979: resetting under an in-flight turn would orphan it, so it is

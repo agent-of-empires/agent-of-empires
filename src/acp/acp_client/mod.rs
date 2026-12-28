@@ -347,6 +347,7 @@ struct Launch {
     adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     source_profile: Option<String>,
     default_effort: Option<String>,
+    default_effort_explicit: bool,
     default_model_config: std::collections::BTreeMap<String, String>,
     default_mode: Option<String>,
     default_model: Option<String>,
@@ -417,6 +418,7 @@ impl Launch {
             adapter_compat: self.adapter_compat,
             source_profile: self.source_profile,
             default_effort: self.default_effort,
+            default_effort_explicit: self.default_effort_explicit,
             default_model_config: self.default_model_config,
             default_mode: self.default_mode,
             default_model: self.default_model,
@@ -785,6 +787,7 @@ impl AcpClient {
             adapter_compat: config.adapter_compat.clone(),
             source_profile: config.source_profile.clone(),
             default_effort: config.default_effort.clone(),
+            default_effort_explicit: config.default_effort_explicit,
             default_model_config: config.default_model_config.clone(),
             default_mode: config.default_mode.clone(),
             default_model: config.default_model.clone(),
@@ -1029,6 +1032,7 @@ impl AcpClient {
             // Resume sends no session/new or load, so defaults and MCP servers
             // were applied on first connect.
             default_effort: None,
+            default_effort_explicit: false,
             default_model_config: Default::default(),
             default_mode: None,
             default_model: None,
