@@ -91,6 +91,7 @@ home_seed_files = [
 config_dir_env = "CLAUDE_CONFIG_DIR"
 default_dir = ".claude"
 pin_per_conversation = true
+conversation_files = "projects/*/{session_id}.jsonl"
 
 # Installed plugins record their host path.
 [agent_integrations.sandbox_mounts.rewrite_home_paths]
