@@ -21,7 +21,7 @@ export function appMenuItems(h: {
     { label: "Tips", onClick: h.onOpenTips },
     { label: "About", onClick: h.onOpenAbout, opensDialog: true },
   ];
-  if (h.onAddDevice) items.push({ label: "Add a device", onClick: h.onAddDevice, separated: true });
+  if (h.onAddDevice) items.push({ label: "Add a device", onClick: h.onAddDevice, separated: true, opensDialog: true });
   if (h.loginRequired) items.push({ label: "Sign out", onClick: h.onLogout });
   return items;
 }

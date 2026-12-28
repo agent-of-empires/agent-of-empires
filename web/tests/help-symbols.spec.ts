@@ -6,6 +6,7 @@ import {
   openDiffSession,
   setupDiffSession,
 } from "./helpers/diffMocks";
+import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { iPhone13 } from "./helpers/viewports";
 import { openWizard } from "./helpers/wizard";
 
@@ -105,6 +106,44 @@ test("Escape closes only the top dialog, whichever one Help is stacked with", as
   await page.keyboard.press("Escape");
   await expect(tips).toBeHidden();
   await expect(help).toBeVisible();
+  // Now on top, Help has the focus, so the arrow keys scroll it.
+  const content = help.getByRole("group", { name: "Help" });
+  await expect(content).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+
+  // About gives the focus back to ⋯, behind Help; Help takes it, and returns it there.
+  const more = page.getByRole("button", { name: "More options" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "About" }).click();
+  await expect(about).toBeVisible();
+  await page.keyboard.press("?");
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(about).toBeHidden();
+  await expect(content).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+});
+
+test("Escape closes the snooze picker over Help, and Help with the next one", async ({ page }) => {
+  const mock = await mockAcpSession(page, { title: "Garden planner", sessionFields: { acp_agent: "claude" } });
+  await openStructuredSession(page, mock);
+  await page.getByRole("button", { name: "More options" }).click();
+  await page.getByRole("menuitem", { name: "Help" }).click();
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help).toBeVisible();
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page.getByPlaceholder("Search actions, sessions, settings…").fill("snooze");
+  await page.getByRole("option", { name: "Snooze…" }).click();
+  const picker = page.getByTestId("snooze-modal");
+  await expect(picker).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(picker).toBeHidden();
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
 });
 
 test.describe("on a phone", () => {

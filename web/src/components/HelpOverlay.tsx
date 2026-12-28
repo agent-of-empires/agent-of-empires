@@ -34,10 +34,27 @@ const MOBILE_GESTURES = [
 export function HelpOverlay({ onClose, opener }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const wasTop = useRef(false);
+  const takenFrom = useRef<Element | null>(null);
+  // `?` can open Help under About or Tips, so it takes the focus once it is the top dialog. Without a dependency list,
+  // since App renders Help again when one of those closes.
   useEffect(() => {
-    // `?` can open Help under About or Tips, which keep the focus.
-    if (shownModals().at(-1) === dialogRef.current) contentRef.current?.focus({ preventScroll: true });
-  }, []);
+    const dialog = dialogRef.current;
+    const isTop = shownModals().at(-1) === dialog;
+    if (isTop && !wasTop.current && !dialog?.contains(document.activeElement)) {
+      takenFrom.current = document.activeElement;
+      contentRef.current?.focus({ preventScroll: true });
+    }
+    wasTop.current = isTop;
+  });
+  // About is gone by then, so its control can't be the opener: the focus goes where About had left it.
+  useEffect(
+    () => () => {
+      const from = takenFrom.current;
+      if (document.activeElement === document.body && from instanceof HTMLElement) from.focus();
+    },
+    [],
+  );
   useFocusTrap(() => dialogRef.current, { restoreFocus: true, opener });
 
   const shortcuts = SHORTCUTS.map((s) => ({
