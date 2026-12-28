@@ -389,14 +389,16 @@ describe("FilesPane", () => {
     render(<FilesPane sessionId="s12" onOpenFile={vi.fn()} />);
     const folder = await screen.findByRole("button", { name: "src" });
     const env = screen.getByRole("button", { name: ".env" });
+    let payload = "";
     const own = {
       types: ["application/x-aoe-project-path"],
-      getData: () => ".env",
-      setData: vi.fn(),
+      getData: () => payload,
+      setData: (_type: string, value: string) => void (payload = value),
       effectAllowed: "",
     };
-    // Another page can set the tree's drag type, also while a drag of this page never ended (its row unmounted).
-    const forged = { types: own.types, getData: () => '{"sessionId":"s12","path":".env"}' };
+    // Another dashboard page sets the same drag type and can name the same path, also while a drag of this page
+    // never ended (its row unmounted).
+    const forged = { types: own.types, getData: () => ".env" };
     for (const started of [false, true]) {
       if (started) fireEvent.dragStart(env, { dataTransfer: own });
       fireEvent.dragOver(folder, { dataTransfer: forged });

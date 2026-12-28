@@ -46,8 +46,11 @@ type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path
 
 // Marks a tree drag; a separate type keeps drops of outside files and text out.
 const DRAG_TYPE = "application/x-aoe-project-path";
-/** The entry this page is dragging. A drop names no entry itself, since another page can build any payload. */
-let dragging: { sessionId: string; path: string } | null = null;
+/**
+ * The entry this page is dragging. A drop names no entry itself, since another page can build any payload; it carries
+ * this drag's random token, which no other page knows.
+ */
+let dragging: { sessionId: string; path: string; token: string } | null = null;
 const ROW =
   "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
 const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
@@ -337,7 +340,7 @@ function ProjectTree({
             // leaves `dragging` set for a drop from another page.
             const dragged = dragging;
             dragging = null;
-            if (dragged?.sessionId !== sessionId || e.dataTransfer.getData(DRAG_TYPE) !== dragged.path) return;
+            if (dragged?.sessionId !== sessionId || e.dataTransfer.getData(DRAG_TYPE) !== dragged.token) return;
             if (isWithin(dragged.path, folder)) return;
             void move(dragged.path, joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)));
           },
@@ -398,9 +401,10 @@ function ProjectTree({
         }}
         draggable={writableRow(row)}
         onDragStart={(e) => {
-          e.dataTransfer.setData(DRAG_TYPE, row.path);
+          const token = Math.random().toString(36).slice(2);
+          e.dataTransfer.setData(DRAG_TYPE, token);
           e.dataTransfer.effectAllowed = "move";
-          dragging = { sessionId, path: row.path };
+          dragging = { sessionId, path: row.path, token };
         }}
         onDragEnd={() => (dragging = null)}
         {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path), row)}
